@@ -105,10 +105,12 @@ def _parse_args() -> argparse.Namespace:
                          "一致——慢频因子不必每日重复、截面信息不稀释，同时训练规模压缩到 1/N。")
     ap.add_argument("--model", default="both", choices=["ridge", "lgbm", "both"],
                     help="仅 --scheme ml 生效：拟合的 ML 模型")
-    ap.add_argument("--n-seeds", type=int, default=1,
+    ap.add_argument("--n-seeds", type=int, default=5,
                     help="LGBM 多 seed bagging 数量（>1 时 lgbm 训练 N 个不同种子取预测均值，"
-                         "降抽样方差；ridge 不受影响；1=旧行为单 seed）。评估折与 served model "
-                         "固化同参数，保证口径一致")
+                         "降抽样方差；ridge 不受影响）。默认 5 = 2026-11-28 A/B 实测定稿"
+                         "（docs/bagging_multiseed_report_20261128.md：OOS 2025+ 月频 top10 5万"
+                         "超额夏普 0.640→0.736，tuning OOS IC +0.0019）；1=旧行为单 seed。"
+                         "评估折与 served model 固化同参数，保证口径一致")
     ap.add_argument("--split-models", action="store_true",
                     help="分频多模型融合（方案 B 派二，见 artifacts/alphaagent/mine_campaigns/"
                          "20261029_night/mixed_freq_ml_research_20261030.md）：按因子 label 周期"
