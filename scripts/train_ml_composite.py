@@ -94,6 +94,10 @@ def _parse_args() -> argparse.Namespace:
                          "的因子加入训练特征。这些因子不走盲测交付链，入库标准就是对 "
                          "lgbm OOS IC 的边际贡献")
     ap.add_argument("--label-days", type=int, default=5, help="前向收益持有天数（对齐调仓频率）")
+    ap.add_argument("--exclude-groups", default="",
+                    help="仅 --split-models 生效：剔除的频段组，逗号分隔（如 20d）。"
+                         "用于收缩 IC/IR 显著拖累的组（实验依据见 "
+                         "docs/ic_breadth_improvement_report_20261128.md）；空=不剔除（默认）")
     ap.add_argument("--sample-step-days", type=int, default=0,
                     help="调仓节拍对齐采样：每 N 个交易日取一个截面日做训练样本。"
                          "0/1 = 日频全量（默认，旧行为）；建议与 --label-days 对齐"
@@ -547,6 +551,15 @@ def main() -> None:
         )
 
         groups, split_diag = split_factor_groups(entries, blend_label_days=args.label_days)
+        # --exclude-groups：剔除拖累频段组（如 20d，IC/IR 显著低于 1d/5d 组）。
+        # 实验依据见 docs/ic_breadth_improvement_report_20261128.md IC-2。
+        excl = {x.strip().lower() for x in args.exclude_groups.split(",") if x.strip()}
+        if excl:
+            dropped_groups = {k: groups.pop(k) for k in list(groups) if k.lower() in excl}
+            if not groups:
+                raise SystemExit("[usage-error] --exclude-groups 不能剔除全部频段组")
+            split_diag["group_sizes"] = {k: len(v) for k, v in groups.items()}
+            print(f"  --exclude-groups 剔除：{sorted(dropped_groups)}（{sum(len(v) for v in dropped_groups.values())} 个因子）")
         print("分频分组（方案 B 派二：每组独立建模、组合层融合）：")
         unparsed_note = (
             f"（含 {len(split_diag['unparsed'])} 个 label_col 未解析 → 归入目标节拍组）"
@@ -1371,7 +1384,38 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001 — 固化失败不阻断训练主流程
             print(f"[warn] served model 固化失败（训练产物不受影响）：{type(exc).__name__}: {exc}")
     else:
-        print("[info] 非分频模式暂不固化 served model（当前生产链路为 --split-models）")
+        # 统一架构 serving（2026-11-28）：把统一数据集包成单频段组（键 = 目标节拍）
+        # 复用同一 fit_served_model 链路固化——供跨架构模型集成等实验取分数。
+        # blend_weights 传 None → fit_served_model 内部回落等权（单组权重恒 1）。
+        try:
+            served = fit_served_model(
+                {f"{args.label_days}d": dataset},
+                kinds,
+                blend_label_days=args.label_days,
+                smooth_window=score_smooth_used,
+                size_neutral=args.size_neutral,
+                source_run=run_id,
+                meta={
+                    "eval_mode": args.eval_mode,
+                    "arch": "unified",
+                    "panel_start": str(panel_start.date()),
+                    "panel_end": str(end.date()),
+                },
+                progress=lambda msg: print(" ", msg, flush=True),
+            )
+            served_model_path = save_served_model(served, out_dir)
+            report["served_model"] = str(served_model_path)
+            print(f"served model 已固化（unified 单组）：{served_model_path}")
+            _emit_event(
+                out_dir,
+                "ml_served_model_saved",
+                title="served model 固化完成",
+                message=f"unified 单组 · 训练至 {served.trained_until}",
+                path=str(served_model_path),
+                trained_until=served.trained_until,
+            )
+        except Exception as exc:  # noqa: BLE001 — 固化失败不阻断训练主流程
+            print(f"[warn] served model 固化失败（训练产物不受影响）：{type(exc).__name__}: {exc}")
 
     (out_dir / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=1, default=str), encoding="utf-8"
