@@ -202,6 +202,7 @@ def _fit_one(
     dataset: StackingDataset,
     kind: str,
     mask: np.ndarray,
+    n_seeds: int = 1,
 ) -> Any | None:
     """单 kind 在全量有效行上拟合；有效行不足 100 返回 None（与训练侧同阈值）。"""
     valid = mask.copy()
@@ -210,7 +211,7 @@ def _fit_one(
             valid &= np.isfinite(dataset.feature_matrix).all(axis=1)
     if int(valid.sum()) < 100:
         return None
-    model = make_model(kind)  # type: ignore[arg-type]
+    model = make_model(kind, n_seeds=n_seeds)  # type: ignore[arg-type]
     model.fit(dataset.feature_matrix[valid], dataset.label[valid])
     return model
 
@@ -221,6 +222,7 @@ def fit_group_model(
     *,
     train_day_mask: np.ndarray | None = None,
     train_end: str | pd.Timestamp | None = None,
+    n_seeds: int = 1,
 ) -> GroupModel | None:
     """用组数据集的全量有效行拟合上线模型（不受 walk-forward 折限制）。
 
@@ -240,7 +242,7 @@ def fit_group_model(
 
     models: dict[str, Any] = {}
     for kind in kinds:
-        model = _fit_one(dataset, kind, mask)
+        model = _fit_one(dataset, kind, mask, n_seeds=n_seeds)
         if model is not None:
             models[kind] = model
     if not models:
@@ -269,6 +271,7 @@ def fit_served_model(
     size_neutral: bool = True,
     source_run: str = "",
     train_end: str | pd.Timestamp | None = None,
+    n_seeds: int = 1,
     progress: Callable[[str], None] | None = None,
     meta: dict | None = None,
 ) -> ServedModel:
@@ -277,7 +280,7 @@ def fit_served_model(
     for key, dataset in group_datasets.items():
         if progress:
             progress(f"固化频段组 {key}（{dataset.feature_matrix.shape[1]} 个入模特征）")
-        gm = fit_group_model(dataset, kinds, train_end=train_end)
+        gm = fit_group_model(dataset, kinds, train_end=train_end, n_seeds=n_seeds)
         if gm is not None:
             groups[key] = gm
     if not groups:

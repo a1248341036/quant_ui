@@ -105,6 +105,10 @@ def _parse_args() -> argparse.Namespace:
                          "一致——慢频因子不必每日重复、截面信息不稀释，同时训练规模压缩到 1/N。")
     ap.add_argument("--model", default="both", choices=["ridge", "lgbm", "both"],
                     help="仅 --scheme ml 生效：拟合的 ML 模型")
+    ap.add_argument("--n-seeds", type=int, default=1,
+                    help="LGBM 多 seed bagging 数量（>1 时 lgbm 训练 N 个不同种子取预测均值，"
+                         "降抽样方差；ridge 不受影响；1=旧行为单 seed）。评估折与 served model "
+                         "固化同参数，保证口径一致")
     ap.add_argument("--split-models", action="store_true",
                     help="分频多模型融合（方案 B 派二，见 artifacts/alphaagent/mine_campaigns/"
                          "20261029_night/mixed_freq_ml_research_20261030.md）：按因子 label 周期"
@@ -935,7 +939,7 @@ def main() -> None:
             pred, report, feat_w, feat_c = fit_predict_walkforward(
                 dataset.feature_matrix, dataset.label, date_series, folds, kind=kind,
                 feature_names=dataset.feature_names, label_horizon=args.label_days,
-                train_day_mask=dataset.sampled_day_mask,
+                train_day_mask=dataset.sampled_day_mask, n_seeds=args.n_seeds,
             )
             model_outputs[kind] = pred
             fold_reports[kind] = report
@@ -1215,7 +1219,7 @@ def main() -> None:
                 p, _rep, _w, _c = fit_predict_walkforward(
                     dataset.feature_matrix, dataset.label, date_series, pfolds, kind=kind,
                     feature_names=dataset.feature_names, label_horizon=args.label_days,
-                    train_day_mask=dataset.sampled_day_mask,
+                    train_day_mask=dataset.sampled_day_mask, n_seeds=args.n_seeds,
                 )
                 p_outs[kind] = p
             usable = [p_outs[k] for k in kinds if np.isfinite(p_outs[k]).any()]
@@ -1362,8 +1366,10 @@ def main() -> None:
                 smooth_window=score_smooth_used,
                 size_neutral=args.size_neutral,
                 source_run=run_id,
+                n_seeds=args.n_seeds,
                 meta={
                     "eval_mode": args.eval_mode,
+                    "n_seeds": args.n_seeds,
                     "panel_start": str(panel_start.date()),
                     "panel_end": str(end.date()),
                     "blend_fallback": fw_rows[-1].get("fallback") if fw_rows else None,
@@ -1395,9 +1401,11 @@ def main() -> None:
                 smooth_window=score_smooth_used,
                 size_neutral=args.size_neutral,
                 source_run=run_id,
+                n_seeds=args.n_seeds,
                 meta={
                     "eval_mode": args.eval_mode,
                     "arch": "unified",
+                    "n_seeds": args.n_seeds,
                     "panel_start": str(panel_start.date()),
                     "panel_end": str(end.date()),
                 },
