@@ -244,6 +244,9 @@ _FUNDAMENTAL_SENTINEL_COLUMNS = frozenset(
         "exp_net_profit",        # express
         "ds_days_since_actual",  # disclosure
         "div_cash_div",          # dividend
+        "rc_eps_y",              # research_views（2026-11-28 数据面盘点：该插件
+                                 # 无哨兵时加载失败被静默固化成 214 列残缺缓存，
+                                 # tuning 训练面板因此拿不到 rc_*/ac_* 分析师列）
     }
 )
 
