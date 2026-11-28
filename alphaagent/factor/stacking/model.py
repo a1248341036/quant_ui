@@ -19,13 +19,74 @@ ModelKind = Literal["ridge", "lgbm"]
 _MODEL_KINDS = ("ridge", "lgbm")
 
 
-def make_model(kind: ModelKind):
-    """构建模型实例。特征已截面 zscore，Ridge 用强正则。"""
+class _LgbmBag:
+    """多 seed LightGBM bagging：N 个不同种子模型的预测均值（2026-11-28）。
+
+    动机：LGBMRegressor 的 seed 影响行/列抽样与树结构抖动，单 seed 的 OOS
+    分数带有抽样噪声；N seed 取均值是标准的降方差手段（不改变期望偏差）。
+    接口与 LGBMRegressor 兼容：fit / predict / booster_（诊断采集用，
+    返回首成员 booster 的 gain 重要性视图；跨 seed 重要性排序高度一致，
+    单成员近似够用，predict 不经过它）。
+    """
+
+    def __init__(self, n_seeds: int = 5):
+        if n_seeds < 2:
+            raise ValueError(f"_LgbmBag 需要 n_seeds >= 2，收到 {n_seeds}")
+        self.n_seeds = int(n_seeds)
+        self.models_: list = []
+
+    def _make(self, seed: int):
+        from lightgbm import LGBMRegressor
+
+        return LGBMRegressor(
+            n_estimators=200,
+            num_leaves=15,
+            max_depth=4,
+            learning_rate=0.05,
+            min_child_samples=200,
+            subsample=0.8,
+            subsample_freq=1,
+            colsample_bytree=0.8,
+            reg_lambda=5.0,
+            random_state=int(seed),
+            n_jobs=-1,
+            verbose=-1,
+        )
+
+    def fit(self, X, y):
+        self.models_ = []
+        for seed in range(self.n_seeds):
+            m = self._make(seed)
+            m.fit(X, y)
+            self.models_.append(m)
+        return self
+
+    def predict(self, X):
+        if not self.models_:
+            raise RuntimeError("_LgbmBag 未拟合")
+        preds = [np.asarray(m.predict(X), dtype=np.float64) for m in self.models_]
+        return np.mean(preds, axis=0)
+
+    @property
+    def booster_(self):  # 诊断兼容：feature_importance(gain) 采集
+        if not self.models_:
+            raise RuntimeError("_LgbmBag 未拟合")
+        return self.models_[0].booster_
+
+
+def make_model(kind: ModelKind, n_seeds: int = 1):
+    """构建模型实例。特征已截面 zscore，Ridge 用强正则。
+
+    ``n_seeds``（仅 lgbm）：>1 时返回多 seed bagging（预测均值降方差）；
+    默认 1 = 旧行为（单 seed 0）。
+    """
     if kind == "ridge":
         from sklearn.linear_model import Ridge
 
         return Ridge(alpha=10.0)
     if kind == "lgbm":
+        if int(n_seeds) > 1:
+            return _LgbmBag(int(n_seeds))
         from lightgbm import LGBMRegressor
 
         return LGBMRegressor(
@@ -158,6 +219,7 @@ def fit_predict_walkforward(
     collect_diagnostics: bool = True,
     label_horizon: int = 5,
     train_day_mask: np.ndarray | None = None,
+    n_seeds: int = 1,
 ) -> tuple[np.ndarray, list[dict], list[dict] | None, list[dict] | None]:
     """逐折训练 + OOS 预测；返回 (拼接 OOS 预测 [n_rows]（折外 NaN）, 逐折指标, 特征权重, 置换贡献)。
 
@@ -214,7 +276,7 @@ def fit_predict_walkforward(
                 "skipped": True,
             })
             continue
-        model = make_model(kind)
+        model = make_model(kind, n_seeds=n_seeds)
         model.fit(feature_matrix[valid], label[valid])
         if collect_diagnostics and feature_names and feature_matrix.shape[1]:
             try:
