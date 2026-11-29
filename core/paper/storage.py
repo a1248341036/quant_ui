@@ -27,6 +27,17 @@ DEFAULT_RISK = {
     "lot_size": trading_config.LOT_SIZE,
     "amount_q": trading_config.AMOUNT_Q,
     "max_weight": 0.5,
+    # 策略仓位（占账户总资产比例），剩余部分留现金/货基。
+    # 这是唯一被实证有效的回撤控制手段：2026-11-29 实测 5 类内部择时门
+    # （指数均线/宽度/风格动量/模型健康/成交额收缩）、4 种加权方式（逆波动/
+    # 最小方差/低波子集）与分批建仓，全部劣于"同幅度直接降仓位"——降仓位
+    # 是唯一让夏普单调上升（6 年 1.17→1.24、OOS 1.63→1.76）而回撤线性下降
+    # 的机制。见 docs/drawdown_gate_research_20261129.md。
+    # 1.0 = 满仓（向后兼容，历史账户行为不变）。
+    "equity_weight": 1.0,
+    # 反推仓位用的基准最大回撤：策略满仓口径的历史最大回撤（6 年真实成本）。
+    # 仅用于 suggest_equity_weight()，不影响撮合。
+    "hist_max_drawdown": 0.407,
 }
 
 

@@ -19,6 +19,7 @@ from .details import (
 )
 from ..limit import build_limit_flags
 from .. import trading_config
+from .allocation import resolve_position_scale
 
 
 def _rebalance_due(acc: dict, exec_ts: pd.Timestamp) -> bool:
@@ -60,8 +61,13 @@ def _compute_targets(acc: dict, panel: pd.DataFrame, codes: list[str],
         n = int(min(len(sig), acc["top_n"]))
         if n <= 0:
             return None, sig_date, "目标持仓为空"
+        # 策略仓位：满仓时每票 1/n；配了 equity_weight 时每票 w/n，差额留作现金。
+        # 这是本系统唯一被实证有效的回撤控制手段（见 DEFAULT_RISK 注释）。
+        eq_w = resolve_position_scale(risk)
+        if eq_w <= 0.0:
+            return {}, sig_date, None  # 空仓：清掉全部持仓，全额留现金
         for code in sig["code"].head(n):
-            targets[str(code).zfill(6)] = 1.0 / n
+            targets[str(code).zfill(6)] = eq_w / n
         return targets, sig_date, None
     except Exception as exc:
         return None, None, f"信号计算失败: {type(exc).__name__}: {exc}"
@@ -585,6 +591,7 @@ def _run_one_factor(
             reject_fallback=bool(risk.get("reject_fallback", False)),
             weight_band=(float(risk["weight_band"])
                          if risk.get("weight_band") is not None else 0.15),
+            position_scale=resolve_position_scale(risk),
             execution_profile=ETF_PROFILE if is_etf else STOCK_PROFILE,
         )
     except Exception as exc:
@@ -602,7 +609,8 @@ def _run_one_factor(
                       if pd.Timestamp(t["date"]).date().isoformat() == exec_d]
         day_rejects = [r for r in rejects if str(r.get("date")) == exec_d]
         chosen = res.get("last_chosen") or []
-        preview_targets = {str(c).zfill(6): 1.0 / len(chosen)
+        _eqw = resolve_position_scale(risk)
+        preview_targets = {str(c).zfill(6): _eqw / len(chosen)
                            for c in chosen} if chosen else {}
         return {**base, "processed": "ok",
                 "rebalanced": bool(day_trades or day_rejects),
