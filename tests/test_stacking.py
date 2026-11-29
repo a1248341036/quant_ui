@@ -218,8 +218,13 @@ def test_pred_parquet_roundtrip(panel: pd.DataFrame, tmp_path: Path, monkeypatch
     write_pred_parquet(values, panel, out)
 
     import core.data.panel as core_panel
+    import core.store as core_store
 
-    monkeypatch.setattr(core_panel, "PRED_FILE", out)
+    # load_pred_scores 内部是 ``from ..store import pred_file``（函数内 import），
+    # 所以必须 patch ``core.store.pred_file``；patch 模块层 ``core_panel.pred_file``
+    # 或已不存在的 ``PRED_FILE`` 常量都不生效。
+    monkeypatch.setattr(core_store, "pred_file",
+                        lambda channel=None: out, raising=False)
     mat = core_panel.load_pred_scores()
     assert mat is not None
     assert mat.shape[0] > 0 and mat.shape[1] == 8

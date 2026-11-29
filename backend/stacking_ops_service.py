@@ -54,10 +54,14 @@ def _score_source_run() -> dict[str, Any]:
 
 def _score_overview(score_df: pd.DataFrame) -> dict[str, Any]:
     """生效分数概况：日期覆盖 / 股票数 / 低价过滤检测。"""
-    from core.store import PRED_FILE
+    from core.store import pred_file
 
-    out: dict[str, Any] = {"exists": False}
-    if not PRED_FILE.is_file():
+    # 必须用 pred_file() 而非 store.PRED_FILE 常量：后者在 import 时求值，
+    # 会永久绑死 pred_demo.parquet，使 QUANT_PRED_CHANNEL 对运营页无效——
+    # 展示口径与执行口径（core/engine/factors.py 走 load_pred_scores）就此分裂。
+    pred_path = pred_file()
+    out: dict[str, Any] = {"exists": False, "channel_file": pred_path.name}
+    if not pred_path.is_file():
         return out
     df = score_df
     out.update({
@@ -193,12 +197,17 @@ def _weekly_rhythm() -> dict[str, Any]:
 
 
 def _load_score_frame() -> pd.DataFrame | None:
-    """pred_demo 分数帧（date/code 归一），供各分块复用，单次读取。"""
-    from core.store import PRED_FILE
+    """当前通道的分数帧（date/code 归一），供各分块复用，单次读取。
 
-    if not PRED_FILE.is_file():
+    走 ``pred_file()`` 以尊重 ``QUANT_PRED_CHANNEL``，与执行侧
+    （``core/engine/factors.py`` → ``load_pred_scores``）同源。
+    """
+    from core.store import pred_file
+
+    pred_path = pred_file()
+    if not pred_path.is_file():
         return None
-    df = pd.read_parquet(PRED_FILE)
+    df = pd.read_parquet(pred_path)
     if df.empty:
         return None
     df["date"] = pd.to_datetime(df["date"])
