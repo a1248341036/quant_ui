@@ -147,6 +147,26 @@ cd static && npm run dev
 > （如训练要 2023-04-25 就建 2023-04-01），这样以后任何更晚的 start 都能命中。
 > 注意 400 天回溯是刚性成本，分批切不掉它——想进一步降峰值需插件级流式落盘（未做）。
 
+> **原型 / 诊断脚本的内存红线**（2026-11-29 定调，用户当场反馈"太卡了"）。
+> 一次性分析脚本（`artifacts/**/xxx.py`、临时 `-c` 片段）是**最容易把整机卡死**的地方：
+> 它们不像正式脚本那样盯着缓存命中，随手 `load_panel_from_cne(start=..., end=...)`
+> 就会触发全量重建。**必须遵守**：
+>
+> 1. **`keep_columns` 必填**：只物化真正要用的列（`('close',)` / `('close','amount')`），
+>    不传 = 全量 232 列，峰值 ≥14GB。要市值就用已有列或自己从 close 推，别指望
+>    `total_mv`（面板里根本没有这一列，写了会 KeyError）。
+> 2. **`include_fundamentals=False`**：除非确实要 `funda_*`，否则一律 False。
+> 3. **看到 `B-01: CNE panel 缓存未命中 → 全量重建` 这行立即 Ctrl-C / 杀 job**，
+>    不要"等它跑完"——只要它开始重建，机器就已经在爬了。改成按需列重跑。
+> 4. **多个原型合成一个脚本一次加载**：面板加载每脚本都是固定成本（含 400 天回溯），
+>    拆成 4 个脚本 = 4 遍加载；一个脚本里循环跑所有变体，结果一次打印。
+> 5. **只读小样本先验证逻辑**：先用单个调仓日 / 3 天窗口把代码跑通，再放开全窗口。
+> 6. `CNE panel 缓存写入失败: Unsupported cast from string to null` 是已知无害现象，
+>    但它意味着**这一次已经白跑了一次全量重建**——出现它就应该回头补 `keep_columns`。
+> 7. 长任务一律 `run_in_background` + 及时 `job_kill`，别让前台等 10 分钟以上；
+>    回测/训练脚本本身也要评估峰值（`long_window_backtest` 全窗口 + fundamentals 属重型）。
+
+
 > **端口约定**：Quant UI 后端固定 **17891**；CNE dashboard **8787**。历史上 AGENTS.md 曾写 8000，已废弃 —— 一律以 `scripts/start_backend_with_sync.ps1` 为准。
 
 ## 整夜挖掘监控（`overnight_mining_monitor.v2.py`）
