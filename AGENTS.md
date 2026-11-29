@@ -158,6 +158,9 @@ cd static && npm run dev
 >    中性化必需列，实测 `('close','amount')` 会变成 32 列，这是正常的。
 >    **市值列真名是 `tot_cap`（总市值）/ `float_cap`（流通市值）**，没有 `total_mv`
 >    （写了会 KeyError）。
+>    **`keep_columns` 参与缓存签名**（2026-11-29 实测）：多传一列（如加了 `open`/`turnover`）
+>    就签名不匹配 → 触发全量重建，即使 start/end/funda 全对。固定用 `("close","amount")`，
+>    缺的列让加载器自动补。
 > 2. **`include_fundamentals` 必须对齐已有缓存的口径，不是一律 False**：
 >    当前 6 年全历史缓存 `panel_v11_d0ce05c81aeb1493_all` 是 **`include_fundamentals=True`**
 >    （2019-10-01~2026-11-30 / 232 列 / 819 万行 / 3.32GB parquet）。
@@ -183,6 +186,27 @@ cd static && npm run dev
 > 7. 长任务一律 `run_in_background` + 及时 `job_kill`，别让前台等 10 分钟以上；
 >    回测/训练脚本本身也要评估峰值（`long_window_backtest` 全窗口 + fundamentals 属重型）。
 
+
+> **回撤控制只有一条有效路径：降策略仓位**（2026-11-29 落地，全量实测见
+> `docs/drawdown_gate_research_20261129.md`）。5 类内部择时门（指数均线/市场宽度/
+> 风格动量/模型健康/成交额收缩）、4 种加权方式（逆波动/最小方差/低波子集）、
+> 行业集中度上限、分批建仓——**全部劣于"同幅度直接降仓位"**，别再试。
+>
+> 1. **引擎参数**：`run_backtest(position_scale=...)`，`1.0` = 满仓（默认，历史口径
+>    逐位不变）。模拟盘走账户 `risk_config["equity_weight"]`，经
+>    `core.paper.allocation.resolve_position_scale` 透传。
+> 2. **反推工具**：`scripts\set_equity_weight.py --target-dd 0.15`（想最多亏 15% 该配
+>    多少仓位），`--account-id N --apply` 写进账户，`--list` 查现状。
+> 3. **实现红线**：`position_scale < 1` 时**必须**强制 `sell_down_to_target`（代码已
+>    内置）。默认关闭时买入段按 `pv*pct` 全额下单、不扣已有市值，每次调仓重复买入，
+>    仓位一路顶回 100%（实测 0.5 档仍是 99.9% 仓位）。
+> 4. **禁止写 `getattr(cfg, "position_scale", 1.0) or 1.0`**（也不许写
+>    `risk.get("equity_weight", 1.0) or 1.0`）——那个写法会把 0.0（清仓）变成 1.0
+>    （满仓），本仓库已踩过两次。统一走 `resolve_position_scale` / `_resolve_scale`。
+> 5. **容量陷阱（5 万本金必读）**：`top20 + 5 万` 每票仅 2500 元，降 scale 后大量标的
+>    买不起一手 → 实际仓位比目标低 5~9pp（top20/0.7 实际只有 64.6%），年化按实际
+>    仓位缩水，看着像"机制变差"。**小资金降仓位必须同时降 top_n**：5 万用
+>    `top10 + weight 0.7`（实际 68.5%），top20 只适合 20 万以上。
 
 > **端口约定**：Quant UI 后端固定 **17891**；CNE dashboard **8787**。历史上 AGENTS.md 曾写 8000，已废弃 —— 一律以 `scripts/start_backend_with_sync.ps1` 为准。
 
