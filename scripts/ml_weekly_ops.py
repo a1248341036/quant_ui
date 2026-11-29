@@ -6,17 +6,19 @@
 QuantUIPaperRun + scripts/paper_offline_run.py 兜底（core.paper 对同一 exec_date
 幂等），不在此重复。
 
-  [1/4] train   : train_ml_composite.py（透传 --train-args；--skip-train 可跳过，
+  [1/5] train   : train_ml_composite.py（透传 --train-args；--skip-train 可跳过，
                   直接用最新 stacking run 复跑名单/归因）
-  [2/4] 名单    : 取该 run scores.parquet 最新截日 Top-N（--top-n，缺省 20），
+  [2/5] 推送    : predict_ml_composite --channel demo 增量覆盖 pred_demo.parquet
+                  （备份+失败回滚；模拟盘/周一执行走此通道 → 新训练 ML 自动接入）
+  [3/5] 名单    : 取该 run scores.parquet 最新截日 Top-N（--top-n，缺省 20），
                   写 data/stock/ml_weekly_list_<runid>.md/.csv——**只读快照供人工核对**，
                   模拟盘实际执行走 pred_demo.parquet 因子通道，不依赖此文件
-  [3/4] 归因    : 复用 analyze_ml_score_exposure 的画像函数算本 run 平均风格暴露
+  [4/5] 归因    : 复用 analyze_ml_score_exposure 的画像函数算本 run 平均风格暴露
                   → 追加 artifacts/alphaagent/stacking/exposure_ledger.jsonl
-  [4/4] 通知    : ops_notify；与台账上一条对比，任一风格 |Δ暴露| ≥ --drift-threshold
+  [5/5] 通知    : ops_notify；与台账上一条对比，任一风格 |Δ暴露| ≥ --drift-threshold
                   （缺省 0.05，量纲=截面相关系数差；调大更迟钝/调小更敏感）→ level=warn
 
-失败语义：训练 rc!=0、名单/归因/台账任一异常 → error 通知 + 非零退出
+失败语义：训练 rc!=0、推送/名单/归因/台账任一异常 → error 通知 + 非零退出
 （周五晚计划任务失败必须可感知）。不设训练 timeout——训练时长方差大，
 武断上限会误杀（OCR 2026-10-20 建议采纳部分）。
 
@@ -30,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import shutil
 import subprocess
 import sys
 from datetime import timedelta
@@ -199,6 +202,42 @@ def run_train(args: argparse.Namespace) -> int:
         return 127
 
 
+def push_scores_to_demo(run_id: str, run_path: Path, args: argparse.Namespace) -> str:
+    """把最新 run 的 served model 分数增量推送到生产 pred_demo.parquet。
+
+    模拟盘/周一执行走 pred_demo 因子通道——没有这一步，新训练的 ML
+    不会自动被使用（此前靠手工 predict，2026-11-29 补上闭环）。
+
+    语义：备份（字节复制）→ predict 增量（start=现通道最大日期+1）→
+    失败回滚备份并抛异常（走 error 通知）。--no-push 可显式跳过。
+    """
+    demo = DATA_DIR / "pred_demo.parquet"
+    served = run_path / "served_model.joblib"
+    if not served.is_file():
+        raise FileNotFoundError(f"run {run_id} 无 served_model.joblib（未固化 serving？）")
+    bak = demo.with_name(demo.stem + ".bak-mlpush-" +
+                         pd.Timestamp.now().strftime("%Y%m%d-%H%M%S") + ".parquet")
+    if demo.is_file():
+        shutil.copyfile(demo, bak)
+        old = pd.read_parquet(demo, columns=["date"])
+        start = str((pd.Timestamp(old["date"].max()).normalize()
+                     + pd.Timedelta(days=1)).date())
+    else:
+        start = str((pd.Timestamp.now() - pd.Timedelta(days=800)).date())
+    end = str(pd.Timestamp.now().date())
+    cmd = [sys.executable, str(SCRIPTS / "predict_ml_composite.py"),
+           "--model", str(served), "--start", start, "--end", end,
+           "--channel", "demo"]
+    print(f"$ {' '.join(cmd[1:])}", flush=True)
+    rc = subprocess.run(cmd).returncode
+    if rc != 0:
+        if bak.is_file():
+            shutil.copyfile(bak, demo)
+            print(f"[rollback] pred_demo 已回滚到 {bak.name}")
+        raise RuntimeError(f"predict 推送失败 rc={rc}")
+    return f"{start}~{end}"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ML 周更一条龙（详见模块头注释）")
     ap.add_argument("--skip-train", action="store_true",
@@ -209,6 +248,8 @@ def main() -> int:
     ap.add_argument("--drift-threshold", type=float, default=0.05,
                     help="风格暴露周间漂移告警阈值（截面相关差；缺省 0.05）")
     ap.add_argument("--no-notify", dest="notify", action="store_false", default=True)
+    ap.add_argument("--no-push", dest="push", action="store_false", default=True,
+                    help="跳过 predict→pred_demo 推送（缺省推送，闭环模拟盘因子通道）")
     args = ap.parse_args()
 
     if not args.skip_train:
@@ -225,6 +266,17 @@ def main() -> int:
         return 1
     run_id, scores = run
     print(f"stacking run: {run_id}")
+
+    if args.push:
+        try:
+            pushed = push_scores_to_demo(run_id, STACKING_DIR / run_id, args)
+            print(f"pred_demo 已更新（增量 {pushed}）")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[abort] 分数推送失败: {type(exc).__name__}: {exc}")
+            _notify(args, "ML 周更失败",
+                    f"pred_demo 推送异常: {type(exc).__name__}: {exc}"[:300],
+                    level="error")
+            return 1
 
     try:
         top, latest = build_list(scores, args.top_n)
