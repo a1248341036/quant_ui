@@ -109,6 +109,17 @@ def test_default_risk_has_equity_weight():
     assert DEFAULT_RISK["hist_max_drawdown"] > 0
 
 
+def test_default_risk_enables_reject_fallback():
+    """模拟盘默认开启拒单顺延补位。
+
+    这是降仓位时的容量解药：5 万 + top20 + 0.7 仓时每票预算约 1750 元，
+    大量标的一手即超预算，不开补位实际仓位只有 64.6%（目标 70%）——
+    仓位承诺被结构性封顶，而且不报错。2026-11-29 实测：6 年 18.39%→22.18%、
+    夏普 1.012→1.104；OOS 6.48%→10.98%。满仓时几乎无影响，故默认开。
+    """
+    assert DEFAULT_RISK["reject_fallback"] is True
+
+
 def test_resolve_position_scale_mapping():
     """账户 risk_config → 引擎 position_scale 的唯一映射入口。
 
