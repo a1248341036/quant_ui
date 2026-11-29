@@ -66,6 +66,14 @@ class BacktestConfig:
     # score 模式下权重 ∝ 入选股票在当日信号里的升序位次（1..N），最高分拿最多，
     # 归一化到目标仓位；总仓位与等权一致，只改变票内分配。
     weight_mode: str = "equal"
+    # position_scale：策略仓位上限（占账户总资产比例），剩余留现金（按 0 收益计）。
+    # 1.0 = 满仓（默认，向后兼容，历史回测逐位可比）。
+    # 这是唯一被实证有效的回撤控制手段：2026-11-29 实测 5 类内部择时门
+    # （指数均线/市场宽度/风格动量/模型健康/成交额收缩）、4 种加权方式（逆波动/
+    # 最小方差/低波子集）、分批建仓与行业集中度上限，全部劣于"同幅度直接降
+    # 仓位"——后者是唯一让夏普单调上升（6 年 1.17→1.24、OOS 1.63→1.76）、
+    # 回撤线性下降的机制。见 docs/drawdown_gate_research_20261129.md。
+    position_scale: float = 1.0
     # ── P1 换手降低（2026-09 新增，默认 0.0 向后兼容）──
     # buffer_ratio：buffer zone 比例（M = round(long_n × buffer_ratio)）。
     # 调仓日老持仓落在 top-(N+M) 内则保留，空缺从 top-N 补足。默认 0.0 = 严格 top-N。
@@ -176,6 +184,7 @@ def run_backtest(
     max_positions: int | None = None,
     min_score: float | None = None,
     weight_mode: str = "equal",
+    position_scale: float = 1.0,
     execution_profile: AssetExecutionProfile | None = None,
     share_classes: dict[str, str] | None = None,
     spread_bps: float | None = None,
@@ -259,6 +268,7 @@ def run_backtest(
         selection_pct=selection_pct, min_positions=min_positions,
         max_positions=max_positions, min_score=min_score,
         weight_mode=weight_mode,
+        position_scale=position_scale,
         execution_profile=execution_profile, share_classes=share_classes,
         spread_bps=spread_bps, min_commission=min_commission,
         impact_coef=impact_coef, impact_vol=impact_vol,

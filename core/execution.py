@@ -262,7 +262,10 @@ class StockExecutionAdapter(_CashExecutionAdapter):
         # reject_fallback 开启时额外把候选全序接到 chosen_list 之后做顺延补位，
         # 目标仍是买满 len(targets) 只；关闭时 queue 恒等于 chosen_list。
         target_n = len(targets)
-        fallback_eq_pct = (1.0 / target_n) if target_n > 0 else 0.0
+        # 等权补位预算 = 目标权重均值（满仓时即 1/n；配了 position_scale 时
+        # 自动降为 scale/n，保证顺延补位不会把仓位顶回满仓）。
+        _tsum = float(sum(v for v in targets.values() if v > 0))
+        fallback_eq_pct = (_tsum / target_n) if target_n > 0 else 0.0
         queue = list(chosen_list)
         if reject_fallback and fallback_list:
             seen = set(chosen_list)

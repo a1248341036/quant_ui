@@ -75,11 +75,17 @@ from .rebalance import (
     account_summary,
 )
 
+# ---------- allocation.py（回撤目标 → 仓位反推） ----------
+from .allocation import resolve_position_scale, suggest_equity_weight
+
 __all__ = [
     # 常量
     "PAPER_DIR",
     "PAPER_FILE",
     "DEFAULT_RISK",
+    # 回撤控制
+    "suggest_equity_weight",
+    "resolve_position_scale",
     # 账户管理
     "create_account",
     "list_accounts",

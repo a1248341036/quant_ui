@@ -172,6 +172,11 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                         selection_policy, cand, scores, market_adx,
                         buffer_keep=buf_keep, buffer_ratio=buf_ratio)
                     targets.update(sel_targets)
+                    # 策略仓位缩放：剩余 (1-scale) 留作现金（按 0 收益计）。
+                    # 只在 < 1.0 时介入，1.0 路径与历史回测逐位一致。
+                    _scale = min(max(float(getattr(cfg, "position_scale", 1.0)), 0.0), 1.0)
+                    if _scale < 1.0 and targets:
+                        targets = {k: v * _scale for k, v in targets.items()}
                     if chosen_list:
                         last_chosen = [codes_used[k] for k in chosen_list]
 
@@ -206,7 +211,10 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                     })
                 else:
                     # sell-down-to-target 开关透传（getattr 兜底：旧 cfg 对象安全默认关）
-                    sell_down_on = bool(getattr(cfg, "sell_down_to_target", False))
+                    # position_scale < 1 时必须开启：否则买入段不扣已有市值，
+                    # 每次调仓按满额重复买入，仓位会一路顶回 100%。
+                    _ps = min(max(float(getattr(cfg, "position_scale", 1.0)), 0.0), 1.0)
+                    sell_down_on = bool(getattr(cfg, "sell_down_to_target", False)) or _ps < 1.0
                     sell_band = float(getattr(cfg, "weight_band", 0.15) or 0.0)
                     # 拒单顺延补位：候选全序由 builder 旁路提供（关闭时不读取）
                     rf_on = bool(getattr(cfg, "reject_fallback", False))
@@ -378,7 +386,9 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                                     chosen = None
                             if chosen is not None:
                                 long_stuck = float(np.maximum(hold[cant_sell], 0).sum()) if len(cant_sell) else 0.0
-                                remain_long = 1.0 - long_stuck
+                                # 策略仓位缩放（权重向量口径）：总额 = scale，余量为现金
+                                _scale = min(max(float(getattr(cfg, "position_scale", 1.0)), 0.0), 1.0)
+                                remain_long = max(_scale - long_stuck, 0.0)
                                 new_hold[chosen] = remain_long / len(chosen)
                                 last_chosen = [codes_used[int(c)] for c in chosen]
                             if long_short:
