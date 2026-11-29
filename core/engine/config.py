@@ -81,6 +81,13 @@ class BacktestConfig:
     # 默认 0.0 = 总是调。等权组合下权重偏离 ≈ 成员变化比例。
     buffer_ratio: float = 0.0
     no_trade_band: float = 0.0
+    # max_swaps：硬换手上限——每次调仓最多换入 max_swaps 只新标的，其余名额强制
+    # 用老持仓补足（按当期排名择优）。0 = 不限（严格 top-N，默认）。
+    # 与 buffer_ratio / no_trade_band 的本质区别：那两个是「按排名放行」，而本信号
+    # 的老持仓次月平均掉到第 476 名，根本进不了缓冲带（实测笔数只降 6%）；max_swaps
+    # 是硬约束，不看排名，因此是唯一能真正把换手压到指定档位的手段。
+    # 代价：被迫持有明显变差的标的，用换手换收益。见 docs/cost_reduction_search 系列。
+    max_swaps: int = 0
     # reject_fallback：拒单顺延补位开关。True 时某只标的因「买不起一手」
     # （预算/现金不足）被拒，改为按候选全序顺延尝试下一只，直到买满目标只数。
     # 默认 False —— 保持与历史回测逐位可比（开启会改变成交结构与换手）。
@@ -198,6 +205,7 @@ def run_backtest(
     screener_factors: list[str] | None = None,
     buffer_ratio: float = 0.0,
     no_trade_band: float = 0.0,
+    max_swaps: int = 0,
     reject_fallback: bool = False,
     vol_target_annual: float | None = None,
     vol_target_lo: float = 0.3,
@@ -279,6 +287,7 @@ def run_backtest(
         screener_factors=screener_factors,
         buffer_ratio=buffer_ratio,
         no_trade_band=no_trade_band,
+        max_swaps=int(max_swaps or 0),
         reject_fallback=bool(reject_fallback),
         vol_target_annual=vol_target_annual,
         vol_target_lo=vol_target_lo,
