@@ -8,6 +8,18 @@ from ..execution import ETFExecutionAdapter, FundNavExecutionAdapter, StockExecu
 from ..selection import PortfolioBuilder
 
 
+def _resolve_scale(cfg) -> float:
+    """读取策略仓位 position_scale，夹到 [0, 1]。
+
+    唯一读取入口，别在业务处写 `getattr(cfg, "position_scale", 1.0) or 1.0`
+    ——那个写法会把 0.0（清仓）变成 1.0（满仓）。None 按满仓处理。
+    """
+    raw = getattr(cfg, "position_scale", 1.0)
+    if raw is None:
+        return 1.0
+    return min(max(float(raw), 0.0), 1.0)
+
+
 def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     """阶段 3 主循环:现金/整手模型与旧权重连续模型(含多空)。"""
     codes_used = prep["codes_used"]
@@ -174,7 +186,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                     targets.update(sel_targets)
                     # 策略仓位缩放：剩余 (1-scale) 留作现金（按 0 收益计）。
                     # 只在 < 1.0 时介入，1.0 路径与历史回测逐位一致。
-                    _scale = min(max(float(getattr(cfg, "position_scale", 1.0)), 0.0), 1.0)
+                    _scale = _resolve_scale(cfg)
                     if _scale < 1.0 and targets:
                         targets = {k: v * _scale for k, v in targets.items()}
                     if chosen_list:
@@ -213,7 +225,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                     # sell-down-to-target 开关透传（getattr 兜底：旧 cfg 对象安全默认关）
                     # position_scale < 1 时必须开启：否则买入段不扣已有市值，
                     # 每次调仓按满额重复买入，仓位会一路顶回 100%。
-                    _ps = min(max(float(getattr(cfg, "position_scale", 1.0)), 0.0), 1.0)
+                    _ps = _resolve_scale(cfg)
                     sell_down_on = bool(getattr(cfg, "sell_down_to_target", False)) or _ps < 1.0
                     sell_band = float(getattr(cfg, "weight_band", 0.15) or 0.0)
                     # 拒单顺延补位：候选全序由 builder 旁路提供（关闭时不读取）
@@ -387,7 +399,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                             if chosen is not None:
                                 long_stuck = float(np.maximum(hold[cant_sell], 0).sum()) if len(cant_sell) else 0.0
                                 # 策略仓位缩放（权重向量口径）：总额 = scale，余量为现金
-                                _scale = min(max(float(getattr(cfg, "position_scale", 1.0)), 0.0), 1.0)
+                                _scale = _resolve_scale(cfg)
                                 remain_long = max(_scale - long_stuck, 0.0)
                                 new_hold[chosen] = remain_long / len(chosen)
                                 last_chosen = [codes_used[int(c)] for c in chosen]

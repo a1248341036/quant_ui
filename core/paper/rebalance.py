@@ -63,8 +63,7 @@ def _compute_targets(acc: dict, panel: pd.DataFrame, codes: list[str],
             return None, sig_date, "目标持仓为空"
         # 策略仓位：满仓时每票 1/n；配了 equity_weight 时每票 w/n，差额留作现金。
         # 这是本系统唯一被实证有效的回撤控制手段（见 DEFAULT_RISK 注释）。
-        eq_w = float(risk.get("equity_weight", 1.0))
-        eq_w = min(max(eq_w, 0.0), 1.0)
+        eq_w = resolve_position_scale(risk)
         if eq_w <= 0.0:
             return {}, sig_date, None  # 空仓：清掉全部持仓，全额留现金
         for code in sig["code"].head(n):
