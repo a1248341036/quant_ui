@@ -152,12 +152,29 @@ cd static && npm run dev
 > 它们不像正式脚本那样盯着缓存命中，随手 `load_panel_from_cne(start=..., end=...)`
 > 就会触发全量重建。**必须遵守**：
 >
-> 1. **`keep_columns` 必填**：只物化真正要用的列（`('close',)` / `('close','amount')`），
->    不传 = 全量 232 列，峰值 ≥14GB。要市值就用已有列或自己从 close 推，别指望
->    `total_mv`（面板里根本没有这一列，写了会 KeyError）。
-> 2. **`include_fundamentals=False`**：除非确实要 `funda_*`，否则一律 False。
+> 1. **`keep_columns` 必填**：只物化真正要用的列（`('close',)` / `('close','amount')`）。
+>    不传 = 全量 232 列。注意 `keep_columns` 只是一个下界——加载器会自动补上
+>    `is_trade/not_st/is_st/tot_cap/float_cap/industry_sw_l1/style_state` 等执行与
+>    中性化必需列，实测 `('close','amount')` 会变成 32 列，这是正常的。
+>    **市值列真名是 `tot_cap`（总市值）/ `float_cap`（流通市值）**，没有 `total_mv`
+>    （写了会 KeyError）。
+> 2. **`include_fundamentals` 必须对齐已有缓存的口径，不是一律 False**：
+>    当前 6 年全历史缓存 `panel_v11_d0ce05c81aeb1493_all` 是 **`include_fundamentals=True`**
+>    （2019-10-01~2026-11-30 / 232 列 / 819 万行 / 3.32GB parquet）。
+>    **传 False 会签名不匹配 → 触发全量重建（十几分钟、峰值 14GB）**；
+>    传 True + `keep_columns` 只取所需列才是最快路径：
+>    ```python
+>    load_panel_from_cne(start="2019-10-01", end="2026-11-24",
+>                        include_fundamentals=True,
+>                        keep_columns=("close", "amount"))   # 实测 5.3s / 峰值 2.27GB
+>    ```
+>    5 年以内的短窗口另有 `funda=False` 的小缓存（`7b41f8f2`、`2de64c4b` 等），
+>    命中与否取决于 start/end 是否落在其覆盖区间内——**先看
+>    `artifacts/panel/cache/*_all.meta.json` 里的 start/end/include_fundamentals，
+>    再决定请求参数**，这比试错快得多。
 > 3. **看到 `B-01: CNE panel 缓存未命中 → 全量重建` 这行立即 Ctrl-C / 杀 job**，
->    不要"等它跑完"——只要它开始重建，机器就已经在爬了。改成按需列重跑。
+>    不要"等它跑完"——只要它开始重建，机器就已经在爬了。回头核对 meta.json 的
+>    start/end/funda 三个字段，把请求参数改成能命中的形态。
 > 4. **多个原型合成一个脚本一次加载**：面板加载每脚本都是固定成本（含 400 天回溯），
 >    拆成 4 个脚本 = 4 遍加载；一个脚本里循环跑所有变体，结果一次打印。
 > 5. **只读小样本先验证逻辑**：先用单个调仓日 / 3 天窗口把代码跑通，再放开全窗口。
