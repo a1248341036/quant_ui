@@ -27,7 +27,12 @@ FUT = ROOT / "data" / "futures" / "fut_main.parquet"
 OUT = ROOT / "data" / "stock" / "_r5k_frontier.txt"
 
 CASH_YR = 0.01449
-IPO_PP = 2.00 + 1.56      # 主板股票打新 + 转债打新（绝对 pp，与仓位解耦）
+# 打新/转债打新/现金/股息统一走 ens9_income 的唯一口径（第 5m 轮审计修正）：
+# 打新额度 ∝ 日均持仓市值 ⇒ pp 随 scale 阶梯缩放；转债打新是绝对金额 780 元/年。
+from ens9_income import income_pp          # noqa: E402
+
+CAP = 620_000.0            # 反转腿的最小可执行资金（5k §C：≈62 万）
+BOARDS = "ball"            # 62 万账户可开全板块（50 万门槛）
 COST_ROUND = 4e-4
 MIN_VOL_LOT = 50_000
 START, END = "2020-11-24", "2026-11-24"
@@ -93,7 +98,10 @@ log(f"反转腿单独: 年化 {m_rev['年化']:.2f}% / 夏普 {m_rev['夏普']:.
     f"回撤 {m_rev['回撤']:.2f}% / Calmar {m_rev['Calmar']:.3f}")
 
 cash_r = CASH_YR / 252.0
-log(f"\n打新绝对加成 +{IPO_PP:.2f}pp；现金端 {CASH_YR:.3%}/年")
+log(f"\n账户 {CAP/1e4:.0f} 万 · 全板块：打新 pp 随 scale 缩放（s1.0 "
+    f"{income_pp(CAP,1.0,BOARDS)['ipo']:.2f}pp → s0.4 "
+    f"{income_pp(CAP,0.4,BOARDS)['ipo']:.2f}pp）；"
+    f"转债打新 {income_pp(CAP,1.0,BOARDS)['cb']:.2f}pp；股息 0.29%×s")
 
 # ---------------------------------------------------------------- 前沿
 log()
@@ -103,12 +111,13 @@ log("=" * 118)
 log(f"{'s':>5s} {'w':>5s} | {'年化':>8s} {'夏普':>7s} {'波动':>7s} {'回撤':>8s} "
     f"{'Calmar':>7s} {'最差年':>8s} | 两判据")
 rows = []
-for s in (0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.2):
+for s in (0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.2):
     for wr in (0.0, 0.10, 0.20, 0.30, 0.40, 0.50):
         ret = s * ((1 - wr) * ce["ens9"] + wr * ce["rev"]) + (1 - s) * cash_r
         nav = (1 + ret).cumprod()
         m = metrics(nav)
-        ann = m["年化"] + IPO_PP          # 打新按绝对 pp 平移
+        inc = income_pp(CAP, s, BOARDS)   # 现金已在 NAV 里，此处只加 打新/转债/股息
+        ann = m["年化"] + inc["ipo"] + inc["cb"] + inc["div"]
         cal = ann / abs(m["回撤"])
         ok = (ann >= 40) and (abs(m["回撤"]) <= 20)
         rows.append(dict(s=s, w=wr, 年化=ann, 夏普=m["夏普"], 波动=m["波动"],
