@@ -495,6 +495,15 @@ _SPECS = [
         tier="L2",
         partition_col="event_date",
         partition_granularity="year",
+        # 35 天而不是默认 1 天：本数据集只在手动 `cne backfill capital_changes`
+        # 时刷新，不在任何 [job.daily.groups] 的 steps 里 —— 0x000F 没有日期过滤，
+        # daily 模式也要把全市场 5500 只票逐票扫一遍（约 10 分钟），为一份与
+        # corporate_actions 完全重叠的原始事件日志每天付这个代价不划算，而
+        # corporate_actions 本身已在 core 组每天跑、负责当期除权除息的新鲜度。
+        # 默认 1 天会让 `cne audit` 在每次手工 backfill 两天后固定报 stale，
+        # health.healthy 因此长期为 False（2026-11-27 实测：watermark 11-25、
+        # anchor 11-27），真实问题被这条噪声盖住。35 天仍能抓住"管道真的死了"。
+        max_staleness_days=35,
         description="股本变迁/权息资料（全类别）",
     ),
     DatasetSpec(
