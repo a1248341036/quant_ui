@@ -179,10 +179,14 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                                       and adx_mat is not None) else None)
                     # P1-1 Buffer Zone：老持仓在 top-(N+M) 内则保留
                     buf_ratio = float(getattr(cfg, "buffer_ratio", 0.0) or 0.0)
-                    buf_keep = set(positions.keys()) if buf_ratio > 0.0 else None
+                    # P1-3 硬换手上限：只在 max_swaps>0 时需要老持仓集合
+                    max_swaps = int(getattr(cfg, "max_swaps", 0) or 0)
+                    buf_keep = (set(positions.keys())
+                                if (buf_ratio > 0.0 or max_swaps > 0) else None)
                     chosen_list, sel_targets = portfolio_builder.build_targets(
                         selection_policy, cand, scores, market_adx,
-                        buffer_keep=buf_keep, buffer_ratio=buf_ratio)
+                        buffer_keep=buf_keep, buffer_ratio=buf_ratio,
+                        max_swaps=max_swaps)
                     targets.update(sel_targets)
                     # 策略仓位缩放：剩余 (1-scale) 留作现金（按 0 收益计）。
                     # 只在 < 1.0 时介入，1.0 路径与历史回测逐位一致。

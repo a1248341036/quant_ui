@@ -209,6 +209,7 @@ class PortfolioBuilder:
         market_adx=None,
         buffer_keep: set[int] | None = None,
         buffer_ratio: float = 0.0,
+        max_swaps: int = 0,
         close_wide: pd.DataFrame | None = None,
     ) -> tuple[list[int], dict[int, float]]:
         """选股流水线唯一入口：门控 → 排名计数 → 等权 → 弱市/波动率叠加。
@@ -265,6 +266,27 @@ class PortfolioBuilder:
                     chosen = old_in_buffer + refill[:deficit]
                 else:
                     chosen = old_in_buffer[:long_n]
+        # ── P1-3 硬换手上限（max_swaps）：每次最多换入 N 只新标的 ──
+        # 与 P1-1 buffer zone 的本质区别：buffer 按「当期全序名次」放行，而本信号
+        # 老持仓次月平均已排到第 476 名，进不了任何 top-(N+M) 缓冲带（实测成交笔数
+        # 只降 6%）。max_swaps 不看名次，只数个数，是唯一能真正把换手卡到指定档位
+        # 的机制；代价是强制保留已明显走弱的标的。buffer_keep 需由调用方注入。
+        if max_swaps > 0 and buffer_keep and chosen:
+            long_n = len(chosen)
+            held_pool = {int(k) for k in buffer_keep}
+            new_in = [k for k in chosen if k not in held_pool]
+            if len(new_in) > max_swaps:
+                allow = set(new_in[:max_swaps])
+                need = long_n - len(allow)
+                # 老持仓按当期全序择优保留（名次好的先留）
+                keep = [k for k in ordered_all
+                        if k in held_pool and k not in allow][:need]
+                if len(keep) < need:
+                    # 可用老持仓不足（如停牌/掉出候选池）→ 按全序补新标的
+                    keep += [k for k in ordered_all[:long_n + max_swaps]
+                             if k not in allow and k not in keep][:need - len(keep)]
+                picked = allow | set(keep)
+                chosen = [k for k in ordered_all if k in picked][:long_n]
         targets = self.equal_weights(chosen)
         if getattr(policy, "weight_mode", "equal") == "score" and chosen:
             # 质量分越高 → 权重越大。用质量分（方向归一化）而非原始分数，
