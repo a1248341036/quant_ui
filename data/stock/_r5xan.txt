@@ -1,0 +1,56 @@
+=== 目录 ===
+data/sentiment-mvp | 11 files
+data/sentiment-mvp\cls | 8 files
+data/sentiment-mvp\prices | 301 files
+
+=== news_sentiment_daily.csv ===
+(33061, 12)
+code              int64
+publish_time     object
+media            object
+title            object
+content          object
+url              object
+source           object
+label            object
+score           float64
+pos_hits        float64
+neg_hits        float64
+fetched_at       object
+dtype: object
+     code         publish_time  media  ... pos_hits neg_hits           fetched_at
+0  300308  2026-07-29 12:40:00  上海证券报  ...      1.0      0.0  2026-08-15T22:23:24
+1  300308  2026-07-28 23:02:00   证券时报  ...      2.0      0.0  2026-08-15T22:23:24
+2  300308  2026-07-21 21:15:00  上海证券报  ...      1.0      0.0  2026-08-15T22:23:24
+3  300308  2026-08-14 09:31:26  大河财立方  ...      3.0      0.0  2026-08-15T22:23:24
+4  300308  2026-08-13 20:22:56    财联社  ...      0.0      0.0  2026-08-15T22:23:24
+5  300308  2026-08-11 19:13:06    财联社  ...      0.0      0.0  2026-08-15T22:23:24
+6  300308  2026-08-11 19:42:00    财中社  ...      0.0      0.0  2026-08-15T22:23:24
+7  300308  2026-08-14 16:30:00  证券时报网  ...      0.0      0.0  2026-08-15T22:23:24
+
+[8 rows x 12 columns]
+         code publish_time  media  ... pos_hits neg_hits           fetched_at
+33058  600522          NaN  同花顺热榜  ...      0.0      0.0  2026-08-17T21:32:25
+33059  300394          NaN  同花顺热榜  ...      0.0      0.0  2026-08-17T21:32:25
+33060    2384          NaN  同花顺热榜  ...      0.0      0.0  2026-08-17T21:32:25
+
+[3 rows x 12 columns]
+
+=== news_sentiment.csv ===
+(3047, 11) ['code', 'publish_time', 'media', 'title', 'content', 'url', 'label', 'score', 'pos_hits', 'neg_hits', 'source']
+     code         publish_time  media  ... pos_hits neg_hits source
+0  300308  2026-07-29 12:40:00  上海证券报  ...      1.0      0.0     em
+1  300308  2026-07-28 23:02:00   证券时报  ...      2.0      0.0     em
+2  300308  2026-07-21 21:15:00  上海证券报  ...      1.0      0.0     em
+
+[3 rows x 11 columns]
+
+=== csi300.csv ===
+(5971, 3)
+         date      open     close
+0  2002-01-04  1316.455  1316.455
+1  2002-01-07  1302.084  1302.084
+2  2002-01-08  1292.714  1292.714
+            date      open     close
+5969  2026-08-13  4716.975  4663.951
+5970  2026-08-14  4672.975  4665.881
