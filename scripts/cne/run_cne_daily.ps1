@@ -30,7 +30,9 @@
   跳过 staging 清理。
 
 .PARAMETER SkipEtfFund
-  跳过 ETF/基金/指数刷新（refresh_data.py）。
+  跳过 ETF/基金/指数刷新（refresh_data.py）。**注意：只是省一次抓取，不是让面板烂掉**
+  —— 若 data/etf/etf_panel.parquet 已滞后超过 5 个日历日，仍会强制刷新并写日志
+  （2026-12-03：面板自 10-26 静默停了 38 天，看板那格永远"排队等待中"）。
 
 .PARAMETER AutoCloseMinutes
   完成汇总展示后自动关闭卡片的分钟数（默认 30，0 = 永不自动关）。
@@ -474,19 +476,62 @@ function Execute-CnePipeline {
         }
     }
 
+    # data/etf/etf_panel.parquet 最新一行的日期距今多少个日历日；读不到返回 $null。
+    # 用它把"面板停止更新"变成可判定的条件，而不是靠人偶尔看一眼。
+    function Get-EtfPanelLagDays() {
+        $panel = Join-Path $RepoRoot "data\etf\etf_panel.parquet"
+        if (-not (Test-Path $panel)) { return $null }
+        $pyCode = @"
+import datetime as dt
+import pandas as pd
+col = pd.to_datetime(pd.read_parquet(r'$panel', columns=['date'])['date'])
+print((dt.date.today() - col.max().date()).days)
+"@
+        try {
+            $out = & $Py -c $pyCode 2>$null
+            if ($null -ne $out -and "$out".Trim() -match '^-?\d+$') { return [int]"$($out)".Trim() }
+        } catch {}
+        return $null
+    }
+
     # 阶段 7: ETF/基金/指数面板刷新
+    #
+    # 2026-12-03 事故：data/etf/etf_panel.parquet 自 2026-10-26 起 38 天没更新
+    # （26 个交易日），而这条链路本身每晚都在跑 —— 阶段 7 从 10-26 之后在每份
+    # 日志里都不再出现，是**静默跳过**：既不写日志，也不写对账行，看板那格
+    # "ETF/基金面板刷新" 永远停在"排队等待中"，没有任何地方会报出来。
+    # 于是修两条：
+    #   ① 无论如何都写一行对账结果（跳过也要写，带原因），让沉默不再可能；
+    #   ② -SkipEtfFund 只作为"省一次抓取"的优化，不是让数据烂掉：面板滞后超过
+    #      $EtfPanelMaxLagDays 天时强制刷新，并写进日志。
     $etfStatus = "skipped"
     Notify-Phase "ETF/基金/指数面板刷新" 7 8 75.0
-    if (-not $SkipEtfFund) {
+    $EtfPanelMaxLagDays = 5   # 日历日；5 天 ≈ 3 个交易日，跨周末不会误触发
+    $etfLagDays = Get-EtfPanelLagDays
+    $etfForced = $false
+    if ($SkipEtfFund -and ($null -ne $etfLagDays) -and ($etfLagDays -gt $EtfPanelMaxLagDays)) {
+        $etfForced = $true
+        Write-PipelineLog "ETF 面板已滞后 $etfLagDays 天（阈值 $EtfPanelMaxLagDays），忽略 -SkipEtfFund 强制刷新"
+    }
+    if ((-not $SkipEtfFund) -or $etfForced) {
         Write-PipelineLog "--- ETF/基金/指数刷新 ---"
         $cmdArgs = @($RefreshData, "--skip-stock-panel", "--no-sync-pg", "--no-rebuild-panel")
         $etfExit = Run-PyCommand $cmdArgs "etf_fund_refresh"
         if ($etfExit -eq 0) {
             $etfStatus = "OK"
+            $etfNewLag = Get-EtfPanelLagDays
+            if ($null -ne $etfNewLag -and $etfNewLag -gt $EtfPanelMaxLagDays) {
+                Write-PipelineLog "ETF 面板刷新后仍滞后 $etfNewLag 天（源端可能未更新）"
+                Record-Result "etf_fund_refresh" "warning" 0 "--" "刷新后仍滞后 $etfNewLag 天"
+            }
         } else {
             $etfStatus = "FAILED"
             $failedSoft += "etf-fund"
         }
+    } else {
+        $lagText = if ($null -eq $etfLagDays) { "读不到面板日期" } else { "面板滞后 $etfLagDays 天" }
+        Write-PipelineLog "--- ETF/基金/指数刷新 跳过（-SkipEtfFund；$lagText）---"
+        Record-Result "etf_fund_refresh" "skip" 0 "--" "已跳过（-SkipEtfFund；$lagText）"
     }
 
     # 阶段 8: 漏跑兜底 + stale 补抓
@@ -552,6 +597,11 @@ function Execute-CnePipeline {
                 Record-Result "stale_retry" "failed" 0 "--" $note
             }
         }
+    } else {
+        # 被 -NoStaleRetry 关掉时同样要留一行：否则看板那格永远停在"排队等待中"，
+        # 与阶段 7 静默跳过是同一类问题。
+        Write-PipelineLog "--- stale probe 跳过（-NoStaleRetry）---"
+        Record-Result "stale_retry" "skip" 0 "--" "已禁用（-NoStaleRetry）"
     }
 
     # 阶段 8.2: curated 镜像对账。compact 被打断的那天，external 归档照样有数据，
