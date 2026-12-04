@@ -158,11 +158,28 @@ def resolve_profiles(spec: dict[str, Any] | None = None) -> dict[str, Evaluation
         {"metric": "cross_sectional_core.icir", "op": "abs_gte", "value": evaluation.get("min_train_icir", canonical_evaluation["min_train_icir"])},
         {"metric": "cross_sectional_core.factor_coverage", "op": "gte", "value": evaluation.get("min_train_coverage", canonical_evaluation["min_train_coverage"])},
     ]
+    # 完整档（train_screen / validation / production_delivery 走 _BASE_METRICS）才生产
+    # quantile_portfolio 的深度曲线；train_screen_lite / train_screen_turnover 刻意
+    # 关掉它（depth_ks=[] / tradable_domain=False）以保并发吞吐。故深度门只编译进
+    # 完整档规则集，lite 继续用上面三条同源规则。
+    # on_missing=skip：万一 depth 因透镜异常缺失，判通过而非误拒（缺失不等于不合格）。
+    train_rules_full = list(train_rules)
+    _min_trad_depth5 = evaluation.get(
+        "min_tradable_depth5_excess",
+        canonical_evaluation.get("min_tradable_depth5_excess"),
+    )
+    if _min_trad_depth5 is not None:
+        train_rules_full.append({
+            "metric": "quantile_portfolio.tradable_depth_excess.k5",
+            "op": "gte",
+            "value": float(_min_trad_depth5),
+            "on_missing": "skip",
+        })
     val_rules = [
         {"metric": "cross_sectional_core.ic", "op": "abs_gte", "value": evaluation.get("min_val_abs_ic", canonical_evaluation["min_val_abs_ic"])},
     ]
-    raw_defaults["train_screen"]["rules"] = train_rules
-    # lite 与 train_screen 同一套规则（规则只依赖 cross_sectional_core）
+    raw_defaults["train_screen"]["rules"] = train_rules_full
+    # lite 与 train_screen 共享前三条（这三条只依赖 cross_sectional_core；深度门不在其中）
     raw_defaults["train_screen_lite"]["rules"] = train_rules
     raw_defaults["validation"]["rules"] = val_rules
     raw_defaults["size_neutral_validation"]["rules"] = val_rules

@@ -512,6 +512,18 @@ def quantile_portfolio(context: EvaluationContext, params: dict[str, Any]) -> di
             )
             sub_curve = sub.get("depth_curve")
             out["depth_curve_tradable"] = sub_curve
+            # 扁平镜像（2026-12-03）：规则求值器（evaluation/rules.py）只吃标量，
+            # 把可成交域深度曲线的 k=整数 行平铺成 {k5: net_excess_ann, k20: ...}，
+            # 供 profile rules 以点分路径 quantile_portfolio.tradable_depth_excess.k5
+            # 引用。缺陷 O：这张曲线长期算而不判（AUC 0.739 / ρ=+0.470 对真实超额，
+            # 见 docs/alphaagent_effect_diagnosis_20261203.md 第十一节）。
+            # 只放整数 k 行（排除 "Q10" 参考行，它是主口径镜像、不是深度档）。
+            if isinstance(sub_curve, list):
+                out["tradable_depth_excess"] = {
+                    f"k{int(row['k'])}": row.get("net_excess_ann")
+                    for row in sub_curve
+                    if isinstance(row, dict) and isinstance(row.get("k"), int)
+                }
             out["tradable_domain"] = {
                 "available": bool(sub.get("available")),
                 "mask_coverage": diag.get("coverage"),
