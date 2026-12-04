@@ -4005,6 +4005,138 @@ raw = raw - buy * buy_cost - sell * sell_cost
 
 回滚：`Copy-Item mining_candidate_registry.json.bak-r29-20261205-060242 mining_candidate_registry.json`
 
+---
+
+## 30. 正式库只有 2 个成员，两个都不合格 —— 「效果太差」的终端解释
+
+§29 修好了候选池的状态。这一节查**最终交付**：用户实际拿到的组合，是从哪儿来的。
+
+### 30.1 事实：正式库总共 2 个成员
+
+`artifacts/alphaagent/factorzoo/production_main/mining_delivered_registry.json`（37,283 B）：
+
+```
+funda_ocfps_x_price_blend3p_cd5_ema3    价量面×基本面     label_20d
+s4_turn8_short_w                        价量面×量能面×两融面  label_5d
+```
+
+**就这两个。** 没有第三个。整个系统的对外产出 = 这 2 个因子的组合。
+
+### 30.2 逐条体检（按当前门槛）
+
+| 检查 | `funda_ocfps_...` | `s4_turn8_short_w` |
+|---|---|---|
+| `engine_gate` 真值 | **`None`（从未执行）** | 有值，全是负数 |
+| `engine_gate.excess_annual` | — | **−0.1193**（门槛 ≥ +0.03） |
+| `engine_gate.max_drawdown` | — | **−0.4094**（门槛 ≥ −0.30） |
+| `engine_gate.excess_sharpe` | — | **−0.0953**（门槛 ≥ 0.50） |
+| `min_k20` | **−0.1533**（门槛 ≥ 0） | **−0.1292**（门槛 ≥ 0） |
+| `n_days` | **60** | 240 |
+| `max_abs_corr` | **0.0（从未计算）** | 0.3079 |
+| IS 超额 | **−50.72%** | +1.59% |
+| OOS 超额 | **−29.82%** | +7.10% |
+| OOS DD | **−0.7605** | −0.3482 |
+
+**合格 0 个，不合格 2 个。**
+
+### 30.3 两条的失效机理完全不同
+
+**`funda_ocfps_x_price_blend3p_cd5_ema3`（2026-09-11 晋升）**
+
+- `engine_gate = None` —— 净值裁决**从头到尾没跑过**，交付资格不成立；
+- `n_days = 60` —— 只评估了 60 个交易日（同期其它条目是 240），`coverage 0.8729` 是在这 60 天上算的；
+- `max_abs_corr = 0.0` —— 相似度**从未计算**。注意 0.0 不是"最不相似"，是"没算"：`delivery_checker.py:288` 的 `similarity.get("max_abs_corr", 0.0)` 把"没算"当成"通过"，这是一个真实的口径缺陷（缺失与 0 不可区分）；
+- `k20 = −0.1533` —— 双尺子里的可交易深度是负的（该尺子 2026-12-05 才加入，当时不存在）。
+
+**`s4_turn8_short_w`（2026-11-09 晋升）**
+
+- `engine_gate` **有真值，且三项净值门槛全不过**，却仍被写成 `promoted`；
+- 原因是**缺陷 V**（§23）：`enforce_nav_gates=False` 时净值门槛整段跳过，只剩 `execution_infeasible` 之类检查 ⇒ 负超额、负夏普、超限回撤全部放行，`passed=True`。R23 已把默认翻回 `True`，但这条历史记录留在库里；
+- 它不是"判定错了"，是**判定时那几项根本没被判**。
+
+### 30.4 已撤销
+
+新增 `scripts/audit_delivered_library.py`（默认 dry-run，`--revoke` 执行）。
+
+判定**只用可证伪的硬事实**，不用 OOS 表现（OOS 不能拿来选因子）：
+1. `engine_gate` 真值缺失 → 交付资格不成立；
+2. `engine_gate` 三项净值门槛任一不过；
+3. stage_two 的 9 条任一不过，或 `n_days < 240`。
+
+执行结果（备份 `.bak-r30-20261205-060451`，归档 `mining_delivered_registry.revoked-20261205-060452.json`）：
+
+| 项 | 前 | 后 |
+|---|---:|---:|
+| 正式库成员 | 2 | **0** |
+| `candidate.promotion_status` 分布 | `promoted 2` | **`revoked_from_delivery 2`** |
+
+两条的 `promotion_fail_reasons` 现在**有完整记录**（此前是 `None`）：
+
+```
+funda_ocfps_x_price_blend3p_cd5_ema3
+  engine_gate_missing（引擎裁决从未执行，交付资格不成立）
+  min_k20=-0.1533(thr 0.0)
+  n_days=60 < 240（不足一年交易日）
+
+s4_turn8_short_w
+  engine_gate.excess_annual=-0.1193 < 0.0300
+  engine_gate.max_drawdown=-0.4094 < -0.3000
+  engine_gate.excess_sharpe=-0.0953 < 0.50
+  min_k20=-0.1292(thr 0.0)
+```
+
+撤销是**可逆的**：`Copy-Item mining_delivered_registry.revoked-20261205-060452.json mining_delivered_registry.json` 即整体回捞。
+
+### 30.5 这才是「效果太差」的终端解释
+
+用户看到的"效果"来自正式库。正式库只有 2 个成员，两个都是历史缺陷的产物：
+
+| 环节 | 状态 |
+|---|---|
+| 因子产能 | 152 个候选（§19），不缺 |
+| 统计门槛 | 9 条，4 条真在筛（§28） |
+| 状态记录 | 30.5% 错标，已修 39 个（§29） |
+| **净值裁决** | **2 个成员里 1 个从没跑过、1 个跑的时候门槛被关掉** |
+| **正式库** | **0 个合格成员** |
+
+**不是因子不够好，是"好因子到不了正式库、到了正式库的都不合格"。**
+
+### 30.6 现在池子里有什么
+
+撤销后正式库为空。按当前完整门槛（9 条统计 + 净值裁决）筛，全池 152 个里**只有 1 个**同时满足：
+
+| factor | train_ic | icir | rho | k20 | decay | IS 超额 | IS DD | OOS 超额 | OOS DD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `m_comb_skew_std_kurt120_volg` | 0.0534 | 0.7253 | 0.3239 | +0.0359 | 0.0000 | +47.53% | −0.211 | **+26.40%** | −0.245 |
+
+它在 §29 的 39 个"疑似误判"里，之前标着 `stage_two_failed`，`engine_gate` 从没见过它。
+
+**1 个因子构不成组合**，所以正式库为空在工程上是正确的现状 —— 但它同时说明：**交付率的真实数字是 1/152 = 0.66%，不是 §25.1 那个 1.3%。**
+
+### 30.7 下一步（按依赖顺序）
+
+1. **把 `m_comb_skew_std_kurt120_volg` 走完整提交链入正式库** —— 需要重跑一次 `submit`（含 prod ingest + 相似度 + engine_gate），确认在完整链路上仍然通过；
+2. **堵住两处口径缺陷**（都是本轮实证，不是猜测）：
+   - `similarity.get("max_abs_corr", 0.0)` 把"未计算"当"通过" —— 缺失应视为不可判定（拒绝或标记待补），不能静默放行；
+   - `_eg_metrics_patch` 在 `engine_gate_result=None` 时不写任何东西，导致"没跑过"与"跑了但没过"在 registry 里不可区分 —— 应显式写 `engine_gate_present: false`；
+3. **`n_days` 下限**：60 天的评估样本被晋升，说明没有"最小样本量"门槛。`min_train_coverage` 管覆盖率，不管天数。
+
+### 30.8 复现
+
+```powershell
+# 正式库体检（dry-run）
+.venv\Scripts\python.exe scripts\audit_delivered_library.py
+# 撤销（可逆）
+.venv\Scripts\python.exe scripts\audit_delivered_library.py --revoke
+```
+
+回滚：
+```powershell
+Copy-Item artifacts\alphaagent\factorzoo\production_main\mining_delivered_registry.json.bak-r30-20261205-060451 `
+          artifacts\alphaagent\factorzoo\production_main\mining_delivered_registry.json
+```
+
+
 
 
 
