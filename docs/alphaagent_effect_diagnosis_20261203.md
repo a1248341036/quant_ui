@@ -5229,4 +5229,105 @@ V0=-0.6359  V1=-0.5677  V2=-0.4926  V3=-0.6359
 | 编号 | 缺陷 | 状态 |
 |---|---|---|
 | **AR（新）** | 一次性诊断脚本硬编码 `direction=1`，负 IC 因子方向反 | `r36_ruler_ab.py` 已修；`r34_pending_rescan.py` 不修（38 子集零负 IC，不影响已有结论） |
-| **AS（新）** | `direction` 取训练期 IC，|ic| 小的因子方向在样本外可能已反转 | 已记录；`min_train_abs_ic=0.025` 部分覆盖，`engine_gate_failed` 22 个里仍有 1 个漏网 |
+| **AS（新）** | `direction` 取训练期 IC，\|ic\| 小的因子方向在样本外可能已反转 | 已记录；`min_train_abs_ic=0.025` 部分覆盖，`engine_gate_failed` 22 个里仍有 1 个漏网 |
+
+## 39. ML 组合这条线的「效果太差」——85 个 run 的全表
+
+### 39.1 换了一条线
+
+§33–§38 全在单因子交付线（152 候选 → 1 个正式库成员）上打转。这一节换到 **ML 组合线**，因为查 `collect_factor_entries` 时发现它默认 `include_candidate=True`：
+
+```python
+def collect_factor_entries(..., include_candidate: bool = True, include_production: bool = True, ...)
+```
+
+即 ML 组合**不受** `engine_gate` 那道 152→1 的严筛约束，它吃的是 candidate 全池（152）+ `ml_increment_main`（58）+ catalog，去重后按 `--max-corr 0.6` 过一遍正交。**这是与本项目另一条产品线完全独立的第二条链。**
+
+`ML_UPDATE_20261108.md` 记录的最新一版：**76 特征**（1d 10 / 5d 10 / 20d 56），融合 OOS IC **0.0808** / ICIR 0.768。IC 0.08 不低——qlib alpha158 融合 IC 大致 0.04–0.05 量级。
+
+于是问题变成：**IC 0.08 的组合，为什么实测超额只有个位数甚至负数？**
+
+### 39.2 85 个 run 的 gate 全表
+
+`artifacts/alphaagent/stacking/*/report.json` 里带 `gate.metrics` 的 run 共 **85 个**。按「负超额但判通过」筛出来：
+
+| run | window | freq | `excess_annual` | `excess_sharpe` | `passed` |
+|---|---|---|---|---|---|
+| `split_models_blind_20261030` | 2026-06-30~2026-09-30 | daily | **−0.5343** | −1.214 | **True** |
+| `20261026_091746` | 2024-07-01~2024-12-31 | daily | **−0.3931** | −0.936 | **True** |
+| `20261030_200015` | 2024-07-01~2024-12-31 | daily | **−0.3528** | −0.687 | **True** |
+| `20261204_204824` | 2024-07-01~2024-12-31 | daily | **−0.2545** | −0.421 | **True** |
+| `20261106_200020` | 2024-07-01~2024-12-31 | daily | **−0.2312** | −0.330 | **True** |
+| `ml25_20261027` | 2024-07-01~2024-12-31 | daily | **−0.1748** | −0.190 | **True** |
+| `aligned_sampling_blind_holdout_20261030` | 2025-01-27~2026-09-30 | daily | **−0.1139** | −0.177 | **True** |
+| `baseline_blind_holdout_20261030` | 2025-01-27~2026-09-30 | daily | **−0.0889** | −0.135 | **True** |
+
+门槛写的是 `min_excess_annual = 0.03` / `min_excess_sharpe = 0.5`。**八个 run 全部相差 12–56 个百分点，全部 `fail_reasons: []`。**
+
+这不是八个 bug，是**一个机制**。机制已定位（§39.3），且已被修复（`bbe1716`），但修复只让**未来**的 run 不再误判——**已经入过生产库的历史结论没有被回溯审计**。
+
+### 39.3 机制：`enforce_nav_gates` 在 2026-10-22 被关掉，在 2026-12-05 才翻回
+
+```
+2e655e3  2026-10-22 09:45  feat(delivery): engine_gate 收益回测门槛改为只诊断不裁决
+                            （enforce_nav_gates 开关，默认 False）
+bbe1716  2026-12-05 04:51  fix(delivery): enforce_nav_gates 翻回 True —— 亏损因子不再被判通过
+```
+
+`2e655e3` 的理由是「净值评估上移到 ML 层」。但实测结果是**上下游都以为对方在管**：
+
+| 层 | 对「这个组合是否赚钱」负责？ |
+|---|---|
+| 单因子 `engine_gate` | 2026-10-22 起**不负责**（只记 `thresholds`，不产生 `fail_reasons`） |
+| ML 组合 gate | 同一函数、同一开关，**同样不负责** |
+| 生产入库 | 只看 `gate.passed` ⇒ 恒真 |
+
+于是 2026-10-22 到 2026-12-05 这 6 周里，**任何组合只要不触发 `tail_stability` / `hold_overlap` / `execution_infeasible`，就能合法进库**，无论它亏多少。上表八个 run 就产生在这段窗口。
+
+`bbe1716` 已经翻回。上面八个 run 的 `passed=true` 现在重跑都会变成 `False`。
+
+### 39.4 更麻烦的部分：同一窗口，不同配置跨度 27pp
+
+翻回开关只解决「亏了却通过」。上表还暴露出第二层问题：**同一段 holdout（2025-01-27~2026-09-30）、同一个因子池，四个配置的 OOS 超额是：**
+
+| run | `excess_annual` | `excess_sharpe` |
+|---|---|---|
+| `split_models_blind_holdout_20261030` | **+0.1574** | +0.617 |
+| `ml_update_blind_holdout_20261108_173221` | **+0.0378** | +0.275 |
+| `baseline_blind_holdout_20261030` | **−0.0889** | −0.135 |
+| `aligned_sampling_blind_holdout_20261030` | **−0.1139** | −0.177 |
+
+跨度 **27.1 个百分点**，从 +15.74% 到 −11.39%。四个都是 daily / `pct=0.004` / 同窗口。
+
+差别在**采样对齐方式与模型拆分方式**（`split_models` vs `aligned_sampling` vs `baseline`）。这个量级说明：**配置选择本身的不确定性（27pp）远大于门槛松紧带来的差别（§36 实测 `max_drawdown` 0.30 vs 0.45 只差 0.19pp）。**
+
+这条直接呼应 §37 的核心论点：**主战场是度量口径与配置，不是门槛。** 只不过 §37 说的是「同一因子在不同链路被量出不同的数」，这里更进一步——**同一份数据、同一段时间，换个采样方式就能差 27pp，而没有任何一个字段记录用了哪种。**
+
+### 39.5 本轮修的两处
+
+**(a) `gate_amount_q` 不落盘（缺陷 AU）。** `20261204_204824` 的 `session_start` 只有 11 个字段，`gate_amount_q` / `gate_top_n` / `gate_capital` 一个都没有。而 AGENTS.md 明写「ML 门禁必须带 `--gate-amount-q 0`」，同口径实测超额从 −0.05 变到 1.88 —— **参数一变结果翻天，却查不到当时传了什么。** 这与缺陷 AQ（历史 registry 无 ruler）是同一类：数字存下来了，产生数字的条件没存。
+
+修：`session_start` 事件补 7 个字段（`gate_amount_q` / `gate_top_n` / `gate_capital` / `gate_selection_pct` / `include_ml_increment` / `no_gate`），`None` = 未显式传 = 走引擎默认。
+
+**(b) ML gate 无 `ruler`（缺陷 AV）。** `train_ml_composite.py:1120` 调 `run_engine_gate` 时没传 `ruler_source`，沿用 R37 之前的状态。ML gate 是**独立裁决链路**：`freq=daily`、`selection_pct=ML_GATE_SELECTION_PCT(0.004)`、`capital=GATE_CAPITAL`，与单因子 submit（`weekly` / `0.001`）不是同一把尺。
+
+修：传 `ruler_source="ml_gate"`，`ruler_extra` 带 `gate_amount_q_arg` / `gate_top_n_arg` / `gate_capital` / `isolation` / `eval_mode`。**`ml_gate` 是 ruler 的第五个 source 值**（原四级 `submit` / `pool_screen` / `promote_replay` / `unknown` 之外），代表「ML 组合裁决口径」。
+
+### 39.6 还没解决的：历史入库组合的回溯审计
+
+`bbe1716` 之后新的 run 不会再误判，但**生产库里已经存在的组合**是按旧开关判进来的。要回答「现在真正在用的那个组合，OOS 超额到底是多少」，必须：
+
+1. 枚举 `composite_factors.db` / 交付记录里所有已入库组合；
+2. 逐个按**当前** `enforce_nav_gates=True` 重跑 gate；
+3. 负超额的标记为「历史误判入库」，由用户决定是否下架。
+
+这一步没做。它是 §39 的直接后续，也是「效果太差」在**交付层**的最后一环——前面 38 节都在查「为什么量出来的数不好看」，这一节第一次问「不好看的数为什么还进了生产」。
+
+### 39.7 缺陷索引更新
+
+| 编号 | 缺陷 | 状态 |
+|---|---|---|
+| **AT** | `enforce_nav_gates=False`（2026-10-22~12-05）让负超额组合合法进库 | **已修**（`bbe1716`）；6 周窗口内 8 个 run 判错；历史入库组合未回溯审计 |
+| **AU（新）** | ML 训练 run 不落盘 `gate_amount_q` / `gate_top_n` / `gate_capital` | **已修**（本轮）：`session_start` 补 7 字段 |
+| **AV（新）** | ML gate 调用无 `ruler`，与单因子 submit 口径混淆 | **已修**（本轮）：`ruler_source="ml_gate"` + 5 项 extra |
+| **AW（新）** | 同窗口不同采样/拆分方式 OOS 超额跨度 27pp，但采样方式不入档 | 已记录；`ruler_extra["eval_mode"]` 部分覆盖，采样对齐方式尚未入档 |
