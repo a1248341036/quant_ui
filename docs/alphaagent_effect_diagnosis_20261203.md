@@ -5020,3 +5020,129 @@ Spearman 也全是负的（−0.04 ~ −0.14）：val 回撤越小，OOS 超额*
 **门槛本身不是当前的主要问题。** 前 5 条全是**度量口径**问题（频率、ST mask、物化、amount_q、registry 不落盘），加起来能让同一因子从 0.1622 浮到 0.5276（3.25 倍）。**这才是「效果太差」的主战场**——不是门槛太严，是**同一个因子在不同链路上被量出不同的数，而且没人知道哪个是交付真源**（§33.7 待办 1）。
 
 **下一步第一个动作（修正后）**：回到 §33.7 待办 1——定 `excess_annual` 的交付真源。这一步不做，后面所有「通过/不通过」的统计都建在流沙上。`max_drawdown` 保持 0.30 不动。
+
+## 37. 交付真源第一步：让每个 `excess_annual` 自证出处
+
+§36.8 定了下一步动作是「定 `excess_annual` 的交付真源」。本节做的是**这一步的前置条件**——不是直接指定谁是真源，而是先让所有数字带上「我出自哪条链路」的标签。理由是：**在标签存在之前，争论哪个是真源没有意义**，因为两边的数字长得一模一样，只是含义不同。
+
+### 37.1 问题：五个口径源，数字裸比不可行
+
+`excess_annual` 在本仓库至少有五处独立的判定来源，各自的默认值不同：
+
+| 维度 | 选项 A | 选项 B | 实测差 |
+|---|---|---|---|
+| 调仓频率 `freq` | 因子自身 `rebalance_freq`（submit） | spec 固定 `weekly`（旧 submit / ML gate） | **15.18pp** |
+| ST mask | 开（submit `:656`） | 关（全池脚本） | **12.78pp** |
+| 物化方式 | `_materialize_split_aware` 分段（submit） | 全量一次物化 | **23.79pp** |
+| `amount_q` | `0.2`（`trading_config`） | `0.0`（ML gate 定调） | 中位 **5.86pp** |
+| `min_daily_overlap` | `0.0`（活跃 spec） | `0.5`（旧 spec） | 只改判定不改收益 |
+
+同一因子 `m_comb_skew_std_kurt120_volg` 在五口径下从 **0.1622 浮到 0.5276（3.25 倍）**。而 registry 里只存一个 `engine_gate.excess_annual`，**不记录它由哪个组合算出**。
+
+后果不是「数字不准」，而是**两种更糟的情况**：
+
+1. 「这个因子两个数字不一样」时无法判断谁对，只能靠考古调用栈；
+2. 全池粗筛的排序与 registry 的判定混在一起做结论——§36 正是踩了这个坑（用 `pending_recheck` 子集当全池，`max_drawdown` 的 Spearman 从 −0.10 翻成 +0.12）。
+
+### 37.2 实现：`ruler` 标签
+
+`run_engine_gate` 新增 `ruler_source` / `ruler_extra`，返回值落 `result["ruler"]`：
+
+```python
+def _build_ruler(policy, *, ruler_source, ruler_extra, val_start, val_end) -> dict:
+    return {
+        "source": ruler_source,          # 谁能信这个数
+        "freq": policy["freq"],          # 实际生效值
+        "amount_q": policy["amount_q"],  # 实际生效值，不是 None
+        "min_daily_overlap": ...,
+        "window_start": val_start,
+        "window_end": val_end,
+        **ruler_extra,                   # st_mask / materialize / segment / approximates
+    }
+```
+
+`source` 分级（**决定这个数字能不能用来裁决**）：
+
+| source | 含义 | 可否用于交付判定 |
+|---|---|---|
+| `submit` | `submit.py` 交付链路：ST mask 开、分段物化、因子自身 freq | **可以，唯一权威** |
+| `pool_screen` | `scripts/engine_gate_full_pool.py` 批量粗筛：ST mask 关、全量物化 | 只能排序探索，**不得**与 submit 值裸比较 |
+| `promote_replay` | `scripts/promote_candidates.py` 重放 | 随 submit 口径 |
+| `probe_rescan` | 一次性诊断探针（`artifacts/_tmp/*`） | 只做实验，标注 `approximates` |
+| `unknown` | 未声明（旧脚本 / 临时片段） | 出现即表示该数字不可追溯 |
+
+### 37.3 三条实现约束（都有单测守）
+
+1. **`amount_q` 报实际生效值。** policy 缺键时引擎会回落 `trading_config.AMOUNT_Q = 0.2`，标签里必须报 `0.2` 而不是 `None`——否则缺陷 AH「两套默认」在标签层复现一次，问题只是搬了个位置。
+2. **`ruler_extra` 不能覆盖 `source`。** source 由函数持有。否则调用方可以随手自称 `source="submit"`，标签立刻失去意义（`test_ruler_extra_cannot_override_source`）。
+3. **异常路径也带 `ruler`。** 成功与 `engine_backtest_error` 共用 `_build_ruler`。否则「这批因子全挂」的失败样本无法归属到链路——那正是缺陷 AF 的原病。
+
+顺带查清一件事：`panel_to_engine_frame` 在 `try` **之外**（`engine_gate.py:164`），所以 panel 格式错会直接抛异常，不进 `engine_backtest_error` 分支。这是正确行为（调用方编程错误不该被静默吞成「回测失败」），单测里用 `monkeypatch` 让 `run_backtest` 抛错才命中真正的异常路径。
+
+### 37.4 接入点
+
+| 文件 | 位置 | source | extra |
+|---|---|---|---|
+| `submit.py` | `:1170` val 段 | `submit` | `st_mask=True`, `materialize="split_aware"` |
+| `submit.py` | `:1332` test 段 | `submit` | 同上 + `segment="test"`；`ruler` 一并落进 `test_report.engine_gate` |
+| `engine_gate_full_pool.py` | `:225` | `pool_screen` | `st_mask=False`, `materialize="full"`，随行落盘 |
+| `r34_pending_rescan.py`（探针） | `:114` | `probe_rescan` | `st_mask=True`, `materialize="full"`, `approximates="submit"` |
+
+实测落盘（`--limit 1`，因子 `illiqgrp5_sm40`）：
+
+```json
+{"source": "probe_rescan", "freq": "monthly", "amount_q": 0.2,
+ "min_daily_overlap": 0.0, "window_start": "2023-01-01", "window_end": "2024-12-31",
+ "st_mask": true, "materialize": "full", "approximates": "submit"}
+```
+
+### 37.5 这一节解决了什么、没解决什么
+
+**解决了**：
+
+- 每个 `excess_annual` 都能回答「我出自哪条链路」，不再需要考古调用栈；
+- 「全池 vs registry 数字不一致」变成**可判定**（先比 `ruler`，口径不同就不比）；
+- §36 那种「子集当全池」的错误有了机器可查的防线——`pending_recheck` 的值若来自 `pool_screen`，标签会直接暴露。
+
+**没解决**：
+
+- **谁是交付真源，本节没有指定。** 我只是给每条链路贴了标签，`source` 的可信分级是我按「谁写 registry」推的，尚未经对照实验证明；
+- **分段物化 vs 全量物化那 23.79pp 仍未定论**（缺陷 AJ）。`submit` 标 `split_aware` 只是如实记录它做了什么，不代表它更对——它也可能是错的，只是错得更一致；
+- **`min_daily_overlap` 的历史遗留值没有回填**。全池 152 条 `ingest_config.val_end` 全是 `None`，registry 里的旧 `engine_gate` 数字（`overlap=0.5` 时代）**没有 `ruler`**，无法判断它们当年用的什么口径。
+
+### 37.6 与成熟项目的对比更新
+
+| 成熟做法 | 本仓库此前 | 本节之后 |
+|---|---|---|
+| qlib `workflow` 用 `Recorder` 记录每次实验的完整参数 | 只存结果不存参数 | 结果自带 `ruler`，参数可追溯 |
+| MLflow 的 `run.params` / `run.metrics` 强绑定 | 数字与口径分离 | 数字与口径同体 |
+| WorldQuant 的 alpha 评估分级（research / production） | 全池与 submit 混用 | `source` 分级，`pool_screen` 明确不得与 `submit` 裸比 |
+
+差距仍有：qlib/MLflow 是**整个实验**的版本化（含代码 commit、数据快照、超参搜索空间），本仓库只做到了**单次评估**的口径标注。数据快照版本化（§30 已列为工程债）仍未做。
+
+### 37.7 下一步：真源决策要靠对照实验，不是推理
+
+有了标签，才能做这一步真正需要的实验——**同一因子、同一窗口、五口径并行跑一遍**：
+
+| 变体 | freq | ST mask | 物化 | amount_q | overlap |
+|---|---|---|---|---|---|
+| V0 | 自身 | 开 | 分段 | 0.2 | 0.0 |
+| V1 | 自身 | 关 | 分段 | 0.2 | 0.0 |
+| V2 | 自身 | 开 | 全量 | 0.2 | 0.0 |
+| V3 | 自身 | 开 | 分段 | 0.0 | 0.0 |
+| V4 | weekly | 开 | 分段 | 0.2 | 0.0 |
+
+用**全池 152**（不是子集，§36.7 第 1 问）跑，对每一组算 val→OOS 的 AUC。**哪个变体的 AUC 最高，那个变体才是交付真源**——这是唯一能被数据支持的定法。
+
+代价估算：152 × 5 组 ≈ 760 次单因子回测，按 val 单条 6.5~9s 算约 **1.4~1.9 小时**单机。可拆成 5 个后台 job 并行。
+
+这是下一轮的第一件事。在此之前，`max_drawdown = 0.30` 不动、`excess_annual` 不指定真源、不做任何门槛调整——**在口径未定之前动门槛，就是在给流沙浇混凝土**。
+
+### 37.8 缺陷索引更新
+
+| 编号 | 缺陷 | 状态 |
+|---|---|---|
+| **AF** | 全池脚本不写 registry，口径不可追溯 | **部分修复**：不写 registry 照旧，但结果现在带 `ruler` 可追溯 |
+| **AH** | `amount_q` 两套默认 | **标签层已堵**（报实际生效值），配置层仍两套 |
+| **AJ** | 分段物化 vs 全量物化（23.79pp） | 未定论；`ruler.materialize` 让差异可见 |
+| **AQ（新）** | 历史 registry 数字无 `ruler`，无法判断当年口径 | 已记录；回填不可行（信息已丢失），只能靠重跑来重建基线 |
