@@ -275,6 +275,28 @@ class EngineGateCriteria:
     # True = 恢复 2026-09-22 硬门。与 candidate.enforce_turnover_gate 同理由同日，
     # 各管各层的换手门（本字段只管引擎回测层）。
     enforce_turnover_gate: bool = False
+    # 裁决窗口最短天数（2026-12-05，docs §40）。None = 不进 spec，由
+    # engine_gate._build_ruler 回落到 365 天。
+    #
+    # 【为什么需要】excess_annual 是**年化**指标，在 W 天窗口上按
+    # 「累计超额 ^ (250/W)」放大：W=183 天 ×2.0、W=92 天 ×4.0。实测同一批
+    # ML run（85 个 report.json）按窗口长度分四档，中位 excess_annual 是
+    #   <4个月(中位92天,n=10)  −48.32%，8/10 为负
+    #   4-7个月(183天,n=35)     −17.37%，25/35 为负
+    #   7-11个月(224天,n=15)    +13.72%，5/15 为负
+    #   >=11个月(592天,n=25)     +3.78%，10/25 为负
+    # 前三档严格单调。最刺眼的一例：窗口 2024-07-01~2024-12-31 那 35 个 run
+    # 的组合年化收益中位 **+42.07%**，超额却是 **−17.37%** —— 因为那段是全市场
+    # 等权年化约 70% 的 924 行情，任何低 β 组合都会被判跑输。
+    #
+    # 【为什么只是标记不是硬门】窗口不足时判 pass/fail 都会误导；而设成硬门
+    # 又会让所有 tuning run 全红（strict 模式 train_start=mining_end，18 个月
+    # 训练吃完历史，第一折 OOS 只剩 6 个月，见 train_ml_composite.py:820）。
+    # 因此本字段只驱动 ruler["short_window"]=True，不改 passed/fail_reasons
+    # ——裁决权仍唯一属于 enforce_nav_gates，避免再造一层「以为对方在管」
+    # （缺陷 AT 的教训：2026-10-22~12-05 收益门槛只诊断不裁决，8 个负超额
+    # 组合合法进库）。
+    min_window_days: int | None = None
 
 
 @dataclass(frozen=True)

@@ -27,7 +27,7 @@ import numpy as np
 import pytest
 
 from conftest import END, START
-from alphaagent.factor.mining.delivery.engine_gate import run_engine_gate
+from alphaagent.factor.mining.delivery.engine_gate import _build_ruler, run_engine_gate
 
 
 def _engine_panel(panel):
@@ -174,3 +174,55 @@ def test_ruler_does_not_change_verdict(panel):
     assert base["metrics"]["excess_annual"] == pytest.approx(tagged["metrics"]["excess_annual"])
     # 唯一差异就是标签本身
     assert base["ruler"] != tagged["ruler"]
+
+
+def test_ruler_window_days_marks_short_window():
+    """窗口天数必须落进 ruler，且 <365 天标记 short_window（docs §40）。
+
+    excess_annual 是年化指标，同一批 ML run 按窗口长度分档后中位值是
+    92天 −48.32% / 183天 −17.37% / 224天 +13.72% / 592天 +3.78%。
+    窗口本身不写下来，两个数字就无法比较。此标记纯诊断，不改裁决。
+    """
+    short = _build_ruler({}, ruler_source="t", ruler_extra=None,
+                         val_start="2024-07-01", val_end="2024-12-31")
+    long_ = _build_ruler({}, ruler_source="t", ruler_extra=None,
+                         val_start="2025-01-27", val_end="2026-09-30")
+    assert short["window_days"] == 183
+    assert short["min_window_days"] == 365
+    assert short["short_window"] is True
+    assert long_["window_days"] == 611
+    assert long_["short_window"] is False
+
+
+def test_ruler_min_window_days_override():
+    """policy 里的 min_window_days 生效；阈值改变只翻 short_window 标记。"""
+    r = _build_ruler({"min_window_days": 100}, ruler_source="t", ruler_extra=None,
+                     val_start="2024-07-01", val_end="2024-12-31")
+    assert r["min_window_days"] == 100
+    assert r["short_window"] is False  # 183 >= 100
+    r2 = _build_ruler({"min_window_days": 400}, ruler_source="t", ruler_extra=None,
+                      val_start="2024-07-01", val_end="2024-12-31")
+    assert r2["short_window"] is True  # 183 < 400
+
+
+def test_short_window_does_not_change_verdict(panel):
+    """short_window 是标记，不得改变 passed / fail_reasons（缺陷 AT 的教训）。
+
+    同一 panel、同一因子，只把 min_window_days 从 1 改到 10000：short_window
+    必须翻转，而 passed 与 fail_reasons 必须逐字相同。
+    """
+    mi = _engine_panel(panel)
+    vals = _factor(mi)
+    wide = run_engine_gate(
+        mi, vals, val_start=START, val_end=END, direction=1,
+        policy={**_LOOSE_POLICY, "min_window_days": 1},
+    )
+    narrow = run_engine_gate(
+        mi, vals, val_start=START, val_end=END, direction=1,
+        policy={**_LOOSE_POLICY, "min_window_days": 10000},
+    )
+    assert wide["ruler"]["short_window"] is False
+    assert narrow["ruler"]["short_window"] is True
+    # 标记翻转，裁决不变
+    assert wide["passed"] == narrow["passed"]
+    assert wide["fail_reasons"] == narrow["fail_reasons"]

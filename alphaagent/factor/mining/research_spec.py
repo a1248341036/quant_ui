@@ -954,6 +954,15 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
     # 「剔掉九成池子」的荒谬边界，普通配置不会接近。None 表示沿用引擎默认（0.3）。
     if eg.get("amount_q") is not None:
         eg["amount_q"] = _bounded_number(eg.get("amount_q"), "engine_gate.amount_q", 0.0, 0.9)
+    # 裁决窗口最短天数（2026-12-05，docs §40）。excess_annual 是年化指标，
+    # 窗口 W 天上按「累计超额 ^ (250/W)」放大：W=183 天 ×2.0、W=92 天 ×4.0。
+    # 实测同一批 ML run 按窗口分档，中位 excess_annual 为
+    # 92天 −48.32% / 183天 −17.37% / 224天 +13.72% / 592天 +3.78%（前三档单调）。
+    # 因此窗口 < min_window_days 时 ruler["short_window"]=True —— **纯标记**，
+    # 不改 passed/fail_reasons（裁决权仍在 enforce_nav_gates，避免再造一层
+    # 「以为对方在管」，缺陷 AT 的教训）。默认 365 = 一年，低于一年不足以谈年化。
+    if eg.get("min_window_days") is not None:
+        eg["min_window_days"] = _bounded_number(eg.get("min_window_days"), "engine_gate.min_window_days", 30, 3650)
 
     # ── label 与调仓频率强制一致（2026-10-04 用户定调，fail-closed）──────────────
     # 规则：engine_gate.freq 的持有期 == label 的持有期（daily↔1d、weekly↔5d、monthly↔20d）。

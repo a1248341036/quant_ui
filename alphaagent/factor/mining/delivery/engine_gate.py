@@ -109,6 +109,28 @@ def _build_ruler(
         "window_start": str(val_start),
         "window_end": str(val_end),
     }
+    # 窗口长度是 excess_annual 的第一号放大器（docs §40）。年化收益在 W 天上
+    # 是「实际累计超额 ^ (250/W)」，W 越短放大越狠：6 个月 ×2.0、3 个月 ×4.0。
+    # 实测同一批 run 按窗口长度分档，中位 excess_annual 是
+    # 92 天 −48.32% → 183 天 −17.37% → 224 天 +13.72% → 592 天 +3.78%，
+    # 前三档严格单调。所以窗口本身必须跟数字一起写下来，否则「−25%」和
+    # 「+12%」两个数字无法比较——它们量的不是同一段时间。
+    _wd: int | None = None
+    try:
+        _wd = int((pd.Timestamp(val_end) - pd.Timestamp(val_start)).days)
+    except (TypeError, ValueError):
+        _wd = None
+    ruler["window_days"] = _wd
+    _min_wd = policy.get("min_window_days")
+    try:
+        _min_wd = int(_min_wd) if _min_wd is not None else 365
+    except (TypeError, ValueError):
+        _min_wd = 365
+    ruler["min_window_days"] = _min_wd
+    # short_window=True 表示这段窗口不足以支撑年化口径的裁决。纯标记，不改
+    # passed / fail_reasons——裁决权仍在 enforce_nav_gates，避免又造一层
+    # 「以为对方在管」（缺陷 AT 的教训）。
+    ruler["short_window"] = bool(_wd is not None and _wd < _min_wd)
     if ruler_extra:
         # 调用方补的物化/掩码信息（如 materialize="split_aware"、st_mask=True）。
         # source 由本函数持有，不可被覆盖——否则「权威口径」可以自称。
