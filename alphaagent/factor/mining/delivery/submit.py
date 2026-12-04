@@ -358,6 +358,37 @@ def _cached_ingest_metrics(
     return metrics
 
 
+def _eg_metrics_patch(engine_gate_result: dict[str, Any] | None) -> dict[str, Any] | None:
+    """把 engine_gate 的回测真值打包成 ``set_candidate_promotion`` 的 metrics 补丁。
+
+    缺陷 R（docs/alphaagent_effect_diagnosis_20261203.md §12.19）：早先只有
+    ``ingest_factor`` 成功那条路会把 ``engine_gate`` 真值写进 registry
+    （``enriched_metrics``），而全池 152 个候选只有 2 个走到那里——128 个
+    ``stage_two_failed`` + 22 个 ``engine_gate_failed`` 在之前就 return 了。
+    实测 registry 里 ``metrics.engine_gate.metrics.excess_annual`` 覆盖 0/152，
+    导致 §11.3 的 AUC 0.739 / ρ=+0.470 无法从磁盘复核，每次都要重算。
+
+    返回 ``None`` 时 ``set_candidate_promotion`` 不写该键（保持旧行为）。
+    """
+    if not isinstance(engine_gate_result, dict):
+        return None
+    metrics = engine_gate_result.get("metrics")
+    if not isinstance(metrics, dict) or not metrics:
+        return None
+    return {
+        "engine_gate": metrics,
+        "engine_gate_passed": bool(engine_gate_result.get("passed")),
+        "engine_gate_fail_reasons": list(engine_gate_result.get("fail_reasons") or []),
+        "engine_gate_window": engine_gate_result.get("window"),
+        "engine_gate_freq": engine_gate_result.get("freq"),
+        "engine_gate_selection": {
+            "mode": engine_gate_result.get("selection_mode"),
+            "pct": engine_gate_result.get("selection_pct"),
+            "top_n": engine_gate_result.get("top_n"),
+        },
+    }
+
+
 def _stage_one_precheck_metrics(metrics_train: dict[str, Any]) -> dict[str, Any]:
     """stage_one 提前拒绝的落账指标：train 窗口指标 + 显式 ``train_*`` 扁平键。
 
@@ -1226,6 +1257,10 @@ class FactorSubmitService:
                 factor_id=factor_id,
                 promotion_status="stage_two_failed",
                 fail_reasons=stage_two_reasons,
+                # 缺陷 R（docs 12.19）：engine_gate 真值此前只在 ingest 成功路径
+                # 落盘，全池仅 2 个候选走到那里 ⇒ registry 覆盖 0/152。
+                # 这里把已算好的回测真值随状态一起写盘。
+                metrics_patch=_eg_metrics_patch(engine_gate_result),
             )
             payload["skipped_reason"] = f"stage_two_failed:{','.join(stage_two_reasons)}"
             payload["error_type"] = "StageTwoDeliveryCheckError"
@@ -1250,6 +1285,7 @@ class FactorSubmitService:
                 factor_id=factor_id,
                 promotion_status="engine_gate_failed",
                 fail_reasons=_eg_reasons,
+                metrics_patch=_eg_metrics_patch(engine_gate_result),
             )
             payload["skipped_reason"] = (
                 f"engine_gate_failed:{','.join(_eg_reasons)}"
@@ -1321,6 +1357,7 @@ class FactorSubmitService:
                 factor_id=factor_id,
                 promotion_status="production_ingest_failed",
                 fail_reasons=[str(result.skipped_reason)] if result.skipped_reason else [],
+                metrics_patch=_eg_metrics_patch(engine_gate_result),
             )
             payload["skipped_reason"] = result.skipped_reason
             payload["error_type"] = "ProductionIngestError"

@@ -1,0 +1,149 @@
+"""门禁真值落库（2026-12-03，docs 12.19 缺陷 R）。
+
+缺陷 R 与已修的缺陷 P 是同一处代码的两个层次：
+
+- **P**：拒绝原因（`fail_reasons`）不落盘 → 只知道「坏了」，不知道「为什么」；
+- **R**：**评估真值本身**不落盘 → 只知道「坏了」，连「坏到什么程度」都查不到。
+
+R 的根因在 `submit.py`：`enriched_metrics["engine_gate"] = eb["metrics"]` 只在
+`ingest_factor` **成功**那条路上构造（原 L1302，现 L1317 附近），而全池 152 个
+候选只有 **2 个**走到那里。其余 128 个 `stage_two_failed` + 22 个
+`engine_gate_failed` 在构造 `enriched_metrics` 之前就 `return payload` 了。
+
+实测后果（本轮穷举搜索确认）：
+- `registry["<uid>"]["metrics"]["engine_gate"]` 覆盖 **0/152**；
+- 全仓 `artifacts/**/*.json` 里含 ≥100 条 `excess_annual` 的结构化结果 **0 个**；
+- 于是 §11.3 的 `trad_k5` AUC 0.739、`trad_k20` ρ=+0.470 无法从磁盘复核，
+  每次引用都要重算或选择相信。
+
+修复：`set_candidate_promotion` 增加 `metrics_patch`，浅合并进 `entry["metrics"]`；
+`submit.py` 三条退出路径（stage_two / engine_gate / production_ingest）统一用
+`_eg_metrics_patch(engine_gate_result)` 带上真值。
+
+这里锁六件事：
+1. `metrics_patch=None` → 不写 metrics 键（向后兼容）；
+2. 传 patch → 浅合并，原有键保留；
+3. 原条目没有 metrics → 新建；
+4. `_eg_metrics_patch(None)` / 空 dict → 返回 None（不制造空壳）；
+5. `_eg_metrics_patch(完整结果)` → 带 engine_gate 真值 + passed + reasons + 口径；
+6. patch 与 fail_reasons 可同时传，互不覆盖。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from alphaagent.factor.mining.infra.registry_io import (
+    load_mining_registry,
+    set_candidate_promotion,
+)
+
+
+@pytest.fixture()
+def registry_path(tmp_path):
+    p = tmp_path / "mining_candidate_registry.json"
+    p.write_text(
+        json.dumps(
+            {
+                "fac_a": {"name": "fac_a", "promotion_status": "pending",
+                          "metrics": {"ic": 0.03, "icir": 0.4}},
+                "fac_b": {"name": "fac_b", "promotion_status": "pending"},
+                "fac_c": {"name": "fac_c", "promotion_status": "pending",
+                          "metrics": {"ic": 0.05}},
+                "fac_d": {"name": "fac_d", "promotion_status": "pending",
+                          "metrics": {"ic": 0.01}},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return p
+
+
+def _get(path, fid):
+    return load_mining_registry(path)[fid]
+
+
+def test_no_patch_keeps_metrics_untouched(registry_path):
+    """不传 metrics_patch → 既有 metrics 原样保留，不新增键。"""
+    set_candidate_promotion(
+        registry_path, factor_id="fac_a", promotion_status="stage_two_failed",
+        fail_reasons=["train_ic"],
+    )
+    entry = _get(registry_path, "fac_a")
+    assert entry["metrics"] == {"ic": 0.03, "icir": 0.4}
+    assert "engine_gate" not in entry["metrics"]
+
+
+def test_patch_shallow_merges(registry_path):
+    """patch 浅合并：新键加入，旧键不丢。"""
+    set_candidate_promotion(
+        registry_path, factor_id="fac_c", promotion_status="engine_gate_failed",
+        metrics_patch={"engine_gate": {"excess_annual": -0.152, "max_drawdown": -0.51}},
+    )
+    entry = _get(registry_path, "fac_c")
+    assert entry["metrics"]["ic"] == 0.05          # 旧键保留
+    assert entry["metrics"]["engine_gate"]["excess_annual"] == -0.152
+
+
+def test_patch_creates_metrics_when_absent(registry_path):
+    """原条目没有 metrics → 由 patch 建出来。"""
+    set_candidate_promotion(
+        registry_path, factor_id="fac_b", promotion_status="stage_two_failed",
+        metrics_patch={"engine_gate": {"excess_annual": 0.08}},
+    )
+    assert _get(registry_path, "fac_b")["metrics"]["engine_gate"]["excess_annual"] == 0.08
+
+
+def test_patch_and_reasons_coexist(registry_path):
+    """fail_reasons 与 metrics_patch 同时传，互不覆盖（P 与 R 一起修）。"""
+    set_candidate_promotion(
+        registry_path, factor_id="fac_d", promotion_status="stage_two_failed",
+        fail_reasons=["train_ic", "val_long_excess"],
+        metrics_patch={"engine_gate": {"excess_annual": -0.27}},
+    )
+    entry = _get(registry_path, "fac_d")
+    assert entry["promotion_fail_reasons"] == ["train_ic", "val_long_excess"]
+    assert entry["metrics"]["engine_gate"]["excess_annual"] == -0.27
+    assert entry["metrics"]["ic"] == 0.01
+
+
+# ── _eg_metrics_patch（submit.py 内的纯函数）──────────────────────────────
+
+def test_eg_patch_none_and_empty():
+    """没有 engine_gate 结果时返回 None，避免写出空壳键。"""
+    from alphaagent.factor.mining.delivery.submit import _eg_metrics_patch
+
+    assert _eg_metrics_patch(None) is None
+    assert _eg_metrics_patch({}) is None
+    assert _eg_metrics_patch({"metrics": {}}) is None
+    assert _eg_metrics_patch({"metrics": None}) is None
+
+
+def test_eg_patch_full_payload():
+    """完整结果 → 真值 + passed + reasons + 口径全带上。"""
+    from alphaagent.factor.mining.delivery.submit import _eg_metrics_patch
+
+    res = {
+        "passed": False,
+        "fail_reasons": ["max_drawdown", "tail_stability"],
+        "metrics": {
+            "annual_return": -0.13, "excess_annual": -0.164,
+            "excess_sharpe": -0.097, "max_drawdown": -0.617,
+        },
+        "window": {"start": "2023-01-01", "end": "2024-12-31"},
+        "freq": "monthly",
+        "selection_mode": "top_pct",
+        "selection_pct": 0.001,
+        "top_n": 5,
+    }
+    patch = _eg_metrics_patch(res)
+    assert patch is not None
+    assert patch["engine_gate"]["excess_annual"] == -0.164
+    assert patch["engine_gate_passed"] is False
+    assert patch["engine_gate_fail_reasons"] == ["max_drawdown", "tail_stability"]
+    assert patch["engine_gate_window"]["start"] == "2023-01-01"
+    assert patch["engine_gate_freq"] == "monthly"
+    assert patch["engine_gate_selection"] == {"mode": "top_pct", "pct": 0.001, "top_n": 5}

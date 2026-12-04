@@ -1,0 +1,295 @@
+#!/usr/bin/env python
+"""动作③：全池 152 个候选 × `engine_gate @ amount_q=0.0`，结构化真值落盘。
+
+## 为什么需要这个脚本
+
+`docs/alphaagent_effect_diagnosis_20261203.md` §12.19 查明两件事：
+
+1. **缺陷 R**：§11.3 用的 132 个 `engine_gate` 真值是当年现算、从未落盘。
+   全仓找不到任何一份含 ≥100 条 `excess_annual` 的结构化结果，
+   registry 里 `engine_gate.metrics.excess_annual` 覆盖 **0/152**。
+   ⇒ `trad_k5` AUC 0.739 与 `trad_k20` ρ=+0.470 目前**无法从磁盘复核**。
+
+2. **样本量是真正的瓶颈**：现有独立目标只有 43~49 个配对观测，
+   `k5` 的 ρ=+0.286 落在 p=0.063（Fisher z，n=43），**n=48 才过 0.05**。
+   ⇒ 「哪个尺子更好」这个问题现在连检验力都不够。
+
+本脚本一次解决两件事：把 152 个候选的真值算出来并落盘，样本 49 → 152。
+
+## 口径（复刻 `submit.py:1106-1128` 的历史裁决口径，只改一个变量）
+
+| 项 | 值 | 来源 |
+|---|---|---|
+| `capital` | 100000.0 | `DEFAULT_RESEARCH_SPEC.delivery_policy.production.engine_gate` |
+| `selection_mode` / `selection_pct` / `top_n` | `top_pct` / 0.001 / 5 | 同上 |
+| `slippage_bps` / `max_participation` / `min_am20_yuan` | 0.0 / 0.1 / 5e6 | 同上 |
+| `buffer_ratio` / `no_trade_band` | 0.5 / 0.15 | 同上 |
+| `direction` | `sign(metrics.ic)` | `submit.py:1117` |
+| `freq` | 候选自己的 `rebalance_freq`（缺省 weekly） | `submit.py:1126` |
+| **`amount_q`** | **0.0** | 本轮要测的口径（历史生效值 0.3） |
+| **`enforce_nav_gates`** | **True** | 与历史（False）不同：这样能同时拿到 |
+| | | ① `excess_annual` 真值 ② 开关打开后会拦掉多少人 |
+
+`enforce_nav_gates=True` 不改变任何 metrics 的计算，只额外产出 `fail_reasons` 与
+`passed`，因此**不影响真值**，但能顺带回答「K 的修法打开后会发生什么」。
+
+## 用法
+
+    .venv\\Scripts\\python.exe scripts\\engine_gate_full_pool.py
+    .venv\\Scripts\\python.exe scripts\\engine_gate_full_pool.py --limit 5   # 冒烟
+    .venv\\Scripts\\python.exe scripts\\engine_gate_full_pool.py --resume    # 续跑（默认就续）
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+PANEL = ROOT / "artifacts/panel/cache/panel_v11_d0ce05c81aeb1493_all.parquet"
+REGISTRY = ROOT / "artifacts/alphaagent/factorzoo/candidate_main/mining_candidate_registry.json"
+DEFAULT_OUT = ROOT / "_engine_gate_full152_aq0.json"
+
+# 执行掩码与中性化必需列（parquet 直读，绕开 panel 签名，不触发重建）
+BASE_COLS = [
+    "open", "high", "low", "close", "amount", "turnover_rate", "volume",
+    "is_trade", "not_st", "is_st",
+    "adj_open", "adj_close", "adj_high", "adj_low", "adj_vwap", "vwap",
+    "ret", "turnover_rate_f", "volume_ratio", "float_cap", "tot_cap",
+    "industry_sw_l1", "style_state",
+]
+# 引擎/DSL 的硬必需列，缺任何一个直接退出
+REQUIRED = ("open", "high", "low", "close", "amount", "turnover_rate", "volume")
+
+
+def _collect_fields(exprs: dict[str, str]) -> set[str]:
+    """从 DSL 文本里收集所有 `$field` 引用。"""
+    out: set[str] = set()
+    for txt in exprs.values():
+        for tok in (txt.replace("(", " ").replace(")", " ")
+                       .replace(",", " ").replace("\n", " ").split()):
+            if tok.startswith("$") and len(tok) > 1:
+                out.add(tok[1:])
+    return out
+
+
+def _load_panel(cols: list[str], end: str) -> pd.DataFrame:
+    """直读 parquet 缓存并重建 (datetime, instrument) MultiIndex。"""
+    import pyarrow.parquet as pq
+
+    have = set(pq.read_schema(PANEL).names)
+    missing_req = [c for c in REQUIRED if c not in have]
+    if missing_req:
+        raise SystemExit("缓存缺必需列: %s" % missing_req)
+    cols = [c for c in cols if c in have]
+    keep = ["datetime", "instrument"] + [c for c in cols if c not in ("datetime", "instrument")]
+
+    t0 = time.time()
+    raw = pd.read_parquet(PANEL, columns=keep)
+    raw = raw[raw["datetime"] <= pd.Timestamp(end)].reset_index(drop=True)
+    panel = raw.drop(columns=["datetime", "instrument"])
+    panel.index = pd.MultiIndex.from_arrays(
+        [raw["datetime"].to_numpy(), raw["instrument"].to_numpy()],
+        names=["datetime", "instrument"],
+    )
+    print("      panel %d 行 / %d 列 (%.1fs)" % (len(panel), panel.shape[1], time.time() - t0), flush=True)
+    return panel
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=str(DEFAULT_OUT))
+    ap.add_argument("--end", default="2025-12-31")
+    ap.add_argument("--limit", type=int, default=0, help="只跑前 N 个（冒烟用）")
+    ap.add_argument("--amount-q", type=float, default=0.0)
+    ap.add_argument("--enforce-nav", type=int, default=1, choices=(0, 1))
+    ap.add_argument("--no-resume", action="store_true", help="忽略已有输出，全部重跑")
+    args = ap.parse_args()
+
+    from alphaagent.dsl.eval import eval_factor
+    from alphaagent.factor.mining.delivery.engine_gate import run_engine_gate
+    from alphaagent.factor.mining.research_spec import DEFAULT_RESEARCH_SPEC
+    from alphaagent.factor.window_config import DEFAULT_VAL_START, DEFAULT_VAL_END
+    from core.panel_schema import alpha_panel_to_engine_frame
+
+    out_path = Path(args.out)
+
+    print("[1/5] 读 registry ...", flush=True)
+    reg = json.loads(REGISTRY.read_text(encoding="utf-8"))
+
+    def _jsonish(x):
+        if isinstance(x, str):
+            try:
+                return json.loads(x)
+            except Exception:  # noqa: BLE001
+                return None
+        return x
+
+    cands: list[dict] = []
+    skipped: list[dict] = []
+    for uid, c in reg.items():
+        expr = (c.get("expr") or "").strip()
+        if not expr:
+            skipped.append({"factor": uid, "reason": "no_expr"})
+            continue
+        m = _jsonish(c.get("metrics")) or {}
+        ic = m.get("ic")
+        if ic is None:
+            ic = m.get("train_ic")
+        freq = c.get("rebalance_freq") or "weekly"
+        if freq not in ("daily", "weekly", "monthly"):
+            freq = "weekly"
+        cands.append({
+            "factor": uid,
+            "expr": expr,
+            "freq": freq,
+            "ic": ic,
+            "direction": 1 if float(ic or 0.0) >= 0 else -1,
+            "label_col": m.get("label_col"),
+            "promotion_status": c.get("promotion_status"),
+        })
+    cands.sort(key=lambda r: r["factor"])
+    if args.limit > 0:
+        cands = cands[: args.limit]
+    print("      候选 %d（跳过 %d）" % (len(cands), len(skipped)), flush=True)
+
+    print("[2/5] 载入 panel（直读缓存，绕开签名）...", flush=True)
+    need = set(BASE_COLS) | _collect_fields({r["factor"]: r["expr"] for r in cands})
+    panel = _load_panel(sorted(need), args.end)
+
+    print("[3/5] 构造 engine_frame（一次性，全部候选复用）...", flush=True)
+    t0 = time.time()
+    eframe = alpha_panel_to_engine_frame(panel, asset_type="stock")
+    print("      %d 行 (%.1fs)" % (len(eframe), time.time() - t0), flush=True)
+
+    val_start, val_end = str(DEFAULT_VAL_START), str(DEFAULT_VAL_END)
+    print("      val 窗口 %s ~ %s" % (val_start, val_end), flush=True)
+
+    eg_spec = dict(((DEFAULT_RESEARCH_SPEC.get("delivery_policy") or {})
+                    .get("production") or {}).get("engine_gate") or {})
+    print("[4/5] 逐因子跑 engine_gate（amount_q=%s, enforce_nav=%s）...\n"
+          % (args.amount_q, bool(args.enforce_nav)), flush=True)
+
+    # 断点续跑：读已有输出
+    done: dict[str, dict] = {}
+    if out_path.exists() and not args.no_resume:
+        try:
+            prev = json.loads(out_path.read_text(encoding="utf-8"))
+            for r in prev.get("rows") or []:
+                if r.get("ok"):
+                    done[r["factor"]] = r
+            print("      续跑：已有 %d 个完成，跳过它们" % len(done), flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    rows: list[dict] = list(done.values())
+    t_all = time.time()
+    for i, c in enumerate(cands, 1):
+        uid = c["factor"]
+        if uid in done:
+            continue
+        t1 = time.time()
+        rec: dict = {
+            "factor": uid, "freq": c["freq"], "direction": c["direction"],
+            "ic": c["ic"], "label_col": c["label_col"],
+            "promotion_status": c["promotion_status"],
+        }
+        try:
+            fv = eval_factor(c["expr"], panel, operator_monitor=False)
+            arr = np.asarray(fv, dtype=np.float64)
+            n_finite = int(np.isfinite(arr).sum())
+            rec["n_finite"] = n_finite
+            if n_finite < 1000:
+                rec.update({"ok": False, "error": "insufficient_finite:%d" % n_finite})
+                rows.append(rec)
+                print("  [%3d/%3d] %-42s 跳过 finite=%d" % (i, len(cands), uid[:42], n_finite), flush=True)
+                continue
+            pol = {**eg_spec,
+                   "amount_q": args.amount_q,
+                   "enforce_nav_gates": bool(args.enforce_nav),
+                   "freq": c["freq"]}
+            r = run_engine_gate(
+                panel, arr,
+                val_start=val_start, val_end=val_end,
+                direction=c["direction"], policy=pol,
+                engine_frame=eframe,
+            )
+            m = r.get("metrics") or {}
+            d = r.get("diagnostics") or {}
+            rec.update({
+                "ok": True,
+                "passed": r.get("passed"),
+                "fail_reasons": r.get("fail_reasons") or [],
+                "excess_annual": m.get("excess_annual"),
+                "annual_return": m.get("annual_return"),
+                "excess_sharpe": m.get("excess_sharpe"),
+                "sharpe": m.get("sharpe"),
+                "max_drawdown": m.get("max_drawdown"),
+                "avg_names": d.get("avg_num_hold"),
+                "invested_ratio": d.get("avg_invested_ratio"),
+                "n_rejections": d.get("n_rejections"),
+                "avg_daily_turnover": d.get("avg_daily_turnover"),
+            })
+            print("  [%3d/%3d] %-42s 超额=%8s 回撤=%8s 仓位=%6s %s %.1fs" % (
+                i, len(cands), uid[:42],
+                ("%.4f" % rec["excess_annual"]) if rec["excess_annual"] is not None else "n/a",
+                ("%.4f" % rec["max_drawdown"]) if rec["max_drawdown"] is not None else "n/a",
+                ("%.3f" % rec["invested_ratio"]) if rec["invested_ratio"] is not None else "n/a",
+                "PASS" if rec["passed"] else "fail",
+                time.time() - t1), flush=True)
+        except Exception as exc:  # noqa: BLE001
+            rec.update({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc),
+                        "trace": traceback.format_exc()[-600:]})
+            print("  [%3d/%3d] %-42s ERROR %s" % (i, len(cands), uid[:42], rec["error"][:80]), flush=True)
+        rec["secs"] = round(time.time() - t1, 1)
+        rows.append(rec)
+        # 每完成一个就落盘，防中断丢失
+        payload = {
+            "schema_version": 1,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "params": {
+                "amount_q": args.amount_q,
+                "enforce_nav_gates": bool(args.enforce_nav),
+                "capital": eg_spec.get("capital"),
+                "selection_mode": eg_spec.get("selection_mode"),
+                "selection_pct": eg_spec.get("selection_pct"),
+                "top_n": eg_spec.get("top_n"),
+                "slippage_bps": eg_spec.get("slippage_bps"),
+                "min_am20_yuan": eg_spec.get("min_am20_yuan"),
+                "buffer_ratio": eg_spec.get("buffer_ratio"),
+                "no_trade_band": eg_spec.get("no_trade_band"),
+                "val_start": val_start, "val_end": val_end,
+                "panel": PANEL.name,
+            },
+            "skipped": skipped,
+            "rows": rows,
+        }
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    ok = [r for r in rows if r.get("ok")]
+    dt = time.time() - t_all
+    print("\n[5/5] 完成：%d 成功 / %d 总计，用时 %.1f 分钟 -> %s"
+          % (len(ok), len(rows), dt / 60, out_path), flush=True)
+    if ok:
+        ea = np.array([r["excess_annual"] for r in ok if r.get("excess_annual") is not None])
+        dd = np.array([r["max_drawdown"] for r in ok if r.get("max_drawdown") is not None])
+        if ea.size:
+            print("      超额年化 中位 %+.4f / 均值 %+.4f / 正超额 %d/%d (%.0f%%)"
+                  % (np.median(ea), ea.mean(), int((ea > 0).sum()), ea.size,
+                     100.0 * (ea > 0).sum() / ea.size), flush=True)
+        if dd.size:
+            print("      最大回撤 中位 %.4f / 最差 %.4f" % (np.median(dd), dd.min()), flush=True)
+        print("      passed %d/%d" % (sum(1 for r in ok if r.get("passed")), len(ok)), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

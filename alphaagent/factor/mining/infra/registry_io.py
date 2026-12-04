@@ -303,6 +303,7 @@ def set_candidate_promotion(
     factor_id: str,
     promotion_status: str,
     fail_reasons: list[str] | None = None,
+    metrics_patch: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Update lifecycle state when no reviewer is attached to the submit call.
 
@@ -316,6 +317,16 @@ def set_candidate_promotion(
     - ``None`` = 调用方未提供（旧行为，键不落盘）；
     - 空列表 = 明确记录了「无原因」，与 None 区分；
     - 非空列表 = 门禁原因，供审计/漏斗归因直接读取。
+
+    ``metrics_patch``（2026-12-03，docs 12.19 缺陷 R）：把本次评估算出的结构化
+    指标浅合并进 ``entry["metrics"]``。此前 ``engine_gate`` 的真值只在
+    ``ingest_factor`` **成功**路径上被写进 ``enriched_metrics``（submit.py:1302），
+    而全池只有 2 个候选走到那里——128 个 ``stage_two_failed`` 与 22 个
+    ``engine_gate_failed`` 在 L1293 之前就 return 了。后果：registry 里
+    ``engine_gate.metrics.excess_annual`` 覆盖 **0/152**，§11.3 的
+    AUC 0.739 / ρ=+0.470 全靠当年现算、无法复核。
+    现在任何一条退出路径都能带上真值，评估结果与生命周期状态一起落盘。
+    ``None`` = 不写（旧行为）。
     """
     registry = load_mining_registry(registry_path)
     entry = registry.get(factor_id)
@@ -324,6 +335,12 @@ def set_candidate_promotion(
     entry["promotion_status"] = promotion_status
     if fail_reasons is not None:
         entry["promotion_fail_reasons"] = [str(r) for r in fail_reasons]
+    if metrics_patch:
+        _cur = entry.get("metrics")
+        if not isinstance(_cur, dict):
+            _cur = {}
+        _cur.update(metrics_patch)
+        entry["metrics"] = _cur
     if promotion_status == "promoted":
         entry["promoted_at"] = datetime.now(timezone.utc).isoformat()
     save_mining_registry(registry_path, registry)
