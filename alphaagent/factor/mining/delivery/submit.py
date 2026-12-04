@@ -1182,6 +1182,13 @@ class FactorSubmitService:
                 # 不加标签则两个数字无法区分谁是谁（§33 实测同一因子 0.1622/0.5276）。
                 ruler_source="submit",
                 ruler_extra={"st_mask": True, "materialize": "split_aware"},
+                # 净值序列落盘（docs §42.4/§43 缺陷 BE，单因子链路实例）。
+                # 落盘约定对齐现有 candidate_main 布局：expressions/<name>.dsl 已经
+                # 是按因子名分文件，净值同样按名分文件；val/test 两段分目录——
+                # 同名直接覆盖会让 test 段把 val 段顶掉，而这两段的 excess_annual
+                # 本来就不能裸比较（§37 五个口径源）。
+                # gate 结果里的 ruler.nav_path 会回填此路径，双侧可查。
+                nav_out_path=self.candidate_expr_dir.parent / "nav" / "val" / f"{name}.parquet",
             )
             payload["engine_backtest"] = engine_gate_result
             log_step(
@@ -1358,6 +1365,10 @@ class FactorSubmitService:
                             "materialize": "split_aware",
                             "segment": "test",
                         },
+                        nav_out_path=self.candidate_expr_dir.parent
+                        / "nav"
+                        / "test"
+                        / f"{name}.parquet",
                     )
                     test_report["engine_gate"] = {
                         "passed": test_gate.get("passed"),
