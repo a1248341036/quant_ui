@@ -81,6 +81,44 @@ def rolling_drawdown_stats(
     return out
 
 
+def _build_ruler(
+    policy: dict[str, Any],
+    *,
+    ruler_source: str,
+    ruler_extra: dict[str, Any] | None,
+    val_start: str,
+    val_end: str,
+) -> dict[str, Any]:
+    """构造口径来源标签（docs §33.7 待办 1 / §36 缺陷 AF + AP）。
+
+    成功路径与异常路径共用，保证「这批全挂」和「这批通过」两种结果的口径
+    可比——否则失败样本无法归属到链路。
+
+    `amount_q` 报**实际生效值**：policy 缺键时引擎会回落
+    `trading_config.AMOUNT_Q`，标签里必须报那个值而不是 None，否则缺陷 AH
+    「两套默认」会在标签层复现一次。
+    """
+    _aq = policy.get("amount_q")
+    if _aq is None:
+        _aq = float(trading_config.AMOUNT_Q)
+    ruler: dict[str, Any] = {
+        "source": str(ruler_source or "unknown"),
+        "freq": str(policy.get("freq", trading_config.GATE_FREQ)),
+        "amount_q": float(_aq),
+        "min_daily_overlap": policy.get("min_daily_overlap"),
+        "window_start": str(val_start),
+        "window_end": str(val_end),
+    }
+    if ruler_extra:
+        # 调用方补的物化/掩码信息（如 materialize="split_aware"、st_mask=True）。
+        # source 由本函数持有，不可被覆盖——否则「权威口径」可以自称。
+        for _k, _v in dict(ruler_extra).items():
+            if _k == "source":
+                continue
+            ruler[_k] = _v
+    return ruler
+
+
 def run_engine_gate(
     panel: pd.DataFrame,
     factor_values: np.ndarray,
@@ -91,6 +129,8 @@ def run_engine_gate(
     policy: dict[str, Any] | None = None,
     engine_frame: pd.DataFrame | None = None,
     asset_type: str = "stock",
+    ruler_source: str = "unknown",
+    ruler_extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """验证集窗口的旧引擎 TopN 回测门禁（完整 T+1/涨跌停/停牌/整手约束）。
 
@@ -110,6 +150,28 @@ def run_engine_gate(
     数值由 delivery_criteria.EngineGateCriteria 提供（唯一真源），
     本函数对缺失键仅回落 trading_config，不回落到散落的局部硬编码。
     engine_frame 可传入缓存的 panel_to_engine_frame 输出，多频率复评时避免重复变换。
+
+    ## ruler_source：口径来源标签（docs §33/§36，缺陷 AF + AP）
+
+    同一个因子在仓库里有**五个口径源**让 `excess_annual` 在 0.1622 ~ 0.5276 之间
+    移动（3.25 倍）：`freq`（monthly vs weekly 差 15.18pp）、ST mask（12.78pp）、
+    物化方式（分段 vs 全量 23.79pp）、`amount_q`（中位 5.86pp）、`min_daily_overlap`
+    （只改判定不改收益）。在此之前 registry 里的 `engine_gate` 数字**不带任何口径
+    标注**，于是「同一个因子两个数字」无法判断谁对，也不可能做全池 vs 子集的
+    一致性检验（§36 就差点因此把生产门槛改错）。
+
+    本参数让每条调用链路自报来源，返回值落在 `result["ruler"]["source"]`：
+
+    - `"submit"`：`submit.py` 的交付链路（ST mask 开、分段物化、因子自身 freq）。
+      **这是交付权威口径**——只有它写 registry。
+    - `"pool_screen"`：`scripts/engine_gate_full_pool.py` 的批量粗筛（ST mask 关、
+      全量物化、读因子 rebalance_freq）。**仅用于排序与探索，不得与 submit 值混比。**
+    - `"promote_replay"`：`scripts/promote_candidates.py` 的重放链路。
+    - `"unknown"`：未声明（旧脚本、临时探针）。出现即表示该数字不可追溯来源。
+
+    标签是**纯诊断元数据**，不参与任何判定（不改 `passed` / `fail_reasons` /
+    `thresholds`）。`ruler` 里同时落本次实际生效的 `freq` / `amount_q` /
+    `min_daily_overlap`，以及调用方用 `ruler_extra` 补的物化/掩码信息。
     """
     policy = dict(policy or {})  # 副本：缺键回落写回不得污染调用方传入的配置（审计 F-040）
     # 合并 EngineGateCriteria 默认值：旧 spec 文件无 buffer_ratio/no_trade_band 等新字段，
@@ -201,6 +263,15 @@ def run_engine_gate(
             "fail_reasons": ["engine_backtest_error"],
             "error": f"{type(exc).__name__}: {exc}",
             "metrics": {},
+            # 失败也要带口径标签：否则「这批因子全挂」到底挂在哪条链路上
+            # 又变成不可追溯（docs §33 缺陷 AF 的原病）。
+            "ruler": _build_ruler(
+                policy,
+                ruler_source=ruler_source,
+                ruler_extra=ruler_extra,
+                val_start=val_start,
+                val_end=val_end,
+            ),
         }
 
     m = result.get("metrics") or {}
@@ -382,12 +453,23 @@ def run_engine_gate(
     eval_params["window_start"] = str(val_start)
     eval_params["window_end"] = str(val_end)
 
+    # 口径来源标签（docs §33/§36）。纯元数据，不参与判定——只回答「这个数出自
+    # 哪条链路」。source 决定可信等级：submit 是交付权威，pool_screen 只能粗筛。
+    _ruler = _build_ruler(
+        policy,
+        ruler_source=ruler_source,
+        ruler_extra=ruler_extra,
+        val_start=val_start,
+        val_end=val_end,
+    )
+
     return {
         "enabled": True,
         "passed": len(reasons) == 0,
         "fail_reasons": reasons,
         "thresholds": thresholds,
         "diagnostics": diag,
+        "ruler": _ruler,
         "metrics": {
             "annual_return": annual,
             "excess_annual": excess,

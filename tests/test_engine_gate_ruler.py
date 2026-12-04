@@ -1,0 +1,176 @@
+"""`engine_gate.run_engine_gate` 的口径来源标签 `ruler` 单测。
+
+## 背景（docs §33.7 待办 1 / §36 缺陷 AF + AP）
+
+同一个因子在本仓库有**五个口径源**让 `excess_annual` 在 0.1622 ~ 0.5276 之间移动
+（3.25 倍）：`freq`（monthly vs weekly 15.18pp）、ST mask（12.78pp）、物化方式
+（分段 vs 全量 23.79pp）、`amount_q`（中位 5.86pp）、`min_daily_overlap`（只改判定）。
+
+此前 registry 里的 `engine_gate` 数字**不带任何口径标注**，于是「同一因子两个数字」
+无法判断谁对——§36 就差点因此把生产门槛改错（用 `pending_recheck` 子集当全池，
+`max_drawdown` 的 Spearman 从 −0.10 翻成 +0.12）。
+
+`ruler` 是纯诊断元数据：不参与判定，只回答「这个数出自哪条链路」。
+
+## 本测试守的边界
+
+1. 四种 source 值原样透出；缺省为 `"unknown"`；
+2. `ruler_extra` 的键合入，但**不能覆盖 `source`**（source 由函数持有）；
+3. `amount_q` 报**实际生效值**——policy 缺键时是 `trading_config.AMOUNT_Q`，
+   **不是 `None`**（否则「两套默认」的缺陷 AH 会在标签里复现）；
+4. 回测抛异常时，失败结果**也带 `ruler`**（否则「这批全挂」又不可追溯）；
+5. 改 `ruler_source` **不改变裁决**（`passed` / `fail_reasons` 逐项相同）。
+"""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from conftest import END, START
+from alphaagent.factor.mining.delivery.engine_gate import run_engine_gate
+
+
+def _engine_panel(panel):
+    """conftest 的 `panel` 是扁平表；`run_engine_gate` 要 MultiIndex(datetime, instrument)。
+
+    与 `test_engine_gate_buffer_band._nav_gate_panel` 同一变换，但这里故意不返回
+    mom20 因子（本测试的因子只需与行序对齐，不需要有经济含义）。
+    """
+    import pandas as pd
+
+    mi = panel.copy()
+    mi["datetime"] = pd.to_datetime(mi["date"].values)
+    mi["instrument"] = mi["code"]
+    mi = mi.drop(columns=["date", "code"]).set_index(["datetime", "instrument"])
+    mi["turnover_rate"] = mi["turnover"] / 100.0
+    return mi
+
+
+def _factor(panel) -> np.ndarray:
+    """与 panel 同行的稳定打分：按行号取负，保证有区分度且不依赖随机。"""
+    n = len(panel)
+    return -np.arange(n, dtype=np.float64)
+
+
+# 只放最宽松的门槛，让裁决结果为「通过」，便于断言「ruler 不影响裁决」
+_LOOSE_POLICY = {
+    "freq": "weekly",
+    "top_n": 2,
+    "capital": 100000.0,
+    "min_excess_annual": -10.0,
+    "min_excess_sharpe": -10.0,
+    "max_drawdown": 10.0,
+    "min_daily_overlap": 0.0,
+    "min_invested_ratio": 0.0,
+    "enforce_nav_gates": True,
+}
+
+
+def _run(panel, **kw):
+    mi = _engine_panel(panel)
+    return run_engine_gate(
+        mi, _factor(mi), val_start=START, val_end=END,
+        direction=1, policy=dict(_LOOSE_POLICY), **kw,
+    )
+
+
+def test_ruler_default_source_is_unknown(panel):
+    """不传 ruler_source ⇒ "unknown"（旧脚本/临时探针的默认态，标为不可追溯）。"""
+    res = _run(panel)
+    assert res["ruler"]["source"] == "unknown"
+
+
+@pytest.mark.parametrize("src", ["submit", "pool_screen", "promote_replay", "unknown"])
+def test_ruler_source_passthrough(panel, src):
+    res = _run(panel, ruler_source=src)
+    assert res["ruler"]["source"] == src
+
+
+def test_ruler_extra_merged(panel):
+    """ruler_extra 的键并入 ruler，用于补物化/掩码这类函数自身不知道的信息。"""
+    res = _run(
+        panel,
+        ruler_source="submit",
+        ruler_extra={"st_mask": True, "materialize": "split_aware", "segment": "val"},
+    )
+    r = res["ruler"]
+    assert r["source"] == "submit"
+    assert r["st_mask"] is True
+    assert r["materialize"] == "split_aware"
+    assert r["segment"] == "val"
+
+
+def test_ruler_extra_cannot_override_source(panel):
+    """source 由函数持有；调用方企图用 ruler_extra 改它必须被忽略。
+
+    否则「权威口径」可以被调用方随手自称成 submit，标签就失去意义。
+    """
+    res = _run(panel, ruler_source="pool_screen", ruler_extra={"source": "submit"})
+    assert res["ruler"]["source"] == "pool_screen"
+
+
+def test_ruler_amount_q_reports_effective_default(panel):
+    """policy 缺 amount_q ⇒ 报实际生效的 trading_config.AMOUNT_Q，不是 None。
+
+    缺陷 AH 的原始病就是「两套默认」；标签里再报 None 等于把这个问题藏起来。
+    """
+    from core import trading_config
+
+    res = _run(panel)
+    assert res["ruler"]["amount_q"] == pytest.approx(float(trading_config.AMOUNT_Q))
+    assert res["ruler"]["amount_q"] is not None
+
+
+def test_ruler_amount_q_reports_explicit_zero(panel):
+    """显式 0.0（ML 门禁口径）必须报 0.0——不能被 `or 默认` 吃成 0.2。"""
+    mi = _engine_panel(panel)
+    res = run_engine_gate(
+        mi, _factor(mi), val_start=START, val_end=END,
+        direction=1, policy={**_LOOSE_POLICY, "amount_q": 0.0},
+    )
+    assert res["ruler"]["amount_q"] == 0.0
+
+
+def test_ruler_present_on_backtest_error(panel, monkeypatch):
+    """回测抛异常时失败结果也带 ruler——否则「这批全挂」无法归属到链路。
+
+    注意 `panel_to_engine_frame` 在 try **之外**（engine_gate.py:164）：panel 格式错
+    属于调用方编程错误，直接抛异常是正确行为，不进 `engine_backtest_error` 分支。
+    所以这里让 `run_backtest` 本身抛错，才命中真正的异常路径。
+    """
+    import core.engine as engine_mod
+
+    def _boom(*a, **kw):
+        raise RuntimeError("synthetic backtest failure")
+
+    # run_backtest 在 engine_gate 内部是函数级 import（engine_gate.py:197），
+    # 模块上并无该属性，所以 patch 源模块 core.engine。
+    monkeypatch.setattr(engine_mod, "run_backtest", _boom)
+
+    res = _run(
+        panel,
+        ruler_source="submit",
+        ruler_extra={"st_mask": True},
+    )
+    assert res["passed"] is False
+    assert "engine_backtest_error" in res["fail_reasons"]
+    assert res["ruler"]["source"] == "submit"
+    assert res["ruler"]["freq"] == "weekly"
+    assert res["ruler"]["amount_q"] is not None
+    # ruler_extra 在错误路径上也应合入（st_mask 是链路自证的组成部分）
+    assert res["ruler"]["st_mask"] is True
+
+
+def test_ruler_does_not_change_verdict(panel):
+    """换 ruler_source / ruler_extra 不得影响 passed 与 fail_reasons（纯元数据）。"""
+    base = _run(panel)
+    tagged = _run(
+        panel,
+        ruler_source="pool_screen",
+        ruler_extra={"st_mask": False, "materialize": "full"},
+    )
+    assert base["passed"] == tagged["passed"]
+    assert base["fail_reasons"] == tagged["fail_reasons"]
+    assert base["metrics"]["excess_annual"] == pytest.approx(tagged["metrics"]["excess_annual"])
+    # 唯一差异就是标签本身
+    assert base["ruler"] != tagged["ruler"]

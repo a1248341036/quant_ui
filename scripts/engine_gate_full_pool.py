@@ -227,6 +227,13 @@ def main() -> int:
                 val_start=val_start, val_end=val_end,
                 direction=c["direction"], policy=pol,
                 engine_frame=eframe,
+                # 口径来源标签（docs §33.7 待办 1 / §36 缺陷 AF+AP）：本脚本是**粗筛**，
+                # 与 submit 交付链路有两处口径差异——不置 ST mask、用全量物化
+                # （submit 是 split_aware 分段物化）。实测同一因子两条链路能差 3.25 倍
+                # （0.1622 ~ 0.5276），所以落盘必须带标签，否则数字无法归属。
+                # ⚠ 本脚本结果**不得**与 registry 里的 submit 值直接比较排序。
+                ruler_source="pool_screen",
+                ruler_extra={"st_mask": False, "materialize": "full", "segment": "val"},
             )
             m = r.get("metrics") or {}
             d = r.get("diagnostics") or {}
@@ -247,6 +254,9 @@ def main() -> int:
                 "invested_ratio": d.get("avg_invested_ratio"),
                 "n_rejections": d.get("n_rejections"),
                 "avg_daily_turnover": d.get("avg_daily_turnover"),
+                # 口径标签随行落盘（docs §33.7 待办 1）：没有它，未来任何
+                # 「全池 vs registry 数字不一致」的排查都只能靠猜。
+                "ruler": r.get("ruler"),
             })
             print("  [%3d/%3d] %-42s 超额=%8s 回撤=%8s 仓位=%6s %s %.1fs" % (
                 i, len(cands), uid[:42],

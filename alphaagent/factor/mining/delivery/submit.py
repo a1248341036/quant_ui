@@ -1175,6 +1175,13 @@ class FactorSubmitService:
                 direction=ic_sign,
                 policy={**engine_gate_cfg, "freq": chosen_freq},
                 asset_type=getattr(ctx, "asset_type", "stock"),
+                # 口径来源标签（docs §33.7 待办 1 / §36 缺陷 AF+AP）：告诉下游
+                # 「这个 excess_annual 出自交付链路」，并落清本链路特有的两件事——
+                # ST mask 己开（:656 metric_values 来自 _st_mask_values）与物化方式
+                # （:641 _materialize_split_aware）。全池脚本那条链路这两项都不同，
+                # 不加标签则两个数字无法区分谁是谁（§33 实测同一因子 0.1622/0.5276）。
+                ruler_source="submit",
+                ruler_extra={"st_mask": True, "materialize": "split_aware"},
             )
             payload["engine_backtest"] = engine_gate_result
             log_step(
@@ -1330,11 +1337,21 @@ class FactorSubmitService:
                         direction=ic_sign,
                         policy={**engine_gate_cfg, "freq": chosen_freq},
                         asset_type=getattr(ctx, "asset_type", "stock"),
+                        # 同一交付链路、test 段；segment 标出与 val 段区分
+                        # （docs §33.7 待办 1：每个 excess_annual 必须能自证来源）。
+                        ruler_source="submit",
+                        ruler_extra={
+                            "st_mask": True,
+                            "materialize": "split_aware",
+                            "segment": "test",
+                        },
                     )
                     test_report["engine_gate"] = {
                         "passed": test_gate.get("passed"),
                         "fail_reasons": test_gate.get("fail_reasons"),
                         "metrics": test_gate.get("metrics"),
+                        # 口径标签一并落盘：test 段与 val 段数字不得裸比较
+                        "ruler": test_gate.get("ruler"),
                     }
             except Exception:
                 pass
