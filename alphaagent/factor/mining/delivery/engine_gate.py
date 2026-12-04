@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from core import trading_config
+from core.metrics import compute_excess_profile
 from core.panel_schema import alpha_panel_to_engine_frame as panel_to_engine_frame
 
 
@@ -413,6 +414,9 @@ def run_engine_gate(
         # 这里**只测量、不裁决**——先把分布测出来，验证它对 OOS 的判别力，
         # 再决定是否提升为门槛。窗口/步长按交易行计（120 ≈ 半年 / 20 ≈ 一月）。
         "dd_rolling": None,
+        # 不做年化的超额描述（docs §40/§41 缺陷 BC 的替代判据）：
+        # 累计超额 / 超额最大回撤 / 月度超额胜率 / 覆盖月数。同样只测量不裁决。
+        "excess_profile": None,
     }
     # 提到 try 外面：下面 _build_ruler 要用它算 nav_days（docs §41 缺陷 BD），
     # 而 try 有任何异常时它就没定义。
@@ -451,6 +455,14 @@ def run_engine_gate(
         # 保证两个数字可比。cap 上限防止 nan 混入（rolling_drawdown_stats 内部已滤）。
         if nav_bt is not None:
             diag["dd_rolling"] = rolling_drawdown_stats(nav_bt)
+        # 不做年化的超额描述量（docs §40/§41，缺陷 BC/BD 的替代判据）。
+        # 超额年化被窗口放大（183 天指数 2.00、92 天 3.94）：同一条净值在
+        # 183 天窗口报 −28.48%、在 730 天报 −8.07%，差 20.4pp；而累计超额
+        # 两窗口分别是 −16.47% / −16.44%，只差 0.03pp。所以这组指标专门
+        # 用来做**跨窗口可比的描述**，不进 pass/fail 裁决。
+        bench_bt = result.get("bench")
+        if nav_bt is not None and bench_bt is not None:
+            diag["excess_profile"] = compute_excess_profile(nav_bt, bench_bt)
     except Exception as exc:  # noqa: BLE001
         diag["error"] = f"{type(exc).__name__}: {exc}"
 

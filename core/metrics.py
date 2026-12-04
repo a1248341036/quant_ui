@@ -54,6 +54,60 @@ def drawdown_series(nav: pd.Series) -> pd.Series:
     return nav / nav.cummax() - 1
 
 
+def compute_excess_profile(nav: pd.Series, bench: pd.Series) -> dict:
+    """Window-robust active-performance descriptors (docs §40/§41).
+
+    `超额年化` / `超额夏普` 在短窗口上不可用：
+    - 超额年化按 (1+total)**(244/n) 放大，183 天指数 2.00、92 天 3.94，
+      所以 6 个月窗口上「累计 −9%」会被报成 −17%。
+    - 超额夏普不被放大，但 Lo(2002) SE ≈ sqrt((1+SR²/2)/T)，183 天纯噪声
+      SE=1.41，是门槛 0.5 的 2.8 倍；实测 85 个 run 的通过率与纯噪声二项检验
+      p=0.38，分不开。
+
+    本函数给**不做年化**的描述量，让同一条净值在任何窗口长度上都可比：
+
+    - `累计超额`：active_nav 首末比 − 1，与窗口长度无关地可比
+    - `超额最大回撤`：active_nav 的最大回撤（相对基准的失血幅度）
+    - `月度超额胜率`：按月重采样 active_nav，收益 > 0 的月份占比
+    - `月度超额均值/中位`：单月超额分布的中心
+    - `超额最差月`：最差单月
+    - `覆盖月数`：参与统计的月份数，低于 12 时胜率本身也不稳
+
+    全部是描述，不含门槛判据——调用方自己决定怎么用。
+    """
+    out: dict[str, float | int | None] = {
+        "累计超额": None,
+        "超额最大回撤": None,
+        "月度超额胜率": None,
+        "月度超额均值": None,
+        "月度超额中位": None,
+        "超额最差月": None,
+        "覆盖月数": 0,
+    }
+    aligned = pd.concat([nav.rename("nav"), bench.rename("bench")], axis=1).dropna()
+    if len(aligned) < 2:
+        return out
+
+    active = aligned["nav"] / aligned["bench"]
+    total = float(active.iloc[-1] / active.iloc[0] - 1)
+    out["累计超额"] = total
+    out["超额最大回撤"] = float(drawdown_series(active).min())
+
+    # 月度重采样：只在有 DatetimeIndex 时做，否则跳过（不猜）。
+    if isinstance(active.index, pd.DatetimeIndex):
+        try:
+            monthly = active.resample("ME").last().pct_change().dropna()
+        except (TypeError, ValueError):
+            monthly = pd.Series(dtype=float)
+        if len(monthly):
+            out["月度超额胜率"] = float((monthly > 0).mean())
+            out["月度超额均值"] = float(monthly.mean())
+            out["月度超额中位"] = float(monthly.median())
+            out["超额最差月"] = float(monthly.min())
+            out["覆盖月数"] = int(len(monthly))
+    return out
+
+
 # ============================================================
 # 聚宽回测详情面板同口径指标
 # 口径经聚宽官方导出样本反推校验(年化因子 250, 无风险利率 4%,

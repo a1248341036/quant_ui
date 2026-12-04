@@ -285,3 +285,22 @@ def test_run_engine_gate_records_real_nav_days(panel):
     _expected = ((1.0 + ruler["excess_sharpe"] ** 2 / 2.0)
                  / (ruler["nav_days"] / 244.0)) ** 0.5
     assert ruler["excess_sharpe_se"] == pytest.approx(round(_expected, 4), abs=1e-4)
+
+
+def test_diagnostics_records_excess_profile(panel):
+    """diagnostics 必须带上不做年化的超额描述（§41.6 方案 B）。
+
+    超额年化被窗口放大，累计超额不会；后者是让不同长度窗口的数字可比的
+    唯一途径，所以必须落进报告，而不是只在诊断脚本里算。
+    """
+    res = _run(panel)
+    prof = res["diagnostics"]["excess_profile"]
+    assert prof is not None
+    assert prof["累计超额"] is not None
+    assert prof["超额最大回撤"] is not None and prof["超额最大回撤"] <= 0.0
+    # 累计超额与 metrics 的超额年化同号（同一个 active_nav 的两种表达）
+    ea = res["metrics"]["excess_annual"]
+    if abs(ea) > 1e-6:
+        assert (prof["累计超额"] > 0) == (ea > 0)
+    # 月度数按窗口覆盖，最多不会超过窗口月数 + 1
+    assert 0 <= prof["覆盖月数"] <= 12
