@@ -188,8 +188,21 @@ def test_stage_one_stats_parity(checker, mut):
     metrics = {**GOOD_STAGE1, **mut}
     result = checker.stage_one_stats(metrics)
     old = _old_stage_one_stats(metrics)
+    # `_old_stage_one_stats` 只复刻 **raw 门**。2026-10-20 起 stage_one_stats 多了
+    # 一条增量轨：raw 门未过时，若该因子对现有库有明显增量仍放行；增量轨也没过时
+    # 把原因以 `increment:<reason>` 附在 raw 原因后面。参照实现没有这条，于是凡是
+    # raw 门失败的 mutant 都会多出 `increment:missing_metrics`（GOOD_STAGE1 不带
+    # 增量字段）。
+    #
+    # 这里只比 raw 门部分；增量轨的行为由 test_increment_track_* 单独覆盖。
+    # 曾经这条断言是 `sorted(result.fail_reasons) == sorted(old)`，8/12 个 mutant
+    # 常年失败，被当成「既有失败」记进清单——实际是参照实现没跟上语义变更。
+    raw_reasons = [r for r in result.fail_reasons if not str(r).startswith("increment:")]
     assert result.passed == (len(old) == 0)
-    assert sorted(result.fail_reasons) == sorted(old)
+    assert sorted(raw_reasons) == sorted(old)
+    # 增量轨前缀只允许出现在 raw 门失败的分支里（raw 全过时不该进增量轨）
+    if not old:
+        assert not any(str(r).startswith("increment:") for r in result.fail_reasons)
 
 
 @pytest.mark.parametrize("train,val", [

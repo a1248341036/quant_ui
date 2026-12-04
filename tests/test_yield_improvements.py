@@ -86,7 +86,11 @@ class TestTurnoverPreflightHint:
 
     def test_high_turnover_replaces_promising_hint(self):
         r = _result(turnover=0.70)  # > weekly 分档硬门 0.65
-        _attach_yield_hints(r, "expr", {})
+        # 显式传硬门值：2026-10-26 起 enforce_turnover_gate 默认 False，
+        # criteria.turnover_gate_limit 返回 inf，本类断言全部失效（且不报错，
+        # 只表现为「恶样本也拿到 promising 文案」）。这里直接给定 0.65，
+        # 验证的是「硬门 0.65 时文案正确」，与开关默认状态解耦。
+        _attach_yield_hints(r, "expr", {}, turnover_gate_limit=0.65)
         hint = r.get("submit_decision_required", "")
         assert "0.70" in hint
         assert "请勿提交" in hint
@@ -120,7 +124,7 @@ class TestTurnoverPreflightHint:
     def test_at_hard_gate_explicit_block(self):
         # 达到 hard gate(weekly 分档 0.65，>= 即拦) → 明确"必被 stage_one 拦截"
         r = _result(turnover=0.65)
-        _attach_yield_hints(r, "expr", {})
+        _attach_yield_hints(r, "expr", {}, turnover_gate_limit=0.65)
         hint = r["submit_decision_required"]
         assert "必被 stage_one" in hint
         assert "请勿提交" in hint
