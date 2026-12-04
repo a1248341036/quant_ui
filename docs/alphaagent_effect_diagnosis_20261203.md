@@ -5377,7 +5377,7 @@ return {"超额年化": active_metrics["年化收益"], ...}
 
 对照：同一批因子在 `2025-01-27~2026-09-11`（592 天，13 个 run）上中位 **+12.34%**，9/13 过 3% 门槛。
 
-### 40.4 为什么窗口只有 183 天——设计必然
+### 40.4 为什么窗口只有 183 天（**本节结论被 §40.9 推翻，保留原文作对照**）
 
 `train_ml_composite.py:819-826`（strict 分支，`isolation=strict` 走这里）：
 
@@ -5399,7 +5399,9 @@ folds = walk_forward_splits(
 
 事件流印证：`walk_forward_start` 报「**共 2 折**滚动区间」，但 `report.json` 的 `gate.window` 只有 `2024-07-01~2024-12-31`。第二折存在但空转。
 
-**这不是 bug，是 `train_start=mining_end` 的设计后果**——严格隔离要求训练集不得触碰挖掘期，而挖掘期已经吃掉大半历史，剩下的干净未来就只有半年。
+**本节当时的判断**：「这不是 bug，是 `train_start=mining_end` 的设计后果——严格隔离要求训练集不得触碰挖掘期，而挖掘期已经吃掉大半历史，剩下的干净未来就只有半年。」
+
+**这个判断在 §40.9 被推翻。** 「挖掘期吃掉大半历史」是错的：`mining_end` 在 tuning 模式下被硬编码对齐到 `DEFAULT_TRAIN_END`，`panel_end − mining_end` 有完整的 **24 个月**，源码注释也明说要「留出 2023~2024 作为安全 OOS 验证段」。是 `--train-months 18` 把其中 18 个月训练掉了。**这是参数与设计意图互相矛盾（缺陷 AY），不是隔离的必然代价。**
 
 ### 40.5 修法：把窗口天数写进 ruler，并标记 short_window
 
@@ -5452,7 +5454,14 @@ min_window_days=100 + 183 天      -> short=False
 
 §40.6 写「**B 的代价最容易估**，A 的效果最好」，把两条路当成可独立选择的方案。算完折结构后发现这个说法不成立。
 
-从 `gate.window.start = 2024-07-01` 反推 `mining_end = 2024-07-01 − 18 个月 = 2023-01-01`（strict 分支 `train_start=mining_end`，无 purge/warmup 偏移时成立；实际 `mining_end` 由因子 `created_at` 推出，这里以窗口事实为准）。面板末 `2024-12-31` 固定，扫 `train_months`：
+从 `gate.window.start = 2024-07-01` 反推 `mining_end ≈ 2023-01-01`（strict 分支 `train_start=mining_end`）。
+
+**后来查到真值不是这个，而且我原稿这句话本身写错了。** 两个修正：
+
+1. **真值是 `2022-12-31`**，不是 2023-01-01。tuning 模式下 `mining_end` 被**硬编码对齐到 `DEFAULT_TRAIN_END`**（`train_ml_composite.py:497-498`）。差 1 天来自 `pd.DateOffset(months=18)` 的月末对齐。
+2. **原稿写「实际 `mining_end` 由因子 `created_at` 推出」是错的** —— registry 里根本没有 `created_at` 字段（只有 `ingested_at`，n=152，范围 2026-09-01~2026-12-04）。auto 分支的实际顺序是：优先 `eval_end`（挖掘循环真实评估边界），无 `eval_end` 才退回 `created_at`；而 **tuning 分支在这两者之前就把 `mining_end` 覆盖成 `DEFAULT_TRAIN_END` 了**，所以 `eval_end`/`created_at` 在 tuning 模式下完全不参与。完整链路见 §40.9。
+
+下表以真值 `mining_end = 2022-12-31` 重算，结论不变（`train_months=18` 仍是 183 天、1 折）：
 
 | `train_months` | 第一折 OOS 起 | 到面板末 | 有效折数 | 折区间 |
 |---|---|---|---|---|
@@ -5480,3 +5489,45 @@ min_window_days=100 + 183 天      -> short=False
 **修正后的推荐**：`train_months 18 → 12`。它同时解决三件事——窗口从 183 天变 365 天（不再触发 `short_window`）、产生第二折（方案 A 才有料）、不引入 in-sample 风险。代价是每折训练样本减少 6 个月，模型质量影响需实测。
 
 **这条修正也说明一件事**：§40.6 的表格是在没算折结构的情况下写的。当时「A 效果最好」的判断依据是「拼接能拿到最多数据」，但没验证「有多少折可拼」。**先算再写**，这是 §36 那次教训（38 子集 vs 全池，结论反向）的同一个形状。
+
+### 40.9 完整链路：设计留了 24 个月 OOS，实现只用掉 6 个月
+
+§40.8 的反推只是猜。这一节把每一步都查到源码行、并用 `panel_start` 做交叉验证。
+
+`--eval-mode tuning` 下，六个参数依次决定窗口：
+
+| 步 | 源码 | 取值 | 结果 |
+|---|---|---|---|
+| ① `mining_end` 被覆盖成训练段终点 | `:497-498` | `DEFAULT_TRAIN_END` | **2022-12-31** |
+| ② `panel_start` 回推 | `:528` `mining_end − decay_months − warmup_days` | `12` 个月 + `250` 天（默认值 `:131`/`:135`） | **2021-04-25** ✅ 与实测面板起点完全一致 |
+| ③ `panel_end` | tuning 硬锁 | 2024-12-31 | **2024-12-31** |
+| ④ 折训练起点 | `:822` `train_start=mining_end` | 2022-12-31 | **2022-12-31** |
+| ⑤ 第一折 OOS 起点 | `:820-826` `train_start + train_months` | `18`（默认 `:132`） | **2024-07-01** |
+| ⑥ 第二折 OOS 起点 | `+ step_months` | `6`（默认 `:132`） | **2025-01-01 > 2024-12-31 ⇒ 空转** |
+
+第②步是硬校验：`2022-12-31 − 12 个月 − 250 天 = 2021-04-25`，与 panel 事件报的「正在拉取 [2021-04-25 ~ 2024-12-31]」**逐日吻合**。整条链路没有猜测成分。
+
+**然后看第①步那句注释**（`train_ml_composite.py:497-498` 原文）：
+
+```python
+if args.mining_end == "auto":
+    mining_end = pd.Timestamp(DEFAULT_TRAIN_END)
+    print(f"[safety] tuning 模式时间隔离：mining_end 对齐至 train 终点 {mining_end.date()}，"
+          f"留出 2023~2024 作为安全 OOS 验证段")
+```
+
+**「留出 2023~2024」= 24 个月 = 730 天。实际用掉 183 天 = 25%。**
+
+`train_months=18` 把「留出的 24 个月」吃掉 18 个月，只剩 6 个月。**设计与实现在这里直接冲突，而且没有任何断言或告警。**
+
+这不是「窗口短」这个现象，而是**一个明确的实现缺陷（AY）**：设计意图写得很清楚（留 2023~2024 做 OOS），代码却用默认参数把其中 75% 训练掉了。留出来的安全段本身是稀缺资源（tuning 模式下 `panel_end` 硬锁 2024-12-31，再也不能延长），浪费掉就永久损失。
+
+**修复就是让参数与意图一致**：`train_months ≤ 12` ⇒ OOS ≥ 12 个月（365 天），刚好越过 `min_window_days=365` 门槛。这也解释了为什么 §40.8 算出来 `train_months=12` 恰好是 365 天——**不是巧合，是 24 − 12 = 12 的算术**。
+
+**还应该加一条断言**：`train_months + 最小可接受 OOS 月数 ≤ (panel_end − mining_end) 的月数`，违反时 `sys.exit` 并打印两侧的实际值。现在这条约束只存在于注释里，注释不执行。
+
+### 40.10 缺陷 AY 的精确表述（替换 §40.7 里的粗描述）
+
+§40.7 把 AY 写成「strict 模式 `train_start=mining_end` + `train_months=18` ⇒ 第一折 OOS 只剩 183 天」，只说了现象。精确表述是：
+
+> **AY**：`--eval-mode tuning` 把 `mining_end` 对齐到 `DEFAULT_TRAIN_END`（2022-12-31）以「留出 2023~2024 作为安全 OOS 验证段」（24 个月），但 `--train-months` 默认 18 个月，导致这段里 75% 被训练吃掉，实际 OOS 只剩 183 天。**设计与默认参数互相矛盾，且无断言拦截。** 修复：默认 `--train-months` 改 12，并加 `train_months + min_oos_months <= panel_end − mining_end` 的启动断言。
