@@ -407,3 +407,50 @@ def test_ruler_judgment_keys_do_not_change_verdict(panel):
     b = _run_p(panel, enforce_nav_gates=False)
     assert a["passed"] == b["passed"]
     assert a["fail_reasons"] == b["fail_reasons"]
+
+
+# ---------------------------------------------------------------------------
+# 基准必须跟着超额一起落盘（docs §47.2，缺陷 BU）
+# ---------------------------------------------------------------------------
+# core/engine/result.py:113 早就算出 bench_metrics，但没有任何上游存下来。
+# 后果：88 个 report 零个能回答「这条超额相对什么算的、对面年化多少」，于是
+# 2024H2 那个 bench 等权年化 +71.94% 的窗口被读成「策略不行」（33 个里 8 个
+# 跑赢，超额中位 −17.48%），而同策略在公允基准下超额中位 +9.18%。
+
+
+def test_bench_metrics_present(panel):
+    """run_engine_gate 必须返回 bench_metrics（不能只算不交）。"""
+    res = _run(panel)
+    bm = res.get("bench_metrics")
+    assert isinstance(bm, dict), "bench_metrics 缺失（缺陷 BU 回归）"
+    assert "年化收益" in bm
+
+
+def test_ruler_carries_bench_annual(panel):
+    """ruler.bench_annual 必须与 bench_metrics 的年化一致。"""
+    res = _run(panel)
+    r = res["ruler"]
+    assert "bench_annual" in r
+    assert r["bench_annual"] is not None
+    assert r["bench_annual"] == pytest.approx(res["bench_metrics"]["年化收益"])
+
+
+def test_bench_excess_identity_holds(panel):
+    """恒等式：1+bench_geom = (1+annual)/(1+excess)。
+
+    这个恒等式是 §47.2 反推 85 个 run 基准年化的依据。它在这里被实现级
+    验证一次，避免以后有人改 active_nav 的定义却没同步 bench 的口径。
+    """
+    res = _run(panel)
+    m = res["metrics"]
+    bm = res["bench_metrics"]
+    ar, ea, b = m["annual_return"], m["excess_annual"], bm["年化收益"]
+    assert (1.0 + ar) / (1.0 + ea) == pytest.approx(1.0 + b, rel=1e-6)
+
+
+def test_bench_metrics_does_not_change_verdict(panel):
+    """落盘基准是纯附加信息，不得改变裁决。"""
+    a = _run(panel)
+    b = _run(panel, ruler_source="submit")
+    assert a["passed"] == b["passed"]
+    assert a["fail_reasons"] == b["fail_reasons"]

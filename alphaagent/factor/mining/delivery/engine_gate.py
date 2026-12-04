@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from core import trading_config
-from core.metrics import compute_excess_profile
+from core.metrics import compute_excess_profile, compute_metrics
 from core.panel_schema import alpha_panel_to_engine_frame as panel_to_engine_frame
 
 
@@ -628,6 +628,24 @@ def run_engine_gate(
     diag["nav_path"] = _nav_path
     _ruler["nav_path"] = _nav_path
 
+    # 基准指标必须跟着裁决一起落盘（docs §47.2，缺陷 BU）。
+    # core/engine/result.py:113 早就算出了 bench_metrics，但没有任何上游把它
+    # 存下来 —— 88 个 report.json 零个能回答「这条超额是相对什么算的、对面
+    # 年化多少」。后果：2024H2 的主评估窗口 bench 等权年化 +71.94%，33 个
+    # run 里只有 8 个跑赢，超额中位 −17.48%，被读成「策略不行」；而同策略在
+    # 基准公允的窗口（bench<20%）超额中位 +9.18%、56% 为正。差 32.7pp，
+    # 比前面查到的任何配置缺陷（freq 15.18pp / ST 12.78pp / 物化 23.79pp）
+    # 都大。所以基准的数字必须和超额一起出现，不能靠反推。
+    _bench_metrics: dict[str, Any] | None = None
+    if bench_bt is not None and len(bench_bt):
+        try:
+            _bench_metrics = dict(compute_metrics(pd.Series(bench_bt)))
+        except Exception as exc:  # noqa: BLE001
+            diag["bench_metrics_error"] = f"{type(exc).__name__}: {exc}"
+    _ruler["bench_annual"] = (
+        _bench_metrics.get("年化收益") if _bench_metrics else None
+    )
+
     return {
         "enabled": True,
         "passed": len(reasons) == 0,
@@ -635,6 +653,7 @@ def run_engine_gate(
         "thresholds": thresholds,
         "diagnostics": diag,
         "ruler": _ruler,
+        "bench_metrics": _bench_metrics,
         "metrics": {
             "annual_return": annual,
             "excess_annual": excess,
