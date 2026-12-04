@@ -445,12 +445,12 @@ Spearman 秩相关对比（对 `engine_gate.excess_annual`）：
 
 不影响 11.3 的结论（不扣成本只会让 `trad_*` 低估而非高估，因为高换手因子被成本惩罚得更重），但影响可解释性。
 
-### 11.6 接线方案（下一轮实施）
+### 11.6 接线方案与落地结果（已实现于 `f8d3704`）
 
 最小改动、零新增计算：
 
-1. **判定层读取 `depth_curve_tradable`**：在 `stage_two` 的规则集里加一条（走统一配置中心三件套）
-   - 键：`delivery_policy.candidate.min_tradable_depth5_excess`，默认建议 **0.0**（可成交域 k=5 净超额必须为正）
+1. **判定层读取 `depth_curve_tradable`**：在规则集里加一条（走统一配置中心三件套）
+   - 键：`evaluation_policy.min_tradable_depth5_excess`，默认 **0.0**（可成交域 k=5 净超额必须为正）
    - **回溯验证（132 个已回测因子实测，基准率 28.8%）**：`trad_k5 > 0` 通过 **54** 个、命中率 **50%**，被拒 78 个中 **86%** 真实为负
    - **单条即可，不必与 IC/ICIR 叠加**：叠加后通过 45 个、命中率 51%（提升 1pp 却少收 9 个因子，不值得）
    - 备选更宽松：`trad_k20 > 0` 通过 77 个、命中率 42%，被拒 55 个中 89% 真实为负
@@ -458,3 +458,27 @@ Spearman 秩相关对比（对 `engine_gate.excess_annual`）：
 2. **成本口径**：为 `depth_curve` 单独引入 `depth_cost_bps`（默认 15.0，`profile.py` 主口径若保持 0.0 则为向后兼容的空操作），让 `net_*` 恢复语义
 3. **保留 IC/ICIR 作参考**，但**不再作为唯一入选条件**
 4. **不要**因为"trad_k5 的 AUC 只有 0.739"而放弃——0.739 已完成从"与随机无异"（0.415）到"有实质判别力"的跨越，且这是**零算力成本**的改善；继续提升要靠样本量与口径进一步对齐，不是靠调阈值
+
+#### 已落地（`f8d3704`，分支 `feat/depth-tradable-gate`）
+
+四处改动：
+
+| 文件 | 改动 |
+|---|---|
+| `evaluation/defaults.py` | 新增 `min_tradable_depth5_excess = 0.0`，含含义/实测依据/调大调小后果/作用范围注释 |
+| `evaluation/rules.py` | 支持 `on_missing`（默认 `"fail"` 保持历史行为）；`"skip"` 时 actual 缺失判通过并打 `skipped=True`，`expected` 非法仍判 fail |
+| `evaluation/plugins.py` | `quantile_portfolio` 追加扁平镜像键 `tradable_depth_excess = {k5:…, k10:…, k20:…, k50:…, k100:…}`（排除 `"Q10"` 参考行） |
+| `evaluation/profile.py` | 拆出 `train_rules_full`（4 条）只赋给 `train_screen`；`train_screen_lite` 保持原 3 条 |
+
+**一个必须避开的陷阱**：`train_screen_lite` 与 `train_screen_turnover` 刻意关掉深度曲线（`depth_ks=[]` / `tradable_domain=False`）以保并发吞吐。若把深度门挂到这两档且不做缺失保护，`float(None)` 会让规则判失败——**lite 路径会误拒全部因子**。这正是 `on_missing="skip"` 存在的原因，也是本方案把规则集拆成两套而不是共用一套的原因。
+
+存量回测验证（152 个候选，133 个有 `engine_gate` 真值，全池基准命中率 29%）：
+
+| 规则集 | 通过数 | 命中率 |
+|---|---|---|
+| 旧 3 条（IC / ICIR / coverage） | 124 | **29%** |
+| **新 4 条（+ 可成交域 k=5 净超额 > 0）** | **53** | **52%** |
+
+砍掉 57% 的通过量，命中率提升 1.8 倍。测试 `tests/test_delivery_depth_gate.py` 新增 14 项全通过；相关回归 11 个文件中 3 个失败经 `git stash` 对照确认为存量 stale（换手门 2026-10-26 全局关闭后遗留），与本改动无关。
+
+**有意未做**：未挂 `validation` / `production_delivery`（先观察 `train_screen` 档实际效果）；未改 `cost_bps=0.0`（缺陷 N），故 `net_excess_ann` 仍等于 `gross_excess_ann`——不扣成本只会低估本门强度，方向安全。
