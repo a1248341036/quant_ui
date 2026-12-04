@@ -265,9 +265,30 @@ def run_engine_gate(
     # 后者在未派生的 defaults() 里是 None（spec 层不物化，见 defaults() 注释）。
     # 2026-10-26 ML 终局口径：enforce_turnover_gate=False（默认）时不物化门值，
     # 下游换手判定整段跳过（避免 thresholds JSON 出现 Infinity）。
+    #
+    # 2026-12-05 修缺陷 BI：门控条件此前写的是 `_eg_default.enforce_turnover_gate`
+    # （EngineGateCriteria() 的**类默认**，恒 False），不是调用方传进来的值。
+    # 后果：调用方显式传 enforce_turnover_gate=True，下面 :503 那道判定虽然进去了，
+    # 但 max_avg_daily_turnover 没被物化（仍是 None），判定自己 return 掉——
+    # **开关传了不生效**，除非另外手写 max_avg_daily_turnover。
+    # 现已改为读 policy（上方 :259 的合并循环已保证该键存在）。
+    #
+    # 2026-12-05 修缺陷 BJ：回落值此前写 `DeliveryCriteria.defaults().turnover_gate_limit`，
+    # 那个 property 读的是**它自己**的 engine_gate.freq（weekly → 0.65），完全不看
+    # 本次调用的 policy["freq"]。于是 policy 写 freq="monthly" 也拿到 0.65，monthly
+    # 该有的 0.80 永远取不到——「按频率分档」这个设计实际上只在 freq 恰好等于
+    # DeliveryCriteria 默认值时才成立。现改为按本次 policy["freq"] 查同一张分档表。
     if policy.get("max_avg_daily_turnover") is None:
-        if _eg_default.enforce_turnover_gate:
-            policy["max_avg_daily_turnover"] = DeliveryCriteria.defaults().turnover_gate_limit
+        if policy.get("enforce_turnover_gate", _eg_default.enforce_turnover_gate):
+            _to_by_freq = DeliveryCriteria.defaults().candidate.turnover_thresholds_by_freq or {}
+            _to_freq = str(policy.get("freq") or "").strip().lower()
+            # 频率不在分档表里时不猜：用表里最宽的值（monthly 档）保守放行，
+            # 而不是静默套一个与本次 freq 无关的固定数。
+            policy["max_avg_daily_turnover"] = float(
+                _to_by_freq.get(_to_freq)
+                if _to_by_freq.get(_to_freq) is not None
+                else (max(_to_by_freq.values()) if _to_by_freq else 0.80)
+            )
     from core.assets import get_execution_profile
     from core.engine import run_backtest
 

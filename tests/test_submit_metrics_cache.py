@@ -71,11 +71,19 @@ def test_cached_ingest_metrics_fifo_eviction(monkeypatch):
 
 
 def test_stage_one_turnover_gate():
-    """stage_one 换手硬门：日单边换手 >0.5 的候选必须被拒（回溯重筛的规则来源）。"""
+    """stage_one 换手硬门：日单边换手 >0.5 的候选必须被拒（回溯重筛的规则来源）。
+
+    注意：2026-10-26 起 `enforce_turnover_gate` 默认 False（单因子换手交给 ML
+    组合层消化），所以本测试必须显式开启——它验证的是「门开着时能拦」，
+    不是「门默认开着」。用 `DeliveryCriteria.defaults()` 会拿到关闭态，
+    三条断言全部失效（且不报错，只表现为「恶样本也通过」）。
+    """
     from alphaagent.factor.mining.delivery_checker import DeliveryChecker
 
     from alphaagent.factor.mining.delivery_criteria import DeliveryCriteria
-    checker = DeliveryChecker(DeliveryCriteria.defaults())
+    checker = DeliveryChecker(DeliveryCriteria.from_spec({
+        "candidate": {"enforce_turnover_gate": True},
+    }))
     base = {"ic": 0.03, "icir": 0.4, "factor_coverage": 0.95, "cs_pearson_autocorr": 0.8}
     ok = checker.stage_one_stats({**base, "quantile_portfolio": {"avg_daily_side_turnover": 0.35}})
     bad = checker.stage_one_stats({**base, "quantile_portfolio": {"avg_daily_side_turnover": 1.2}})

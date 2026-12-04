@@ -535,7 +535,13 @@ def test_turnover_gate_default_disabled_and_property_inf():
     assert dc.engine_gate.enforce_turnover_gate is False
     assert dc.turnover_gate_limit == float("inf")
     assert math.isinf(dc.turnover_gate_limit)
-    enabled = DeliveryCriteria.from_spec({"candidate": {"enforce_turnover_gate": True}})
+    enabled = DeliveryCriteria.from_spec({
+        "candidate": {"enforce_turnover_gate": True},
+        # 分档值由 engine_gate.freq 决定（daily 0.50 / weekly 0.65 / monthly 0.80）。
+        # 不显式指定 freq 时取 DeliveryCriteria 自己的默认（weekly → 0.65），
+        # 与「恢复 daily 分档值」的原意不符，故这里钉死 daily。
+        "production": {"engine_gate": {"freq": "daily"}},
+    })
     assert enabled.candidate.enforce_turnover_gate is True
     assert enabled.turnover_gate_limit == 0.50  # 恢复 daily 分档值
 
