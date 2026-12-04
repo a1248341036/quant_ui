@@ -383,15 +383,20 @@ def test_buffer_only_strictly_reduces_engine_turnover():
     panel_local = pd.concat(frames, ignore_index=True)
 
     # 用 20 日动量作因子（月度调仓时头部常轮换）
+    # amount_q 显式锁 0.0：本测试要验证 buffer 本身，不该被流动性分位过滤干扰。
+    # 2026-12-04：AMOUNT_Q 收口为单一真源时默认值从 0.3 变 0.2，放宽流动性域后
+    # 新进入的低 am20 股票挤进 top-3 buffer 区，把老持仓挤出，buffer 恰好不触发，
+    # 换手与无 buffer 完全相同 → 本测试失败。这是测试对 amount_q 的隐式依赖，
+    # 不是 buffer 缺陷；显式声明成 0.0 后与配置中心解耦。
     res_raw = run_backtest(
         panel=panel_local, codes=codes_local, factor="mom20", ascending=False,
         start=dates[0].date().isoformat(), end=dates[-1].date().isoformat(),
-        capital=1_000_000, top_n=2, freq="monthly",
+        capital=1_000_000, top_n=2, freq="monthly", amount_q=0.0,
     )
     res_buf = run_backtest(
         panel=panel_local, codes=codes_local, factor="mom20", ascending=False,
         start=dates[0].date().isoformat(), end=dates[-1].date().isoformat(),
-        capital=1_000_000, top_n=2, freq="monthly",
+        capital=1_000_000, top_n=2, freq="monthly", amount_q=0.0,
         buffer_ratio=0.5, no_trade_band=0.0,  # 只开 buffer，不开 band
     )
     raw_turn = float(res_raw["trades"]["turnover"].sum())
