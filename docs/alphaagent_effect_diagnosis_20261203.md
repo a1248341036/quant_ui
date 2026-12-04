@@ -5146,3 +5146,87 @@ def _build_ruler(policy, *, ruler_source, ruler_extra, val_start, val_end) -> di
 | **AH** | `amount_q` 两套默认 | **标签层已堵**（报实际生效值），配置层仍两套 |
 | **AJ** | 分段物化 vs 全量物化（23.79pp） | 未定论；`ruler.materialize` 让差异可见 |
 | **AQ（新）** | 历史 registry 数字无 `ruler`，无法判断当年口径 | 已记录；回填不可行（信息已丢失），只能靠重跑来重建基线 |
+
+## 38. 诊断脚本的 `direction` 硬编码
+
+### 38.1 怎么发现的
+
+写 §37.7 的对照实验脚本时，冒烟测试（`--limit 2`）跑出：
+
+```
+ov_gap_w20_q05_e3    f=weekly  V0=-0.6699 V1=-0.6402 V2=-0.6532 V3=-0.6699
+```
+
+四个变体的 `excess_annual` 全是 **−0.6 级别**。一个要进生产库的候选因子，年化超额 −67%？先怀疑脚本，不是怀疑因子。回头看代码，`direction=1` 是**硬编码**的。
+
+### 38.2 影响面：6 / 152，且不触及已有结论
+
+| 分组 | n | `ic < 0` |
+|---|---|---|
+| 全池 152 | 152 | **6** |
+| `pending_recheck`（§34/§35/§36 用的 38 子集） | 38 | **0** |
+| `stage_two_failed` | 89 | 5 |
+| `engine_gate_failed` | 22 | 1 |
+| `promoted` / `revoked_from_delivery` | 1 / 2 | 0 |
+
+六个负 IC 因子：
+
+| 因子 | ic |
+|---|---|
+| `hx_atc_cap_neu_monthly` | −0.071724 |
+| `wk_dt_cnt_neg_lowto` | −0.034575 |
+| `ov_gap_w20_q05_e3` | −0.029161 |
+| `peakclear_mom10_pw` | −0.024891 |
+| `funda_oqual_x_lhbuy_gate_t90` | −0.023098 |
+| `ovdiv_div17_wnsz_neut` | −0.020408 |
+
+**关键：38 子集的负 IC 数是 0。** 所以 §34（`max_drawdown` 恒假）、§35（滚动回撤）、§36（子集 vs 全池翻转）三节的结论**全部不受这个缺陷影响**——它们用的 38 个因子 `direction=1` 恰好都是对的。这是运气，但也说明**当时没踩坑是因为样本恰好同质，不是因为方法严谨**。
+
+### 38.3 正规做法本来就有
+
+`scripts/engine_gate_full_pool.py:160`：
+
+```python
+"direction": 1 if float(ic or 0.0) >= 0 else -1,
+```
+
+`submit.py:1117` 同款 `ic_sign = 1 if float(metrics.get("ic") or 0.0) >= 0 else -1`。
+
+`engine_gate.py:199` 里 `direction` 的作用是 `scores = factor_values * float(direction)`——真翻符号。所以「方向反了」不是无害的，`excess_annual` 会变成一个完全无意义的数。
+
+问题只出在**两个一次性诊断脚本**：`r34_pending_rescan.py:115` 与 `r36_ruler_ab.py`（初版）都写了 `direction=1`。这类脚本不在正式链路上，因此从未被 `submit` / `full_pool` 的口径检查覆盖。
+
+### 38.4 修复
+
+`r36_ruler_ab.py` 加 `_direction(entry)`，取 `sign(metrics.ic)`，并把 `direction` 一并落进 `rec`（`ruler` 里也带 `variant`），这样以后能自证方向：
+
+```python
+def _direction(entry) -> int:
+    ic = (entry.get("metrics") or {}).get("ic")
+    return 1 if float(ic or 0.0) >= 0 else -1
+```
+
+`r34_pending_rescan.py` 未改——38 子集零负 IC，改了不影响任何已有结论，且该脚本已完成使命。
+
+### 38.5 修完之后的新问题：`direction` 用的是训练期 IC
+
+修好后重跑 `ov_gap_w20_q05_e3`（`direction=-1` 已生效）：
+
+```
+V0=-0.6359  V1=-0.5677  V2=-0.4926  V3=-0.6359
+```
+
+**仍是 −0.6 级别。** 说明方向翻转是对的，但这个因子在 val 2023-2024 无论哪个方向都亏。
+
+这不是 bug，是一个更根本的假设问题：**`direction` 取自 `metrics.ic`，而 `ic` 是训练期（2020-2022）的截面相关**。用训练期的符号去定 val 期的方向，等价于假设「因子方向在样本外稳定」。这个假设对大多数因子成立，但对方向本身就在 zerocrossing 附近晃的因子（`|ic| = 0.02~0.03` 那批）并不成立。
+
+`ov_gap_w20_q05_e3` 的 `|ic| = 0.029`，正是这一档。**它的 `excess_annual` 大幅负，说明它其实在 val 期已经反向或失效**——而 `engine_gate` 把它判成「回撤超标 / 超额不足」，恰好也是对的结论，只是**理由不同**：不是「方向对但赚不到钱」，而是「方向已经错了」。
+
+这给出一条值得后续验证的判据：**`|ic| < 0.03` 的因子，`direction` 可能已经不可靠**。当前 `ProductionCriteria.min_train_abs_ic = 0.025` 已经把这批挡在 stage_two 之外一大半（§28 实测该门槛边际 +6.56%），但 `engine_gate_failed` 那 22 个里还有一个负 IC 因子活着，说明有漏网。
+
+### 38.6 缺陷索引更新
+
+| 编号 | 缺陷 | 状态 |
+|---|---|---|
+| **AR（新）** | 一次性诊断脚本硬编码 `direction=1`，负 IC 因子方向反 | `r36_ruler_ab.py` 已修；`r34_pending_rescan.py` 不修（38 子集零负 IC，不影响已有结论） |
+| **AS（新）** | `direction` 取训练期 IC，|ic| 小的因子方向在样本外可能已反转 | 已记录；`min_train_abs_ic=0.025` 部分覆盖，`engine_gate_failed` 22 个里仍有 1 个漏网 |
