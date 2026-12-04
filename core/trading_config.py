@@ -20,7 +20,21 @@ SELL_COST: float = 0.00125         # 卖出费率（万12.5，含印花税万10+
 SLIPPAGE_BPS: float = 0.0          # 固定滑点（基点）：散户小资金低频日频，滑点不计（与米筐镜像口径一致）
 MAX_PARTICIPATION: float = 0.10    # 单笔买入 <= 20日均成交额 × 此比例
 LOT_SIZE: int = 100                # 整手股数
-AMOUNT_Q: float = 0.2             # am20 成交额分位过滤
+# ── am20 成交额分位过滤：唯一真源（2026-12-04 收口）─────────────────────────
+# 含义：每个调仓日按当日 am20（20 日均成交额）做截面分位，剔掉最低的
+#       AMOUNT_Q 比例，再在剩余域内选股。0.0 = 不分位剔除，只由
+#       MIN_AM20_YUAN（绝对金额下限）兜底。
+# 收口前四个值在漂：core/engine/config.py 的 run_backtest 签名默认 0.3、
+#       本文件 0.2、core/paper/rebalance.py 裸字面量 0.2、ML 链路要求 0.0。
+#       同一批候选仅改这一个参数，超额年化中位差 9.77pp
+#       （docs/alphaagent_effect_diagnosis_20261203.md §20.6）。
+# 为什么取 0.2 而不是 0.0：0.0 吃的是 am20 最低档的低流动性溢价，容量受限
+#       （10 万级可执行，100 万起步吃力），不能作全局默认。ML 门禁属特例，
+#       必须显式传 --gate-amount-q 0（AGENTS.md 已定调）。
+# 调大（如 0.3）：剔得更多、候选域变浅，负流动性因子被误杀（实测超额 -15.33%）。
+# 调小（如 0.0）：超额升到 +1.59%，代价是容量收缩。
+# 改本值 = 改全局回测口径，必须同步更新单测与 docs。
+AMOUNT_Q: float = 0.2
 WARMUP_DAYS: int = 400            # 因子预热天数
 CASH_MODE: bool = True             # 现金/整手执行模型
 LIMIT_FLAGS: bool = True            # 涨跌停过滤

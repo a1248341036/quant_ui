@@ -30,7 +30,17 @@ class BacktestConfig:
     freq: str = "monthly"
     buy_cost: float = trading_config.BUY_COST
     sell_cost: float = trading_config.SELL_COST
-    amount_q: float = 0.3
+    # am20 成交额分位过滤。唯一真源 = trading_config.AMOUNT_Q。
+    # 2026-12-04 收口（docs/alphaagent_effect_diagnosis_20261203.md §20.6）：
+    # 此前这里是裸字面量 0.3，与配置中心的 0.2、ML 链路要求的 0.0 三方漂移。
+    # 改口径实测（同一批候选、同一窗口，仅 amount_q 不同）：
+    #   0.3 → 超额年化中位 -15.33%（R11，54 个）
+    #   0.2 → -8.73%/36%（R15，151 个）
+    #   0.0 → +1.59%/53.6%（R15，151 个）
+    # 收口后引擎默认 = 配置中心 = 0.2（比旧值 0.3 松一档、超额 +6.6pp）；
+    # ML 门禁仍必须显式传 --gate-amount-q 0（低流动性溢价属该链路专属口径，
+    # 不作全局默认——它吃 am20 最低档，容量受限）。
+    amount_q: float = trading_config.AMOUNT_Q
     affordable: bool = True
     lot_size: int = 100
     warmup_days: int | None = None
@@ -158,7 +168,7 @@ def run_backtest(
     freq: str = "monthly",
     buy_cost: float = trading_config.BUY_COST,
     sell_cost: float = trading_config.SELL_COST,
-    amount_q: float = 0.3,
+    amount_q: float = trading_config.AMOUNT_Q,
     affordable: bool = True,
     lot_size: int = 100,
     warmup_days: int | None = None,

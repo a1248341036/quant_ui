@@ -273,7 +273,7 @@ def run(req: dict) -> dict:
             min_positions=int(req.get("min_positions", 1)),
             max_positions=req.get("max_positions"),
             freq=req.get("freq", "weekly"), affordable=bool(req.get("affordable", True)),
-            amount_q=float(req.get("amount_q", 0.2)), warmup_days=0,
+            amount_q=float(req.get("amount_q", trading_config.AMOUNT_Q)), warmup_days=0,
             slippage_bps=float(req.get("slippage_bps", trading_config.SLIPPAGE_BPS)),
             max_participation=float(req.get("max_participation", trading_config.MAX_PARTICIPATION)),
             spread_bps=req.get("spread_bps"),

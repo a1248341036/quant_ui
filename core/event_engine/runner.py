@@ -47,7 +47,7 @@ def run_event_backtest(
     sell_cost: float = trading_config.SELL_COST,
     lot_size: int = 100,
     warmup_days: int | None = None,
-    amount_q: float = 0.3,
+    amount_q: float = trading_config.AMOUNT_Q,
     limit_flags: bool = True,
     slippage_bps: float = trading_config.SLIPPAGE_BPS,
     max_participation: float = trading_config.MAX_PARTICIPATION,

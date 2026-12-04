@@ -148,9 +148,14 @@ class EngineGateCriteria:
     # **此前这个字段根本不存在**：policy 只允许 dataclass 已声明字段通过
     # （delivery_criteria._fill 按 fields() 白名单过滤），所以 research_spec 里
     # 就算写了 amount_q 也会被静默丢弃，engine_gate 一直回落 run_backtest 的
-    # 签名默认 0.3，而配置中心 AMOUNT_Q=0.2、注释写 0.2、ML 链路要求 0 —— 四个值。
-    # None = 沿用引擎默认（旧行为不变，向后兼容）；0.0 = 不按分位剔除，只由
-    # min_am20_yuan 兜底（实测负流动性因子的最优档，见 docs 12.15）。
+    # 签名默认，而配置中心、rebalance.py、ML 链路各写一个值 —— 当时是四个值。
+    # 2026-12-04 已收口：run_backtest / walkforward / event_engine.runner /
+    # rebalance / jq.entry / backend 共 10 处硬编码全部指向
+    # trading_config.AMOUNT_Q（= 0.2），引擎默认不再独立存在。实测这一项造成
+    # 的超额年化中位差为 9.77pp（docs §20.6）。
+    # None = 沿用引擎默认（现在等于 trading_config.AMOUNT_Q = 0.2）；
+    # 0.0 = 不按分位剔除，只由 min_am20_yuan 兜底（实测负流动性因子的最优档，
+    # 见 docs 12.15；ML 门禁必须显式用这个值）。
     amount_q: float | None = None
     min_excess_annual: float = trading_config.GATE_MIN_EXCESS_ANNUAL
     min_excess_sharpe: float = trading_config.GATE_MIN_EXCESS_SHARPE

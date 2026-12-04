@@ -87,7 +87,7 @@ def _execute_rebalance(
     buy_cost = float(risk.get("buy_cost", trading_config.BUY_COST))
     sell_cost = float(risk.get("sell_cost", trading_config.SELL_COST))
     lot = int(risk.get("lot_size", 100))
-    amount_q = float(risk.get("amount_q", 0.2))
+    amount_q = float(risk.get("amount_q", trading_config.AMOUNT_Q))
     max_weight = float(risk.get("max_weight", 0.5))
 
     dates = pd.DatetimeIndex(sorted(panel["date"].unique()))

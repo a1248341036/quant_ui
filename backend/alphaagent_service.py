@@ -2553,7 +2553,7 @@ def backtest_factor(
         top_n=top_n,
         freq=freq,
         affordable=True,
-        amount_q=0.2,
+        amount_q=trading_config.AMOUNT_Q,
         warmup_days=int(warmup_days),
         cash_mode=True,
         limit_flags=True,

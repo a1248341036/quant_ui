@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from .event_engine import EventStrategy, GoldenCrossStrategy, run_event_backtest
+from . import trading_config
 
 
 def split_windows(start: str, end: str, n_folds: int = 4) -> list[tuple[str, str]]:
@@ -60,7 +61,7 @@ def walk_forward_event(
     n_folds: int = 4,
     warmup_days: int = 400,
     limit_flags: bool = True,
-    amount_q: float = 0.3,
+    amount_q: float = trading_config.AMOUNT_Q,
 ) -> pd.DataFrame:
     """对事件策略做滚动样本外回测，返回逐窗口指标明细。"""
     rows: list[dict] = []
@@ -86,7 +87,7 @@ def walk_forward_factor(
     freq: str = "monthly",
     n_folds: int = 4,
     warmup_days: int = 400,
-    amount_q: float = 0.3,
+    amount_q: float = trading_config.AMOUNT_Q,
     affordable: bool = True,
 ) -> pd.DataFrame:
     """对旧因子轮动策略做 walk-forward，返回逐窗口指标明细。"""
@@ -139,7 +140,7 @@ def rolling_train_test_factor(
     freq_list: list[str] | tuple[str, ...] = ("monthly",),
     n_folds: int = 4,
     warmup_days: int = 400,
-    amount_q: float = 0.3,
+    amount_q: float = trading_config.AMOUNT_Q,
     affordable: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """滚动训练-测试（因子策略）。
@@ -222,7 +223,7 @@ def rolling_train_test_event(
     max_weight: float = 0.5,
     warmup_days: int = 400,
     limit_flags: bool = True,
-    amount_q: float = 0.3,
+    amount_q: float = trading_config.AMOUNT_Q,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """滚动训练-测试（双均线金叉事件策略）。
 
@@ -306,7 +307,7 @@ def golden_cross_sweep(
     max_weight: float = 0.5,
     warmup_days: int = 400,
     limit_flags: bool = True,
-    amount_q: float = 0.3,
+    amount_q: float = trading_config.AMOUNT_Q,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """双均线金叉参数网格 walk-forward 扫描。
 

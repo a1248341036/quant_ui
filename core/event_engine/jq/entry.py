@@ -15,6 +15,7 @@ from core.event_engine import run_event_backtest
 from core.event_engine.jq.runtime import JQRuntime
 from core.event_engine.runner import BacktestAborted
 from core.metrics import compute_jq_panel
+from core import trading_config
 from _runtime import JQContext  # noqa: E402  (facade: scripts+strategies 路径已在 runtime 注入)
 
 _LAST_CTX: JQContext | None = None   # 调试/冒烟: 最近一次回测的数据上下文
@@ -151,7 +152,7 @@ def run_jq_backtest(code: str, start: str, end: str | None = None,
         min_commission=min_commission,
         buy_tax=buy_tax, sell_tax=sell_tax,
         max_participation=0.0, lot_size=100, warmup_days=warmup_days,
-        amount_q=0.2, limit_flags=True,
+        amount_q=trading_config.AMOUNT_Q, limit_flags=True,
         progress=_eng_prog,
     )
     exec_logs += rt.log.buffer[len(exec_logs):]
