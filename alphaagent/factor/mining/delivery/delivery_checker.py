@@ -48,6 +48,16 @@ def _abs_ic(v: Any) -> float | None:
         return None
 
 
+def _nested_get(d: Any, *keys: str) -> Any:
+    """沿 keys 逐层取嵌套字典值，任一层不是 dict 或键缺失则返回 None。"""
+    cur = d
+    for k in keys:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(k)
+    return cur
+
+
 class StageOneStats:
     """候选池统计门槛：IC/ICIR/coverage（train-only 窗口）。
 
@@ -283,7 +293,47 @@ class StageTwoStats:
         if corr_v is None or corr_v >= float(self.p.max_abs_corr):
             reasons.append("max_cs_corr")
 
-        return StageResult(passed=len(reasons) == 0, fail_reasons=reasons)
+        # ── 双尺子（2026-12-05，docs §22.4）────────────────────────────────
+        # mean_rho / k20 各自独立判定，缺失时**跳过而非拒绝**：
+        # train_screen_lite profile 只算 cross_sectional_core，两键必不存在，
+        # 拒绝会让整条 lite 路径一个因子都过不了。跳过原因写入 extra，
+        # 供报告侧判断"这次裁决到底跑没跑尺子"。
+        seen: dict[str, Any] = {}
+        skipped: list[str] = []
+        for label, raw, thr in (
+            (
+                "mean_rho",
+                _nested_get(train_metrics, "mls_fmb", "mean_rho"),
+                self.p.min_mean_rho,
+            ),
+            (
+                "k20",
+                _nested_get(train_metrics, "quantile_portfolio", "tradable_depth_excess", "k20"),
+                self.p.min_k20,
+            ),
+        ):
+            if thr is None:
+                continue
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                v = None
+            if v is None or not np.isfinite(v):
+                skipped.append(label)
+                continue
+            seen[label] = v
+            if v < float(thr):
+                reasons.append(label)
+
+        extra: dict[str, Any] = {}
+        if seen or skipped:
+            extra["dual_ruler"] = seen
+            extra["dual_ruler_skipped"] = skipped
+            extra["dual_ruler_thresholds"] = {
+                "min_mean_rho": self.p.min_mean_rho,
+                "min_k20": self.p.min_k20,
+            }
+        return StageResult(passed=len(reasons) == 0, fail_reasons=reasons, extra=extra)
 
 
 class BlindTestStage:

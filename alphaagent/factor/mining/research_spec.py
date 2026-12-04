@@ -879,6 +879,16 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
         production["min_val_long_excess"] = _bounded_number(
             production.get("min_val_long_excess"), "delivery_policy.production.min_val_long_excess", -1, 1
         )
+    # 双尺子边界（2026-12-05，docs §22.4）。None = 该尺子不启用，保留 None 原样
+    # 传给 DeliveryCriteria（dataclass 字段也是 `float | None`）。
+    #   · min_mean_rho：Fama-MacBeth 十分组均值秩相关的时序均值，理论范围 [-1, 1]；
+    #   · min_k20：可交易域深度曲线第 20 档的样本外年化超额，与 min_excess_annual
+    #     同量纲；实测分布 [-0.36, +0.35]，边界放到 [-2, 2] 以免极端行情被拒。
+    for _k, _lo, _hi in (("min_mean_rho", -1.0, 1.0), ("min_k20", -2.0, 2.0)):
+        if production.get(_k) is not None:
+            production[_k] = _bounded_number(
+                production.get(_k), f"delivery_policy.production.{_k}", _lo, _hi
+            )
     # 兼容旧 spec 的遗留键：存在则归一化（新默认值不再生成它们）
     for key, lo, hi in (
         ("min_abs_ic", 0, 1), ("min_icir", -10, 20),

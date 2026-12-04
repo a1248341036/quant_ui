@@ -120,6 +120,37 @@ class ProductionCriteria:
     min_val_long_excess: float = 0.0
     max_winsorized_abs_ic_decay: float = 0.10
     max_abs_corr: float = 0.4
+    # ── 双尺子（2026-12-05，docs §22.4）─────────────────────────────────────
+    # 为什么加：stage_two 此前只看 IC/ICIR，而 IC 是**当日截面秩相关**，看不见
+    # 分组单调性与深度衰减。库里已有两把已验证的尺子，却从未进入裁决路径
+    # （docs §20.7 断裂点 2）：
+    #   · `mean_rho` = metrics.mls_fmb.mean_rho：每日十分组均值的 Spearman 秩相关
+    #     的时序均值（Fama-MacBeth），衡量"分档是否真单调"；
+    #   · `k20` = metrics.quantile_portfolio.tradable_depth_excess.k20：可交易域
+    #     深度曲线第 20 档的全样本外超额，衡量"扣掉真实摩擦后还剩多少"。
+    #
+    # 取值依据（**不是拍脑袋**）：
+    # 1. 200 次随机分半实验（scripts/ab_split_gate_test.py）：A 半只用 IS 信息选
+    #    门槛、B 半用 OOS 验证，增益 +11.01pp、t=+34.27、99.5% 为正、P25 +8.24pp；
+    # 2. 具名门槛在两半上的胜率：`rho>=0.30 & k20>=0` **99.0%**（vs 全池 +10.09pp）、
+    #    `k20>=0.05` 98.5%（+7.54pp）、`rho>=0.20` 98.5%（+2.65pp）；
+    # 3. 尺子分半后的 IS→OOS Spearman：k20 **+0.3742±0.0766**、mean_rho
+    #    **+0.3322±0.0806**，都高于直接用 IS 超额的 +0.2251——即它们比"上期赚不赚钱"
+    #    更能预测下期；
+    # 4. 分桶证据（docs §19）：`rho<0.10 & k20<0` 的 6 个因子 OOS **−27.23%**、
+    #    正收益占比 **0%**、DD **−64.19%**，是池子里唯一能被彻底分开的坏组。
+    #
+    # **为什么取 0.20 / 0.0 而不是 0.30 / 0.05**：0.30 组合虽然样本外更高，但只留下
+    # 30/151（20%），在候选池本来就只有百余个量级时会把产能压得太狠；0.20/0.0 留下
+    # 98 个（65%），OOS +10.07%/72% 正，是"拦住坏组、不误杀好组"的平衡点。
+    #
+    # **缺失时跳过，不拒绝**：`train_screen_lite` profile 只算 `cross_sectional_core`，
+    # 这两键必然不存在（profile.py:64 的 train 段与 lite 段差异）。此时不产生
+    # fail_reason，但跳过原因写入 `StageResult.extra["dual_ruler_skipped"]`，
+    # 避免"静默放过"——报告侧可据此看出裁决是否真的跑过。
+    # None = 该尺子不启用。
+    min_mean_rho: float | None = 0.20
+    min_k20: float | None = 0.0
 
 
 @dataclass(frozen=True)
