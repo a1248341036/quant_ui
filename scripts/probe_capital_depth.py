@@ -94,6 +94,12 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=3)
     ap.add_argument("--end", default="2025-12-31")
     ap.add_argument("--min-am20", type=float, default=5_000_000.0)
+    ap.add_argument(
+        "--fix-mask-k", type=int, default=0,
+        help="实验 A：掩码固定用该 target_count 计算，depth_ks 仍取 --ks 全部档位。"
+             "这样基准池与可选池都不变，只有 k 变，才能隔离深度效应。"
+             "留 0 则按 (capital,k) 成对生成（不可比，见文档 12.10）。",
+    )
     args = ap.parse_args()
     ks = [int(x) for x in args.ks.split(",") if x.strip()]
 
@@ -146,6 +152,35 @@ def main() -> int:
         t_eval = time.time() - t0
         rec = {"factor": name, "eg_excess_ann": eg_ex, "label": lbl,
                "eval_secs": round(t_eval, 1), "k": {}}
+        if args.fix_mask_k:
+            # 实验 A：一次算掩码，所有 k 共用 -> 基准池/可选池固定，只变 k
+            t1 = time.time()
+            mask, diag = tradable_mask(
+                panel, capital=args.capital, target_count=args.fix_mask_k,
+                lot_size=100, min_am20_yuan=args.min_am20,
+            )
+            elig = mask.to_numpy(dtype=bool)
+            sub = quantile_portfolio_metrics(
+                fv, label, cost_bps=0.0, holding_days=1,
+                depth_ks=ks, eligibility=elig, depth_only=True,
+            )
+            for k in ks:
+                row = next((r for r in (sub.get("depth_curve") or []) if r.get("k") == k), {})
+                rec["k"]["k%d" % k] = {
+                    "gross": row.get("gross_excess_ann"),
+                    "avg_names": row.get("avg_names"),
+                    "turnover": row.get("avg_rebalance_turnover"),
+                    "coverage": diag.get("coverage"),
+                    "max_price": diag.get("affordable_max_price"),
+                    "secs": round(time.time() - t1, 1),
+                }
+                print("  %-30s k=%-3d gross=%9s names=%-6s (掩码固定k=%d cov=%.3f 上限=%s)"
+                      % (name[:30], k,
+                         ("%.4f" % row["gross_excess_ann"]) if row.get("gross_excess_ann") is not None else "n/a",
+                         row.get("avg_names"), args.fix_mask_k, diag.get("coverage") or 0,
+                         diag.get("affordable_max_price")))
+            out.append(rec)
+            continue
         for k in ks:
             t1 = time.time()
             mask, diag = tradable_mask(
@@ -173,7 +208,8 @@ def main() -> int:
                      diag.get("affordable_max_price"), time.time() - t1))
         out.append(rec)
 
-    dst = ROOT / ("_probe_capital_depth_%d.json" % int(args.capital))
+    suffix = ("_fixk%d" % args.fix_mask_k) if args.fix_mask_k else ""
+    dst = ROOT / ("_probe_capital_depth_%d%s.json" % (int(args.capital), suffix))
     json.dump(out, open(dst, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
     print("\n[done] %d 个因子 -> %s" % (len(out), dst.name))
     return 0
