@@ -563,3 +563,50 @@ AGENTS.md 的 36 条证伪列表含「提高分散度」。**本节结论不与�
 **下一轮必须做的实测**：按 `(capital, k)` 对齐重算——`capital=50_000, k=20`（每只 2500 元，一手 100 股 ⇒ 25 元以下股票，A 股占比约 30~40%，可行）与 `capital=50_000, k=5`（每只 1 万 ⇒ 100 元以下）对比，看提高 k 在真实资金约束下能否把可成交域超额从负转正。
 
 **这是目前唯一还没被证伪、且有 25pp 量级证据支撑的改善方向。**
+
+### 12.6 实测前置条件（本轮已勘察完，下一轮可直接开工）
+
+按 `(capital, k)` 对齐重算不是「改个参数」那么简单，本轮把全部坑踩了一遍：
+
+**坑 1：因子值已被清理。**
+`candidate_main/values/` **是空的**（0 个文件），`production_main/values/` 只剩 2 个（`funda_ocfps_x_price_blend3p_cd5_ema3`、`s4_turn8_short_w`）。`read_factor()` 对候选因子直接抛 `KeyError: 因子不存在`。
+好消息：`candidate_main/expressions/` **完整保留 161 个 `.dsl`**，形如
+
+```
+peak_gap = CHIP_PEAK_LOC($adj_close, $adj_low, $adj_high, $volume, 60, $float_cap)
+mom20 = TS_PCTCHANGE($adj_close, 20)
+leg_chip = CS_ZSCORE(CS_RESIDUALIZE(peak_gap, mom20))
+...
+TS_MEAN(ADD(ADD(leg_chip, leg_liq), leg_ac), 3)
+```
+
+**所以重算路径是通的，代价是接 DSL 执行引擎 + 全列 panel（3.4GB）。**
+
+**坑 2：zoo 行序与 panel 行序不能简单切片对齐。**
+
+| | 行数 | 起始 |
+|---|---|---|
+| `index/rows.parquet`（zoo） | 14,328,299 | 2009-01-05 |
+| panel 缓存 | 8,191,134 | 2019-10-08 |
+
+行序都是 `(datetime, instrument)` 升序，但直接按 `datetime >= 2019-10-08` 切片只得 7,872,969 行，**比 panel 少 318,165 行**。原因：panel 含 zoo 未覆盖的股票（`688xxx`/`689xxx` 科创板等），差异 **318,162 行的 99.999% 集中在 2026 年** —— **zoo 的 index 冻结在 2025 年底**（这也解释了 `depth_curve` 的 `n_periods` 为何停在 1614 而不是覆盖到 2026-11）。
+
+**正确做法**：按 `datetime|instrument` 拼 key 做 merge。实测把 panel 限制到 `<= 2025-12-31`（7,069,099 行）后 **zoo 覆盖率 = 1.0000**，完美对齐。
+
+**坑 3：`tradable_mask` 需要 `open` 列，而 `keep_columns` 投影会把它挡掉。**
+`tradable_mask` 的 `need = ("open", "close")` 缺一即返回 `_empty_mask(available=False)` —— **静默退化成全池，掩码全是 True，看不出任何异常**。而 AGENTS.md 规范里的 `keep_columns=("close","amount")` 不含 `open`。
+**规避**：不走 `load_panel_from_cne`（`keep_columns` 参与签名，多传列触发全量重建），直接用 `pd.read_parquet(PANEL, columns=[...])` 投影读取。已验证 `panel_v11_d0ce05c81aeb1493_all.parquet` 是 232 列全宽、含 `open`/`close`/`amount`/`turnover_rate`/5 个 `label_*`。
+
+**坑 4：掩码口径必须与持仓深度成对。**
+`budget = capital / target_count`、`affordable_max_price = budget / lot_size`：
+
+| capital | k | 每只预算 | 可买价格上限 |
+|---|---|---|---|
+| 5 万 | 5 | 10,000 | 100 元 |
+| 5 万 | 20 | 2,500 | **25 元** |
+| 5 万 | 50 | 1,000 | **10 元** |
+| 10 万 | 20 | 5,000 | 50 元 |
+
+**k 越大预算越小、可买价格上限越低**——12.1 表里「可成交域 k 越大越好」用的是固定 `k=5` 掩码（价上限 100 元），所以那条结论只能在「价格上限放宽」的意义上读，**不代表真实约束下 k=20 也能拿到 +3.02%**。必须成对重算才能定论。
+
+**探针脚本已就绪**（`_probe_capital_depth.py`，本轮验证到「panel 读入 + 行对齐 + 掩码计算」全通，仅卡在因子值缺失）。下一轮补上 DSL 重算即可直接产出 12.1 的严格版本。
