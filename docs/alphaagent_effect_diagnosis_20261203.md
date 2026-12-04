@@ -2461,4 +2461,211 @@ Spearman(`avg_names`, 回撤) = **+0.059 (p=0.473)**；对绝对夏普 **−0.01
 
 **复现**：`python scripts/factor_health_auc_scan.py`（约 3 秒）、`python scripts/verify_nw_t_rho_ruler.py`（约 3 秒）。
 
+---
+
+## 20. 裁决链断裂：唯一能回答「赚不赚钱」的数据被算出来、存下来，然后没人看
+
+§19 证明了「尺子选错」，但没回答一个更基本的问题：**为什么一把错尺子能一直用到今天而没被纠正？** 答案在交付链路的执行顺序里。
+
+### 20.1 `engine_gate` 跑在 `stage_two` 之前，然后被扔掉
+
+`submit.py:1131-1171` 的执行顺序是：
+
+```
+1. factor_review  → 通过
+2. engine_gate    → 完整回测，算出 excess_annual / excess_sharpe / max_drawdown
+3. metrics["engine_gate"] = dict(_eg)      ← 存进 registry
+4. stage_two      → 用 IC / ICIR / 覆盖率裁决晋升
+```
+
+代码注释写得很清楚：「**回测计算前移，不改变准入顺序**」。
+
+这个设计的本意是「候选库与正式库展示口径统一」——让前端能看到回测数字。但它造成了一个严重后果：
+
+> **`stage_two` 裁决时，手边就放着一份完整的「这因子赚不赚钱」的实测结果，而裁决逻辑完全不读它。**
+
+### 20.2 133 份 gate 真值的分布：晋升的那个比被拒的还差
+
+registry 里 **133/152** 个候选带完整 `engine_gate` 真值（`_eg_metrics_patch` 的修复已生效，扁平挂在 `metrics.engine_gate.*`）。按 `promotion_status` 分组：
+
+| `promotion_status` | n | 超额中位 | 超额≥0 | 超额≥3% | 回撤中位 | 回撤≥−30% | 超额夏普中位 |
+|---|---|---|---|---|---|---|---|
+| `stage_two_failed` | 118 | **−7.41%** | 32% | **25%** | −50.21% | 2% | +0.07 |
+| `engine_gate_failed` | 14 | −15.19% | 7% | 7% | −50.54% | 0% | −0.18 |
+| **`promoted`（进正式库）** | **1** | **−11.93%** | **0%** | **0%** | −40.94% | 0% | **−0.10** |
+| 全 133 | 133 | −9.35% | 29% | 23% | — | — | — |
+
+**唯一一个既有 gate 真值又晋升成功的候选，超额 −11.93%、超额夏普 −0.10，比被拒组的 −7.41% / +0.07 还差。**
+
+必须诚实标注样本量：`promoted` 有 2 个，只有 1 个带 gate 真值。**单个样本不能证明「晋升机制系统性选错」，但它足以证明「晋升机制没有能力排除负超额」** ——因为如果排除了，这 1 个不该在里面。
+
+**另一个角度看这组数字**：`stage_two_failed` 的 118 个，超额中位 −7.41%、回撤中位 −50.21%。**`stage_two` 拒掉的绝大多数确实是坏的**，方向没错。问题是它的**精度**：25% 被拒的候选超额 ≥ +3%，即 **每 4 个被拒的里就有 1 个按 gate 自己的门槛（`GATE_MIN_EXCESS_ANNUAL = 0.03`）本该通过。**
+
+### 20.3 被 `stage_two` 误杀的最强 15 个
+
+| 因子 | 超额年化 | 超额夏普 | 回撤 |
+|---|---|---|---|
+| `sml_f_np_yoy_atc` | **+119.97%** | **1.61** | −45.47% |
+| `lev_volbkt_gap20_vw5_2leg_rankgz_w05_sm2` | +52.89% | 0.96 | −59.96% |
+| `sml_focfyoy_atc3` | +47.83% | 0.99 | −48.55% |
+| `sml_atc3_ffz40_w22_nema_vol` | +38.54% | 0.91 | −42.69% |
+| `w3g_lv120_w` | +28.65% | 0.77 | −30.80% |
+| `a22_tvxy_w70_5d` | +28.32% | 0.74 | −61.11% |
+| `m_btdays_v20_ret5` | +26.43% | 0.72 | −38.84% |
+| `to16_orth_vwap_wma8_tilt3` | +24.79% | 0.69 | −32.72% |
+| `m_annforecast_capind_v20_ret5` | +24.07% | 0.71 | −33.56% |
+| `m_comb_skew_std_kurt120_volg` | +23.32% | 0.73 | **−24.84%** |
+| `sml_herd_sac_atc` | +22.85% | 0.65 | −44.18% |
+| `m_inquiry_v20_ret5` | +22.21% | 0.66 | −35.53% |
+| `rq_lowturn_trf_asym_autorescue` | +19.61% | 0.63 | −47.30% |
+| `sml_trsac20_atc5` | +17.93% | 0.58 | −50.34% |
+| `m_regdays_v20_ret5` | +17.41% | 0.57 | −41.42% |
+
+**`sml_f_np_yoy_atc` 超额 +119.97%、超额夏普 1.61，被 `stage_two` 拒了。** 这一个数字就说明 `stage_two` 的判据（IC/ICIR）与「能不能赚钱」不是同一个东西。
+
+按三项全过（超额≥3% & 回撤≥−30% & 超额夏普≥0.5）算，118 个被拒的里只有 **1 个**（`m_comb_skew_std_kurt120_volg`，+23.32%/0.73/−24.84%）该通过——**因为回撤这一项太紧，不是筛选太松**。这与 §19 的结论完全一致：`max_drawdown = 0.30` 这条线在整个候选池里只有 2% 能过。
+
+### 20.4 `enforce_nav_gates = False`：即使跑到 gate 也不会因「不赚钱」拒绝
+
+`delivery_criteria.py:187`：
+
+```python
+enforce_nav_gates: bool = False
+```
+
+`engine_gate.py:262`：
+
+```python
+enforce_nav = bool(policy.get("enforce_nav_gates", False))
+if enforce_nav and (excess is None or ... or float(excess) < thr):
+    reasons.append("excess_annual")
+```
+
+**默认关闭。** 于是 `engine_gate` 的五个门槛里：
+
+| 门槛 | 默认是否执行 |
+|---|---|
+| `min_excess_annual`（+3%） | ❌ **只记录** |
+| `min_excess_sharpe`（0.5） | ❌ **只记录** |
+| `max_drawdown`（0.30） | ❌ **只记录** |
+| `min_daily_overlap`（0.5） | ✅ 执行 |
+| `min_invested_ratio`（0.8） | ✅ 执行 |
+
+**而且 `thresholds` 字典里照样把五项全部打印出来。** `ml25_20261027/report.json` 就是这个形态：
+
+```
+gate.passed = True
+gate.fail_reasons = []
+gate.thresholds = {min_excess_annual: 0.03, min_excess_sharpe: 0.5, max_drawdown: 0.3,
+                   min_daily_overlap: 0.5, min_invested_ratio: 0.8}
+gate.metrics = {excess_annual: -0.1748, excess_sharpe: -0.1904, max_drawdown: -0.1849, ...}
+```
+
+**一份 `passed = True` 且 `fail_reasons = []` 的报告，里面写着超额 −17.48%、超额夏普 −0.19。** 这是全项目最危险的一处误导：**报告读起来是「通过」，数字读起来是「亏钱」，两者并存而不矛盾。**
+
+设计意图（2026-10-22 定调）写得很明确：单因子层只做 IC/ICIR/去冗余/盲测保留，净值评估上移到 ML 组合层。**这个分层本身是对的**——业界共识也如此。问题在于：**ML 组合层自己的 gate 同样用了 `enforce_nav_gates = False`。** 于是两层都不裁决收益，**整个链路没有任何一点对「最终交付物是否赚钱」负责。**
+
+### 20.5 缺陷 W：`engine_gate_passed` 与 `fail_reasons` 从未落盘
+
+`submit.py:1171` 是主写入点：
+
+```python
+_eg = engine_gate_result.get("metrics")
+if isinstance(_eg, dict):
+    metrics["engine_gate"] = dict(_eg)
+```
+
+**只写 metrics 的 9 个键，不写 `passed` / `fail_reasons` / `window` / `selection`。**
+
+而 `submit.py:359-390` 的 `_eg_metrics_patch()` 明明准备了完整的 6 键补丁（`engine_gate` / `engine_gate_passed` / `engine_gate_fail_reasons` / `engine_gate_window` / `engine_gate_freq` / `engine_gate_selection`），**但它只在 `ingest_factor` 那条路上被调用**，主提交路径没接。
+
+实测 registry：
+
+| 键 | 覆盖 |
+|---|---|
+| `metrics.engine_gate`（9 个指标键） | **133/152** |
+| `metrics.engine_gate_passed` | **0/152** |
+| `metrics.engine_gate_fail_reasons` | **0/152** |
+| `metrics.engine_gate_window` | **0/152** |
+
+后果直接可见：22 个 `engine_gate_failed` 的候选，**失败原因全部是 `None`**：
+
+```
+funda_oqual_x_lhbuy_gate_t90   fail=None
+conclvl_unstarted_diverge      fail=None
+...（22 个全部如此）
+```
+
+**gate 判定过、拒绝过，但「为什么拒」在磁盘上不存在。** 这与缺陷 F（`claim_implementation_consistency = 0.6474` 无硬校验）、缺陷 G（`saturation_turn = 1` 无测试）是同一类毛病的第三种表现：**判定发生了，判定的理由没有留下痕迹。**
+
+### 20.6 缺陷 M 最终量化：`amount_q` 一个参数值 9.77pp
+
+registry 里这 133 份 gate 真值是用**引擎默认 `amount_q = 0.3`** 跑出来的（缺陷 M：`core/engine/config.py:161` 的裸字面量 `0.3`，而配置中心 `AMOUNT_Q = 0.2`、ML 链路要求 `0`）。与 `amount_q = 0` 的重跑配对：
+
+| 口径 | 133 个配对超额中位 |
+|---|---|
+| `registry`（`amount_q = 0.3`） | **−9.35%** |
+| 重跑 `amount_q = 0` | **+3.42%** |
+
+- **`aq0` 更好：98/133 = 74%**
+- **差值中位：+9.77pp**
+
+极端案例（同一因子，三个口径）：
+
+| 因子 | `aq=0.3` | `aq=0.2` | `aq=0` |
+|---|---|---|---|
+| `sml_f_np_yoy_atc` | **+119.97%** | +56.14% | **−0.81%** |
+| `m_comb_skew_std_kurt120_volg` | +23.32% | +52.76% | +47.53% |
+| `vsi_ilw20_dbl_ema3` | −13.09% | +8.74% | **+53.79%** |
+| `h6_turn8_f_w` | −1.58% | +7.06% | +21.28% |
+| `sml_fsirev_atc3` | −1.12% | −0.95% | +13.15% |
+
+**`sml_f_np_yoy_atc` 在三个口径下差 120pp** —— 它是**负流动性因子**（必须买到 am20 最差的一档才赚），`amount_q = 0.3` 把它的收益来源整个剔掉了。反过来 `vsi_ilw20_dbl_ema3` 在 `aq=0.3` 下是 −13.09%，到 `aq=0` 变成 +53.79%。
+
+**所以「效果太差」有一半是这个参数造成的，而它连一个统一的值都没有。**
+
+### 20.7 完整因果链
+
+把 §19 和 §20 拼起来，「效果太差」的机制是五段断裂，每段都独立成立：
+
+```
+① 挖掘层：IC/ICIR 筛 → 合格候选 152 个
+        ↓（与「赚不赚钱」相关性弱：train_ic OOS AUC 0.617）
+② stage_two：再用 IC/ICIR 裁决 → 拒 128 个
+        ↓（误杀 25%：其中 30 个超额 ≥ +3%）
+③ engine_gate：完整回测算出 excess_annual
+        ↓（算在 stage_two 之前，但裁决时不读 → §20.1）
+④ gate 裁决：enforce_nav_gates=False → 不因亏钱拒绝 → 只拦「买不到」
+        ↓（§20.4）
+⑤ ML 组合：gate 同样是 enforce_nav_gates=False
+        ↓（唯一实测超额 −17.48%，gate 报 passed=True）
+最终交付：正式库 2 个，其中 1 个有真值，超额 −11.93%
+```
+
+**五个环节，没有一个环节对「最终交付物是否赚钱」负责。** 这不是某一处 bug，是**分层设计把责任逐层上移，而上移的终点没有接上**。
+
+### 20.8 修复顺序（与 §19.9 合并）
+
+顺序按「修完立刻可验证」排：
+
+| # | 动作 | 改动点 | 验证方式 |
+|---|---|---|---|
+| **1** | `amount_q` 三处收口为单一真源 | `core/engine/config.py:161`、`core/paper/rebalance.py:90`、`trading_config.py:23` | 重跑 133 个，超额中位应 +9.77pp |
+| **2** | 主提交路径接 `_eg_metrics_patch`（补缺陷 W） | `submit.py:1171` | registry 出现 `engine_gate_passed` 覆盖 133/152 |
+| **3** | `mean_rho` + `k20` 双尺子接 `stage_two`（补 §19） | `delivery_criteria.py` stage_two 段 | 双否组 6 个 OOS 0% 正 → 全拒 |
+| **4** | `enforce_nav_gates` 在**组合层**改 `True` | `research_spec.py` ML gate 段 | `ml25` 重跑应 `passed=False`、`fail_reasons=["excess_annual"]` |
+| **5** | `max_drawdown` 0.30 → 0.45 | `trading_config.py:60` | 133 个里能过回撤门的从 2% 提到 ~20% |
+| **6** | `selection_mode` 固定 `top_n`（补缺陷 T） | `core/selection.py:157` | OOS `avg_names` 从 4.70 提到 ≈10 |
+
+**第 1、2 条是纯 bug 修复，不改判定哲学，风险最低，应立即做。第 3、4 条改交付口径，需要同步更新单测与 `docs/`。第 5、6 条是参数调整，等前四条落地后再定。**
+
+### 20.9 本节产出
+
+| 文件 | 内容 |
+|---|---|
+| `docs/alphaagent_effect_diagnosis_20261203.md` §20 | 裁决链断裂的完整证据与因果链 |
+
+**本节全部数字来自磁盘上已有的 `mining_candidate_registry.json`，无需重跑任何回测**——这本身是最值得记的一点：**证据一直在那里，缺的只是有人去读。**
+
+
 
