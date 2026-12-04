@@ -273,6 +273,41 @@ def run_engine_gate(
             if avg_to is not None and np.isfinite(float(avg_to)) and float(avg_to) > float(max_avg_to):
                 reasons.append("high_turnover")
 
+    # 评估口径参数留痕（2026-12-05，docs §25.4）：同一批因子在 registry 原生口径
+    # 与批量重采口径下，超额中位差 12.77pp、符号一致率仅 58.6%（rho +0.4577）。
+    # 根因无法反推，因为旧产物只存结果不存参数。这里把影响净值结果的执行参数
+    # 全量落进返回值，让「这个数字是在什么口径下算出来的」可追溯、可复现。
+    # 显式列举而非 dict(policy)：policy 会带入大量与结果无关的判定阈值，
+    # 且可能含 None；只记真正改变回测行为的键。
+    _RESULT_AFFECTING = (
+        "amount_q",            # 流动性分位下限（§21 实测影响 9.77pp）
+        "capital",             # 资金规模（决定买得起几手）
+        "min_am20_yuan",       # 日均成交额硬过滤
+        "slippage_bps",        # 滑点
+        "max_participation",   # 单票参与率上限
+        "buffer_ratio",        # 缓冲带（保留老仓比例，降换手）
+        "no_trade_band",       # 无交易带（拦截微调）
+        "selection_mode",      # top_n | top_pct（决定下面哪个生效）
+        "selection_pct",
+        "top_n",
+        "freq",
+        "min_positions",
+        "max_positions",
+        "enforce_nav_gates",   # 收益类判据是否裁决
+        "enforce_turnover_gate",
+    )
+    eval_params: dict[str, Any] = {}
+    for _k in _RESULT_AFFECTING:
+        _v = policy.get(_k)
+        if _v is None:
+            continue
+        try:
+            eval_params[_k] = float(_v) if isinstance(_v, (int, float)) and not isinstance(_v, bool) else _v
+        except (TypeError, ValueError):
+            eval_params[_k] = _v
+    eval_params["window_start"] = str(val_start)
+    eval_params["window_end"] = str(val_end)
+
     return {
         "enabled": True,
         "passed": len(reasons) == 0,
@@ -295,4 +330,5 @@ def run_engine_gate(
         "top_n": top_n_fixed,
         "freq": str(policy.get("freq", trading_config.GATE_FREQ)),
         "window": {"start": str(val_start), "end": str(val_end)},
+        "eval_params": eval_params,
     }

@@ -592,3 +592,57 @@ def test_engine_gate_nav_gates_invalid_type_rejected():
     eg["enforce_nav_gates"] = "yes"  # 字符串不是 bool → 必须被拒
     with pytest.raises(ValueError, match="enforce_nav_gates_must_be_boolean"):
         normalize_research_spec(spec)
+
+
+def test_engine_gate_records_eval_params(panel):
+    """评估口径留痕（docs §25.4）：净值结果必须带上算出它的执行参数。
+
+    背景：同一批因子在 registry 原生口径与批量重采口径下，超额中位差 12.77pp、
+    符号一致率仅 58.6%。旧产物只存结果不存参数，差额无法反推。此用例锁死
+    「结果可追溯」这条契约，防止后续重构悄悄丢掉 eval_params。
+    """
+    from alphaagent.factor.mining.delivery.engine_gate import run_engine_gate
+
+    mi_panel, factor_values = _nav_gate_panel(panel)
+    policy = {
+        **_NAV_FAIL_POLICY,
+        "amount_q": 0.0,
+        "buffer_ratio": 0.5,
+        "no_trade_band": 0.15,
+        "min_am20_yuan": 5_000_000.0,
+        "slippage_bps": 0.0,
+        "max_participation": 0.1,
+    }
+    res = run_engine_gate(
+        mi_panel, factor_values, val_start=START, val_end=END, direction=1,
+        policy=policy,
+    )
+
+    assert "eval_params" in res, "净值结果必须带 eval_params（口径可追溯）"
+    ep = res["eval_params"]
+
+    # 1) 改变回测行为的执行参数全部在案
+    for k in ("amount_q", "capital", "buffer_ratio", "no_trade_band",
+              "min_am20_yuan", "slippage_bps", "max_participation"):
+        assert k in ep, (k, sorted(ep))
+    assert ep["amount_q"] == 0.0
+    assert ep["buffer_ratio"] == 0.5
+    assert ep["no_trade_band"] == 0.15
+    assert ep["min_am20_yuan"] == 5_000_000.0
+
+    # 2) 选股与频率口径在案，且与顶层同名字段一致（不产生第二个真源）
+    assert ep["selection_mode"] == res["selection_mode"]
+    assert ep["freq"] == res["freq"]
+
+    # 3) 评估窗口在案，与入参一致
+    assert ep["window_start"] == str(START)
+    assert ep["window_end"] == str(END)
+
+    # 4) bool 不得被降级成 float：enforce_nav_gates 必须仍是 True（不是 1.0）
+    assert "enforce_nav_gates" in ep
+    assert ep["enforce_nav_gates"] is True, ep["enforce_nav_gates"]
+
+    # 5) 未传入的可选键不出现（不写 None 占位）
+    assert all(v is not None for v in ep.values()), ep
+    assert "max_positions" not in ep or ep["max_positions"] is not None
+
