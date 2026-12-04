@@ -110,6 +110,12 @@ def _build_ruler(
     _aq = policy.get("amount_q")
     if _aq is None:
         _aq = float(trading_config.AMOUNT_Q)
+    # 延迟 import：与 run_engine_gate 内 L270 的写法一致，避免模块级循环依赖。
+    from alphaagent.factor.mining.delivery.delivery_criteria import (
+        EngineGateCriteria as _EG,
+    )
+
+    _eg_defaults = _EG()
     ruler: dict[str, Any] = {
         "source": str(ruler_source or "unknown"),
         "freq": str(policy.get("freq", trading_config.GATE_FREQ)),
@@ -117,6 +123,20 @@ def _build_ruler(
         "min_daily_overlap": policy.get("min_daily_overlap"),
         "window_start": str(val_start),
         "window_end": str(val_end),
+        # 判定条件本身必须入档（docs §46.3，缺陷 BR）。history: 88 个 report
+        # 里 thresholds 存了、metrics 存了、passed 存了，唯独「用什么规则判的」
+        # 没存 —— enforce_nav_gates 在 2e655e3(2026-10-22)~bbe1716(2026-12-05)
+        # 之间恒 False，nav 类门槛整段跳过。结果 47 个 passed=True 里 30 个
+        # （63.8%）按当前口径应 fail，而下游无法从任何字段分辨「这个 true 是
+        # 门根本没跑」还是「门跑了且通过」。
+        # 数值口径错了还能看出数字怪（§37 的 3.25 倍），判据口径错了完全看不出来。
+        "enforce_nav_gates": bool(
+            policy.get("enforce_nav_gates", _eg_defaults.enforce_nav_gates)
+        ),
+        "enforce_turnover_gate": bool(
+            policy.get("enforce_turnover_gate", _eg_defaults.enforce_turnover_gate)
+        ),
+        "max_avg_daily_turnover": policy.get("max_avg_daily_turnover"),
     }
     # 窗口长度是 excess_annual 的第一号放大器（docs §40）。年化指数是
     # **244 / 交易日数**（core/metrics.py:7-17，periods_per_year 默认 244，

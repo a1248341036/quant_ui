@@ -345,3 +345,65 @@ def test_nav_write_failure_does_not_change_verdict(panel, tmp_path):
     assert res["passed"] == _run(panel)["passed"]
     assert res["diagnostics"]["nav_path"] is None
     assert "nav_write_error" in res["diagnostics"]
+
+# ---------------------------------------------------------------------------
+# 判定条件入档（docs §46.3，缺陷 BR）
+# ---------------------------------------------------------------------------
+# 背景：88 个 report 里 thresholds 存了、metrics 存了、passed 存了，唯独
+# 「用什么规则判的」没存。enforce_nav_gates 在 2e655e3(2026-10-22) ~
+# bbe1716(2026-12-05) 之间恒 False，nav 类门槛整段跳过 ⇒ 47 个 passed=True
+# 里 30 个（63.8%）按当前口径应 fail，下游却无法从任何字段分辨「这个 true 是
+# 门根本没跑」还是「门跑了且通过」。
+#
+# 修法：把三个判定开关写进 ruler。数值口径错了还能看出数字怪（§37 的 3.25 倍），
+# 判据口径错了完全看不出来 —— 所以必须显式落档。
+
+
+def _run_p(panel, **over):
+    """同 _run，但允许覆盖 policy 键（_run 把 policy 写死了）。"""
+    mi = _engine_panel(panel)
+    pol = {**_LOOSE_POLICY, **over}
+    return run_engine_gate(
+        mi, _factor(mi), val_start=START, val_end=END,
+        direction=1, policy=pol,
+    )
+
+
+def test_ruler_records_enforce_switches(panel):
+    """ruler 必须带 enforce_nav_gates / enforce_turnover_gate / 换手门值。"""
+    res = _run(panel)
+    r = res["ruler"]
+    assert "enforce_nav_gates" in r
+    assert "enforce_turnover_gate" in r
+    assert "max_avg_daily_turnover" in r
+    assert isinstance(r["enforce_nav_gates"], bool)
+    assert isinstance(r["enforce_turnover_gate"], bool)
+    assert r["enforce_nav_gates"] is True          # _LOOSE_POLICY 显式 True
+
+
+def test_ruler_enforce_nav_gates_reflects_policy(panel):
+    """policy 显式传的开关必须原样透出，不能被类默认盖掉（BI/BJ 的同一类问题）。"""
+    on = _run_p(panel, enforce_nav_gates=True)
+    off = _run_p(panel, enforce_nav_gates=False)
+    assert on["ruler"]["enforce_nav_gates"] is True
+    assert off["ruler"]["enforce_nav_gates"] is False
+
+
+def test_ruler_enforce_turnover_gate_reflects_policy(panel):
+    """换手门开关同理：传 True 必须透出 True（缺陷 BI 的回归守卫）。"""
+    res = _run_p(panel, enforce_turnover_gate=True)
+    assert res["ruler"]["enforce_turnover_gate"] is True
+    # BI 修复后该开关应真的物化出门槛值（而不是留 None）
+    assert res["ruler"]["max_avg_daily_turnover"] is not None
+
+
+def test_ruler_judgment_keys_do_not_change_verdict(panel):
+    """新增的三个字段是纯诊断，不得改变 passed / fail_reasons。
+
+    _LOOSE_POLICY 的三道 nav 门都放到极宽（−10 / 10），所以开关开或关
+    都不该翻 verdict —— 这里验的是「加字段没有副作用」。
+    """
+    a = _run_p(panel, enforce_nav_gates=True)
+    b = _run_p(panel, enforce_nav_gates=False)
+    assert a["passed"] == b["passed"]
+    assert a["fail_reasons"] == b["fail_reasons"]
