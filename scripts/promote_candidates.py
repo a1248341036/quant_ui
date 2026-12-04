@@ -94,6 +94,17 @@ def _candidate_dates(entry: dict) -> dict[str, str]:
             "val_start": val_start, "val_end": val_end, "label_col": label}
 
 
+def _entry_rebalance_freq(entry: dict) -> str | None:
+    """取因子自己记录的 `rebalance_freq`，非法/缺失返回 ``None``（沿用 spec 回落）。
+
+    docs §33.3 缺陷 AG：本脚本重放时必须把因子自身频率传给 `submit`，否则
+    `submit.py:586` 回落到 spec 的 `freq`（= weekly），monthly/daily 因子会被按
+    周频回测。实测 `m_comb_skew_std_kurt120_volg` monthly→weekly 差 15.18pp 超额。
+    """
+    raw = str(entry.get("rebalance_freq") or "").strip().lower()
+    return raw if raw in ("daily", "weekly", "monthly") else None
+
+
 def _promote_one(
     service: StockEvalService,
     cfg: MiningConfig,
@@ -170,6 +181,24 @@ def _promote_one(
             include_fundamentals=ctx.include_fundamentals,
         )
     )
+    # 调仓频率必须跟随因子自身的 `rebalance_freq`（2026-12-05，docs §33.3 缺陷 AG）。
+    #
+    # 实测事故：`m_comb_skew_std_kurt120_volg` 记录为 `research_mode=technical_monthly` /
+    # `rebalance_freq=monthly`，但本函数此前不传 `rebalance_freq`，于是
+    # `submit.py:586` 的 `chosen_freq = str(rebalance_freq or engine_cfg.get("freq"))`
+    # 回落到 spec 的 `"weekly"` —— 该因子被按周频回测。
+    #
+    # 只切 freq、其他参数全同的实测（`artifacts/_tmp/_r33_freq_probe.json`）：
+    #   monthly: excess_annual 0.5276 / max_dd −0.2298 / excess_sharpe 1.3024
+    #   weekly : excess_annual 0.3758 / max_dd −0.2667 / excess_sharpe 1.0167
+    # ⇒ 15.18pp 超额、0.286 夏普被调仓频率吞掉。
+    #
+    # 影响面：候选池 152 个里 **92 个（60.5%）** 的 `rebalance_freq` 不是 weekly
+    # （monthly 89 / daily 3）；38 个 `pending_recheck` 里 37 个是 monthly。
+    # `promotion_status` 的判定因此系统性偏严，是"效果太差"的度量层成因之一。
+    #
+    # `allowed_freqs` 校验在 submit 侧（`submit.py:587`），活跃 spec 为三档全开，
+    # 传 monthly/daily 均能通过；缺失时不传，保持旧回落行为。
     try:
         result = submit_service.submit(
             session_resp.session_id,
@@ -178,6 +207,7 @@ def _promote_one(
             comment=str(entry.get("comment") or ""),
             evaluation_evidence=entry.get("evaluation_evidence"),
             interaction=entry.get("interaction"),
+            rebalance_freq=_entry_rebalance_freq(entry),
         )
     finally:
         service.release_session(session_resp.session_id)
