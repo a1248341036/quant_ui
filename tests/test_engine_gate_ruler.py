@@ -454,3 +454,74 @@ def test_bench_metrics_does_not_change_verdict(panel):
     b = _run(panel, ruler_source="submit")
     assert a["passed"] == b["passed"]
     assert a["fail_reasons"] == b["fail_reasons"]
+
+# ---------------------------------------------------------------------------
+# 折数下限（docs §50，缺陷 CA）
+# ---------------------------------------------------------------------------
+# folds=1 的 8 个 run：OOS IC 中位 −0.0310，1/8 为正
+# folds>=2 的 317 条：   OOS IC 中位 +0.0683，84/86 为正
+# 同一个指标在 1 折上是负的。`--train-months 18` 是罪魁（吃掉 547 天只出 1 折）。
+#
+# 四个状态必须分开验：
+#   ① min_folds=None       → 不检查（单因子链路没有 fold 概念，向后兼容）
+#   ② n_folds < min_folds  → insufficient_folds
+#   ③ n_folds >= min_folds → 不因折数失败
+#   ④ min_folds 配了但 n_folds=None → folds_unknown（**不能默认通过**）
+
+
+def _run_f(panel, n_folds=None, **over):
+    """同 _run_p，但额外传 n_folds（折数是函数参数，不在 policy 里）。"""
+    mi = _engine_panel(panel)
+    pol = {**_LOOSE_POLICY, **over}
+    return run_engine_gate(
+        mi, _factor(mi), val_start=START, val_end=END,
+        direction=1, policy=pol, n_folds=n_folds,
+    )
+
+
+def test_min_folds_absent_skips_check(panel):
+    """① min_folds 不配 → 不产生折数类 fail_reasons（向后兼容）。"""
+    res = _run_f(panel, n_folds=1)
+    assert "insufficient_folds" not in res["fail_reasons"]
+    assert "folds_unknown" not in res["fail_reasons"]
+    assert res["thresholds"]["min_folds"] is None
+    # 但折数本身仍要入档 —— 「没检查」和「检查通过」必须可区分（缺陷 BQ）
+    assert res["thresholds"]["n_folds"] == 1
+    assert res["ruler"]["n_folds"] == 1
+
+
+def test_min_folds_rejects_single_fold(panel):
+    """② n_folds < min_folds → insufficient_folds。"""
+    res = _run_f(panel, n_folds=1, min_folds=2)
+    assert "insufficient_folds" in res["fail_reasons"]
+    assert res["passed"] is False
+    assert res["thresholds"]["min_folds"] == 2
+    assert res["thresholds"]["n_folds"] == 1
+
+
+def test_min_folds_accepts_two_folds(panel):
+    """③ n_folds >= min_folds → 不因折数失败。"""
+    res = _run_f(panel, n_folds=2, min_folds=2)
+    assert "insufficient_folds" not in res["fail_reasons"]
+    assert "folds_unknown" not in res["fail_reasons"]
+
+
+def test_min_folds_without_n_folds_fails(panel):
+    """④ min_folds 配了但调用方没传折数 → folds_unknown。
+
+    这一步是关键：如果 n_folds=None 时静默通过，这道门在忘记传参的链路上
+    永远不生效 —— 与缺陷 BI（开关传了不生效）同一类。
+    """
+    res = _run_f(panel, n_folds=None, min_folds=2)
+    assert "folds_unknown" in res["fail_reasons"]
+    assert res["passed"] is False
+    assert res["thresholds"]["n_folds"] is None
+    assert res["ruler"]["n_folds"] is None
+
+
+def test_min_folds_does_not_change_nav_verdict(panel):
+    """折数门与净值门正交：折数够时净值门的结论不受影响。"""
+    a = _run_f(panel, n_folds=3)
+    b = _run_f(panel, n_folds=3, min_folds=2)
+    assert a["passed"] == b["passed"]
+    assert a["fail_reasons"] == b["fail_reasons"]

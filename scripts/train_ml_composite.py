@@ -1201,6 +1201,14 @@ def main() -> None:
             # 的对比」。这里存一份 parquet（date/nav/bench，183 天约 5 KB），
             # 以后所有口径分析都在落盘产物上重算，永不重跑。
             nav_out_path=out_dir / "nav.parquet",
+            # 折数入档 + 折数下限（docs §50，缺陷 CA）。从 88 个 report 的
+            # fold_metrics 抽出 325 条 fold 级 OOS IC，按折数拆开是断崖：
+            # folds=1 IC 中位 −0.0310（1/8 为正），folds>=2 的 317 条 +0.0683
+            # （84/86 为正）。`--train-months 18` 吃掉 547 天、只剩 184 天，
+            # 因 min_oos_months=6 刚好过线就只出 1 折 —— 2026-10 那批 blind_*
+            # run 全是这样，测出净 alpha −48%，被读成「策略失效」，实际是
+            # 单期 29~63 个交易日的 IC 估计不可靠。
+            n_folds=len(folds),
         )
         gm = gate_result.get("metrics") or {}
         print(f"gate passed={gate_result.get('passed')} fail_reasons={gate_result.get('fail_reasons')}")

@@ -93,6 +93,7 @@ def _build_ruler(
     val_end: str,
     nav_days: int | None = None,
     excess_sharpe: float | None = None,
+    n_folds: int | None = None,
 ) -> dict[str, Any]:
     """构造口径来源标签（docs §33.7 待办 1 / §36 缺陷 AF + AP）。
 
@@ -137,6 +138,12 @@ def _build_ruler(
             policy.get("enforce_turnover_gate", _eg_defaults.enforce_turnover_gate)
         ),
         "max_avg_daily_turnover": policy.get("max_avg_daily_turnover"),
+        # 折数与折数下限（docs §50，缺陷 CA）。folds=1 的 8 个 run IC 中位
+        # −0.031（1/8 为正），folds>=2 的 317 条 +0.0683（84/86 为正）——
+        # 同一指标在 1 折上是负的。不记折数就无法分辨「这段 IC 低」还是
+        # 「这段 IC 的估计不可靠」。
+        "n_folds": n_folds,
+        "min_folds": policy.get("min_folds"),
     }
     # 窗口长度是 excess_annual 的第一号放大器（docs §40）。年化指数是
     # **244 / 交易日数**（core/metrics.py:7-17，periods_per_year 默认 244，
@@ -210,6 +217,7 @@ def run_engine_gate(
     ruler_source: str = "unknown",
     ruler_extra: dict[str, Any] | None = None,
     nav_out_path: str | os.PathLike[str] | None = None,
+    n_folds: int | None = None,
 ) -> dict[str, Any]:
     """验证集窗口的旧引擎 TopN 回测门禁（完整 T+1/涨跌停/停牌/整手约束）。
 
@@ -387,6 +395,7 @@ def run_engine_gate(
                 ruler_extra=ruler_extra,
                 val_start=val_start,
                 val_end=val_end,
+                n_folds=n_folds,
             ),
         }
 
@@ -439,6 +448,22 @@ def run_engine_gate(
         thresholds["max_drawdown"] = max_dd
         if enforce_nav and (drawdown is None or not np.isfinite(float(drawdown)) or abs(float(drawdown)) > max_dd):
             reasons.append("max_drawdown")
+
+    # ── 折数下限（docs §50，缺陷 CA）────────────────────────────────────
+    # n_folds 由调用方（train_ml_composite）传入；单因子链路不传则跳过。
+    # 不传 ≠ 折数充足，只是「本链路没有 fold 概念」。所以要同时把
+    # n_folds 记进 thresholds，让「没检查」和「检查通过」在产物里可区分
+    # ——这正是缺陷 BQ（passed 无版本标记）的教训。
+    min_folds = policy.get("min_folds")
+    thresholds["min_folds"] = min_folds
+    thresholds["n_folds"] = n_folds
+    if min_folds is not None:
+        _mf = int(min_folds)
+        if n_folds is None:
+            # 配了下限但调用方没传折数：不能默认通过，否则这道门永远不生效。
+            reasons.append("folds_unknown")
+        elif int(n_folds) < _mf:
+            reasons.append("insufficient_folds")
 
     from alphaagent.factor.metrics import topn_selection_overlap
     selection_pct_val = float(policy.get("selection_pct", trading_config.GATE_SELECTION_PCT)) if selection_mode == "top_pct" else None
@@ -603,6 +628,7 @@ def run_engine_gate(
         val_end=val_end,
         nav_days=_nav_days,
         excess_sharpe=(m.get("超额夏普") if isinstance(m, dict) else None),
+        n_folds=n_folds,
     )
 
     # 净值序列落盘（docs §42.4，缺陷 BE）。历史 88 个 report.json 零个存 nav，
@@ -654,6 +680,7 @@ def run_engine_gate(
         "diagnostics": diag,
         "ruler": _ruler,
         "bench_metrics": _bench_metrics,
+        "n_folds": n_folds,
         "metrics": {
             "annual_return": annual,
             "excess_annual": excess,
