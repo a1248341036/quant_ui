@@ -2759,6 +2759,52 @@ registry 里这 133 份 gate 真值是用**引擎默认 `amount_q = 0.3`** 跑�
 
 **第 2 条与第 1 条同属「纯 bug、零哲学改动」，应紧接着做。** 第 3–6 条改的是判定口径，需要先定策略方向再动。
 
+### 21.7 收口引入的一个回归，及其定位
+
+`db78089` 让 `test_buffer_only_strictly_reduces_engine_turnover` 变红：
+`buf_turn == raw_turn == 2.9615723666382032`，buffer 一次都没触发。
+
+**定位方法（最小可逆实验）**：把 `run_backtest` 签名默认临时改回 `0.3` → 测试立刻通过；改回 `0.2` → 立刻失败。唯一变量确认是 `amount_q`。
+
+**机制**：该测试用 8 只票 + `top_n=2` + `buffer_ratio=0.5`（buf_zone = top-3）。`amount_q` 从 0.3 放宽到 0.2 后，原先被流动性过滤剔掉的低 am20 股票进入候选域，它们的 `mom20` 排名插进 top-3 buffer 区，把本该被拉回的老持仓挤出去。**buffer 恰好一次都没触发，换手与不换完全相等。**
+
+**这是测试的隐式依赖，不是 buffer 缺陷**：它想验证 buffer，却被流动性分位这个无关变量左右。修法（`40a3707`）：两处 `run_backtest` 都显式传 `amount_q=0.0`，与配置中心彻底解耦。
+
+**顺带澄清 8 个「疑似新失败」是既有债**：`test_delivery_checker.py::test_stage_one_stats_parity` 的 8 个参数化用例，把签名默认临时改回 `0.3` 后**仍然 8 个全红**。失败原因是 `increment:missing_metrics`——`stage_one_stats` 的增量因子校验没有同步到参照实现 `_old_stage_one_stats`。`stage_one_stats` 不做回测、不读 `amount_q`，与本轮改动无关。
+
+复验 13 个测试文件后，仅剩 2 个**已知**失败（`test_run_engine_gate_high_turnover_gate`、`test_turnover_gate_default_disabled_and_property_inf`，均为 turnover gate 于 2026-10-26 全局禁用所致）。
+
+### 21.8 一个更基础的问题：本机已经跑不完测试集
+
+本轮在做验证时撞到一件比 §20 任何一条缺陷都更基础的事——**全量测试集跑 25 分钟不结束，而且无法判断是慢还是卡死。**
+
+排查结论：
+
+| 现象 | 实测 |
+|---|---|
+| `Temp` 目录规模 | **739,701 个文件 / 44.08 GB**（顶层 1882 条 → 清理后 783 条） |
+| 其中 `_MEI*` 目录 | **727 个**（PyInstaller onefile 解包残留，正常退出会自删，异常终止才留下） |
+| 其中 `.tmp*` 目录 | 116 个（`tempfile.mkdtemp` 残留） |
+| Python 在 `Temp` 创建文件 | **`PermissionError [Errno 13]`** |
+| Python 在工作区外任意位置创建文件 | **`PermissionError`**（`D:\Quant`、`D:\Quant\_tmp`、`C:\Windows\Temp` 全不行） |
+| Python 在工作区内创建文件 | **OK** |
+| .NET（PowerShell）在以上全部位置创建文件 | **OK** |
+| `c:\temp`、`c:\tmp`（根本不存在） | 报 **`PermissionError`** 而非 `ENOENT` |
+
+**结论**：这不是磁盘满（C 剩 318 GB）、不是 ACL 常规问题，而是**文件沙箱对 Python 子进程生效，对 .NET 不生效**——policy 名义上是 `danger-full-access`，实际对 python 进程按 workspace-write 拦截。`tempfile._CandidateTempdirList()` 把 `os.getcwd()` 放在候选末尾，所以 `gettempdir()` 一路落到工作区，掩盖了故障；而 pytest 从 worktree 运行时 cwd 一变就彻底失败。
+
+**临时解法**：把 `TEMP`/`TMP` 指向工作区内目录
+
+```powershell
+$env:TEMP = "D:\Quant\quant_ui\artifacts\_tmp"
+$env:TMP  = $env:TEMP
+```
+
+之后 `tempfile.gettempdir()` 正常，测试可跑。
+
+**这条要单独记**：`docs §20` 论证的是「裁决链没有对结果负责」，而这一条是**「连验证手段本身都已失效」**——它解释了为什么 §20 的那些缺陷能长期存在：**没有人能在本机顺畅地跑完一次全量测试。** 修好 `amount_q` 只是第一步，环境不修，下一轮改动同样无法验证。
+
+
 
 
 
