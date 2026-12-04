@@ -17,6 +17,70 @@ from core import trading_config
 from core.panel_schema import alpha_panel_to_engine_frame as panel_to_engine_frame
 
 
+def rolling_drawdown_stats(
+    nav: Any,
+    *,
+    window: int = 120,
+    step: int = 20,
+) -> dict[str, Any]:
+    """从日净值序列算**滚动多窗口回撤**，作为单段 `max_drawdown` 的对照诊断。
+
+    ## 为什么需要（docs §34，缺陷 AM）
+
+    单段 `max_drawdown` 把整段 val 窗口压成一个数，于是它对「窗口选在哪」极度敏感：
+    38 个 `pending_recheck` 在 val 2023-2024 上 dd 绝对值最小 0.3389、中位 0.4739，
+    门槛 0.30 落在**分布支撑集之外** ⇒ 100% 拒绝；同一批因子在 OOS 2025-2026 上
+    中位 0.2273 ⇒ 只拒 4/38。同一门槛、同一批因子，差别全来自窗口。
+
+    滚动多窗口把「一次观测」变成「N 次观测的分布」，让门槛落在分布内部而不是尾部之外。
+    这与 qlib `contrib.report`、WorldQuant alpha 评估的通行做法一致。
+
+    ## 口径
+
+    - `window` / `step` 按**交易行**计，不是日历日：val 段两年约 480 行，
+      `window=120` ≈ 半年、`step=20` ≈ 一个月，产出约 19 个窗口。
+    - 每个窗口内 dd = `min(nav / cummax(nav) - 1)`，取绝对值后汇总。
+    - 返回 `median` / `worst` / `p25` / `n_windows`。**`median` 是建议入门槛的那个**
+      （抗单窗口极端），`worst` 保留作极端情形报告。
+    - 序列短于 `window` 时返回 `n_windows=0` 与全 `None`——调用方据此判定「不可用」，
+      不得当作通过。
+
+    纯函数、无副作用、不打日志；返回全 `None` 时调用方应视作「诊断缺失」。
+    """
+    out: dict[str, Any] = {"median": None, "worst": None, "p25": None, "n_windows": 0}
+    if nav is None:
+        return out
+    try:
+        arr = np.asarray(nav, dtype=np.float64).ravel()
+    except (TypeError, ValueError):
+        return out
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0 or int(window) < 2:
+        return out
+    w = int(window)
+    s = max(int(step), 1)
+    if arr.size < w:
+        return out
+    dds: list[float] = []
+    for start in range(0, arr.size - w + 1, s):
+        seg = arr[start:start + w]
+        if seg.size < 2:
+            continue
+        peak = np.maximum.accumulate(seg)
+        # peak 恒 > 0（净值从 1.0 起），除法安全
+        dd = float(np.min(seg / peak - 1.0))
+        if np.isfinite(dd):
+            dds.append(abs(dd))
+    if not dds:
+        return out
+    a = np.asarray(dds, dtype=np.float64)
+    out["median"] = round(float(np.median(a)), 4)
+    out["worst"] = round(float(a.max()), 4)
+    out["p25"] = round(float(np.percentile(a, 25)), 4)
+    out["n_windows"] = int(a.size)
+    return out
+
+
 def run_engine_gate(
     panel: pd.DataFrame,
     factor_values: np.ndarray,
@@ -217,6 +281,12 @@ def run_engine_gate(
         "top_rejection_reasons": {},
         "avg_num_hold": None,
         "avg_daily_turnover": None,
+        # 滚动多窗口回撤（docs §34，缺陷 AM 的对照诊断）：
+        # 单段 max_drawdown 对窗口选择极度敏感（val 段 dd 分布 min 0.3389、
+        # 门槛 0.30 落在支撑集外 ⇒ 100% 拒绝；OOS 段中位 0.2273 ⇒ 只拒 4/38）。
+        # 这里**只测量、不裁决**——先把分布测出来，验证它对 OOS 的判别力，
+        # 再决定是否提升为门槛。窗口/步长按交易行计（120 ≈ 半年 / 20 ≈ 一月）。
+        "dd_rolling": None,
     }
     try:
         nav_bt = result.get("nav")
@@ -248,6 +318,10 @@ def run_engine_gate(
             if "turnover" in tr.columns:
                 diag["avg_daily_turnover"] = round(
                     float(pd.to_numeric(tr["turnover"], errors="coerce").mean()), 4)
+        # 滚动回撤：用同一条 nav 序列，与上面的单段 drawdown 完全同源，
+        # 保证两个数字可比。cap 上限防止 nan 混入（rolling_drawdown_stats 内部已滤）。
+        if nav_bt is not None:
+            diag["dd_rolling"] = rolling_drawdown_stats(nav_bt)
     except Exception as exc:  # noqa: BLE001
         diag["error"] = f"{type(exc).__name__}: {exc}"
 
