@@ -4231,14 +4231,199 @@ to_spec_dict().production.min_eval_days = None
 
 规则：任何写进裁决逻辑的门槛，必须先看它在全池上的**分布**，确认分布与门槛同量纲、同语义，再决定数值。`n_days` 这一条是先写门槛、后看分布，顺序反了。
 
+## 32. 把唯一合格因子送进正式库：一次执行暴露四条新缺陷
 
+§30.7 列了 5 项待办。本节是第 1 项「把 `m_comb_skew_std_kurt120_volg` 送进正式库」的执行记录。
 
+结论先给：**执行成功，正式库从 0 个成员变成 1 个，且经独立审计确认合格**。但执行过程中暴露了四条此前未记录的缺陷，其中两条会让**审计给出假结论**，一条让**合法的因子被幽灵邻居挡住**。这四条都不是本轮引入的，都是长期潜伏、只有在「走完整链路」时才显形。
 
+### 32.1 执行结果
 
+命令：
 
+```
+.venv\Scripts\python.exe scripts\promote_single_candidate.py \
+    --factor-id m_comb_skew_std_kurt120_volg --include-fundamentals
+```
 
+| 项 | 值 |
+|---|---|
+| `research_mode` | `technical_monthly`（用它自己记录的，不按 CLI 改写） |
+| `promotion_status` | `pending_recheck` → **`promoted`** |
+| `ingest_status` | `candidate` → **`production`** |
+| `stage_two.passed` | **`True`**，`reasons = []` |
+| 正式库成员 | 0 → **1** |
+| 耗时 / 峰值内存 | ≈ 12 分钟（含 panel 加载 232 列）/ 峰值 WS 4.0 GB，系统 free 曾到 0.5 GB |
 
+**为什么必须写这个独立脚本**：`promote_candidates.py --all` 会按 CLI 的 `--mode` 改写因子的运行口径（§26 记录的 R26 事故，会摧毁因子口径）。`promote_single_candidate.py` 只处理一个因子、从候选池条目**自己记录的** `research_mode` 读模式、发现缺失或非法立即拒跑，并且复用 `promote_candidates._mode_config` / `_promote_one` 两个函数——**刻意不复制一份提交逻辑**，避免第三条口径分叉。
 
+### 32.2 缺陷 AC：正式库记录的指标位置有三种格式，审计读错就是假阳性
 
+第一次审计（修脚本前）输出：
 
+```
+❌ 不合格  m_comb_skew_std_kurt120_volg
+    train_ic=0.067045 icir=0.876519 val_ic=0.044051 rho=0.3326 k20=None max_corr=0.3961 n_days=30
+    [统计门槛] min_k20=None
+    [统计门槛] n_days=30 < 240（不足一年交易日）
+```
 
+其中 `n_days < 240` 是 §31.2 已推翻的门槛（脚本硬编码了它，是脚本自己的欠债）。但 `k20=None` 更值得查——这个指标明明存在。
+
+**根因**：`production_main/mining_delivered_registry.json` 里成员的指标**放在哪一层不统一**，实测三种并存：
+
+| 形态 | 例子 | 顶层 `metrics` | `ingest_metrics` |
+|---|---|---|---|
+| A | `funda_ocfps_x_price_blend3p_cd5_ema3`（2026-09-11 入库） | **有** | 有 |
+| B | `s4_turn8_short_w`（2026-11-09 入库） | 无 | 有 |
+| C | `m_comb_skew_std_kurt120_volg`（2026-12-05 入库） | 无 | 有 |
+
+而 `audit_delivered_library.py` 原来只写 `(cand.get(fid) or {}).get("metrics") or entry.get("metrics") or {}`——形态 B/C 直接读成 `{}`，然后**每一条门槛都判 None = 不合格**。这是**假阳性**：不是因子差，是读错了地方。
+
+更细一层：即使改对了层，**同一层内也可能缺键**。`ingest_metrics.quantile_portfolio` 有完整的 `depth_curve_tradable`（k=5/10/20/50/100 全是 int），却没有派生的 `tradable_depth_excess`（缺陷 AD）。用 `a or b` 做**整块**回落会在 a 非空时短路，永远看不到 b 里的补丁键。
+
+**修复**（`scripts/audit_delivered_library.py`）：加 `_deep_merge(base, overlay)`，按路径逐层补，base 优先、只填缺失叶子；读取改成
+
+```python
+m = _deep_merge(
+    _deep_merge(entry.get("metrics") or {}, entry.get("ingest_metrics") or {}),
+    cand_entry.get("metrics") or {},
+)
+```
+
+顺带撤回 §31.2 的 `n_days < 240` 判定，只记录不判。
+
+### 32.3 缺陷 AD：`tradable_depth_excess` 漏补 —— 全池 152 个里只有 2 个缺，它是其中一个
+
+`quantile_portfolio.tradable_depth_excess` 是 `stage_two` 第 8 条门槛（`min_k20`）的唯一数据源，由 `evaluation/plugins.py:521-526` 从 `depth_curve_tradable` 摊平生成。
+
+实测全池覆盖：
+
+| 指标 | 覆盖 |
+|---|---|
+| `depth_curve_tradable` | 151 / 152 |
+| `tradable_depth_excess` | **150 / 152** |
+| 其中 `k20` 非空 | 150 / 152 |
+| `mls_fmb.mean_rho` | 152 / 152 |
+
+缺的 2 个：`funda_oqual_x_lhbuy_gate_t90`（R27 唯一 `ok=False` 的那个，`GATED_SIGNAL threshold 0.9` 越界）和 **`m_comb_skew_std_kurt120_volg`**——正是本轮要送进正式库的因子。
+
+**为什么漏**：`scripts/backfill_tradable_depth.py` 能处理它（`flatten_curve` 对 k=int 且 `net_excess_ann` 有限就写），但 backfill 跑的时候它的 `depth_curve_tradable` 还不存在；后来由 `backfill_depth_missing16.py` 补了曲线，**只补曲线没补扁平键**。
+
+**修复**：重跑 `backfill_tradable_depth.py --apply`（幂等，跳过已有 150 个），补齐后覆盖 **151/152**。回填值：
+
+```
+{k5: 0.02889, k10: 0.03598, k20: 0.07332, k50: 0.06433, k100: 0.04079}
+```
+
+注意 `k20 = 0.0733`，而不是 §30 表里记的 `0.0359`——那个数字来自非可交易域的 `depth_curve`，两者不是同一个口径。**`min_k20 >= 0.0` 用 `tradable_depth_excess`，不是 `depth_curve`。**
+
+### 32.4 缺陷 AB：撤销不回灌 zoo —— 合法因子被「幽灵邻居」挡住
+
+这是本轮最重要的一条。
+
+`similarity.max_abs_corr` 是 `stage_two` 第 9 条门槛（>= 0.40 拒）。它被算过两次，两次邻居集合不同：
+
+| 时点 | 邻居集合 | `m_comb_...` 的 `max_abs_corr` |
+|---|---|---|
+| stage_one 裁决（候选池） | 液压池 | **0.39610**（历史快照，已无法复现） |
+| ingest 落库（正式库） | `production_main` zoo 的 3 个成员 | **0.40996** |
+
+门槛 0.40。所以它在 ingest 之后**超标 0.00996**，被判不合格。
+
+关键观察：两次的 `top_neighbors` **是同一对因子**：
+
+| 邻居 | 候选池快照 | 正式库重算 |
+|---|---|---|
+| `funda_ocfps_x_price_blend3p_cd5_ema3` | 0.39610 | **0.40996** |
+| `s4_turn8_short_w` | 0.35835 | 0.35697 |
+
+而 `funda_ocfps_...` 和 `s4_turn8_short_w` **都在 2026-12-05 的 R30 里被撤销了**（§30）。它们已不在 `delivered registry` 里，但**还留在 `production_main` zoo 的抽样索引里**（`factor_id_to_col` 仍有它们，`factor_samples.f32` 仍有它们的向量）。
+
+于是：一个已经不存在的成员，以「幽灵邻居」的身份，把新成员的相似度从 0.3570 顶到 0.4100，跨过 0.40 门槛。
+
+**这不是采样噪声**。两个 zoo 的 `sample_row_ids.parquet` **完全相同**（sha1 `6e6982deda3e51b9`、651135 B、10 万行、`seed=42`），所以两次的抽样行一致。差异来自同一对因子**在不同 zoo 里存的向量**：`candidate_main` 的 `factor_id_to_col` 已清空（0 个因子），`production_main` 有 3 个。候选池那份 0.3961 是历史快照，现在无法复现；**0.40996 是当前唯一可复现的值**。
+
+**修复**（两个新脚本，都支持 dry-run）：
+
+1. `scripts/sync_zoo_with_delivered.py`——让 zoo 成员与 `delivered registry` 严格一致，删除幽灵因子。用 `FactorZoo.open(prod_dir, verify_hash=False)` + `zoo.delete_factors(ghost)`，后者级联清理 catalog / `factor_id_to_col` / memmap 列置 NaN / values 文件 / 相似度矩阵。执行结果：
+   ```
+   delivered 成员: 1  ['m_comb_skew_std_kurt120_volg']
+   zoo 内因子:     3
+     一致（保留）: 1
+     幽灵（应删）: 2  ['funda_ocfps_x_price_blend3p_cd5_ema3', 's4_turn8_short_w']
+   已删除 2 个幽灵因子。
+   清理后 zoo 因子: ['m_comb_skew_std_kurt120_volg']
+   ```
+2. `scripts/recompute_delivered_similarity.py`——清理后用**与 ingest 完全相同的入口**（`SimilarityMatrix.cross_sectional_neighbor_report`，`basis=sample_row_ids`）重算并写回 registry：
+   ```
+   旧 max_abs_corr = 0.4099567763577201
+   新 max_abs_corr = 0.0
+   新 top_neighbors = []
+   ```
+
+关于 `0.0` 的语义必须说清：这是「**库内无可比对象**」的定义值（`similarity.py:239` 的 `empty`），不是「相似度算失败」。它和第 31 节里 `funda_ocfps_...` 当初的 `0.0` 是同一回事——库里只有它自己，谈截面相关性无对象。这不是漏洞，是「唯一成员」的必然。一旦有第二个成员进来，这个值会立刻被真实值替换。
+
+**为什么这不是「为了让因子过门槛而删数据」**：zoo 是索引，registry 是权威成员表。成员撤了索引不清，是索引错了，不是数据错了。删除完全可逆——因子仍在 `mining_candidate_registry.json` 里，DSL 在 `expressions/`，随时可重算重入。备份在 `artifacts/_tmp/zoo_prod_bak-r32-20261205-062113/`。
+
+### 32.5 执行后体检（已修正口径的脚本）
+
+```
+✅ 合格  m_comb_skew_std_kurt120_volg
+    train_ic=0.067045 icir=0.876519 val_ic=0.044051
+    rho=0.33260520398329585 k20=0.07331927118777037 max_corr=0.0 n_days=30
+结论：合格 1 个，不合格 0 个
+```
+
+逐门槛：
+
+| 门槛 | 阈值 | 实测 | 判定 |
+|---|---|---|---|
+| `min_train_abs_ic` | ≥ 0.025 | 0.067045 | ✅ |
+| `min_train_icir` | ≥ 0.30 | 0.876519 | ✅ |
+| `min_val_abs_ic` | ≥ 0.015 | 0.044051 | ✅ |
+| `min_val_ic_retention` | ≥ 0.50 | 0.657 | ✅ |
+| `min_val_long_excess` | ≥ 0.0 | 0.140491 | ✅ |
+| `max_winsorized_abs_ic_decay` | ≤ 0.10 | 0.0 | ✅ |
+| `min_mean_rho` | ≥ 0.20 | 0.332606 | ✅ |
+| `min_k20` | ≥ 0.0 | 0.073319 | ✅ |
+| `max_abs_corr` | < 0.40 | 0.0（无邻居） | ✅ |
+
+引擎三门槛（`engine_gate`，本次 promote **重算过**）：
+
+| 门槛 | 阈值 | 12-05 重算 | 判定 |
+|---|---|---|---|
+| `excess_annual` | ≥ 0.03 | **0.162200** | ✅ |
+| `max_drawdown` | ≥ −0.30 | **−0.261667** | ✅ |
+| `excess_sharpe` | ≥ 0.50 | **0.583659** | ✅ |
+
+**必须记录的一处下降**：`excess_annual` 从 R32 开头读到的 `0.233212` 降到 `0.162200`，**−7.10pp**。同一因子、同一门槛、同一引擎，唯一变化是 panel 数据窗口延伸到 2026-11-30。它仍然通过（0.1622 ≫ 0.03），但「历史回测超额会随样本延长而衰减」这一现象在**单个因子**上有了一个可量化的实例。`excess_sharpe` 同步从 0.7308 降到 0.5837（−0.147），`max_drawdown` 从 −0.2484 恶化到 −0.2617（−1.33pp）。
+
+### 32.6 缺陷 AE：`promoted_at` 不随重写更新
+
+`promotion_status` 已变 `promoted`，但 `promoted_at` 仍是 `2026-12-04T22:17:50.157760+00:00`——**R32 这次执行（2026-12-05 06:09）没有更新它**。
+
+影响有限（没有任何门槛读这个字段），但它让「什么时候真正晋升的」不可考。按 §31.5 的规则，任何写入裁决链的字段都要可追溯；这个字段目前不进裁决，属于记录卫生问题，记在此处待后续统一。
+
+### 32.7 回归验证
+
+```
+tests\test_stage_two_dual_ruler.py
+tests\test_delivery_depth_gate.py
+tests\test_pending_delivery_ledger.py
+tests\test_delivery_checker.py
+-> 52 passed, 8 failed
+```
+
+8 个失败**全部**是 `test_delivery_checker.py::test_stage_one_stats_parity[mut1/2/3/5/6/7/9/11]`，报 `increment:missing_metrics` 多出一项。用 `git stash` 把修改撤回 HEAD 后**同样 8 个失败**，逐个相同 ⇒ **零回归**。这是 §21.8 记录的长期欠债（本地测试环境已退化），不是本轮引入。
+
+### 32.8 本节新增的四条缺陷索引
+
+| 编号 | 缺陷 | 后果 | 状态 |
+|---|---|---|---|
+| AC | 正式库指标位置三种格式，审计整块 or 回落 | **审计假阳性**：好因子被判不合格 | 已修（`_deep_merge`） |
+| AD | `tradable_depth_excess` 漏补（2/152） | `min_k20` 门口数据缺失，判 None | 已修（回填 151/152） |
+| AB | 撤销不回灌 zoo | **合法因子被幽灵邻居挡住**（0.3570 → 0.4100 跨过 0.40） | 已修（两个新脚本） |
+| AE | `promoted_at` 不随重写更新 | 晋升时间不可考 | 待修 |
+
+至此「裁决链断裂」从 §20.7 的五处 + R27 第六处 + R30 第七、八处，累计到**十二处**。这一节的四条有个共同点：它们**都不产生错误数字，只产生错误判断**——数据是对的，读错了位置、漏补了一个键、留了一个已删成员、写漏了一个时间戳。这类缺陷最难靠「看数字对不对」发现，只能靠「走完整链路并独立复核」发现。

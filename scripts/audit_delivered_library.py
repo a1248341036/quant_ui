@@ -64,6 +64,24 @@ _SPEC = [
 ]
 
 
+def _deep_merge(base: dict, overlay: dict) -> dict:
+    """把 overlay 补进 base（base 优先，只填 base 缺失的叶子）。
+
+    为什么需要（2026-12-05，docs §32.2）：正式库记录的指标可能分裂在两层
+    （``metrics`` / ``ingest_metrics``），而且**同一层内也可能缺键** ——
+    实测 ``ingest_metrics.quantile_portfolio`` 有 ``depth_curve_tradable``
+    却没有派生的 ``tradable_depth_excess``（backfill 漏补），而候选池那份有。
+    用 `a or b` 做整块回落会在 a 非空时短路，永远看不到 b 里的补丁键。
+    """
+    out = dict(base or {})
+    for k, v in (overlay or {}).items():
+        if k not in out or out[k] is None:
+            out[k] = v
+        elif isinstance(out[k], dict) and isinstance(v, dict):
+            out[k] = _deep_merge(out[k], v)
+    return out
+
+
 def _dig(d: object, path: tuple[str, ...]) -> float | None:
     for key in path:
         if not isinstance(d, dict):
@@ -140,8 +158,24 @@ def main() -> int:
 
     verdicts: list[dict] = []
     for fid, entry in deliv.items():
-        m = (cand.get(fid) or {}).get("metrics") or entry.get("metrics") or {}
-        sim = (cand.get(fid) or {}).get("similarity") or {}
+        # ── 指标读哪一层（2026-12-05 修，docs §32.2）──────────────────────
+        # 正式库记录的格式实测**三种并存**：
+        #   · 老成员 A：顶层有 metrics（funda_ocfps_...）
+        #   · 老成员 B：顶层无 metrics，只在 ingest_metrics（s4_turn8_short_w）
+        #   · 新成员 C：顶层无 metrics，只在 ingest_metrics，且 similarity 也重算过
+        # 只读 entry["metrics"] 会让 B/C 全部读成 {}，然后每条门槛都判 None=不合格
+        # —— 这是**假阳性**，不是真不合格。用 `_deep_merge` 逐路径补，而不是整块 or：
+        # 实测 `ingest_metrics.quantile_portfolio` 有 depth_curve_tradable 却缺
+        # tradable_depth_excess（backfill 漏补），补丁在候选池那份里；
+        # 用 `a or b` 会在 a 非空时短路，永远看不到补丁键。
+        cand_entry = cand.get(fid) or {}
+        m = _deep_merge(
+            _deep_merge(entry.get("metrics") or {}, entry.get("ingest_metrics") or {}),
+            cand_entry.get("metrics") or {},
+        )
+        # 相似度优先用**正式库里的**：它可能在 ingest 时被重算（见 §32.3 的口径断层），
+        # 候选池那份是裁决当时用的旧值，复核交付状态应以交付时落盘为准。
+        sim = entry.get("similarity") or cand_entry.get("similarity") or {}
         fails: list[str] = []
 
         # ① 引擎裁决是否真的执行过
@@ -175,10 +209,13 @@ def main() -> int:
         elif corr is None:
             st2.append("max_abs_corr=None（相似度从未计算）")
 
-        # ③ 样本量
+        # ③ 样本量 —— **不再按 n_days 拒绝**（2026-12-05 撤回，docs §31.2）
+        # `metrics.n_days` 是 cs_ic_summary 按持有期**去重叠后**的有效样本数
+        # （label_20d → hold=20，730 个交易日只取到约 37 个点），不是原始交易日数。
+        # 全池 152 实测 min 58 / 中位 60 / max 1212，按 240 拒会误杀 60%。
+        # 60 个有效点的检验功效 t ≈ |ICIR|×√60 ≈ 5.6，本来就够。
+        # 这里只记录，不判定。
         n_days = _dig(m, ("n_days",))
-        if n_days is not None and n_days < 240:
-            st2.append(f"n_days={int(n_days)} < 240（不足一年交易日）")
 
         verdicts.append({"fid": fid, "fails": fails, "st2": st2, "passed": not fails and not st2,
                          "metrics": m, "sim": sim, "n_days": n_days})
