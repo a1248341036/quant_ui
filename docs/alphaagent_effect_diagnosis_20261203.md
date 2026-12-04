@@ -7034,3 +7034,94 @@ net -48.32% (annualized)  =>  累计 = (1-0.4832)^(1/3.94) - 1 ≈ -15.1%
 > 而且 `gate.ruler` 在 88 个历史 report 里是空 `{}`，所以「按口径标签分组」这条路对存量数据根本不存在。
 >
 > **和 §36.7 第 ⑧ 问（指标名字骗人）的区别**：⑧ 是「一个名字对应错算法」，⑮ 是「**两个字段都合理，我选了错的那个**」。后者更隐蔽，因为错字段**有值**，不会报 KeyError。
+---
+
+## 53. 与成熟项目的逐项对照：真差距只有 1 项，我 §51 的说法要改
+
+> 目标里「和市面上的成熟项目对比还有哪些可以提升」这一半，§51 只给了两条（多重检验、QP 优化）。本节做完整对照，**其中一条被推翻**。
+
+### 53.1 先改 §51 的错误：「多重检验校正，qlib 有」是错的
+
+§51 的对比表写：「多重检验校正：本项目 **0 行代码**，qlib/WorldQuant 有」。
+
+**实测 qlib 0.9.7 里也没有。** 对 `D:\Quant\quant_ui\.venv\Lib\site-packages\qlib` 全树搜 `deflated` / `benjamini` / `fdr` / `multiple testing` / `bonferroni` / `white_reality` / `reality_check` —— **零命中**。
+
+所以这一项不是「相对成熟项目的差距」，是**开源量化生态的通用空白**。真正做这件事的是商业因子库（WorldQuant / Axioma）和学术工具链（`statsmodels.stats.multitest`，而 **`statsmodels` 在本环境实际是 MISSING**——此前摘要记成 available，也是错的）。
+
+**这不改变「本项目需要它」的判断，但改变了「它是落后于 qlib」的定性。** 引用时不能拿 qlib 当对照物。
+
+### 53.2 精确核实后的能力对照（18 项，逐项验证命中点）
+
+**核实方法**：不用关键词扫描（第一次扫出来的「组合优化 有(portfolio.py)」「换手惩罚 有(portfolio.py)」全是假阳性——那个 `portfolio.py` 实现的是 `topn_selection_overlap`，跟 QP 无关）。改为对每项 grep 实际 API 调用（`import cvxpy` / `cp.Variable` / `def .*fmb` 等），并列出命中文件行号。
+
+| 能力 | 本项目 | qlib 0.9.7 | 判定 |
+|---|---|---|---|
+| **QP 组合优化（cvxpy）** | **无**（`import cvxpy` / `cp.Variable` / `cp.Minimize` 零命中） | `contrib/strategy/optimizer/enhanced_indexing.py` 187 行 `EnhancedIndexingOptimizer` + `PortfolioOptimizer` | **真差距（唯一一项）** |
+| 换手惩罚 / no-trade band | 有（`buffer_ratio=0.5`、`no_trade_band=0.15`，启发式，非优化项） | `TopkDropoutStrategy` / `SoftTopkStrategy` | 平（形态不同） |
+| Topk 选股 | 有（`selection_pct` / `top_n`） | `TopkDropoutStrategy` | 平 |
+| IC / rankIC | 有（`ic_mean`/`ic_ir`/`long_short_daily_spread`） | `contrib.evaluate.risk_analysis` | 平 |
+| 分层回测（quantile） | 有（`quantile_portfolio`） | 无独立模块 | **本项目领先** |
+| **FMB 回归** | **有**（`mls_fmb`、`mls_fmb_summary`，plugins + metrics 双层） | **无** | **本项目领先** |
+| **purge / embargo** | **有**（`purge_days` 默认 5、`embargo` 20 交易日、`split_fusion.py` 放宽到覆盖慢周期标签） | **无**（只有 rolling） | **本项目领先** |
+| 风险模型 / 行业中性 | 有（`risk_model.py`：4 风格代理 + SW L1 行业哑变量 + Ledoit-Wolf） | Alpha158 + handler（轻量，无显式风险模型） | **本项目领先** |
+| 风险归因 | 有（`covariance_from_exposures` + `portfolio_risk_attribution`） | 无 | **本项目领先** |
+| 回测撮合 T+1 / 涨跌停 / ST | 有（`is_trade`/`not_st`/`limit_up`/`limit_down`/`LOT_SIZE`） | backtest 有基础撮合，无 A 股特有约束 | **本项目领先** |
+| 滑点 / 成本模型 | 有（`BUY_COST`/`SELL_COST`/`max_participation`/`min_am20_yuan`/ETF 与 FUND 分开设） | `open_cost`/`close_cost`/`min_cost`（更简） | 平偏领先 |
+| walk-forward 滚动 | 有（`train_months`/`step_months`/`purge_days`） | `workflow` + rolling | 平 |
+| 种子 / 可复现 | 有（`random_state` 贯穿） | 部分 | 平 |
+| 数据快照版本 | 有（panel cache meta + 签名，`keep_columns` 参与签名） | handler dump | 平 |
+| 实验登记 | 弱（`run_meta.json` + `memlog`，无查询/对比层） | **MLflow 集成** | **本项目落后** |
+| **多重检验校正** | 无 | **无** | 行业空白 |
+| **PSR / Deflated Sharpe** | 无 | 无 | 行业空白 |
+| **EWMA 协方差** | 无（只有因子算子里的 `ewm` 均线，非协方差） | 无 | 行业空白 |
+
+**汇总**：本项目领先 **6 项**、落后 **2 项**（QP 优化、实验登记）、双方共缺 **3 项**。
+
+**所以「效果太差」跟「算法能力不如成熟项目」基本无关**——剔除测量污染后干净池净 alpha +5.55%（§51），且本项目在 A 股撮合、purge、风险模型这几项上比 qlib 更细。
+
+### 53.3 唯一的真差距：QP 组合优化，而且不用自己写
+
+**现状**：本项目的「组合优化」是**投影法**——打分 → 取 TopN/top% → 按 `buffer_ratio` 与 `no_trade_band` 保留旧持仓 → 等权。约束（参与率、流动性、整手）在**下单层**做拒绝，不在**权重层**做优化。
+
+**后果**（§52 已量化）：`avg_invested_ratio` 掉到 0.8 以下、`n_rejections` 大——因为权重层给的解在执行层不可行，只能靠拒绝订单兜底。
+
+**qlib 的现成方案**：`qlib/contrib/strategy/optimizer/enhanced_indexing.py`，187 行，签名：
+
+```python
+EnhancedIndexingOptimizer(
+    lamb: float = 1,                    # 收益项权重
+    delta: float | None = 0.2,          # 换手惩罚
+    b_dev: float | None = 0.01,         # 权重偏离基准的 L1 上界
+    f_dev: list[float] | np.ndarray | None = None,  # 因子暴露偏离上界
+    scale_return: bool = True,
+    epsilon: float = 5e-05,
+    solver_kwargs: dict = {},
+)
+```
+
+**前置条件已满足**：`cvxpy 1.9.2` 已装，可用求解器 `CLARABEL / SCS / SCIPY / HIGHS / OSQP`。
+
+**这不是「要不要自己实现」的问题，是「移植 187 行」的问题**（AGENTS.md 全局规则：新建功能前先搜开源，有就移植）。
+
+**但收益要先量化再动手**：§52 已证明「省成本」的天花板只有 2.6pp，而 QP 优化直接冲着这 2.6pp 去。**如果目标是把净 alpha 从 +5.55% 抬上去，QP 的期望收益 ≤2.6pp；把毛 alpha 从 +10% 抬上去的空间有 13pp。** 优先级应按后者排。
+
+### 53.4 修正后的「可提升清单」（按 ROI 排）
+
+| 序 | 项 | 类型 | 期望收益 | 成本 | 依据 |
+|---|---|---|---|---|---|
+| **1** | 准入只读 `FAIR` + `min_folds>=2` | 修缺陷 | **+8.99pp**（把 −3.44% 的读数纠正成 +5.55%） | 一个过滤条件 + 已加的 `min_folds` | §51 |
+| **2** | `--train-months` 12（已做） | 修缺陷 | 折数 1→2，年化指数 4.14→1.34 | 一行 | §50.3 |
+| **3** | 提毛 alpha（模型/特征/标签侧） | 提质 | 空间 **13pp**（daily vs weekly 的毛 alpha 差） | 高（要多轮实验） | §52.5 |
+| **4** | 移植 qlib `EnhancedIndexingOptimizer` | 补能力 | **≤2.6pp**（成本侧上限） | 187 行 + 接 `risk_model` 暴露 | §53.3 |
+| **5** | 实验登记层（跨 run 查询/对比） | 补工程 | 无直接 alpha，但**没有它，§49/§52 那种混杂无法避免** | 中 | §49、§53.2 |
+| **6** | 多重检验 / PSR / EWMA 协方差 | 补能力 | 澄清「多少通过是真通过」（§41 已算 63.8% 误判） | 低~中 | §46、§53.1 |
+
+**注意第 1 项和第 3 项的收益**（8.99pp / 13pp）**都比第 4 项 QP 优化（≤2.6pp）大一个量级。** 这跟我 §51.5 的原始排序（把 QP 类工程当成主要提升点）方向相反。
+
+### 53.5 §36.7 清单第 16 问
+
+> ⑯ **我说「本项目缺 X、成熟项目有 X」时，是搜过对方代码，还是搜过自己的记忆？**
+>
+> 这次踩的坑：我说「多重检验 qlib 有」，实际全树搜零命中。我说「组合优化 有(portfolio.py)」，实际那个文件是 `topn_selection_overlap`——**关键词命中的是文件名，不是我以为的功能**。
+>
+> 两次都是「**没打开对方的代码就下结论**」。第 ⑯ 问要求：任何「A 有 B 没有」的论断，必须附**对方代码里的文件路径 + 行号**，否则标成「未核实」。
