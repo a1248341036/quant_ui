@@ -3121,6 +3121,107 @@ $env:TMP  = $env:TEMP
 .venv\Scripts\python.exe scripts\verify_dual_ruler_gate.py
 ```
 
+---
+
+## 24. 修缺陷 V：`enforce_nav_gates` 翻回 True —— 裁决链最后一环闭合
+
+§20.5 那条「5 项门槛在 `enforce_nav_gates=False` 下全部失效」的表，本轮真正闭环了。**这次没有再自我更正，因为证据直接躺在磁盘上。**
+
+### 24.1 活证据：ml25 的 report.json
+
+`artifacts/alphaagent/stacking/ml25_20261027/report.json` 的 `gate` 段：
+
+| 字段 | 值 | 门槛 | 是否该拦 |
+|---|---:|---:|---|
+| `excess_annual` | **−17.48%** | `min_excess_annual = +3%` | **该拦** |
+| `excess_sharpe` | **−0.19** | `min_excess_sharpe = 0.5` | **该拦** |
+| `max_drawdown` | −18.49% | `max_drawdown = 0.30` | 通过 |
+| `daily_overlap` | 0.7263 | 0.5 | 通过 |
+| `avg_invested_ratio` | 0.9483 | 0.8 | 通过 |
+| **`passed`** | **`true`** | | |
+| **`fail_reasons`** | **`[]`** | | |
+
+一个样本外超额 −17.48%、超额夏普 −0.19 的组合，被判定为「通过晋升」。门槛值全部正确写入 `thresholds`，判据全部没执行。
+
+### 24.2 改动
+
+| 位置 | 旧 | 新 |
+|---|---|---|
+| `delivery_criteria.py:221`（唯一真源） | `enforce_nav_gates: bool = False` | **`True`** |
+| `engine_gate.py:151`（判定回落） | `policy.get("enforce_nav_gates", False)` | **`..., True)`** |
+| `test_engine_gate_buffer_band.py` | 3 处断言 `False` | 改为 `True`，并把 `test_engine_gate_nav_gates_off_by_default_diagnostic_only` 拆成「默认必拦」+「显式 False 才诊断」两个用例 |
+
+注释里写清了：旧定调（2026-10-22）的前提是「净值评估上移到 ML 层」，但 ML 层同样没裁决 —— **上下游都以为对方在管，实际没有任何一层对「最终交付物是否赚钱」负责**。这是 §20.7 五处断裂里最要命的一处，也是「效果太差」最直接的解释：亏损的因子被合法地放进了生产库。
+
+### 24.3 我上一轮的判断又错了一次：`max_drawdown` 不需要动
+
+上一轮我说「改成 `True` 会让 133 份 gate 真值里大部分变成失败，所以 `max_drawdown` 必须同步改到 0.45，否则等于把整条交付链关死」。**这个担心是错的，而且我漏看了符号。**
+
+先看 §19 那 16 个幸存者的 OOS 回撤：范围 **[−21.75%, −29.97%]**，**全部在 −30% 以内**，即全部能过 `max_drawdown=0.30`。
+
+再看门槛扫描（OOS 全池 n=151，同时要求 `excess_annual≥3%`、`excess_sharpe≥0.5`）：
+
+| `max_dd` | 通过数 | OOS 超额中位 | 正收益占比 | 回撤中位 |
+|---|---:|---:|---:|---:|
+| 0.25 | 12 | **+33.42%** | 100% | −23.63% |
+| **0.30** | **26** | **+29.74%** | 100% | −25.29% |
+| 0.35 | 45 | +26.40% | 100% | −28.64% |
+| 0.45 | 59 | +23.56% | 100% | −30.41% |
+| 无回撤门 | 63 | +23.56% | 100% | −30.65% |
+
+**放宽回撤门，质量单调下降。** 0.30 是比 0.45 更好的选择；甚至 0.25 更好，但只剩 12 个，样本太薄。
+
+### 24.4 翻回 True 之后的 IS→OOS 验证
+
+用 IS 段（val 2023-2024）跑完整门槛 `excess_annual≥3% / excess_sharpe≥0.5 / max_drawdown=0.30`，再看这批因子在 OOS（2025-01~2026-11）的表现：
+
+| 口径 | IS 通过 | 这批在 OOS 的超额中位 | OOS 正收益 | OOS 回撤中位 |
+|---|---:|---:|---:|---:|
+| **mdd=0.30（采用）** | **5** | **+16.56%** | **80%** | **−24.81%** |
+| mdd=0.35 | 11 | +8.69% | 73% | −25.63% |
+| mdd=0.45 | 31 | +16.37% | 77% | −33.53% |
+| 无门槛（全池） | 151 | +7.93% | 63% | −35.76% |
+
+关键对照：**IS 通过 5 个 → OOS +16.56% / 80% 正；IS 未通过 146 个 → OOS +7.59% / 62% 正。差 +8.97pp。**
+
+⇒ 门槛在 IS→OOS 上有效，不是拟合噪声。这也是本轮唯一一处「实验值与实测量级一致」的地方（对比 §23 的双尺子：实验 +11.01pp、实测 +3.60pp）。
+
+那 5 个通过者：
+
+| 因子 | IS 超额 | OOS 超额 | OOS 回撤 |
+|---|---:|---:|---:|
+| `vsi_ilw20_dbl_ema3` | +53.79% | **+48.44%** | −24.81% |
+| `m_comb_skew_std_kurt120_volg` | +47.53% | **+26.40%** | −24.52% |
+| `h6_turn8_f_w` | +21.28% | +16.56% | −19.87% |
+| `entropy_low_tsrank_to` | +12.53% | +4.90% | −35.58% |
+| `m_dvttm_v20_ret5` | +23.97% | −3.64% | −33.53% |
+
+5 个里 4 个 OOS 为正，最好两个是 §19 门槛链也认可的（`vsi_ilw20_dbl_ema3`、`m_comb_skew_std_kurt120_volg`）。
+
+### 24.5 代价与影响面
+
+- **存量链路会有大量因子变成 `stage_two` / `engine_gate` 失败。这是预期行为** —— 它们本来就该失败。§20.1 已经量化：133 份 gate 真值里 118 个 `stage_two_failed`、14 个 `engine_gate_failed`、只有 1 个 `promoted`，而那个 `promoted` 的超额是 **−11.93%**。
+- 要恢复旧行为（无 ML 管线的独立用法）显式传 `enforce_nav_gates=False`。
+- `enforce_turnover_gate` **保持 False 不动** —— 换手问题与收益问题是两件事，且 ML gate 必须用 `--gate-amount-q 0`（AGENTS.md），开换手门会与之冲突。
+- 测试：`test_engine_gate_buffer_band.py` 我造成的 3 个失败全修；剩余 2 个（`test_run_engine_gate_high_turnover_gate`、`test_turnover_gate_default_disabled_and_property_inf`）与 `test_stage_one_stats_parity` 8 个是既有债。
+
+### 24.6 §20.8 修复清单当前状态
+
+| # | 条目 | 状态 |
+|---|---|---|
+| 1 | `enforce_turnover_gate` 全局禁用 | ✅ 早已完成 |
+| 2 | 重跑 `promote_candidates.py` 补全 registry 6 键 | ⬜ 待做（数据重跑，非代码） |
+| 3 | 双尺子接入 `stage_two` | ✅ 完成（§23，+3.60pp） |
+| 4 | `enforce_nav_gates = True` | ✅ **本轮完成**（§24，+8.97pp） |
+| 5 | `max_drawdown` 0.30 → 0.45 | ❌ **撤销** —— 实测放宽反而变差（§24.3） |
+| 6 | `selection_mode` 固定 `top_n`（缺陷 T） | ⬜ 待做 |
+
+### 24.7 复现
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests\test_engine_gate_buffer_band.py -q
+```
+
 
 
 
