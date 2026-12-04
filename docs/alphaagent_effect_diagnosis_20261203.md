@@ -3015,6 +3015,112 @@ $env:TMP  = $env:TEMP
 
 数据源：`_engine_gate_full152_aq0.json`（IS，val 2023-01-01~2024-12-31）、`_engine_gate_full152_oos.json`（OOS，2025-01-01~2026-11-30）、`mining_candidate_registry.json`（`mls_fmb.mean_rho` 与 `quantile_portfolio.tradable_depth_excess.k20`）。
 
+---
+
+## 23. 把双尺子接进裁决链（§20.8 第 3 条）—— 实测增益只有 +3.60pp
+
+§22.5 我把这一条称为「全清单里价值最高的一条」，理由是：门槛已被 200 次分半证明可迁移，却从未进入裁决路径。**实现并实测后，这个判断需要大幅下调。** 本节记录改动、实测与更正。
+
+### 23.1 改动（三件套齐全）
+
+| # | 位置 | 改动 |
+|---|---|---|
+| 1 | `delivery_criteria.py:123-124` | `ProductionCriteria` 新增 `min_mean_rho: float \| None = 0.20`、`min_k20: float \| None = 0.0`，带 30 行取值依据注释（分半实验、胜率、分桶证据、为什么不是 0.30/0.05） |
+| 2 | `delivery_checker.py:44-53` | 新增 `_nested_get()` 工具（沿嵌套键取值的容错版） |
+| 3 | `delivery_checker.py:288-330` | `StageTwoStats.run` 新增两条判据；**缺失跳过而非拒绝**，跳过原因与实测值写入 `StageResult.extra` |
+| 4 | `research_spec.py:882-893` | 边界校验：`min_mean_rho ∈ [-1,1]`、`min_k20 ∈ [-2,2]`；`None` 原样透传 |
+| 5 | `DEFAULT_RESEARCH_SPEC` | **无需手改** —— `research_spec.py:124` 是 `DeliveryCriteria.defaults().to_spec_dict()`，新字段自动同步（由 `test_criteria_defaults_match_research_spec` 守住） |
+| 6 | `tests/test_stage_two_dual_ruler.py` | 新增 21 个用例 |
+
+**缺失跳过的理由**：`train_screen_lite` profile 只算 `cross_sectional_core`，`mls_fmb` 与 `quantile_portfolio` 两键必不存在。若缺失即拒，整条 lite 路径一个因子都过不了。代价是「静默放过」，所以跳过原因写入 `extra["dual_ruler_skipped"]` —— 报告侧能看出这次裁决到底跑没跑尺子。
+
+**边界取值用 `<`**：恰好等于阈值放行，与其余六项门槛一致（有参数化单测锁定）。
+
+### 23.2 单测
+
+`tests/test_stage_two_dual_ruler.py` **21 passed**，覆盖：默认值即 §19 平衡点、两键写入 spec、全达标放行且 extra 记录实测值、各自独立拒绝、双低给两个 reason、缺失跳过、只缺一个照判另一个、NaN 等同缺失、三个精确边界放行、`None` 不启用且不留空壳 extra、`None` 时灾难值也不拦、六项旧门槛仍触发、相关性门槛仍触发。
+
+回归：`test_delivery_checker.py` 的 `test_stage_two_parity`（9 组）与 `test_criteria_defaults_match_research_spec` 全绿；`test_promotion_metrics_patch.py`（6）、`test_amount_q_single_source.py`（7）全绿。仅 `test_stage_one_stats_parity` 8 组失败——**既有债**（`increment:missing_metrics`，见 §21.8），与本次改动无关。
+
+### 23.3 实测：用从未参与决策的 OOS 做外部检验
+
+`scripts/verify_dual_ruler_gate.py`，n=151：
+
+| 组 | n | OOS 超额中位 | 正收益占比 | OOS 回撤中位 |
+|---|---:|---:|---:|---:|
+| 全池 | 151 | +7.93% | 63% | −35.76% |
+| 旧版通过（无尺子） | 110 | +8.69% | 66% | −34.78% |
+| **新版通过（0.20/0.0）** | **56** | **+12.29%** | **75%** | **−32.36%** |
+| 新增拒绝 | 54 | +6.93% | 57% | −35.68% |
+
+**边际增益：+3.60pp**（8.69% → 12.29%），正收益占比 **+9pp**，回撤改善 **2.42pp**。方向是对的，但量级远小于 §22.4 的 +11.01pp。
+
+**注意「新增拒绝」组仍是正的（+6.93%）**，不是 §19 那个「rho<0.10 & k20<0 → −27.23%」的坏组。原因：最烂的 41 个早已被旧版 IC/ICIR 门槛拒掉，双尺子只能在「IC 达标但质量平庸」的区间里再筛。**门槛在砍平庸，不是在砍亏损。**
+
+### 23.4 关键发现：`mean_rho` 与现有门槛高度冗余
+
+这才是 +3.60pp 的解释。全池 151 的 Spearman：
+
+| 尺子 | vs `\|train_ic\|` | vs `\|train_icir\|` | vs OOS 超额 |
+|---|---:|---:|---:|
+| `mean_rho` | **+0.714** | **+0.716** | +0.336 |
+| `k20` | −0.021 | −0.096 | **+0.377** |
+
+**`mean_rho` 与 `train_ic` 有 71% 的秩相关** —— 它测的大体是同一件事（截面排序质量），不是新维度。`k20` 与两者几乎正交（−0.02 / −0.10），是真正的增量信息。
+
+触发次数直接印证：**`k20` 触发 47 次拒绝，`mean_rho` 只有 16 次** —— 87% 的增量拒绝来自 `k20`。
+
+**但在旧版通过组内（n=122），`mean_rho` 反而比 `train_ic` 更准**：
+
+| 尺子 | 全池 → 通过组 的 ρ vs OOS |
+|---|---|
+| `mean_rho` | +0.336 → **+0.416** |
+| `k20` | +0.377 → +0.371 |
+| `\|train_ic\|` | +0.199 → +0.322 |
+
+即在已经用 IC 筛过一遍之后，`mean_rho` 的预测力（+0.416）反而高于 `train_ic` 自己（+0.322）。所以保留它是有价值的——但它的角色是**「IC 的更强替代品」，不是「新维度」**，这与 §22.4 里「两把尺子 Spearman 仅 +0.185、互相正交」的描述要分开读：两把尺子之间确实正交，但 `mean_rho` 与**旧门槛**不正交。
+
+### 23.5 为什么实测 +3.60pp 小于实验 +11.01pp
+
+两者测的不是同一件事，都对：
+
+| | §22.4 分半实验 | §23.3 实测 |
+|---|---|---|
+| 比较对象 | 全池 151 中门槛组 vs 全池 | 已过 IC/ICIR 的 110 中门槛组 vs 该 110 |
+| 测的是 | 尺子的**总预测力** | 尺子在**既有门槛之上的增量** |
+| 数值 | +11.01pp | +3.60pp |
+
+差额（7.4pp）正是被 IC/ICIR 门槛已经吃掉的那部分——与 23.4 的 0.714 相关系数一致。
+
+**这条更正很重要**：评估任何新门槛的价值，必须在「已有门槛之上」测增量，不能在全池上测。全池测出来的数字会系统性高估。
+
+### 23.6 方向处理风险
+
+`mls_fmb.mean_rho` 是**有向**的十分组秩相关，而 `quantile_portfolio.tradable_depth_excess.k20` 是**方向自适应**的（引擎按 `direction_from_ic` 选多空端）。若因子本身反向，有向比较会误杀。
+
+实测：旧版通过的 110 个里，`mean_rho < 0` 只有 **2 个**：
+
+| 因子 | rho | k20 | OOS 超额 |
+|---|---:|---:|---:|
+| `wk_dt_cnt_neg_lowto` | −0.122 | −0.273 | **−39.59%** |
+| `hx_atc_cap_neu_monthly` | −0.334 | +0.027 | **+15.02%** |
+
+一个该拒（−39.59%），一个误杀（+15.02%）。2 个样本不足以判断要不要加方向自适应，但**代价上界是 1/151**，暂不处理。registry 里 `direction` 字段全为 `None`，无法据此分流。
+
+### 23.7 结论
+
+1. **双尺子接入后确实提升通过组质量**（OOS 中位 +8.69% → +12.29%，正收益 66% → 75%，回撤 −34.78% → −32.36%），方向正确。
+2. **但增益只有 +3.60pp，不是 +11.01pp** —— 因为 `mean_rho` 与 `train_ic` 相关 0.714，真正的增量来自 `k20`（47 次触发 / 87%）。
+3. **§22.5 的「价值最高的一条」判断要下调**。它仍然值得做（+3.60pp 是免费且已验证的），但不是决定性的那一刀。
+4. **决定性的那一刀仍在 §20.5 缺陷 V**（`enforce_nav_gates=False`，ML 实测超额 −17.48% 判 `passed=True`）——那是「把亏损判成通过」，量级是 −17.48% vs +12.29%，不是一个层级的问题。
+
+### 23.8 复现
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests\test_stage_two_dual_ruler.py -q
+.venv\Scripts\python.exe scripts\verify_dual_ruler_gate.py
+```
+
 
 
 
