@@ -3370,6 +3370,105 @@ registry 侧 `metrics.engine_gate.*` **只存结果、不存参数**（`amount_q
 .venv\Scripts\python.exe -m pytest tests\test_engine_gate_buffer_band.py -q
 ```
 
+---
+
+## 26. 漂移主因确认：`amount_q`，以及 `promote_candidates.py` 的 B-01 陷阱
+
+§25 把口径漂移定为头号问题（12.77pp / 符号一致率 58.6%），但没定位到是哪个参数。本轮定位到了，并顺手挖出重放脚本一个会打挂整机的坑。
+
+### 26.1 `amount_q` 就是主因
+
+`promote_candidates.py`（历史生产晋升路径）只传 `delivery_policy`，**没有任何地方显式设置 `amount_q`**：
+
+```python
+submit_service = FactorSubmitService(
+    service, factorlib_path=..., registry_path=..., expr_dir=...,
+    repo_root=root, research_mode=mode,
+    delivery_policy=(cfg.research_spec or {}).get("delivery_policy"),   # 无 amount_q
+)
+```
+
+`delivery_policy.production.engine_gate` 里也没有这个键 ⇒ 判定处回落 `trading_config.AMOUNT_Q = 0.2`。
+
+而批量重采脚本（`_engine_gate_full152_aq0.json`）用的是 `amount_q=0.0`。
+
+**两个数直接对上 §21 的实测：**
+
+| 口径 | `amount_q` | OOS/全池超额中位 |
+|---|---:|---:|
+| 存量 registry | **0.2**（回落） | **−9.35%** |
+| 批量重采 | **0.0** | **+3.42%** |
+| 差额 | — | **12.77pp** |
+
+§21 独立测过 `aq0.3` vs `aq0`：`aq0` 更好 **98/133 = 74%**，差 **+9.77pp**。量级与 12.77pp 同阶（余下 3pp 来自窗口差异）。
+
+⇒ **§25.4 那个「无法反推的 23pp」现在反推出来了：不是窗口，是 `amount_q`。**
+
+### 26.2 但 `amount_q=0.2` 不该无脑改成 0
+
+`AGENTS.md` 规定「ML gate 必须用 `--gate-amount-q 0`」，理由是 ML 组合的 alpha 尾部全在低流动性档（top10 的 am20 中位 0.12~0.45 亿，低于全市场 20% 分位）。
+
+**但单因子晋升（`promote_candidates`）和 ML 组合门禁是两个口径，不能直接对齐：**
+
+- `amount_q=0.2` 剔除 am20 最低 20%，是**单因子可交易性**的保守假设；
+- `amount_q=0` 吃低流动性溢价，容量受限（10 万级可执行，千万级不可行）。
+
+⇒ **本轮不改这个默认值。** 要做的是让它**可追溯**（§25.7 的 `eval_params` 已落地），而不是悄悄改口径 —— 悄悄改会让 152 条存量记录和新记录不可比，问题只会更糟。
+
+### 26.3 `promote_candidates.py` 的 B-01 陷阱（已修）
+
+为了让新 `eval_params` 落进存量 152 条记录，本轮尝试跑 `promote_candidates.py --all`。**启动 20 秒就触发红线：**
+
+```
+B-01: CNE panel 缓存未命中 → 全量重建（start=2020-01-01 include_fundamentals=False
+focus=全量）。内存峰值预计 ≥ 14.2 GB
+```
+
+立即杀进程（PID 72024），registry 未被改动。
+
+**根因（缓存覆盖表实测，共 8 份）：**
+
+| 缓存 | start | end | funda | 列 |
+|---|---|---|---|---:|
+| `7b41f8f26e6325f5` | 2024-12-13 | 2026-10-27 | **False** | 178 |
+| `2de64c4b259a930d` | 2026-06-01 | 2026-11-24 | **False** | 178 |
+| `a95edfcbb612556f` | 2026-09-20 | 2026-11-20 | **False** | 178 |
+| **`d0ce05c81aeb1493`** | **2019-10-01** | **2026-11-30** | **True** | 232 |
+| `3b8f4f0b71f66c4a` | 2021-04-01 | 2024-12-31 | True | 214 |
+| `3af83473db603745` | 2023-04-01 | 2026-11-30 | True | 232 |
+| `c62d20d8bb339d5e` | 2025-05-01 | 2026-11-30 | True | 230 |
+| `14d6bd659d2951f0` | 2025-10-21 | 2026-11-29 | True | 230 |
+
+**`funda=False` 的缓存最早只到 2024-12-13，而候选 `ingest_config` 普遍要 2020-01-01 起** ⇒ `technical` 模式（`include_fundamentals=False`）**必然 100% 触发全量重建**，每次约 15.3 GB 峰值（实测，比预估的 14.2 GB 还高）。
+
+这不是偶发，是**结构性缺陷**：只要候选早于 2024-12-13，重放就必炸。
+
+**修复**（`0233d95`）：
+
+- 抽出 `_resolve_funda(mode, include_fundamentals)`，override 优先、否则回落 `mode.startswith("fundamental")` 保持原语义；
+- `_mode_config` / `_promote_one` 两处原先各自硬写同一表达式，统一走它；
+- 新增 `--include-fundamentals`（默认 `None` = 不改行为），日志打印实际生效值。
+
+加了开关后 `--mode technical --all --include-fundamentals` 命中 `d0ce05c81aeb1493`（2019-10-01 起），无 B-01，正常运行（峰值 15.3 GB 是展开 232 列 × 819 万行的固有体积，不是重建）。
+
+### 26.4 状态
+
+| 项 | 状态 |
+|---|---|
+| `eval_params` 留痕 | ✅ `b95824f` |
+| `--include-fundamentals` | ✅ `0233d95` |
+| 存量 152 条 registry 补 `eval_params` | ⏳ 重放进行中 |
+| `amount_q` 默认值 | 保持 0.2（不擅自改口径） |
+
+### 26.5 复现
+
+```powershell
+# 先看是否会炸
+.venv\Scripts\python.exe scripts\promote_candidates.py --dry-run --mode technical --include-fundamentals
+# 真跑（必须带 --include-fundamentals，否则 B-01）
+.venv\Scripts\python.exe scripts\promote_candidates.py --mode technical --all --include-fundamentals
+```
+
 
 
 
