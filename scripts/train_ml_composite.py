@@ -12,7 +12,7 @@
 - data/stock/pred_demo.parquet（date,code,score 长表 → 回测/前端 pred 因子通道）
 
 用法：
-  python scripts/train_ml_composite.py --model both --train-months 18 --step-months 6
+  python scripts/train_ml_composite.py --model both --train-months 12 --step-months 6
   python scripts/train_ml_composite.py --scheme hrp --no-gate --no-write-pred  # 简单加权：不拟合模型
   python scripts/train_ml_composite.py --label-days 5 --sample-step-days 5    # 调仓节拍对齐采样（截面日粒度=调仓频率）
 """
@@ -129,17 +129,34 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--mining-end", default="auto", help="时间隔离边界（YYYY-MM-DD 或 auto=因子库最晚 created_at）")
     ap.add_argument("--end", default=None, help="数据截止日（默认取数据源最新交易日）")
     ap.add_argument("--decay-months", type=int, default=12, help="衰减对照表的 mining 窗口长度")
-    ap.add_argument("--train-months", type=int, default=18)
+    # 默认 18 → 12（2026-12-06，docs §50，缺陷 BZ）。改的是口径，理由如下：
+    #
+    # holdout 口径可用 OOS = end(2026-09-30) − mining_end(2024-12-31) = 638 天。
+    # --train-months 直接决定剩多少天做 OOS，进而决定折数与年化放大倍数：
+    #   train_months  训练日历天  剩OOS  完整折  总折  年化指数
+    #        18          550       88     0      1     4.14
+    #        12          366      272     1      2     1.34
+    #         9          275      363     1      2     1.00
+    #         6          184      454     2      3     0.81
+    #
+    # 18 个月只剩 88 天，连一个完整 6 个月折都不到，只能出**截断折**：实测
+    # 325 条 fold 级 OOS IC 里，folds=1 的 8 条中位 **−0.0310**（仅 1/8 为正），
+    # 而 folds>=2 的 317 条中位 **+0.0683**（84/86 为正）。同一个指标在 1 折上
+    # 是负的——那不是策略失效，是 88 天（≈59 交易日）的 IC 估计标准误约
+    # 1/sqrt(59) ≈ 0.13，比 IC 本身大一个量级。
+    #
+    # 选 12 不选 9/6：12 个月出 2 折且训练有 366 天（245 交易日）样本；9 个月
+    # 只有 275 天训练样本，6 个月 184 天更薄。12 是「2 折 + 训练样本够」的平衡点。
+    # 年化指数从 4.14 降到 1.34，也把短窗口放大效应砍掉三分之二。
+    ap.add_argument("--train-months", type=int, default=12)
     ap.add_argument(
         "--min-oos-months", type=int, default=12,
         help="OOS 覆盖窗口的告警下限（月，默认 12）。只告警不改折生成：低于此值时打印"
-             "放大倍数与成因（docs §40.9/§40.10，缺陷 AY）。成因是 tuning 模式 "
-             "mining_end 对齐 DEFAULT_TRAIN_END 以「留出 2023~2024 作为安全 OOS 验证段」"
-             "（24 个月），而 --train-months 默认 18 会吃掉其中四分之三，实测 "
-             "20261204_204824 只剩 183 天。excess_annual 是年化指标，按 "
-             "compute_metrics 的 (1+total)**(244/n_trading_days) 放大：183 日历天约 "
-             "122 交易日 ⇒ 指数 2.00。调小 --train-months（12 ⇒ 366 天）或前推 "
-             "--mining-end（接受 in-sample 风险）",
+             "放大倍数与成因（docs §40.9/§40.10，缺陷 AY；§50 订正——本参数**不决定"
+             "折数**，折数只由 --train-months / --step-months 决定）。按 holdout 口径"
+             "可用 OOS = end − mining_end = 638 天，--train-months 18 吃掉 550 天只剩"
+             "88 天，连一个完整折都不到，输出 1 个截断折且 excess_annual 年化指数 4.14；"
+             "12 个月剩 272 天 ⇒ 2 折、指数 1.34。默认已由 18 改为 12（docs §50.3）",
     )
     ap.add_argument("--step-months", type=int, default=6, help="OOS 折长")
     ap.add_argument("--purge-days", type=int, default=5, help="train/OOS 之间 purge gap 交易日数")
@@ -839,8 +856,10 @@ def main() -> None:
     # ── OOS 覆盖窗口体检（docs §40.9/§40.10，缺陷 AY）──────────────────────────
     # 设计与默认参数在这里互相矛盾：tuning 模式把 mining_end 对齐
     # DEFAULT_TRAIN_END 以「留出 2023~2024 作为安全 OOS 验证段」（24 个月），
-    # 但 --train-months 默认 18 会吃掉其中 75%。实测 20261204_204824 只剩
-    # 183 天，excess_annual 因此被放大 2 倍（年化指标，W 天放大 250/W）。
+    # 但 --train-months 原默认 18 会吃掉其中 86%（docs §50.3：638 天里吃掉
+    # 550 天，只剩 88 天做 OOS，连一个完整 6 个月折都不到）。默认已在
+    # 2026-12-06 改为 12（剩 272 天 ⇒ 2 折）。本条告警保留：显式传回 18
+    # 时仍会提示，因为那会重新造出 folds=1 的截断折（IC 中位 −0.031，1/8 为正）。
     # 安全段本身稀缺（tuning 模式 panel_end 硬锁 2024-12-31，不能延长），
     # 浪费即永久损失。
     # **只算、只告警、只落盘，不改折生成** —— 改折会让历史 run 不可比。
@@ -1204,10 +1223,11 @@ def main() -> None:
             # 折数入档 + 折数下限（docs §50，缺陷 CA）。从 88 个 report 的
             # fold_metrics 抽出 325 条 fold 级 OOS IC，按折数拆开是断崖：
             # folds=1 IC 中位 −0.0310（1/8 为正），folds>=2 的 317 条 +0.0683
-            # （84/86 为正）。`--train-months 18` 吃掉 547 天、只剩 184 天，
-            # 因 min_oos_months=6 刚好过线就只出 1 折 —— 2026-10 那批 blind_*
-            # run 全是这样，测出净 alpha −48%，被读成「策略失效」，实际是
-            # 单期 29~63 个交易日的 IC 估计不可靠。
+            # （84/86 为正）。成因（§50.3）：`--train-months 18` 吃掉 638 天里的
+            # 550 天，只剩 88 天，连一个完整 6 个月折都不到 —— 2026-10 那批
+            # blind_* run 全是这样，测出净 alpha −48%，被读成「策略失效」，
+            # 实际是单期 29~63 个交易日的 IC 估计标准误（≈0.13）比 IC 本身
+            # 大一个量级。默认值已由 18 改为 12（272 天 ⇒ 2 折）。
             n_folds=len(folds),
         )
         gm = gate_result.get("metrics") or {}
