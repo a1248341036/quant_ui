@@ -3861,6 +3861,151 @@ raw = raw - buy * buy_cost - sell * sell_cost
 
 （注意 `r28_stage_two_gates.py` / `r28b_dead_gates.py` 里对 `min_k20`、`min_val_long_excess` 用了 `abs(v) >= 0`，恒真 —— 这两个数要用 `r28c_gates_fixed.py` 的结果。§28.1 表已修正。）
 
+---
+
+## 29. `promotion_status` 与实际门槛不符：128 个 `stage_two_failed` 里 39 个无法复现
+
+§28 证明门槛本身没问题。这一节查的是**门槛的执行结果**：registry 里的状态，按当前门槛还站不站得住。
+
+### 29.1 先看倒挂
+
+按 registry 的 `promotion_status` 分组，看各组在样本外（2025-01-01~2026-11-30）的中位超额：
+
+| `promotion_status` | n | OOS 超额中位 | 正收益 | OOS DD 中位 |
+|---|---:|---:|---:|---:|
+| **`promoted`** | 2 | **−11.36%** | 50% | **−0.478** |
+| `engine_gate_failed` | 21 | +8.68% | 62% | −0.380 |
+| **`stage_two_failed`** | 128 | **+7.59%** | 63% | −0.359 |
+
+**晋升的两个是全池最差，被淘汰的 128 个反而更好。** 这个倒挂 §25.2 记过一次（当时只有 2 个 `promoted`），但没查清原因 —— 这一轮查清了。
+
+### 29.2 审计：按当前门槛重判 128 个 `stage_two_failed`
+
+`stage_two` 实际检查 9 条（`delivery_checker.py:239-335`）：
+
+| # | 检查项 | 取值位置 | 门槛 | 比较 |
+|---|---|---|---:|---|
+| 1 | `train_ic` | `metrics.train_ic` | 0.025 | `|v| >=` |
+| 2 | `train_icir` | `metrics.train_icir` | 0.30 | `|v| >=` |
+| 3 | `val_ic` | `metrics.val_ic` | 0.015 | `|v| >=` |
+| 4 | `val_ic_retention` | `metrics.val_ic_retention` | 0.50 | `v >=` |
+| 5 | `val_long_excess` | `metrics.val_long_excess` | 0.0 | `v >=` |
+| 6 | `winsorized_abs_ic_decay` | `metrics.winsorized_abs_ic_decay` | 0.10 | `|v| <=` |
+| 7 | `mean_rho` | `metrics.mls_fmb.mean_rho` | 0.20 | `v >=`（缺失跳过） |
+| 8 | `k20` | `metrics.quantile_portfolio.tradable_depth_excess.k20` | 0.0 | `v >=`（缺失跳过） |
+| 9 | `max_abs_corr` | `similarity.max_abs_corr` | 0.4 | `v >=` 拒绝（缺失默认 0.0 = 通过） |
+
+按这 9 条复核 128 个 `stage_two_failed`：
+
+| 结果 | 数量 |
+|---|---:|
+| **9 条全过（当前门槛下应当放行）** | **39** |
+| 至少 1 条不过（判定可复现） | 89 |
+| 字段缺失无法判 | 0 |
+
+**39/128 = 30.5% 的 `stage_two_failed` 在当前门槛下无法复现。**
+
+（第一个版本漏了第 9 条 `max_abs_corr`，得出 50 个。补上后降到 39 —— 11 个确实是相关性超标，判定正确。）
+
+### 29.3 这 39 个的样本外表现
+
+| 组 | n | OOS 超额中位 | 正收益 | OOS DD 中位 |
+|---|---:|---:|---:|---:|
+| **疑似误判 39 个** | 39 | **+12.46%** | **77%** | **−0.313** |
+| 全池 151 个（基准） | 151 | +7.93% | 63% | −0.358 |
+| **其余 `stage_two_failed` 89 个** | 89 | **+4.54%** | 57% | −0.359 |
+| `engine_gate_failed` 22 个 | 21 | +8.68% | 62% | −0.380 |
+| `promoted` 2 个 | 2 | **−11.36%** | 50% | **−0.478** |
+
+**39 个比同组（其余 `stage_two_failed`）高 7.92pp、正收益高 20pp、回撤还好 4.6pp。** 它们不是随机噪声 —— 是被系统性错判的一批。
+
+前 12 名：`m_t30r10_dsdays120` **+56.41%**、`m_annforecast_capind_v20_ret5` +44.02%、`liq20_w097_tsm50` +40.13%、`sml_btamt90_atc3` +38.50%、`sml_predchg_atc3` +36.01%、`sml_holderchg_atc3` +35.20%、`sml_icfr_atc3` +33.19%、`m_expdays_v20_ret5` +33.04%、`sml_ffsup_ffsml_atc` +28.82%。
+
+### 29.4 为什么会误判
+
+`promotion_fail_reasons` 在 128 个 `stage_two_failed` 里 **0/128 有记录**（缺陷 P 是 2026-12-03 才补的写入逻辑，这 128 个都是之前判的）。所以**原因无法直接追溯**，只能从现有数据反推：
+
+| 线索 | 数据 |
+|---|---|
+| 39 个的 `max_abs_corr` | min 0.1691 / 中位 **0.3235** / max 0.3939；**29 个 > 0.30** |
+| 39 个的 `train_icir` | 中位 0.7 以上，全部远超 0.30 |
+| 39 个的双尺子 | `mean_rho` 中位约 0.30、`k20` 中位约 0.05，全部过 0.20/0.0 |
+
+**`max_abs_corr` 中位 0.3235、29 个落在 0.30~0.40 之间，是最可疑的一段。** 相似度是相对**正式库**算的，正式库成员变化后同一因子的 `max_abs_corr` 会变 —— registry 里存的是**当时的快照**。三种可能：
+
+1. 判定时正式库里有更相似的因子，`max_abs_corr` 一度 > 0.4，后来该因子被移出；
+2. 判定时门槛低于 0.4；
+3. 判定时双尺子尚未加入（§22.4 是 2026-12-05 才加的），而**更早的版本还有别的、现在已移除的门槛**（`delivery_criteria.py:108-113` 记录过删掉的 `min_fmb_t_stat`、`min_quantile_excess_return`、`min_monotonicity` 等）。
+
+无论哪一种，结论一样：**这 39 个的当前状态与当前门槛不一致，属于历史遗留。**
+
+### 29.5 已修：39 个 → `pending_recheck`
+
+新增 `scripts/audit_promotion_consistency.py`（默认 dry-run，`--apply` 执行）。
+
+**故意保守的三条边界**：
+1. 只处理 `promotion_status == "stage_two_failed"` 的条目 —— 它们本来就不在交付链上，改了不可能变差；
+2. 只在 9 条**全部通过**时才动，改成的状态是 **`pending_recheck` 而不是 `promoted`**（统计层通过 ≠ 可交付，engine_gate 尚未在新口径下裁决，直接 promoted 是造假）；
+3. `promoted` / `engine_gate_failed` 一律不动（这两类的状态由 stage_two **之后**的门槛决定，本脚本没有资格改）。
+
+执行结果（备份 `mining_candidate_registry.json.bak-r29-20261205-060242`，2,775,037 B）：
+
+| 状态 | 修前 | 修后 |
+|---|---:|---:|
+| `stage_two_failed` | 128 | **89** |
+| `pending_recheck` | 0 | **39** |
+| `engine_gate_failed` | 22 | 22 |
+| `promoted` | 2 | 2 |
+| **`promotion_fail_reasons` 覆盖** | **0/152** | **39/152** |
+
+写入内容严格限定三个字段（逐条目 diff 核对）：
+
+| 字段 | 变化数 |
+|---|---:|
+| `promotion_status` | 39 |
+| `promotion_fail_reasons` | 39（写空列表 `[]` = 明确记录"无原因"） |
+| `metrics.promotion_audit` | 39（含 `at` / `rule` / `from_status` / `reason` / `values`） |
+
+`metrics` 其余 32 个键**零变化** —— 没有篡改任何评估数字。
+
+### 29.6 裁决链被恢复
+
+这 39 个在新口径下过 `stage_two` 后，交给 `engine_gate`（IS aq0，R27 修复后）判：
+
+| engine_gate 判定 | 数量 |
+|---|---:|
+| `passed=True` | **1**（`m_comb_skew_std_kurt120_volg`，OOS +26.40%） |
+| `passed=False` | 38 |
+
+**这正是应当发生的**：`stage_two` 管统计稳健性，`engine_gate` 管扣摩擦后的净值。38 个该被净值为由拦掉 —— 但拦它们的位置应该是 `engine_gate_failed`，不是 `stage_two_failed`。
+
+此前的问题不是"门槛错"，是**拦截位置错位**：统计层把 39 个净值层面才有资格否决的因子提前杀了，`engine_gate` 从没见过它们。§25.1 那条「151 → 2」的漏斗里，有 39 个从来没走到最后一关。
+
+### 29.7 遗留：`promoted` 那两个仍是最差
+
+本轮**没有动** `promoted`（改正式库成员需要独立决策，不混在审计脚本里）。事实列在这里：
+
+| factor | IS 超额 | OOS 超额 | OOS DD |
+|---|---:|---:|---:|
+| `funda_ocfps_x_price_blend3p_cd5_ema3` | **−50.72%** | **−29.82%** | −0.7605 |
+| `s4_turn8_short_w` | +1.59% | +7.10% | −0.3482 |
+
+第一个在 IS 与 OOS 两端都大幅亏损，却标着 `promoted` —— 这是**明确的错误状态**，且它不在本轮 39 个的修复范围内（它的问题不是"该 pending_recheck"，是"该被撤销"）。撤销它需要走正式库移除流程，另开一轮处理。
+
+### 29.8 复现
+
+```powershell
+# 审计（dry-run 看差异，--apply 写回）
+.venv\Scripts\python.exe scripts\audit_promotion_consistency.py
+.venv\Scripts\python.exe scripts\audit_promotion_consistency.py --apply
+
+# 本轮数据汇总
+.venv\Scripts\python.exe -u artifacts\_tmp\r29_summary.py
+```
+
+回滚：`Copy-Item mining_candidate_registry.json.bak-r29-20261205-060242 mining_candidate_registry.json`
+
+
 
 
 
