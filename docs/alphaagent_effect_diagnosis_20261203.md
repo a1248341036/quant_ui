@@ -940,3 +940,43 @@ val 窗口 2023-01-01~2024-12-31、5 万级资本、周频、单因子门禁默�
 2. **`trading_config.gate_policy()` 全仓零调用点**（本轮 grep 确认），是死代码；`AMOUNT_Q=0.2` 与 `run_backtest` 签名默认 `0.3` 的不一致因此从未暴露。清理它或把它接进真链路，二者选一。
 3. **`core/paper/rebalance.py:90` 硬编码 `0.2`**（模拟盘链路口径），与引擎 0.3 不一致——模拟盘与回测不是同一个流动性假设。
 4. **`GATE_FREQ='weekly'` vs 交付月频**、**`GATE_SLIPPAGE_BPS=0.0` vs 实盘成本**：这两处也是「评估口径 ≠ 交付口径」，但在 `enforce_nav_gates=False` 的当前设置下不裁决结果，优先级低于第 1 条。
+
+### 12.17 缺陷 D 与 I 的重新定性（两处自我纠正）
+
+**D（ICIR × n_days 耦合）：已在 2026-10-26 修复，从清单移除。**
+
+`alphaagent/factor/metrics/ic.py:162` 的 `cs_ic_summary` 已经做了三件事：按持有期去重叠重采样（`daily_ic.iloc[::hold]`）、并列输出名义重叠口径 `icir_overlap`、以及 Newey-West t 与有效样本数 `ic_t_nw`/`ic_n_eff`，并用 `icir_caliber` 显式标注口径。`plugins.py:185-191` 把四个字段一起落库。**本轮确认：`hold > 1` 时主口径 ICIR 不再与 n_days 耦合，这个缺陷已经关掉。**
+
+**I（`evaluation_evidence` vs `metrics` 窗口语义）：判定口径是对的，错的是落库字段名。**
+
+先给数据。152 个候选**全部**是 `eval_start=2020-01-01, eval_end=2024-12-31`，`n_days` 中位 **1210**；而 `evidence.train[0].summary.n_days` 中位 **726**。同一候选 `ov_gap_w20_q05_e3` 的两套数字：
+
+| 字段 | IC | ICIR | n_days |
+|---|---|---|---|
+| `metrics.ic` / `metrics.icir` | −0.029161 | — | **1211** |
+| `evidence.train[0].summary` | −0.016862 | −0.3013 | **727** |
+
+**但判定链路本身没错。** `submit.py:731-733` 传给 `StageOneStats` 的是 **`metrics_train`**，`delivery_checker.py:367` 的签名形参就叫 `metrics_train`，两者都是 train-only 727 天。`StageTwoStats` 读 `evidence["train_metrics"]` / `["val_metrics"]`，也是分段口径。**所以 `StageOneStats` docstring 里那句「train-only 窗口」是真的，我原先怀疑它读全窗口是读错了调用链。**
+
+**真正的问题在落库字段的命名：**
+
+| 键 | 实际窗口 | 天数 |
+|---|---|---|
+| `metrics.ic` / `metrics.icir` | 全窗口（train+val） | 1210 |
+| `metrics.train_ic` / `train_icir` | train-only | 726 |
+| `metrics.test_ic` / `test_icir` | 盲测段 | — |
+
+**`ic` 和 `train_ic` 只差五个字符，窗口差 484 个交易日、IC 差 1.7 倍。** 而 `evidence.train.summary` 只在 **11 / 152** 个候选里存在（`evaluation_evidence.train` 类型分布：list 26 / None 122 / dict 4）。
+
+**两套口径的过线比例（n=152，`train_ic`/`train_icir` 覆盖率 152/152）：**
+
+| 门槛 | 全窗口 `ic`/`icir` | train-only | 判反个数 |
+|---|---|---|---|
+| \|IC\| ≥ 0.020 | 145/152（95%） | 152/152（100%） | **7（4.6%）** |
+| \|ICIR\| ≥ 0.28 | 136/152（89%） | 150/152（99%） | **14（9.2%）** |
+
+两口径 pearson **0.974** / spearman **0.931**。**train 口径系统性更宽松**（全窗口混入了 2023-2024 的 val 衰减），所以「用错字段」的方向是**过度保守**：只会漏掉合格因子，不会放坏因子进来。
+
+**这条缺陷的性质是「可审计性」而不是「判定错误」**，但危害真实——**任何基于 `registry["metrics"]["ic"]` 的事后分析都会得出与当初判定相反的结论**，包括我在第 2~5 轮做的几次统计。修复不需要动判定逻辑，只需要把 `metrics.ic` 改名成 `metrics.ic_full_window`（或加一个 `ic_caliber` 字段），让字段名自带窗口信息。
+
+**这也说明一件事：本轮之前「缺陷清单」里有一部分是**我读错了调用链**，不是代码错。已修/已澄清的：D（已修）、I（判定对，命名错）、N（第 8 轮自证伪）。仍然成立的：E（已修 `9fd6175`）、L（已修 `4952930`）、K、M（本轮已修）。
