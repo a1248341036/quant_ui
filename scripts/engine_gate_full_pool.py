@@ -239,6 +239,10 @@ def main() -> int:
                 "excess_sharpe": m.get("excess_sharpe"),
                 "sharpe": m.get("sharpe"),
                 "max_drawdown": m.get("max_drawdown"),
+                # 2026-12-05 补：原先漏了这一列，导致所有落盘结果都无法复核
+                # hold_overlap 门槛（docs §27 定位门槛方向性错误时只能改用 registry 的
+                # daily_overlap，跨了口径）。engine_gate 的 metrics 里本来就算了它。
+                "daily_overlap": m.get("daily_overlap"),
                 "avg_names": d.get("avg_num_hold"),
                 "invested_ratio": d.get("avg_invested_ratio"),
                 "n_rejections": d.get("n_rejections"),
