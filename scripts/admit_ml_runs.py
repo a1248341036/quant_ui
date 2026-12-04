@@ -1,0 +1,329 @@
+#!/usr/bin/env python
+"""ML run 准入选参筛选：只让「基准公允 + 折数足够」的 run 进入参数选择。
+
+## 为什么需要这个脚本（docs §51、§52）
+
+存量 85 个 `gate.enabled` 的 stacking run 里，同一个 gate 指标在不同测量口径
+下差出一个量级。两个污染源：
+
+**污染一：基准选错**（docs §47、缺陷 BT）
+`core/engine/simulate.py:154` 的 benchmark 是**合格池等权**收益，不是市值加权
+指数。2024H2 那个等权小票池年化 +71.94%，任何低 β 组合都被判跑输。
+
+**污染二：折数不足**（docs §50、缺陷 BZ/CA）
+`--train-months 18` 吃掉 638 天可用 OOS 里的 550 天，只剩 88 天，连一个完整
+6 个月折都不到。88 天约 59 个交易日，IC 标准误 ≈ 1/sqrt(59) ≈ 0.13，比 IC
+本身大一个量级。
+
+**两者叠在同一批 run 上**（`folds=1` 的 11 个里 10 个落在 FAIR 档）：
+
+    bench档   folds   n    净α中位    毛α中位    净>0
+    FAIR      1       10   -48.32%   -42.20%    2/10
+    FAIR      >=2     23    +5.55%   +10.02%   13/23
+    BENCH-UP  1        1   +23.26%   +27.33%    1/1
+    BENCH-UP  >=2     35   -17.37%    -7.96%   10/35
+    BENCH-DN  >=2     16   +15.18%   +18.11%   11/16
+
+**同一档基准、同一批数据，只因折数不同，中位差 53.87 个百分点。** 全样本中位
+−3.44% 因此比干净池低 8.99pp——这就是「效果太差」这个感觉的来源。
+
+## 这个脚本做什么
+
+只读扫描 `artifacts/alphaagent/stacking/*/report.json`，对每个 `gate.enabled` 的
+run 判四态：
+
+    ADMIT              bench 公允（0 <= bench <= fair）且 folds >= min_folds
+    REJECT:bench       bench 过强或为负
+    REJECT:folds       折数不足，或 folds 字段缺失
+    REJECT:both        两者都不满足
+
+并输出干净池（ADMIT）的净/毛 alpha 统计，作为「这个项目真实 alpha 是多少」的
+可复现答案。
+
+## 作为库使用
+
+    from admit_ml_runs import admitted_run_ids
+    ids = admitted_run_ids()            # set[str]，可直接筛 run 目录
+
+## 用法
+
+    python scripts/admit_ml_runs.py
+    python scripts/admit_ml_runs.py --min-folds 3
+    python scripts/admit_ml_runs.py --fair-bench 0.25
+    python scripts/admit_ml_runs.py --csv clean_runs.csv --json clean_runs.json
+    python scripts/admit_ml_runs.py --quiet          # 只输出 ADMIT 的 run id
+
+## 已知局限（不要当它是绝对真理）
+
+1. **干净池的 23 个里 8 个是同一窗口**（`2025-01-27~2026-09-11`），高度相关，
+   独立样本约 14~16 个。脚本会打印窗口分布，别只看 n。
+2. **`--min-folds` 的下限是 2 不是 3**：2 折已能把年化指数从 4.14 降到 1.34，
+   且 IC 中位从 −0.031 翻到 +0.0683；要求 3 折会把 23 个砍到 5 个。
+3. **`gate.ruler` 在全部 85 个历史 report 里是空 `{}`**（缺陷 CE），所以口径
+   标签（freq/amount_q/enforce_*）一个都读不到，只能靠 `gate.freq` 和
+   `gate.window` 这两个恰好存在的字段。
+4. 本脚本只做**筛选**，不判断「这个 run 的策略好不好」。过了筛选也可能亏钱
+   （23 个里 10 个净 alpha 为负）。
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+# 复用基准公允性审计的实现，避免两份口径漂移（AGENTS.md 统一配置中心纪律）。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from audit_bench_fairness import (  # noqa: E402
+    DEFAULT_DOWN_BENCH,
+    DEFAULT_FAIR_BENCH,
+    _classify,
+    _derive_bench,
+    _iter_reports,
+)
+
+# 准入的最低折数。2 的依据见 docs §50.3 的六行折数表和 IC 断崖：
+#   folds=1  IC 中位 -0.0310（1/8 为正）  <- 单期 29~63 个交易日，SE ≈ 0.13
+#   folds>=2 IC 中位 +0.0683（84/86 为正）
+# 调大 = 更严格但样本枯竭（3 折只剩 5 个 run），调小 = 放进 1 折的噪声。
+DEFAULT_MIN_FOLDS = 2
+
+# 成本参数，与 core/trading_config.py 的 BUY_COST / SELL_COST 对齐。
+# 只在输出里估算「毛 alpha」（= 净 + 成本），不参与准入判定。
+BUY_COST = 0.00025
+SELL_COST = 0.00125
+REBALANCES_PER_YEAR = {"daily": 244.0, "weekly": 52.0, "monthly": 12.0}
+DEFAULT_REBALANCES = 52.0
+
+
+def _folds(rep: dict[str, Any]) -> int | None:
+    """`report["folds"]` 是**数量**不是列表（docs §50 踩过 len() 报 TypeError）。"""
+    v = rep.get("folds")
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and v == int(v):
+        return int(v)
+    return None
+
+
+def _turnover(rep: dict[str, Any]) -> float | None:
+    diag = (rep.get("gate") or {}).get("diagnostics") or {}
+    v = diag.get("avg_daily_turnover")
+    return float(v) if isinstance(v, (int, float)) else None
+
+
+def _freq(rep: dict[str, Any]) -> str:
+    g = rep.get("gate") or {}
+    # gate.ruler 在历史 report 里是空 {}，只有 gate.freq 可靠。
+    return str(g.get("freq") or "weekly").lower()
+
+
+def _gross_alpha(excess: float | None, turnover: float | None, freq: str) -> float | None:
+    """净 alpha + 年成本 ≈ 毛 alpha（docs §52.2）。
+
+    成本 = 换手 × (BUY+SELL) × 年调仓次数。注意 `avg_daily_turnover` 实际是
+    **每期单边换手**，不是日频（缺陷 BN），所以必须乘年调仓次数才对得上。
+    """
+    if excess is None or turnover is None:
+        return None
+    reb = REBALANCES_PER_YEAR.get(freq, DEFAULT_REBALANCES)
+    return excess + turnover * (BUY_COST + SELL_COST) * reb
+
+
+def collect(
+    root: Path,
+    fair: float,
+    down: float,
+    min_folds: int,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for run_id, rep in _iter_reports(root):
+        gate = rep.get("gate") or {}
+        if not gate.get("enabled"):
+            continue
+        m = gate.get("metrics") or {}
+        w = gate.get("window") or {}
+        annual = m.get("annual_return")
+        excess = m.get("excess_annual")
+        bm = gate.get("bench_metrics") or {}
+        bench = bm.get("年化收益")
+        if not isinstance(bench, (int, float)):
+            bench = _derive_bench(annual, excess)
+        verdict_bench = _classify(bench, fair, down)
+        nf = _folds(rep)
+        to = _turnover(rep)
+        freq = _freq(rep)
+
+        # 两个筛子分开判，最后合成四态，这样输出能说清「为什么被拒」。
+        bench_ok = verdict_bench == "FAIR"
+        folds_ok = nf is not None and nf >= min_folds
+
+        if bench_ok and folds_ok:
+            state = "ADMIT"
+        elif not bench_ok and not folds_ok:
+            state = "REJECT:both"
+        elif not bench_ok:
+            state = "REJECT:bench"
+        else:
+            state = "REJECT:folds"
+
+        rows.append(
+            {
+                "run": run_id,
+                "state": state,
+                "window": f"{str(w.get('start'))[:10]}~{str(w.get('end'))[:10]}",
+                "freq": freq,
+                "folds": nf,
+                "annual": annual,
+                "excess": excess,
+                "gross": _gross_alpha(excess, to, freq),
+                "bench": bench,
+                "bench_verdict": verdict_bench,
+                "turnover": to,
+                "excess_sharpe": m.get("excess_sharpe"),
+                "max_drawdown": m.get("max_drawdown"),
+                "gate_passed": gate.get("passed"),
+            }
+        )
+    return rows
+
+
+def admitted_run_ids(
+    root: str | Path = "artifacts/alphaagent/stacking",
+    fair: float = DEFAULT_FAIR_BENCH,
+    down: float = DEFAULT_DOWN_BENCH,
+    min_folds: int = DEFAULT_MIN_FOLDS,
+) -> set[str]:
+    """库接口：返回通过准入的 run id 集合。"""
+    rows = collect(Path(root), fair, down, min_folds)
+    return {r["run"] for r in rows if r["state"] == "ADMIT"}
+
+
+def _fmt(v: Any) -> str:
+    if not isinstance(v, (int, float)):
+        return "     -"
+    return f"{v:+7.2%}"
+
+
+def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float) -> None:
+    n = len(rows)
+    print(f"扫描到 gate.enabled 的 run: {n}")
+    print(f"  准入条件: bench 年化在 [{down:.0%}, {fair:.0%}] 且 folds >= {min_folds}")
+    print()
+
+    order = ["ADMIT", "REJECT:bench", "REJECT:folds", "REJECT:both"]
+    label = {
+        "ADMIT": "通过",
+        "REJECT:bench": "基准不合格",
+        "REJECT:folds": "折数不足",
+        "REJECT:both": "两者都不合格",
+    }
+    print(f"{'状态':14s} {'n':>4s} {'净α中位':>9s} {'毛α中位':>9s} {'净>0':>8s}")
+    print("-" * 52)
+    for st_ in order:
+        v = [r for r in rows if r["state"] == st_]
+        if not v:
+            continue
+        ex = [r["excess"] for r in v if isinstance(r["excess"], (int, float))]
+        gr = [r["gross"] for r in v if isinstance(r["gross"], (int, float))]
+        med_ex = sorted(ex)[len(ex) // 2] if ex else None
+        med_gr = sorted(gr)[len(gr) // 2] if gr else None
+        pos = sum(1 for x in ex if x > 0)
+        print(
+            f"{label[st_]:14s} {len(v):4d} {_fmt(med_ex):>9s} {_fmt(med_gr):>9s} "
+            f"{pos:3d}/{len(ex):<4d}"
+        )
+
+    clean = [r for r in rows if r["state"] == "ADMIT"]
+    print()
+    if not clean:
+        print("干净池为空。检查 --fair-bench / --min-folds 是否过严。")
+        return
+
+    ex = [r["excess"] for r in clean if isinstance(r["excess"], (int, float))]
+    gr = [r["gross"] for r in clean if isinstance(r["gross"], (int, float))]
+    print(f"== 干净池 n={len(clean)}（这就是「项目真实 alpha」的可复现答案）==")
+    if ex:
+        print(f"  净 alpha 中位 {_fmt(sorted(ex)[len(ex) // 2])}  "
+              f"合计为正 {sum(1 for x in ex if x > 0)}/{len(ex)}")
+    if gr:
+        print(f"  毛 alpha 中位 {_fmt(sorted(gr)[len(gr) // 2])}")
+
+    # 窗口集中度：干净池里有多少个 run 是同一窗口（独立样本的真正上限）。
+    from collections import Counter
+
+    wins = Counter(r["window"] for r in clean)
+    top_win, top_n = wins.most_common(1)[0]
+    print(f"  窗口数 {len(wins)}，最大同窗口 {top_n} 个（{top_win}）")
+    if top_n > len(clean) * 0.3:
+        print(f"  ⚠ 独立样本约 {len(wins)}~{len(clean)} 个，不能按 n={len(clean)} 报显著性")
+
+    print()
+    print(f"{'run':44s} {'窗口':26s} {'fq':8s} {'folds':>5s} {'净α':>8s} {'毛α':>8s}")
+    print("-" * 106)
+    for r in sorted(clean, key=lambda x: -(x["excess"] or -9e9)):
+        nf = r["folds"]
+        print(
+            f"{r['run'][:44]:44s} {r['window']:26s} {r['freq']:8s} "
+            f"{(nf if nf is not None else -1):5d} {_fmt(r['excess']):>8s} {_fmt(r['gross']):>8s}"
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="ML run 准入选参筛选（docs §51/§52）")
+    p.add_argument("--root", default="artifacts/alphaagent/stacking", help="stacking run 根目录")
+    p.add_argument("--fair-bench", type=float, default=DEFAULT_FAIR_BENCH,
+                   help=f"bench 年化上限，超过即判过强（默认 {DEFAULT_FAIR_BENCH}）")
+    p.add_argument("--down-bench", type=float, default=DEFAULT_DOWN_BENCH,
+                   help=f"bench 年化下限，低于即判下跌（默认 {DEFAULT_DOWN_BENCH}）")
+    p.add_argument("--min-folds", type=int, default=DEFAULT_MIN_FOLDS,
+                   help=f"最低折数（默认 {DEFAULT_MIN_FOLDS}，见 docs §50.3）")
+    p.add_argument("--csv", help="把全部 run 的判定结果写到 CSV")
+    p.add_argument("--json", help="把全部 run 的判定结果写到 JSON")
+    p.add_argument("--quiet", action="store_true", help="只输出 ADMIT 的 run id，每行一个")
+    args = p.parse_args(argv)
+
+    if args.min_folds < 1:
+        print("--min-folds 必须 >= 1", file=sys.stderr)
+        return 2
+    root = Path(args.root)
+    if not root.is_dir():
+        print(f"目录不存在: {root}", file=sys.stderr)
+        return 2
+
+    rows = collect(root, args.fair_bench, args.down_bench, args.min_folds)
+    if not rows:
+        print("没扫到任何 gate.enabled 的 report。", file=sys.stderr)
+        return 1
+
+    if args.quiet:
+        for r in sorted(rows, key=lambda x: x["run"]):
+            if r["state"] == "ADMIT":
+                print(r["run"])
+        return 0
+
+    report(rows, args.min_folds, args.fair_bench, args.down_bench)
+
+    if args.csv:
+        fields = list(rows[0].keys())
+        with open(args.csv, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(rows)
+        print(f"\nCSV 已写: {args.csv}")
+
+    if args.json:
+        Path(args.json).write_text(
+            json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"JSON 已写: {args.json}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
