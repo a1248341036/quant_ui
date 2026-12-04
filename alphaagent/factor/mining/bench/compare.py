@@ -63,6 +63,36 @@ def _extract_metric(sc: dict[str, Any], key: str) -> float | None:
     return None
 
 
+def _config_identity(meta: dict[str, Any]) -> tuple[str | None, str | None]:
+    """提取可比对的配置身份 ``(research_spec_hash, research_mode)``。
+
+    ``time_meta.config_hash`` 在仓库里存在**两套互不相容的格式**：
+      · ``bench.py`` 启动的 run → 取 ``bench_meta.json`` 的 12 位配置短哈希
+        （``compute_config_hash`` 对 HASH_FIELDS 求 sha256 前 12 位）；
+      · 监控 / API 启动的 run → 无 ``bench_meta.json``，合成
+        ``spec:<spec_hash>|mode:<mode>``。
+    直接字符串比较会产生两类错误结论：
+      1. **假不匹配**——老格式基线对全部新格式 run 恒不等。历史台账 8/8 记录
+         因此全是 ``INVALID_CONFIG_MISMATCH``，评测自 2026-09-27 起实际停摆；
+      2. **假匹配**——12 位短哈希**不含 research_spec 内容**，只含
+         ``research_spec_file`` 路径，spec 正文变更后短哈希不变，于是把不同
+         口径的两次 run 判成"配置一致"，给出误导性的变好/变坏结论。
+
+    两者都存在 ``research_spec_hash`` 与 ``research_mode``，语义统一，故以此判定。
+    老格式缺这两个字段时从 ``config_hash`` 里解析补齐。
+    """
+    spec = meta.get("research_spec_hash")
+    mode = meta.get("research_mode")
+    ch = str(meta.get("config_hash") or "")
+    if ch.startswith("spec:"):
+        body_spec, _, body_mode = ch[5:].partition("|mode:")
+        if not spec and body_spec and body_spec != "-":
+            spec = body_spec
+        if not mode and body_mode:
+            mode = body_mode
+    return (spec or None, mode or None)
+
+
 def compare_scorecards(
     curr_sc: dict[str, Any],
     base_sc: dict[str, Any],
@@ -70,12 +100,19 @@ def compare_scorecards(
     abs_tol_pp: float = 1.5,
 ) -> dict[str, Any]:
     """对比两份 scorecard，产出指标对比明细与总评。"""
-    # 检查配置哈希一致性
+    # 检查配置一致性：优先用 (research_spec_hash, research_mode) 身份比对，
+    # 两套 config_hash 格式混用时的假不匹配 / 假匹配见 _config_identity。
     curr_meta = curr_sc.get("time_meta") or {}
     base_meta = base_sc.get("time_meta") or {}
     curr_cfg_hash = curr_meta.get("config_hash")
     base_cfg_hash = base_meta.get("config_hash")
-    config_matched = bool(curr_cfg_hash and base_cfg_hash and curr_cfg_hash == base_cfg_hash)
+    curr_id = _config_identity(curr_meta)
+    base_id = _config_identity(base_meta)
+    if curr_id != (None, None) and base_id != (None, None):
+        config_matched = curr_id == base_id
+    else:
+        # 两侧都缺 spec/mode 身份（旧记录）时回落到原始字符串比较，保持历史行为。
+        config_matched = bool(curr_cfg_hash and base_cfg_hash and curr_cfg_hash == base_cfg_hash)
 
     det_items = []
     ref_items = []

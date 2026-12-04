@@ -246,6 +246,82 @@ def test_compare_config_mismatch():
     assert diff["config_matched"] is False
 
 
+def test_compare_config_matched_across_hash_formats():
+    """老格式基线 vs 新格式 run：同一 (spec, mode) 必须判为一致。
+
+    回归背景：time_meta.config_hash 有两套格式——bench.py 启动的 run 写 12 位
+    配置短哈希，监控/API 启动的 run 写 "spec:<spec_hash>|mode:<mode>"。基线冻结
+    时是后者，之后所有 bench run 是前者，字符串比较恒不等，导致台账 8/8 记录
+    全是 INVALID_CONFIG_MISMATCH、评测自 2026-09-27 起实际停摆。
+    """
+    base_sc = {
+        "run_id": "run_base_old_format",
+        "time_meta": {
+            "config_hash": "spec:abc123def456|mode:report",
+            "research_spec_hash": "abc123def456",
+            "research_mode": "report",
+        },
+        "headline": {"stage_one_yield_pct": 10.0},
+    }
+    curr_sc = {
+        "run_id": "run_curr_new_format",
+        "time_meta": {
+            "config_hash": "d4da7818f564",
+            "research_spec_hash": "abc123def456",
+            "research_mode": "report",
+        },
+        "headline": {"stage_one_yield_pct": 12.0},
+    }
+    diff = compare_scorecards(curr_sc, base_sc)
+    assert diff["config_matched"] is True
+    assert diff["overall"] != "INVALID_CONFIG_MISMATCH"
+
+
+def test_compare_config_mismatch_when_spec_changed_under_same_short_hash():
+    """短哈希相同但 research_spec 正文变了 → 必须判为不一致（防假匹配）。
+
+    短哈希只对 HASH_FIELDS 求值，其中 research_spec_file 是**路径**而非内容，
+    所以 spec 正文变更不会改动短哈希。若只比 config_hash，两次不同口径的 run
+    会被判成"配置一致"，进而给出误导性的变好/变坏结论。
+    """
+    base_sc = {
+        "run_id": "run_base",
+        "time_meta": {
+            "config_hash": "d4da7818f564",
+            "research_spec_hash": "spec_OLD",
+            "research_mode": "report",
+        },
+        "headline": {"stage_one_yield_pct": 10.0},
+    }
+    curr_sc = {
+        "run_id": "run_curr",
+        "time_meta": {
+            "config_hash": "d4da7818f564",
+            "research_spec_hash": "spec_NEW",
+            "research_mode": "report",
+        },
+        "headline": {"stage_one_yield_pct": 30.0},
+    }
+    diff = compare_scorecards(curr_sc, base_sc)
+    assert diff["config_matched"] is False
+    assert diff["overall"] == "INVALID_CONFIG_MISMATCH"
+
+
+def test_compare_config_mismatch_when_mode_differs():
+    base_sc = {
+        "run_id": "run_base",
+        "time_meta": {"config_hash": "spec:same_spec|mode:report"},
+        "headline": {"stage_one_yield_pct": 10.0},
+    }
+    curr_sc = {
+        "run_id": "run_curr",
+        "time_meta": {"config_hash": "spec:same_spec|mode:technical"},
+        "headline": {"stage_one_yield_pct": 10.0},
+    }
+    diff = compare_scorecards(curr_sc, base_sc)
+    assert diff["config_matched"] is False
+
+
 def test_ledger_record_and_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     fake_bench_dir = tmp_path / "bench"
     monkeypatch.setattr("alphaagent.factor.mining.bench.ledger.BENCH_DIR", fake_bench_dir)
