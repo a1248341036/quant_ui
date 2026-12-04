@@ -1195,6 +1195,19 @@ class FactorSubmitService:
             _eg = engine_gate_result.get("metrics")
             if isinstance(_eg, dict):
                 metrics["engine_gate"] = dict(_eg)
+            # 口径标签与诊断必须一起落库（docs §43，缺陷 BG）。
+            # 改前只取了 metrics 子字典，把 ruler/diagnostics/thresholds 全丢了——
+            # 结果 152 个因子的 metrics.engine_gate 只有 9 个裸数字，无 freq、无
+            # amount_q、无窗口长度、无 ST mask 标记。§37 说「同一因子五个口径源让
+            # excess_annual 移动 3.25 倍」，而这些数字恰恰不带任何口径标注，等于
+            # 每条都不可追溯。这里保持 engine_gate 原样（UI/下游读它，不改结构），
+            # 另加两个平级键承载标签与诊断。
+            _ruler = engine_gate_result.get("ruler")
+            if isinstance(_ruler, dict) and _ruler:
+                metrics["engine_gate_ruler"] = dict(_ruler)
+            _eg_diag = engine_gate_result.get("diagnostics")
+            if isinstance(_eg_diag, dict) and _eg_diag:
+                metrics["engine_gate_diagnostics"] = dict(_eg_diag)
 
         # 统计达标 → 先入候选池（registry_only）；Reviewer 意见只影响是否继续冲正式库。
         # 组合层收益指标（多头年化/夏普/回撤等）随候选记录落库（2026-09-11）：
