@@ -929,6 +929,10 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
         eg["capital"] = _bounded_number(eg.get("capital"), "engine_gate.capital", 10_000, 1_000_000_000)
     if eg.get("min_am20_yuan") is not None:
         eg["min_am20_yuan"] = _bounded_number(eg.get("min_am20_yuan"), "engine_gate.min_am20_yuan", 0, 1_000_000_000_000)
+    # 流动性分位下限（2026-12-03，docs 12.14）：0 = 不按分位剔除；上限 0.9 是
+    # 「剔掉九成池子」的荒谬边界，普通配置不会接近。None 表示沿用引擎默认（0.3）。
+    if eg.get("amount_q") is not None:
+        eg["amount_q"] = _bounded_number(eg.get("amount_q"), "engine_gate.amount_q", 0.0, 0.9)
 
     # ── label 与调仓频率强制一致（2026-10-04 用户定调，fail-closed）──────────────
     # 规则：engine_gate.freq 的持有期 == label 的持有期（daily↔1d、weekly↔5d、monthly↔20d）。

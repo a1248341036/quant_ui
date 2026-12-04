@@ -142,6 +142,16 @@ class EngineGateCriteria:
     slippage_bps: float = trading_config.GATE_SLIPPAGE_BPS
     max_participation: float = trading_config.GATE_MAX_PARTICIPATION
     min_am20_yuan: float = trading_config.GATE_MIN_AM20_YUAN
+    # 流动性**分位**下限（2026-12-03 审计，docs 12.14/12.15）：剔掉当日在册股票中
+    # am20 最低的 amount_q 比例。与 min_am20_yuan（**绝对金额**下限）互相独立——
+    # 前者随在册股票数浮动、后者是固定元数，两者同时 >0 等于对低流动性惩罚两次。
+    # **此前这个字段根本不存在**：policy 只允许 dataclass 已声明字段通过
+    # （delivery_criteria._fill 按 fields() 白名单过滤），所以 research_spec 里
+    # 就算写了 amount_q 也会被静默丢弃，engine_gate 一直回落 run_backtest 的
+    # 签名默认 0.3，而配置中心 AMOUNT_Q=0.2、注释写 0.2、ML 链路要求 0 —— 四个值。
+    # None = 沿用引擎默认（旧行为不变，向后兼容）；0.0 = 不按分位剔除，只由
+    # min_am20_yuan 兜底（实测负流动性因子的最优档，见 docs 12.15）。
+    amount_q: float | None = None
     min_excess_annual: float = trading_config.GATE_MIN_EXCESS_ANNUAL
     min_excess_sharpe: float = trading_config.GATE_MIN_EXCESS_SHARPE
     max_drawdown: float = trading_config.GATE_MAX_DRAWDOWN
