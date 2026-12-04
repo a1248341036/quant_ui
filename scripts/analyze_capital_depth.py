@@ -70,8 +70,14 @@ def auc(vals, labels):
 
 
 def main() -> int:
-    path = ROOT / "_probe_capital_depth_50000.json"
+    # 默认读「实验 A：掩码固定 k=20」的产出（可比口径）。
+    # 不带 _fixkN 后缀的那个文件是 --fix-mask-k 0 的成对掩码结果，基准池随 k 变化，
+    # 与实验 A 不可混用（见 docs 12.10/12.11）。
+    import sys as _sys
+    name = _sys.argv[1] if len(_sys.argv) > 1 else "_probe_capital_depth_50000_fixk20.json"
+    path = ROOT / name
     rows = json.load(open(path, encoding="utf-8"))
+    print("文件 =", name)
     print("因子数 =", len(rows))
 
     usable = [r for r in rows
