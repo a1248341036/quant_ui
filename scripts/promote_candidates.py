@@ -104,6 +104,31 @@ def _promote_one(
     dry_run: bool,
     include_fundamentals: bool | None = None,
 ) -> dict:
+    # 模式一致性硬保护（2026-12-05）：重放**必须**用因子自己记录的 research_mode。
+    # --mode 只用于挑候选池，不能拿来改写因子的运行口径。
+    #
+    # 实测事故：a10_turnf5_ds_w50_5d 原本 research_mode=technical_weekly /
+    # rebalance_freq=weekly，被 `--mode technical` 重放后写成 research_mode=technical /
+    # rebalance_freq=daily，连带 n_days 240→203、ic 0.0303→0.0286、max_abs_corr
+    # 0.2668→0.4509、facets 丢掉「基本面」、gate_scope 被填成 ic_icir_only。
+    # 只跑一条就把口径全改了 —— 152 条全量重放会把整个候选池的口径洗成 CLI 参数。
+    # 已从备份整份回滚。此处显式拒绝，宁可不跑也不能改口径。
+    orig_mode = str(entry.get("research_mode") or "").strip()
+    if orig_mode and orig_mode != str(mode):
+        return {
+            "factor_id": factor_id,
+            "action": "skipped_mode_mismatch",
+            "ok": True,
+            "stored": False,
+            "candidate_stored": False,
+            "promotion_status": entry.get("promotion_status"),
+            "skipped_reason": (
+                f"research_mode_mismatch: 因子记录为 {orig_mode}，"
+                f"重放模式为 {mode}；改口径会污染 n_days/ic/max_abs_corr/facets，拒绝执行"
+            ),
+            "expr_head": str(entry.get("expr") or "")[:120],
+        }
+
     dates = _candidate_dates(entry)
     ctx = StockEvalContext(
         panel_path=CNE_SOURCE,
@@ -226,7 +251,10 @@ def main() -> int:
                 dry_run=args.dry_run, include_fundamentals=args.include_fundamentals,
             )
             if args.dry_run:
-                print(f"      → dry-run：{result['expr_head'][:80]}")
+                if result.get("action") == "skipped_mode_mismatch":
+                    print(f"      ⚠ 跳过（口径不一致）：{result['skipped_reason']}")
+                else:
+                    print(f"      → dry-run：{result['expr_head'][:80]}")
                 continue
             status = result.get("promotion_status")
             stored = result.get("stored")

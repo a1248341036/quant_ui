@@ -3469,6 +3469,97 @@ focus=全量）。内存峰值预计 ≥ 14.2 GB
 .venv\Scripts\python.exe scripts\promote_candidates.py --mode technical --all --include-fundamentals
 ```
 
+### 26.6 更严重的问题：`promote_candidates.py --all` 会洗掉因子的运行口径
+
+**这是本轮最重要的发现，比 `amount_q` 漂移严重得多 —— 它直接改写数据。**
+
+#### 事故经过
+
+为让存量 152 条补上 `eval_params`，跑了 `--mode technical --all --include-fundamentals`。22 分钟后只处理完 **1 个**因子（每个要跑 stage_one + stage_two 全窗口 1615 天，约 22 分钟/个，152 个需 56 小时），当场停掉。
+
+比对备份，**唯一被改的就是那一条**，而它被改得面目全非：
+
+| 字段 | 重放前 | 重放后 |
+|---|---|---|
+| `research_mode` | **technical_weekly** | **technical** |
+| `rebalance_freq` | **weekly** | **daily** |
+| `n_days` | 240 | 203 |
+| `ic` | 0.03031 | 0.02862 |
+| `icir` | 0.47556 | 0.44861 |
+| `max_abs_corr` | 0.26683 | **0.45088** |
+| `facets` | 含「基本面」 | 丢掉基本面 |
+| `family` | 量能面×基本面×披露面 | 量能面×披露面 |
+| `gate_scope` | `null` | `ic_icir_only` |
+| `ingested_at` | 2026-10-21 | 2026-12-04 |
+
+**已从备份整份回滚**（`copy` 恢复，条目数 152/152 一致，无其他差异）。
+
+#### 根因
+
+`_promote_one()` 里 `FactorSubmitService(..., research_mode=mode, ...)` 的 `mode` 来自 **CLI 的 `--mode`**，不是 `entry["research_mode"]`。`--mode` 本意只是「挑哪个候选池」，实际却成了「把因子改写成哪种模式」。
+
+统一大库（2026-09-03）之后所有模式共用同一个 `candidate_main` registry，所以 `--mode` 的重放范围 = 整个池子，污染面 = 全体。
+
+#### 污染率实测
+
+`registry` 里 `research_mode` 的真实分布（152 条）：
+
+| research_mode | 条数 |
+|---|---:|
+| `technical_monthly` | **80** |
+| `technical` | 25 |
+| `fundamental_weekly` | 17 |
+| `technical_weekly` | 12 |
+| `fundamental` | 10 |
+| `report` | 6 |
+| 空 | 2 |
+
+`rebalance_freq` 分布：`monthly` **89**、`weekly` 58、`daily` 3、空 2。
+
+无论选哪个 `--mode` 重放，都会大面积改口径：
+
+| 重放参数 | 口径不一致 | 一致 | **污染率** |
+|---|---:|---:|---:|
+| `--mode technical` | 125 | 27 | **82.2%** |
+| `--mode fundamental` | 140 | 12 | **92.1%** |
+| `--mode technical_weekly` | 138 | 14 | **90.8%** |
+| `--mode technical_monthly` | 70 | 82 | **46.1%** |
+| `--mode fundamental_weekly` | 133 | 19 | **87.5%** |
+
+⇒ **`promote_candidates.py --all` 是一个会破坏数据的工具。** 用它「补全 registry」等于把整个候选池的调仓频率统一成 CLI 参数。
+
+#### 已修：模式一致性硬保护
+
+`_promote_one()` 开头新增检查，`entry["research_mode"]` 与重放 `mode` 不一致时直接返回 `skipped_mode_mismatch`，不执行、不写库：
+
+```python
+orig_mode = str(entry.get("research_mode") or "").strip()
+if orig_mode and orig_mode != str(mode):
+    return {"action": "skipped_mode_mismatch", "ok": True,
+            "skipped_reason": f"research_mode_mismatch: 因子记录为 {orig_mode}，"
+                              f"重放模式为 {mode}；改口径会污染 n_days/ic/max_abs_corr/facets，拒绝执行"}
+```
+
+`--dry-run` 也会打印 `⚠ 跳过（口径不一致）`，让人在跑之前就看到范围。
+
+#### 撤销此前建议
+
+**§20.8 第 2 条「重跑 `promote_candidates.py` 补全 registry 6 键」正式撤销。** 该建议基于「重放是幂等无副作用的」（脚本 docstring 原话），实测不成立。
+
+要补 registry 缺失键，正确做法是**读已有产物补写**（例如从 `_engine_gate_full152_aq0.json` 取该因子的 `params`），而不是重跑整条链路。
+
+### 26.7 本轮修复汇总
+
+| 项 | 提交 | 状态 |
+|---|---|---|
+| `engine_gate` 返回值记录 `eval_params` | `b95824f` | ✅ |
+| `--include-fundamentals` 避免 B-01 | `0233d95` | ✅ |
+| §26 文档 | `107c6a7` | ✅ |
+| 模式一致性硬保护 | 见下 | ✅ |
+| 被污染的 1 条 registry | — | ✅ 已回滚 |
+| 存量 152 条补 `eval_params` | — | ❌ 放弃重放方案（见 26.6） |
+| `amount_q` 默认值 | — | 保持 0.2（不擅自改口径） |
+
 
 
 
