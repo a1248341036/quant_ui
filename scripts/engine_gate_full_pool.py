@@ -108,6 +108,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(DEFAULT_OUT))
     ap.add_argument("--end", default="2025-12-31")
+    ap.add_argument("--val-start", default=None,
+                    help="回测区间起点；缺省用 DEFAULT_VAL_START（2023-01-01）。"
+                         "传 2025-01-01 即做样本外验证。")
+    ap.add_argument("--val-end", default=None,
+                    help="回测区间终点；缺省用 DEFAULT_VAL_END（2024-12-31）。")
     ap.add_argument("--limit", type=int, default=0, help="只跑前 N 个（冒烟用）")
     ap.add_argument("--amount-q", type=float, default=0.0)
     ap.add_argument("--enforce-nav", type=int, default=1, choices=(0, 1))
@@ -170,7 +175,8 @@ def main() -> int:
     eframe = alpha_panel_to_engine_frame(panel, asset_type="stock")
     print("      %d 行 (%.1fs)" % (len(eframe), time.time() - t0), flush=True)
 
-    val_start, val_end = str(DEFAULT_VAL_START), str(DEFAULT_VAL_END)
+    val_start = str(args.val_start or DEFAULT_VAL_START)
+    val_end = str(args.val_end or DEFAULT_VAL_END)
     print("      val 窗口 %s ~ %s" % (val_start, val_end), flush=True)
 
     eg_spec = dict(((DEFAULT_RESEARCH_SPEC.get("delivery_policy") or {})
