@@ -213,6 +213,27 @@
 
 **换句话说：本项目的「因子层」比 Alphalens 做得更细（NW t、去重叠、有效样本数、`ic_n_eff` 都有了），但「因子层到组合层」那一步的决策权，反而交给了一个 Alphalens 从不用于决策的指标。** 这不是能力短板，是**接线错误**——线已经铺好了，开关在别人手上。
 
+**depth gate 的接线状态必须说精确（本轮查证）：它确实有规则，但那规则不阻断任何东西。**
+
+`profile.py:166-177` 把深度门编译进 `train_screen` 档的规则集：
+
+```python
+if _min_trad_depth5 is not None:
+    train_rules_full.append({
+        "metric": "quantile_portfolio.tradable_depth_excess.k5",
+        "op": "gte", "value": float(_min_trad_depth5),
+        "on_missing": "skip",
+    })
+```
+
+`defaults.py:45` 的 `min_tradable_depth5_excess` 默认 **0.0**（不是 `None`），所以这条规则**确实会被加入**。但它的产出是 profile 的 `passed` 字段，而——
+
+- `submit.py` 全文**没有任何一处读 `train_screen` profile 的 `passed`**（grep `train_screen|passed_rules|"passed"` 在 `delivery/` 下 20 处命中，全部是 `blind_test`/`stage_one`/`stage_two`/`engine_gate` 自己的 `passed`，无一是 profile 的）；
+- `DeliveryChecker.stage_two(metrics_train, val_metrics, similarity_report)` 的**签名里没有 depth 参数**；
+- depth 指标唯一的消费者是 `response.py:165`（格式化成文本喂 prompt）和 `behavior_rules.py:55`（提示词指导语）。
+
+**所以 depth gate 是「给 LLM 看的建议」，不是「机器裁决的门」。** 第 7 轮那次接线（`f8d3704`/`00b7b44`）把它放进了评估报告，没放进准入判定。AUC 0.739 这个数字目前只影响 LLM 下一轮的措辞，不影响任何一个候选的 `promotion_status`。
+
 ### 6.2 本轮的收口判断
 
 综合 12.14~12.18，「效果太差」不再是一个模糊感受，而是**四个可独立验证、可独立修复**的问题：
