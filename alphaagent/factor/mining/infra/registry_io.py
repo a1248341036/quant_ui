@@ -302,13 +302,28 @@ def set_candidate_promotion(
     *,
     factor_id: str,
     promotion_status: str,
+    fail_reasons: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Update lifecycle state when no reviewer is attached to the submit call."""
+    """Update lifecycle state when no reviewer is attached to the submit call.
+
+    ``fail_reasons``（2026-12-03，docs 12.18 缺陷 P）：门禁拒绝的具体原因。
+    此前只写 ``promotion_status``、不写原因，导致 128 个 ``stage_two_failed``
+    与 22 个 ``engine_gate_failed`` 的死因在 registry 侧完全不可审计——只能靠
+    翻 443 个 JSONL 日志反推（实测那句 ``train_ic 948 / train_icir 762`` 就是
+    这么挖出来的）。数据本来就在 submit payload 与日志里，只是没进 registry。
+
+    写入独立键 ``promotion_fail_reasons``，不改既有字段语义：
+    - ``None`` = 调用方未提供（旧行为，键不落盘）；
+    - 空列表 = 明确记录了「无原因」，与 None 区分；
+    - 非空列表 = 门禁原因，供审计/漏斗归因直接读取。
+    """
     registry = load_mining_registry(registry_path)
     entry = registry.get(factor_id)
     if not isinstance(entry, dict):
         return None
     entry["promotion_status"] = promotion_status
+    if fail_reasons is not None:
+        entry["promotion_fail_reasons"] = [str(r) for r in fail_reasons]
     if promotion_status == "promoted":
         entry["promoted_at"] = datetime.now(timezone.utc).isoformat()
     save_mining_registry(registry_path, registry)

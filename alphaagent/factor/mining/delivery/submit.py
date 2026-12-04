@@ -1225,6 +1225,7 @@ class FactorSubmitService:
                 self.candidate_registry_path,
                 factor_id=factor_id,
                 promotion_status="stage_two_failed",
+                fail_reasons=stage_two_reasons,
             )
             payload["skipped_reason"] = f"stage_two_failed:{','.join(stage_two_reasons)}"
             payload["error_type"] = "StageTwoDeliveryCheckError"
@@ -1243,13 +1244,15 @@ class FactorSubmitService:
         # engine_gate 净值裁决（回测已在候选入库前统一预演，此处只做裁决；
         # 配置缺失/关闭时不设门禁，与重构前语义一致）。
         if engine_gate_result is not None and not engine_gate_result.get("passed"):
+            _eg_reasons = list(engine_gate_result.get("fail_reasons") or [])
             set_candidate_promotion(
                 self.candidate_registry_path,
                 factor_id=factor_id,
                 promotion_status="engine_gate_failed",
+                fail_reasons=_eg_reasons,
             )
             payload["skipped_reason"] = (
-                f"engine_gate_failed:{','.join(engine_gate_result.get('fail_reasons') or [])}"
+                f"engine_gate_failed:{','.join(_eg_reasons)}"
             )
             payload["error_type"] = "EngineGateError"
             payload["error"] = payload["skipped_reason"]
@@ -1317,6 +1320,7 @@ class FactorSubmitService:
                 self.candidate_registry_path,
                 factor_id=factor_id,
                 promotion_status="production_ingest_failed",
+                fail_reasons=[str(result.skipped_reason)] if result.skipped_reason else [],
             )
             payload["skipped_reason"] = result.skipped_reason
             payload["error_type"] = "ProductionIngestError"
