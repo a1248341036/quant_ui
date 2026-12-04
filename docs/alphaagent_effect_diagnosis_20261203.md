@@ -4427,3 +4427,233 @@ tests\test_delivery_checker.py
 | AE | `promoted_at` 不随重写更新 | 晋升时间不可考 | 待修 |
 
 至此「裁决链断裂」从 §20.7 的五处 + R27 第六处 + R30 第七、八处，累计到**十二处**。这一节的四条有个共同点：它们**都不产生错误数字，只产生错误判断**——数据是对的，读错了位置、漏补了一个键、留了一个已删成员、写漏了一个时间戳。这类缺陷最难靠「看数字对不对」发现，只能靠「走完整链路并独立复核」发现。
+
+## 33. 同一因子五个数字：引擎门禁的口径分裂实测
+
+§32 结束时正式库有 1 个成员 `m_comb_skew_std_kurt120_volg`，它的 `metrics.engine_gate` 记着 `excess_annual = 0.162200`。但同一因子在另外两份落盘结果里是 `0.4753` 和 `0.5276`。**三个数字，一个因子，差 36.5 个百分点。**
+
+§32.5 把这解释成「panel 数据窗口延长导致的衰减」。**这个解释是错的。** 本节用受控实验把它拆开：同一个因子、同一份 panel、同一套门槛，只改变一个口径变量，逐层量出每个变量值多少钱。
+
+结论先给：**`engine_gate.excess_annual` 有五个互相独立的口径源，同一因子可以在 0.1622 ~ 0.5276 之间移动（3.25 倍）。它们没有一个是"bug 级的算错"，全部是"两条代码路径各自做了合理选择、但彼此不相等"。** 结果是：任何跨脚本比较 `engine_gate` 数字的行为都在比口径，不是比因子。
+
+区别在于第五条：`promote_candidates.py` 不传 `rebalance_freq`，让 60.5% 的因子被按**错误频率**回测——这一条是纯粹的漏传参数，属于必须修的实现缺陷。
+
+### 33.1 起点：三个数字对不上
+
+| 来源 | 文件 | `freq` | `amount_q` | `excess_annual` |
+|---|---|---|---|---|
+| 全池脚本 R27（`ov=0`） | `_engine_gate_r27_ov0.json` | monthly | 0.0 | **0.4753** |
+| 全池脚本 A/B（默认 `ov=0.5`） | `_engine_gate_full152_aq02.json` | monthly | 0.2 | **0.5276** |
+| submit 实跑（§32） | `production_main` registry | weekly | 0.2 | **0.1622** |
+
+三份结果都写 `capital=100000.0`、`selection_pct=0.001`、`top_n=5`，都跑 val 窗口 2023-01-01~2024-12-31，都是 `direction=1`。字段一致、窗口一致、参数一致，数字差 3.25 倍。
+
+§32.5 的假设是「panel 窗口从 2024-12 延到 2026-11 导致衰减」。**下面 33.5 证明这个假设不成立**——`excess_annual` 对 panel 结束日期完全不敏感。
+
+### 33.2 口径源①：`freq`（调仓频率）—— 15.18pp
+
+定位到两条路径读的字段不同：
+
+```python
+# scripts/engine_gate_full_pool.py:152，:224
+freq = c.get("rebalance_freq") or "weekly"     # 因子自己的调仓频率
+pol = {**eg_spec, "freq": c["freq"], ...}      # 覆盖 spec
+
+# alphaagent/factor/mining/delivery/submit.py:586
+chosen_freq = str(rebalance_freq or engine_cfg.get("freq") or "daily").lower()
+# rebalance_freq 缺省 → 用 spec 的 engine_gate.freq（活跃值 "weekly"）
+```
+
+`m_comb_skew_std_kurt120_volg` 的 `research_mode = technical_monthly`、`rebalance_freq = monthly`。全池脚本按 monthly 跑，submit 按 weekly 跑。
+
+受控实验（`artifacts/_tmp/r33_freq_probe.py`，只切 `freq`，panel/因子值/窗口/门槛全同）：
+
+| 指标 | monthly | weekly | 差（monthly − weekly） |
+|---|---|---|---|
+| `excess_annual` | **0.527641** | **0.375803** | **+0.151838** |
+| `annual_return` | 0.580687 | 0.423576 | +0.157111 |
+| `max_drawdown` | −0.229766 | −0.266735 | +0.036969 |
+| `excess_sharpe` | **1.302384** | **1.016684** | +0.285700 |
+| `avg_daily_turnover` | 0.593800 | 0.218900 | +0.374900 |
+| `daily_overlap` | 0.342723 | 0.671287 | −0.328564 |
+
+**方法可信度校验**：这个脚本在 `freq=monthly` 下算出 `0.5276412433340807`，与 `_engine_gate_full152_aq02.json` 里该因子的值**逐位相同**（16 位小数）。说明 probe 复现了全池脚本的计算路径，切 `freq` 得到的差值是真的。
+
+**反向直觉的一处**：`avg_daily_turnover` 是 monthly（0.5938）**大于** weekly（0.2189）。按「日均换手 = 每期换手 / 换手间隔」推算应该 weekly 更高，实测相反。这个字段的语义与名字不符，需要单独核实（见 33.7 待办）。`daily_overlap` 的方向符合直觉：weekly 重叠 0.67 > monthly 0.34。
+
+### 33.3 缺陷 AG：`promote_candidates.py` 不传 `rebalance_freq`
+
+`_promote_one` 调 `submit` 时只传了 6 个参数：
+
+```python
+# scripts/promote_candidates.py:174-181（修复前）
+result = submit_service.submit(
+    session_resp.session_id,
+    multi_line_expr=..., factor_name=..., comment=...,
+    evaluation_evidence=..., interaction=...,
+)
+# 没有 rebalance_freq → submit.py:586 回落到 spec 的 "weekly"
+```
+
+`submit` 的签名里有 `rebalance_freq: str | None = None`（`submit.py:555`），并且 `:587` 会校验它是否在 `allowed_freqs` 内——活跃 spec 的 `allowed_freqs = ["daily","weekly","monthly"]` 三档全开，传 monthly/daily 都能通过。所以这不是「有意禁用」，就是漏传。
+
+**影响面（候选池 152 个实测）**：
+
+| `rebalance_freq` | 数量 | 占比 |
+|---|---|---|
+| `monthly` | 89 | 58.6% |
+| `weekly` | 58 | 38.2% |
+| `daily` | 3 | 2.0% |
+| `None` | 2 | 1.3% |
+| **非 weekly（被错误评估）** | **92** | **60.5%** |
+
+38 个 `pending_recheck` 里 **37 个是 monthly**、1 个 weekly——这一档几乎全部被按周频回测。
+
+`research_mode → rebalance_freq` 映射（无例外）：
+
+```
+technical_monthly → monthly (80)      technical → weekly (24)
+fundamental_weekly → weekly (17)      technical_weekly → weekly (12)
+fundamental → monthly (9)             report → weekly (5)
+(None) → None (2)                     另 3 个 daily 散落在 technical/fundamental/report
+```
+
+**修复**（`scripts/promote_candidates.py`）：抽出纯函数 `_entry_rebalance_freq(entry)`，把因子自身频率传给 `submit`；非法/缺失返回 `None`（沿用 spec 回落，不越权改写口径）。
+
+```python
+def _entry_rebalance_freq(entry: dict) -> str | None:
+    raw = str(entry.get("rebalance_freq") or "").strip().lower()
+    return raw if raw in ("daily", "weekly", "monthly") else None
+...
+        rebalance_freq=_entry_rebalance_freq(entry),
+```
+
+`scripts/promote_single_candidate.py` 复用 `_promote_one`，自动继承修复。
+
+单测 `tests/test_promote_rebalance_freq.py`（15 passed）守三条边界：合法三档原样返回（含大小写/空白归一）；缺失/空串/`None`/非法值一律 `None`；**不得由 `research_mode` 反推频率**（R26 的口径污染就是这么来的）。
+
+### 33.4 口径源②：ST mask —— 12.78pp
+
+`submit.py` 在算指标前做了 ST 剔除：
+
+```python
+# submit.py:656
+metric_values = _st_mask_values(cand_values, panel)
+# 注释 :650-653：只用于指标口径，落库值与相似度抽样保持原值
+```
+
+全池脚本 `engine_gate_full_pool.py` 直接传 `eval_factor` 原始值，**不做 ST mask**。
+
+受控实验（`artifacts/_tmp/r33_repro_1622.py`，`freq=monthly`，只切 mask）：
+
+| 处理 | `excess_annual` | `daily_overlap` |
+|---|---|---|
+| raw（无 mask） | **0.527641** | 0.342723 |
+| ST masked | **0.400064** | 0.314085 |
+| 差 | **−0.127577** | −0.028638 |
+
+被 mask 掉的值占 **2.35%**（`finite` 6,595,177 → 6,440,208，154,969 行）。2.35% 的行换来 12.78pp 的超额差——因为 `selection_pct = 0.001` 只选约 5 只，一只 ST 股进出组合就足以改写净值曲线。
+
+两个 weekly 对照（同脚本）：raw 0.375803 / masked 0.352093，差 −3.71pp。**ST mask 的影响量级随频率变化**（monthly 12.78pp、weekly 3.71pp），不是常数。
+
+### 33.5 口径源③：分段物化 —— 23.79pp，且 §32.5 的解释被推翻
+
+到这里还剩 `0.400064 → 0.162200`，差 23.79pp。§32.5 的解释是「panel 数据窗口延长」。**实测推翻**：
+
+`artifacts/_tmp/r33_baseline_window.py`，`freq=monthly` + ST masked，扫 panel 结束日期：
+
+| panel end | 行数 | `excess_annual` | `daily_overlap` |
+|---|---|---|---|
+| 2025-12-31 | 7,069,099 | **0.400064** | 0.314085 |
+| 2025-06-30 | 6,420,360 | **0.400064** | 0.318462 |
+| 2024-12-31 | 5,820,963 | **0.400064** | 0.333898 |
+
+`excess_annual` 三个 end **完全相同**。原因显然：val 窗口固定 2023-01-01~2024-12-31，回测只用这一段，panel 尾部再长也不进回测。**§32.5「历史回测超额会随样本延长而衰减」这个说法，在 `excess_annual` 上是不成立的。**
+
+`daily_overlap` 反而对窗口敏感（0.314/0.318/0.334）——它是唯一随 panel 尾部长短变化的字段。
+
+真正的差异在 `submit.py:641`：
+
+```python
+materialized = _materialize_split_aware(expr, session, panel, name=name)
+```
+
+该函数（`submit.py:48`）把 panel 按 train/val/test 三段切片**分别求值**再拼回。它自己的 docstring 就写明了代价：
+
+> 代价是**物化值本身**在段首 `window-1` 天与全量物化不同：实测 60 日 × 20 只面板上 `TS_MEAN($close, 5)` 有 160/1200 行不同，差异恰为 val/test 段首各 4 日。这些行**不是 NaN**（只有 `min_periods == window` 的算子才出 NaN），是窗口被截断后的数值变化。……在段界处**故意不同**。
+
+`m_comb_skew_std_kurt120_volg` 用 `TS_SKEW($ret, 120)`，`window=120` ⇒ val 段首 **119 个交易日**（约到 2023-06 中）的因子值被窗口截断改写。这不是缺失、不是 NaN，是**同一表达式在同一行上算出两个不同的数**。全年约半年、横截面前 5 只选择——足以让 `excess_annual` 从 0.4001 掉到 0.1622。
+
+**交叉验证**：`monthly + ST masked` 的 `daily_overlap = 0.314085`，与 registry 里 R32 落盘的 `0.315226` 相差 **0.0011**。组合基本一致、收益差 23.79pp ⇒ 差异在收益侧（段首值改写），不在选股侧，与分段物化的作用方式吻合。
+
+**这暴露的是设计选择，不是 bug。** `submit.py:71` 明确写着「**三段未完全覆盖全量时回退全量物化**」，说明作者知道两条路径不同，并选择让指标口径对齐评估引擎（split 口径）、接受物化值在段界不同。问题不在这个选择本身，在于**全池脚本走的是全量口径，而它产出的数字被拿去和 submit 口径的数字直接比较**。
+
+### 33.6 五源总账
+
+同一因子 `m_comb_skew_std_kurt120_volg`，val 窗口 2023-01-01~2024-12-31，资本 10 万，`top_n=5`：
+
+| # | 口径组合 | `excess_annual` | 与全池脚本 baseline 差 | 来源 |
+|---|---|---|---|---|
+| — | **全池脚本 baseline**：monthly + raw + 全量物化 + `aq=0.2` | **0.5276** | 基准 | `_engine_gate_full152_aq02.json` |
+| ② | + ST mask | 0.4001 | **−12.76pp** | 33.4 |
+| ③ | + 分段物化（= submit 完整路径） | **0.1622** | **−36.54pp** | 33.5 |
+| ① | 换 `freq → weekly`（raw） | 0.3758 | **−15.18pp** | 33.2 |
+| ① | 换 `freq → weekly` + ST mask | 0.3521 | −17.55pp | 33.4 |
+| ④ | `amount_q` 0.2 → 0.0（同 152 因子中位差） | +5.86pp（中位） | — | §12.13-12.15 |
+| ⑤ | `min_daily_overlap` 0.5 → 0.0 | 不影响收益，只改判定 | — | §25.1 |
+
+五个变量、3.25 倍跨度。**任何一个跨来源的 `engine_gate` 比较，如果不先固定这五项，比的是口径不是因子。**
+
+`amount_q`（④）与 `min_daily_overlap`（⑤）不改变本因子的收益数字（前者本因子在 aq=0.2 下已通过流动性门槛，后者只影响 fail_reasons），但它们在同池 A/B 里的量级列在表内作为参照。
+
+### 33.7 缺陷索引与待办
+
+| 编号 | 缺陷 | 性质 | 后果 | 状态 |
+|---|---|---|---|---|
+| **AG** | `promote_candidates.py` 不传 `rebalance_freq` | **实现漏传** | **60.5% 因子被按错误频率回测**，`monthly` 因子损失 15.18pp 超额、0.286 夏普 | **已修** + 单测 |
+| AF | `engine_gate_full_pool.py` 只输出 JSON、不写 registry | 设计缺口 | 落盘值与真实口径脱节，跨脚本不可比 | 待修（需先定口径） |
+| AH | `amount_q` 全池脚本默认 0.0、submit 默认 0.2 | 口径未统一 | 同池中位差 5.86pp，通过数 2 vs 1 | 待修（不能一刀切 0，见 §12.15） |
+| AI | ST mask 只在 submit 侧 | 口径分叉 | 全池数字系统性高 12.78pp（monthly） | 待修 |
+| AJ | 分段物化 vs 全量物化 | 知情的设计选择 | 段首 `window-1` 天值不同，本因子差 23.79pp | 待定（需决定哪个是交付真源） |
+| AK | §32.5 把 36.5pp 归因为「panel 窗口衰减」 | **结论错（本节推翻）** | 依据会被复用 → 下一个人按「等更多数据」解释一切差异 | 已更正 |
+
+**§32.5 的自我更正**：原文写「`excess_annual` 从 `0.233212` 降到 `0.162200`，唯一变化是 panel 数据窗口延伸到 2026-11-30」。33.5 的扫描证明 `excess_annual` 对 panel end 完全不敏感（三个 end 同值）。真实的两个差异源是 **freq（0.2332 是旧 weekly 口径的另一次运行）与分段物化**。结论方向（数字确实有问题）对，归因错。
+
+**待办（按优先级）**：
+
+1. **定交付真源**：`excess_annual` 的权威值应该来自哪条路径？这决定 AJ 怎么收。倾向：**submit 路径是唯一交付真源**（它才决定 promoted），全池脚本降级为「粗筛工具」，输出里明确标注 `ruler=pool_screen` 而非 `ruler=delivery`。
+2. **统一 ST mask**：让全池脚本也做 `_st_mask_values`，消除 AI。
+3. **核实 `avg_daily_turnover` 语义**：33.2 里 monthly 0.5938 > weekly 0.2189 与名字矛盾，需确认它是「日均」还是「每期」。
+4. **AF 落地**：全池脚本增加 `--write-registry` 选项，让口径与结果一起落盘（至少落 `freq`/`amount_q`/`st_mask`/`materialize_mode` 四个键，现在只落在 JSON 顶层 `params`）。
+5. **重跑受影响的候选**：AG 修复后，92 个非 weekly 因子的 `engine_gate` 需要重算才能得到正确判定。**不要**直接重跑全池（会触发 AF/AI/AJ 三源偏差），应走 `promote_single_candidate.py` 单条重放（submit 口径 = 交付口径）。
+
+### 33.8 回归验证
+
+```
+tests\test_promote_rebalance_freq.py
+-> 15 passed                       （新增，覆盖缺陷 AG）
+
+tests\test_delivery_checker.py
+tests\test_engine_gate_buffer_band.py
+tests\test_user_rebalance_freq.py
+tests\test_submit_payload.py
+-> 10 failed
+```
+
+10 个失败全部是 HEAD 既有欠债，与本次改动无关：
+
+- 8 个 `test_delivery_checker.py::test_stage_one_stats_parity[mut1/2/3/5/6/7/9/11]` —— §21.8 记录的长期欠债（`increment:missing_metrics` 多一项）；
+- 2 个 `test_engine_gate_buffer_band.py` `turnover_gate_limit` 断言 `0.50` 实际 `0.65` —— §32.7 已记录为 HEAD 既有失败。
+
+本次只改 `scripts/promote_candidates.py`（+41 行注释与 1 个纯函数、1 行传参）与新增 `tests/test_promote_rebalance_freq.py`，不触 `delivery_checker.py` / `delivery_criteria.py` / `engine_gate.py`。**零回归。**
+
+### 33.9 这一节的位置
+
+前面 §32 的结论是「裁决链有十二处断裂，都产生错误判断」。本节是**第一个直接产生错误数字**的群体：
+
+- §32 那四条：数据对、读错位置 → 判断错；
+- §33 这五条：**数据本身有五个版本，谁都没错，但没人说得清哪个是交付真源**。
+
+对用户「效果太差」的追问，这一节的回答是：**`promotion_status` 的系统性偏严至少有 60.5% 的分母来自一个漏传的参数**（缺陷 AG）。修掉它之后，92 个非 weekly 因子会得到正确的频率口径；在此之前所有关于「通过率低」的统计都混着这个偏差。
+
+第三条核心论题至此扩到 **(27) 频率口径分叉层** 与 **(28) 度量五源层**。前者的修法已落地（AG），后者的修法取决于「哪个是真源」这个决策，记在待办第 1 项。
