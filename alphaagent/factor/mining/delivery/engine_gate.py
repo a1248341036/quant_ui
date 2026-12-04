@@ -88,6 +88,8 @@ def _build_ruler(
     ruler_extra: dict[str, Any] | None,
     val_start: str,
     val_end: str,
+    nav_days: int | None = None,
+    excess_sharpe: float | None = None,
 ) -> dict[str, Any]:
     """构造口径来源标签（docs §33.7 待办 1 / §36 缺陷 AF + AP）。
 
@@ -97,6 +99,10 @@ def _build_ruler(
     `amount_q` 报**实际生效值**：policy 缺键时引擎会回落
     `trading_config.AMOUNT_Q`，标签里必须报那个值而不是 None，否则缺陷 AH
     「两套默认」会在标签层复现一次。
+
+    `nav_days` / `excess_sharpe`：成功路径从回测结果取真值，用于回算夏普的
+    置信区间（docs §41 缺陷 BD）。异常路径为 None——那时候没有净值序列，
+    不编造。
     """
     _aq = policy.get("amount_q")
     if _aq is None:
@@ -109,10 +115,12 @@ def _build_ruler(
         "window_start": str(val_start),
         "window_end": str(val_end),
     }
-    # 窗口长度是 excess_annual 的第一号放大器（docs §40）。年化收益在 W 天上
-    # 是「实际累计超额 ^ (250/W)」，W 越短放大越狠：6 个月 ×2.0、3 个月 ×4.0。
-    # 实测同一批 run 按窗口长度分档，中位 excess_annual 是
-    # 92 天 −48.32% → 183 天 −17.37% → 224 天 +13.72% → 592 天 +3.78%，
+    # 窗口长度是 excess_annual 的第一号放大器（docs §40）。年化指数是
+    # **244 / 交易日数**（core/metrics.py:7-17，periods_per_year 默认 244，
+    # n = len(rets) 交易日数），不是 244/日历天数：183 日历天 ≈ 122 交易日
+    # ⇒ 指数 2.00；若误按日历天算 250/183=1.37 会把放大效果低估 46%
+    # （docs §40.11 订正）。实测同一批 run 按窗口长度分档，中位 excess_annual
+    # 是 92 天 −48.32% → 183 天 −17.37% → 224 天 +13.72% → 592 天 +3.78%，
     # 前三档严格单调。所以窗口本身必须跟数字一起写下来，否则「−25%」和
     # 「+12%」两个数字无法比较——它们量的不是同一段时间。
     _wd: int | None = None
@@ -131,6 +139,31 @@ def _build_ruler(
     # passed / fail_reasons——裁决权仍在 enforce_nav_gates，避免又造一层
     # 「以为对方在管」（缺陷 AT 的教训）。
     ruler["short_window"] = bool(_wd is not None and _wd < _min_wd)
+    # 夏普的抽样误差（docs §41 缺陷 BD）。excess_sharpe 不像 excess_annual
+    # 那样被窗口放大，但它的**估计噪声**极大：Lo(2002) SE ≈ sqrt((1+SR²/2)/T)，
+    # T = 年数。183 天 ⇒ T=0.5 ⇒ 纯噪声 SE=1.41，是门槛 0.5 的 2.8 倍。
+    # 实测 85 个 run 的 excess_sharpe std=0.835，过 0.5 的 25 个（29.4%）与
+    # 纯噪声期望 23.3 个二项检验 p=0.38，分不开；真实 es 恰等于门槛时通过
+    # 概率只有 50%，要让检验力达 80% 需 es≥1.20。所以这里同时落 n 与 SE，
+    # 让下游能判断「这个 0.55 到底靠不靠得住」。仍是**纯标记**，不参与裁决。
+    ruler["nav_days"] = int(nav_days) if nav_days is not None else None
+    _es = excess_sharpe
+    _esr: float | None = None
+    if _es is not None:
+        try:
+            _esr = float(_es)
+        except (TypeError, ValueError):
+            _esr = None
+    ruler["excess_sharpe"] = _esr
+    _se: float | None = None
+    if _esr is not None and nav_days is not None and int(nav_days) > 0:
+        # T = 交易日数 / 244（与 compute_metrics 的 periods_per_year 同源）
+        _t_years = float(nav_days) / 244.0
+        _se = float(np.sqrt((1.0 + _esr * _esr / 2.0) / _t_years))
+    ruler["excess_sharpe_se"] = (round(_se, 4) if _se is not None else None)
+    # 门槛需要多高才有分辨力：SE 的两倍以下都是噪声。（真信号要 80% 检验力
+    # 需 SR ≥ 门槛 + 0.84×SE，这里给一个更直观的「噪声下界」。）
+    ruler["excess_sharpe_noise_floor"] = (round(2.0 * _se, 4) if _se is not None else None)
     if ruler_extra:
         # 调用方补的物化/掩码信息（如 materialize="split_aware"、st_mask=True）。
         # source 由本函数持有，不可被覆盖——否则「权威口径」可以自称。
@@ -381,6 +414,9 @@ def run_engine_gate(
         # 再决定是否提升为门槛。窗口/步长按交易行计（120 ≈ 半年 / 20 ≈ 一月）。
         "dd_rolling": None,
     }
+    # 提到 try 外面：下面 _build_ruler 要用它算 nav_days（docs §41 缺陷 BD），
+    # 而 try 有任何异常时它就没定义。
+    nav_bt: Any = None
     try:
         nav_bt = result.get("nav")
         cash_hist = result.get("cash_history") or []
@@ -477,12 +513,23 @@ def run_engine_gate(
 
     # 口径来源标签（docs §33/§36）。纯元数据，不参与判定——只回答「这个数出自
     # 哪条链路」。source 决定可信等级：submit 是交付权威，pool_screen 只能粗筛。
+    # nav_days / excess_sharpe 取自本次回测真值，供回算夏普置信区间（docs §41）。
+    # n 的定义与 compute_metrics 对齐：nav.dropna() 后 len(rets) = len(nav) - 1。
+    _nav_days: int | None = None
+    if nav_bt is not None:
+        try:
+            _n_valid = int(pd.Series(np.asarray(nav_bt, dtype=np.float64)).dropna().shape[0])
+            _nav_days = max(_n_valid - 1, 0) or None
+        except (TypeError, ValueError):
+            _nav_days = None
     _ruler = _build_ruler(
         policy,
         ruler_source=ruler_source,
         ruler_extra=ruler_extra,
         val_start=val_start,
         val_end=val_end,
+        nav_days=_nav_days,
+        excess_sharpe=(m.get("超额夏普") if isinstance(m, dict) else None),
     )
 
     return {

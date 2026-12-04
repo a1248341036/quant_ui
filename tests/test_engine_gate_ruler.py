@@ -226,3 +226,62 @@ def test_short_window_does_not_change_verdict(panel):
     # 标记翻转，裁决不变
     assert wide["passed"] == narrow["passed"]
     assert wide["fail_reasons"] == narrow["fail_reasons"]
+
+
+def test_ruler_sharpe_se_matches_lo2002():
+    """夏普抽样误差落进 ruler，公式对 Lo(2002)：SE ≈ sqrt((1+SR²/2)/T)。
+
+    docs §41（缺陷 BD）：excess_sharpe 不被窗口放大，但估计噪声极大。
+    183 天 ≈ 122 交易日 ⇒ T=0.5 年 ⇒ SR=0 时 SE=1.41，是门槛 0.5 的 2.8 倍。
+    这里只验证公式与换算，不涉及裁决。
+    """
+    r = _build_ruler({}, ruler_source="t", ruler_extra=None,
+                     val_start="2024-07-01", val_end="2024-12-31",
+                     nav_days=122, excess_sharpe=0.0)
+    assert r["nav_days"] == 122
+    assert r["excess_sharpe"] == 0.0
+    # T = 122/244 = 0.5 ⇒ SE = sqrt(1/0.5) = 1.4142
+    assert r["excess_sharpe_se"] == pytest.approx(1.4142, abs=1e-3)
+    assert r["excess_sharpe_noise_floor"] == pytest.approx(2.8284, abs=1e-3)
+
+    # SR 非零时 SE 变大：sqrt((1+0.5²/2)/0.5) = sqrt(2.25) = 1.5
+    r2 = _build_ruler({}, ruler_source="t", ruler_extra=None,
+                      val_start="2024-07-01", val_end="2024-12-31",
+                      nav_days=122, excess_sharpe=0.5)
+    assert r2["excess_sharpe_se"] == pytest.approx(1.5, abs=1e-3)
+
+
+def test_ruler_se_is_none_without_nav():
+    """异常/未跑回测的路径没有净值，SE 与 nav_days 必须是 None，不编造。"""
+    r = _build_ruler({}, ruler_source="t", ruler_extra=None,
+                     val_start="2024-07-01", val_end="2024-12-31")
+    assert r["nav_days"] is None
+    assert r["excess_sharpe"] is None
+    assert r["excess_sharpe_se"] is None
+    assert r["excess_sharpe_noise_floor"] is None
+
+    # 只给 nav_days 不给 sharpe，同样不编造 SE
+    r2 = _build_ruler({}, ruler_source="t", ruler_extra=None,
+                      val_start="2024-07-01", val_end="2024-12-31",
+                      nav_days=122, excess_sharpe=None)
+    assert r2["nav_days"] == 122
+    assert r2["excess_sharpe_se"] is None
+
+
+def test_run_engine_gate_records_real_nav_days(panel):
+    """成功路径必须把真值 nav_days / excess_sharpe / SE 一并落进 ruler。
+
+    这条覆盖的是「指标只存点估计、无法回算置信区间」这个缺陷本身（§41 BD）：
+    跑完 gate 后 ruler 里要有 n 和 SE，不能只有 excess_sharpe 一个数。
+    """
+    res = _run(panel)
+    ruler = res["ruler"]
+    assert ruler["nav_days"] is not None and ruler["nav_days"] > 0
+    assert ruler["excess_sharpe"] is not None
+    # 与 metrics 里的同名指标一致（同一来源，不允许各算各的）
+    assert ruler["excess_sharpe"] == pytest.approx(res["metrics"]["excess_sharpe"])
+    assert ruler["excess_sharpe_se"] is not None and ruler["excess_sharpe_se"] > 0
+    # SE 与手动按 Lo(2002) 复算一致
+    _expected = ((1.0 + ruler["excess_sharpe"] ** 2 / 2.0)
+                 / (ruler["nav_days"] / 244.0)) ** 0.5
+    assert ruler["excess_sharpe_se"] == pytest.approx(round(_expected, 4), abs=1e-4)
