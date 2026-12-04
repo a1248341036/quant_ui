@@ -2651,7 +2651,7 @@ registry 里这 133 份 gate 真值是用**引擎默认 `amount_q = 0.3`** 跑�
 | # | 动作 | 改动点 | 验证方式 |
 |---|---|---|---|
 | **1** | ✅ **已完成**（§21）`amount_q` 收口为单一真源 | 10 处硬编码 → `trading_config.AMOUNT_Q` | `tests/test_amount_q_single_source.py` 7 条全绿 |
-| **2** | 主提交路径接 `_eg_metrics_patch`（补缺陷 W） | `submit.py:1171` | registry 出现 `engine_gate_passed` 覆盖 133/152 |
+| **2** | ✅ **代码已完成**（`2a78f65`），**数据未重跑** → 见 §21.9 | `submit.py:1254/1281/1360` 三条退出路径均已带 `metrics_patch=_eg_metrics_patch(...)` | 端到端验证 6 键全落盘；registry 覆盖仍 0/152 属数据滞后，重放 `promote_candidates.py` 后应为 133/152 |
 | **3** | `mean_rho` + `k20` 双尺子接 `stage_two`（补 §19） | `delivery_criteria.py` stage_two 段 | 双否组 6 个 OOS 0% 正 → 全拒 |
 | **4** | `enforce_nav_gates` 在**组合层**改 `True` | `research_spec.py` ML gate 段 | `ml25` 重跑应 `passed=False`、`fail_reasons=["excess_annual"]` |
 | **5** | `max_drawdown` 0.30 → 0.45 | `trading_config.py:60` | 133 个里能过回撤门的从 2% 提到 ~20% |
@@ -2803,6 +2803,48 @@ $env:TMP  = $env:TEMP
 之后 `tempfile.gettempdir()` 正常，测试可跑。
 
 **这条要单独记**：`docs §20` 论证的是「裁决链没有对结果负责」，而这一条是**「连验证手段本身都已失效」**——它解释了为什么 §20 的那些缺陷能长期存在：**没有人能在本机顺畅地跑完一次全量测试。** 修好 `amount_q` 只是第一步，环境不修，下一轮改动同样无法验证。
+
+### 21.9 缺陷 W 的更正：代码早已修好，缺的是数据重跑
+
+§20.5 把缺陷 W 记为「`submit.py:1171` 只写 `metrics["engine_gate"]`，从不写 `engine_gate_passed` 等 5 键」。**代码事实仍然成立**——`:1169-1171` 确实只有一句 `metrics["engine_gate"] = dict(_eg)`。但基于它推出的判断「需要动手改主提交路径」**是错的**。
+
+**实测更正**：
+
+| 检查项 | 结果 |
+|---|---|
+| `_eg_metrics_patch` 定义位置 | `submit.py:361`，返回 **6 键** |
+| 调用点 | **3 处**：`:1263`（`stage_two_failed`）、`:1288`（`engine_gate_failed`）、`:1360`（`promoted`） |
+| `set_candidate_promotion` 是否写 patch | 是，`registry_io.py:338-343` `_cur.update(metrics_patch)` |
+| 单测 | `tests/test_promotion_metrics_patch.py` **6 passed** |
+| 引入提交 | `2a78f65`，**2026-12-05 01:38**（今天凌晨，已是 HEAD 祖先） |
+| registry 实测 `engine_gate_passed` | **0/152** |
+| registry 实测 `engine_gate` | **133/152** |
+| registry 实测 `promotion_fail_reasons` | **0/152** |
+
+**关键判据是最后一行**：`promotion_fail_reasons` 是 `2026-12-03` 引入的（缺陷 P），覆盖率同样 **0/152**。两个独立的新参数都是 0，唯一解释是——**这 152 条记录整体早于 2026-12-03**，它们身上不可能出现之后才有的键。`engine_gate` 之所以有 133，是因为 `:1171` 那句代码**更早**就存在。
+
+**端到端验证**（临时副本，不动真 registry）：取真实记录 `vwselfz250_lvl250_2leg`，用它的真实 `engine_gate` 9 键构造 `run_engine_gate` 返回结构，调 `_eg_metrics_patch` + `set_candidate_promotion`：
+
+| 键 | 前 | 后 |
+|---|---|---|
+| `engine_gate` | 有 | 有（仍 9 键，未被破坏） |
+| `engine_gate_passed` | 无 | **有**（`False`） |
+| `engine_gate_fail_reasons` | 无 | **有**（`["excess_annual"]`） |
+| `engine_gate_window` | 无 | **有**（`{"start":"2023-01-01","end":"2024-12-31"}`） |
+| `engine_gate_freq` | 无 | **有** |
+| `engine_gate_selection` | 无 | **有**（`{"mode":"top_pct","pct":0.001,"top_n":5}`） |
+
+**结论**：这是一条**数据滞后**，不是代码缺陷。修法不是改代码，是重跑数据：
+
+```powershell
+.venv\Scripts\python.exe scripts\promote_candidates.py --dry-run   # 先看会处理谁
+.venv\Scripts\python.exe scripts\promote_candidates.py             # 幂等，只处理非 promoted
+```
+
+`promote_candidates.py` 走完整 `FactorSubmitService` 链路，会经过上面三条 patch 路径，重放后 `engine_gate_passed` 覆盖应从 0/152 升到约 133/152。
+
+**这一条本身值得记下来的理由**：§20.9 说「证据一直在那里，缺的只是有人去读」。这次是它的镜像——**修复也一直在那里，缺的只是有人去确认它是否生效。** 诊断文档如果不区分「代码没写」和「写了但数据没重跑」，就会把一次数据重建误判成一次开发任务。
+
 
 
 
