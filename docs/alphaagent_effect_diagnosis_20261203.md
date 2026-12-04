@@ -2650,7 +2650,7 @@ registry 里这 133 份 gate 真值是用**引擎默认 `amount_q = 0.3`** 跑�
 
 | # | 动作 | 改动点 | 验证方式 |
 |---|---|---|---|
-| **1** | `amount_q` 三处收口为单一真源 | `core/engine/config.py:161`、`core/paper/rebalance.py:90`、`trading_config.py:23` | 重跑 133 个，超额中位应 +9.77pp |
+| **1** | ✅ **已完成**（§21）`amount_q` 收口为单一真源 | 10 处硬编码 → `trading_config.AMOUNT_Q` | `tests/test_amount_q_single_source.py` 7 条全绿 |
 | **2** | 主提交路径接 `_eg_metrics_patch`（补缺陷 W） | `submit.py:1171` | registry 出现 `engine_gate_passed` 覆盖 133/152 |
 | **3** | `mean_rho` + `k20` 双尺子接 `stage_two`（补 §19） | `delivery_criteria.py` stage_two 段 | 双否组 6 个 OOS 0% 正 → 全拒 |
 | **4** | `enforce_nav_gates` 在**组合层**改 `True` | `research_spec.py` ML gate 段 | `ml25` 重跑应 `passed=False`、`fail_reasons=["excess_annual"]` |
@@ -2666,6 +2666,99 @@ registry 里这 133 份 gate 真值是用**引擎默认 `amount_q = 0.3`** 跑�
 | `docs/alphaagent_effect_diagnosis_20261203.md` §20 | 裁决链断裂的完整证据与因果链 |
 
 **本节全部数字来自磁盘上已有的 `mining_candidate_registry.json`，无需重跑任何回测**——这本身是最值得记的一点：**证据一直在那里，缺的只是有人去读。**
+
+---
+
+## 21. 修复落地：`amount_q` 收口为单一真源
+
+§20.8 的第 1 条是本报告里**唯一一条纯 bug 修复、不改判定哲学**的动作，先落地。
+
+### 21.1 改前的十二处漂移
+
+| 值 | 位置 | 性质 |
+|---|---|---|
+| **0.3** | `core/engine/config.py:33`（`BacktestConfig`） | 硬编码 |
+| **0.3** | `core/engine/config.py:161`（`run_backtest` 签名） | 硬编码 |
+| **0.3** | `core/event_engine/runner.py:50` | 硬编码 |
+| **0.3** | `core/walkforward.py:63,89,142,225,309`（5 处） | 硬编码 |
+| **0.2** | `core/paper/rebalance.py:90` | 裸字面量（绕过配置中心） |
+| **0.2** | `core/event_engine/jq/entry.py:154` | 裸字面量 |
+| **0.2** | `backend/alphaagent_service.py:2556` | 裸字面量 |
+| **0.2** | `backend/qweave_runner.py:276` | 裸字面量 |
+| **0.2** | `core/trading_config.py:23`（`AMOUNT_Q`） | **配置中心真源** |
+| `None` | `delivery_criteria.py:154`（`EngineGateCriteria.amount_q`） | 沿用引擎默认 |
+| `trading_config.AMOUNT_Q` ✓ | `paper/rebalance.py:420,561`、`fund_engine.py:42`、`backend/routers/backtest.py` ×3、`backend/routers/code.py:68` | 已正确 |
+
+**同一个参数，引擎走 0.3、模拟盘走 0.2、配置中心写 0.2。** 任何「同口径对比」在这之前都是假的。
+
+### 21.2 改动清单（11 个文件）
+
+| 文件 | 改动 |
+|---|---|
+| `core/trading_config.py` | `AMOUNT_Q` 加 11 行注释块：含义、收口历史、为什么取 0.2 而非 0.0、调大/调小后果、改它=改全局口径 |
+| `core/engine/config.py` | `BacktestConfig.amount_q`、`run_backtest.amount_q` → `trading_config.AMOUNT_Q`（+7 行口径注释） |
+| `core/event_engine/runner.py` | `amount_q` → `trading_config.AMOUNT_Q` |
+| `core/walkforward.py` | 新增 `from . import trading_config`；5 处 → `trading_config.AMOUNT_Q` |
+| `core/paper/rebalance.py` | 裸 `0.2` → `trading_config.AMOUNT_Q` |
+| `core/event_engine/jq/entry.py` | 新增 `from core import trading_config`；裸 `0.2` → `trading_config.AMOUNT_Q` |
+| `backend/alphaagent_service.py` | 裸 `0.2` → `trading_config.AMOUNT_Q` |
+| `backend/qweave_runner.py` | 裸 `0.2` → `trading_config.AMOUNT_Q` |
+| `alphaagent/factor/mining/delivery/delivery_criteria.py` | 注释更新：不再说「回落 0.3」，改述收口后语义 |
+| `tests/test_amount_q_single_source.py` | **新增**，7 条防回归护栏 |
+
+### 21.3 值从 0.3 变成 0.2 —— 这是改口径
+
+`trading_config.AMOUNT_Q` 保持 **0.2**（配置中心原值），因此引擎路径的默认从 **0.3 松到 0.2**。依据是两组独立测量：
+
+| 来源 | 样本 | `0.3` 超额中位 | `0.2` 超额中位 | `0.0` 超额中位 |
+|---|---|---|---|---|
+| R11 | 54 个 | **−15.33%** | — | — |
+| R15 | 151 个 | — | **−8.73%**（36% 正） | **+1.59%**（53.6% 正） |
+| §20.6 | 133 个配对 | −9.35% | — | **+3.42%** |
+
+`0.3 → 0.2` 本身就是 **+6.6pp** 的改进。**为什么不直接取 0.0**：0.0 吃的是 am20 最低档的低流动性溢价，容量受限（10 万级可执行、100 万起步吃力），不能作全局默认；ML 门禁属特例，必须显式传 `--gate-amount-q 0`（AGENTS.md 已定调）。
+
+**所以这次收口解决的是「漂移」，不是「选最优值」。** 最优值取决于用途，用途要显式传参。
+
+### 21.4 七条防回归护栏
+
+`tests/test_amount_q_single_source.py`：
+
+| # | 锁什么 |
+|---|---|
+| 1 | `trading_config.AMOUNT_Q == 0.2` 且 ∈ [0,1) |
+| 2 | `run_backtest` 签名默认 == 真源 |
+| 3 | `BacktestConfig` 字段默认 == 真源（防内部构造再分叉） |
+| 4 | `walkforward` 全部带 `amount_q` 的函数默认 == 真源（且至少扫到 5 个，防扫描逻辑失效） |
+| 5 | `run_event_backtest` 签名默认 == 真源 |
+| 6 | `EngineGateCriteria.amount_q is None`（门禁层语义不变） |
+| 7 | **源码扫描**：`core/` + `backend/` 下不允许再出现 `amount_q=0.x` 裸字面量 |
+
+第 7 条是真正的防线——**它会在下次有人图省事写 `amount_q=0.2` 时直接红。**
+
+### 21.5 验证
+
+| 项 | 结果 |
+|---|---|
+| `py_compile` 7 个改动文件 | 全部通过 |
+| 残留硬编码扫描（`core`/`backend`/`scripts`/`alphaagent`） | **无残留** |
+| `run_backtest.amount_q` 运行时求值 | **0.2** ✓ |
+| 全仓 `amount_q:` 默认值汇总 | 14 处全部指向 `trading_config.AMOUNT_Q`，仅 `EngineGateCriteria` 为 `None` |
+| `tests/test_amount_q_single_source.py` | **7 passed** |
+| `test_engine_gate_amount_q` + `test_position_scale` + `test_weight_mode` | **21 passed** |
+
+### 21.6 还没做的（§20.8 第 2–6 条）
+
+| # | 动作 | 状态 |
+|---|---|---|
+| 2 | 主提交路径接 `_eg_metrics_patch`（补缺陷 W） | 待做——纯 bug 修复，下一轮 |
+| 3 | `mean_rho` + `k20` 双尺子接 `stage_two` | 待做——改交付口径 |
+| 4 | 组合层 `enforce_nav_gates = True` | 待做——会让 `ml25` 变 `passed=False` |
+| 5 | `max_drawdown` 0.30 → 0.45 | 待做——参数调整 |
+| 6 | `selection_mode` 固定 `top_n`（补缺陷 T） | 待做——参数调整 |
+
+**第 2 条与第 1 条同属「纯 bug、零哲学改动」，应紧接着做。** 第 3–6 条改的是判定口径，需要先定策略方向再动。
+
 
 
 
