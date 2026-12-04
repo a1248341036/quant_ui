@@ -344,6 +344,33 @@ def _legacy_decile(result: dict[str, Any]) -> tuple[Any, Any]:
     return summ.get("ic"), summ.get("decile_mean_label")
 
 
+def withhold_blind_detail(result: dict[str, Any]) -> dict[str, Any]:
+    """把 submit payload 里的盲测段数值剥离，只留布尔结论（缺陷 E）。
+
+    盲测段（2026-01-01 起）是唯一诚实样本外。`test_holdout` 内含该段真实
+    ic/icir/ic_retention/sign_consistent，若随工具返回值进入 LLM 上下文，模型
+    就能据盲测表现调整下一个因子，盲测即退化为第二个 val 段。
+    实测 81 个 run / 276 次泄漏，单 run 最多 23 次，39 个 run 泄漏≥3 次。
+
+    数值不入 LLM 但**不丢**：registry 持久化走 submit.ingest_factor 的
+    enriched_metrics（含 test_ic/test_icir/test_ic_retention），与本 payload 独立。
+
+    原地修改并返回同一对象。
+    """
+    if not isinstance(result, dict):
+        return result
+    detail = result.pop("test_holdout", None)
+    if not (isinstance(detail, dict) and detail):
+        return result
+    delivery = result.get("delivery_check")
+    blind = delivery.get("blind_test") if isinstance(delivery, dict) else None
+    result["blind_test"] = {
+        "passed": bool((blind or {}).get("passed")),
+        "detail": "numeric_detail_withheld",
+    }
+    return result
+
+
 class _DispatchMixin:
     """dispatch / schemas / _memory_gate / _dispatch_submit / Screener 方法。"""
 
@@ -1371,7 +1398,8 @@ class _DispatchMixin:
         if isinstance(gate, dict):
             result["memory_advisory"] = gate
 
-        return result
+        # 盲测段数值隔离（缺陷 E）——见 withhold_blind_detail 文档串
+        return withhold_blind_detail(result)
 
     # ── Screener（regime 感知因子筛选）──
 

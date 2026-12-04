@@ -1,7 +1,7 @@
 # AlphaAgent「效果差」诊断报告
 
 > 日期：2026-12-03 ｜ 分支：`fix/bench-config-identity` ｜ 方法：直接读取产物与台账，不依赖任何历史叙述
-> 结论先行：**不是因子挖得不够多，是"产出 → 判定 → 评估"三段全部断链，系统失去了自我验证能力，因此看起来差、也确实差，但差的形态与直觉不同。**
+> 结论先行：**不是因子挖得不够多，是"产出 → 判定 → 评估"三段全部断链。本轮找到断链的量化根因：唯一对最终收益有预测力的指标（十分组夏普，ρ=0.263）算出来了却不参与判定，而判定所用的 IC/ICIR 与组合收益的秩相关只有 0.034（p=0.70）——等于随机筛选。**
 
 ---
 
@@ -211,19 +211,21 @@
 | B | `config_hash` 两套格式 ⇒ 假不匹配，评测停摆 67 天 | **高** | 已修 `4c0349f` |
 | C | `risk_parity_weights` 静默等权 | 中 | 已修 `4d8cead` |
 | D | **`ICIR ≥ 0.28` 固定门槛与 `n_days` 强耦合**，等价 t 从 2.17 到 9.74，系统性偏向 20d label；且 792 次试验无多重检验校正 | **高**（静默改变筛选标准） | 待改（改成 `t_crit/√n_eff` 分档，见第三节） |
-| E | 盲测段已消费，无第二道样本外 | **高** | 待改 |
+| E | **盲测段数值经 `submit` 返回值进入 LLM 上下文**，可据此迭代 ⇒ 唯一诚实样本外失效（实测 81 run / 276 次泄漏，单 run 最多 23 次，39 run ≥3 次） | **高** | **已修**（`withhold_blind_detail`，仅回传布尔，数值仍落 registry） |
 | F | `claim_implementation_consistency` 0.6474 无硬校验 | 中 | 待改 |
-| G | `saturation_turn = 1`，多轮迭代无增益 | 中 | 待诊断 |
+| G | `saturation_turn = 1`，多轮迭代无增益 | 中 | 待诊断（**疑与 K 同源：反馈无区分度**） |
 | H | 模拟盘零成交（15000 元仅存入） | 中 | 待运营 |
 | I | `evaluation_evidence` 与 `metrics` 同名字段不同窗口口径（1211 vs 727） | 低 | 待统一 |
+| **K** | **`quantile_portfolio` 35 个字段全部不参与判定**；判定只用 IC/ICIR，而它与组合收益 ρ=0.034（p=0.70），唯一有预测力的十分组夏普（ρ=0.263, p=0.0025）算了不用 | **极高**（决定"筛出来的因子能不能赚钱"） | 待改（见第九节） |
 
 ---
 
 ## 八、建议顺序
 
 **P0（恢复验证能力，不改策略）**
-1. 当前 spec 下重设 bench 基线（需跑一次 `bench.py run`，约 100 分钟 / 900 万 tokens）——否则任何改动都无从判断
-2. **缺陷 D 修口**：门槛从固定 `min_train_icir` 改为 `min_icir(hold) = t_crit / √n_eff`（`t_crit=4.0` = 792 次试验 Bonferroni 粗校），**必须用评估侧去重叠后的 `cross_sectional_core.n_days`，不能用 `registry.metrics.n_days`**（后者是原始天数 1212，会把 20d 门槛算成 0.115 而全放行）。实测门槛：1d 0.148 / 5d 0.332 / 20d 0.667
+1. **缺陷 K 修口（最高优先级）**：把 `quantile_portfolio` 的组合层指标接进 `stage_two` 判定——至少 `top_group_excess_sharpe`、`top_group_annualized_excess_return`、`top_group_max_drawdown` 三个。理由：`\|ic\|→真实超额` ρ=0.034（p=0.70，等于随机），`十分组夏普→真实夏普` ρ=0.263（p=0.0025）。**零新增计算**，字段每次评估早已算完。改完必须先用现有 133 个已回测因子做回溯验证（它们有 `engine_gate` 真值，可直接测新门槛的判别力），再跑新 run
+2. 当前 spec 下重设 bench 基线（需跑一次 `bench.py run`，约 100 分钟 / 900 万 tokens）——否则任何改动都无从判断
+3. **缺陷 D 修口**：门槛从固定 `min_train_icir` 改为 `min_icir(hold) = t_crit / √n_eff`（`t_crit=4.0` = 792 次试验 Bonferroni 粗校），**必须用评估侧去重叠后的 `cross_sectional_core.n_days`，不能用 `registry.metrics.n_days`**（后者是原始天数 1212，会把 20d 门槛算成 0.115 而全放行）。实测门槛：1d 0.148 / 5d 0.332 / 20d 0.667
 
 **P1（恢复产出）**
 3. 查 `saturation_turn = 1`：第 1 轮就到 `0.0496` 后三轮零突破，是 prompt 没给迭代信号，还是 evaluator 反馈不足以指导改进
@@ -237,3 +239,65 @@
 - 继续加大挖掘轮数（第 1 轮已达上限，后续零突破）
 - 单纯调高/调低固定 IC/ICIR 阈值——问题在**门槛与样本量的耦合**，不在数值大小；直接调低 0.28 只会把长持有期的松门槛变得更松
 - 在现有 spec 下继续累积候选（`candidate_main` 已 152 个未消化，且六成是松尺子放行的 20d 因子）
+
+---
+
+## 九、决定性证据：IC/ICIR 对组合收益没有预测力（2026-12-03 新增）
+
+前八节论证的是"哪道门坏了"。这一节回答更根本的问题：**就算门全修好，用 IC/ICIR 筛出来的因子能赚钱吗？** 答案是不能，而且能给出量化的"不能"。
+
+### 9.1 走到 engine_gate 的 133 个因子结局
+
+`candidate_main` 里有 133 个因子已经跑过真实引擎回测（`metrics.engine_gate`，含成本、整手、涨跌停、流动性约束）：
+
+| 指标 | p10 | **p50** | p90 |
+|---|---|---|---|
+| `annual_return` | −27.3% | **−6.2%** | +23.8% |
+| `excess_annual`（超额年化） | −30.3% | **−9.4%** | +19.6% |
+| `max_drawdown` | −65.0% | **−50.1%** | −36.3% |
+| `excess_sharpe` | −0.581 | **+0.020** | +0.627 |
+| `calmar` | −0.449 | **−0.130** | +0.536 |
+
+- **71%（94/133）超额年化为负**
+- **98%（131/133）最大回撤超过 30%**
+- 中位数回撤 **−50.1%**、中位数 Calmar **−0.13**
+
+这些不是"没过线的新手因子"——它们已经通过了 `stage_one_stats`（IC≥0.02、ICIR≥0.28、coverage≥0.85），是系统认定的"合格候选"。
+
+### 9.2 链路分解：断点在哪一段
+
+用 `candidate_main` 里同时有 `quantile_portfolio` 与 `engine_gate` 的 130 个样本（已剔除 3 个极端离群，`|value|>1` 全部清掉，否则 Pearson 被绑架），算 **Spearman 秩相关**：
+
+| # | 链路 | ρ | p | 判读 |
+|---|---|---|---|---|
+| 1 | `\|ic\|` → 十分组理论超额 | **−0.323** | **0.0002** | **显著负相关（IC 越高，十分组超额越低）** |
+| 2 | `\|ic\|` → 真实回测超额 | **+0.034** | **0.70** | **零预测力** |
+| 3 | `\|ic\|` → 真实超额夏普 | **−0.003** | 0.97 | 零 |
+| 4 | 十分组理论超额 → 真实超额 | +0.177 | 0.044 | 弱正 |
+| 5 | **十分组理论夏普 → 真实夏普** | **+0.263** | **0.0025** | **全链路最强的一环** |
+| 6 | 换手 → 真实超额 | −0.006 | 0.95 | 零 |
+
+**读法**：判定层实际用的就是第 1、2 行（IC / ICIR）。第 2 行 ρ=0.034、p=0.70 —— **统计上与随机无差别**。而第 5 行 ρ=0.263、p=0.0025 是全链路唯一站得住的信号，**它对应的字段是 `quantile_portfolio.top_group_sharpe` / `top_group_excess_sharpe`**。
+
+### 9.3 为什么 —— `quantile_portfolio` 的 35 个字段全部不参与判定
+
+`alphaagent/factor/metrics/portfolio.py` 的 `quantile_portfolio` 每次评估都算 35 个字段，包括：
+
+`top_group_sharpe` · `top_group_excess_sharpe` · `top_group_annualized_excess_return` · `top_group_max_drawdown` · `monotonicity` · `raw_monotonicity` · `spread_annualized` · `avg_rebalance_side_turnover` · `n_rebalances` · `depth_curve` …
+
+**但 `delivery_checker.py` 里对 `quantile_portfolio` / `top_group` 的引用是 0。** 判定层只读 `cross_sectional_core` 的 `ic` / `icir` / `factor_coverage`。
+
+**这是本仓库第四次出现同一个模式**：`report_policy` 恒 `None`（研报门槛静默跳过）、`risk_parity_weights` 静默等权、`find_adjfactor_jump_instruments` 从不被调用、现在是 `quantile_portfolio` 算了 35 个字段没一个进判定。共同特征：**计算链路完整、有单测、有文档，但判定链路不接。**
+
+**并且它解释了报名的怪现象**：因子层 IC 0.05、ICIR 0.6（漂亮），组合层超额 −9.4%（难看）。不是数据错，是**两层测的根本不是同一件事**——IC 测的是截面秩相关的均值，组合收益测的是"能不能在约束下把这个信号换成钱"。
+
+### 9.4 两条被数据否掉的假说（记录下来防重复投入）
+
+1. **"换手太高、成本吃光收益"** —— 假说合理（评估层 `avg_rebalance_side_turnover` p50=0.781，月频年双边 18.7 倍、按 0.34pp/倍约 6.4% 年化成本），但**实测 ρ=−0.006、p=0.95：换手与真实超额无关**。成本已经含在 `engine_gate` 里，换手高的因子并没有系统性更差。**换手不是主因。**
+2. **"极端值导致相关性失真"** —— 第一次算 Pearson 得 `ic → top_ex` r=−0.389，检查发现 `top_group_annualized_excess_return` p90=117.0（即 11700%），是 3 个离群样本。清洗后用 Spearman 得 ρ=−0.323、p=0.0002，**负相关仍然成立且更可信**（不是离群造成的，是真信号）。
+
+### 9.5 结论与下一步
+
+- **判定层要换尺子**：把 `quantile_portfolio` 的组合层指标（至少 `top_group_excess_sharpe`、`top_group_annualized_excess_return`、`top_group_max_drawdown`）接进 `stage_two` 判定，与现有 IC/ICIR 并列或替代。这是**零新增计算**的改动——字段早就在，只是没人读。
+- **`ic → top_ex` 的 ρ=−0.323 需要解释**：IC 越高、十分组超额越低，这个方向是反的。可能是 `direction` 与 `long_side` 的组选择口径、或 `top_group_annualized_excess_return` 是毛超额而 IC 含成本差异。**这条查清之前，不要再用 IC 单独决定因子好坏。**
+- **第 1、2 行与第 5 行的落差（0.034 vs 0.263）说明**：本项目在"因子层"做得足够多（NW t、去重叠、有效样本数、分组单调性都算得很规范），但在"从因子层跨到组合层"这一步上，判定完全没跟上。**这也是与国际成熟做法最大的差距**——Alphalens 的标准工作流本身就是"分组收益 + 多空夏普 + 换手"，IC 只是其中一项。
