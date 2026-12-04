@@ -5978,3 +5978,120 @@ E    +  where True = StageResult(passed=True, fail_reasons=[], extra={}).passed
 > ⑦ **这个改动有没有默认关闭的开关？如果有，我验过「打开之后」的行为吗？**
 >
 > 默认 `False` 的开关是测试失效的温床：关着的时候所有断言都在验「关着是对的」，而开关存在的意义恰恰是打开之后。BI/BJ 两个真 bug 都藏在这个形态里整整两周，默认值一翻就全暴露。
+---
+
+## 44. 缺陷 AL 的定性被推翻：不是「维度错配导致门失效」，是「名字错 + 分档错位 + 样本侥幸」
+
+> **本节推翻了 §31 对缺陷 AL 的判断。** 原判断是「`avg_daily_turnover` 是每调仓换手、与日频门槛比较 ⇒ 维度错配 ⇒ 门 inert」。用 85 个 run 的实测数据查完，**结论错了**：门的数值语义是自洽的，真正错的两件事是别的。
+
+### 44.1 三条数据把「日换手」这个假设直接否掉
+
+从 85 个 `report.json` 的 `gate.diagnostics.avg_daily_turnover` 按 `freq` 分组：
+
+| freq | n | `avg_daily_turnover` 中位 |
+|---|---|---|
+| daily | 52 | **0.2088** |
+| weekly | 31 | **0.4907** |
+| monthly | 2 | **0.6725** |
+
+**方向是反的。** 日频调仓换手最低、月频最高——如果这个数字真是「日换手」，daily 应该远高于 monthly（日频调仓 5 倍频次）。实测差 3.2 倍且反向，**「日换手」这个假设在数据上就不成立**，不需要看代码就能否掉。
+
+全体分布：`min 0.0984 / p25 0.2024 / median 0.2428 / p75 0.4643 / max 0.6945`。
+
+### 44.2 源码确认：它是「每调仓单边换手」
+
+```python
+# core/engine/simulate.py:252（只在调仓日执行，append 到 trades）
+turn = (buy_amt + sell_amt) / 2.0 / pv if pv else 0.0
+trades.append({"date": ..., "turnover": float(turn), ...})
+
+# alphaagent/factor/mining/delivery/engine_gate.py:493
+diag["avg_daily_turnover"] = round(
+    float(pd.to_numeric(tr["turnover"], errors="coerce").mean()), 4)
+```
+
+`trades` 每行是**一次调仓**，`turn` 是那次调仓的单边换手率（`(买+卖)/2/市值`）。取均值 = **每次调仓平均单边换手**。
+
+所以变量名里的 `daily` 是错的——它和「天」没有关系，和「调仓次数」有关。低频调仓一次换一大半（monthly 0.67），高频调仓一次只换一点（daily 0.21），完全符合直觉。
+
+### 44.3 因此门槛表的递增设计是对的，不是错的
+
+```python
+turnover_thresholds_by_freq = {"daily": 0.50, "weekly": 0.65, "monthly": 0.80}
+```
+
+**递增。** 这和 44.1 的实测方向（daily 0.21 < weekly 0.49 < monthly 0.67）**完全同向**。设计者早就知道「低频调仓单次换手更高」，所以按频率放宽。**这张表本身没有问题，§31 把它当成错的，是我看错了。**
+
+### 44.4 但 BJ 让这张表在 daily 上从未生效过——21 个 run 是现场证据
+
+有门槛且 `gate.enabled` 的 run 共 **21** 个，**`freq` 全是 `daily`，而门槛值全是 `0.65`**：
+
+```
+20261008_155130  freq=daily  to=0.1472   20261030_200015  freq=daily  to=0.2282
+20261008_203807  freq=daily  to=0.1703   baseline_blind_20261030  freq=daily  to=0.2167
+20261009_103747  freq=daily  to=0.1998   split_models_blind_20261030  freq=daily  to=0.1278
+... （共 21 个，无一例外）
+```
+
+**daily 该拿 0.50，实际拿到 0.65。** 这正是 BJ 的定义：回落值走 `DeliveryCriteria.defaults().turnover_gate_limit`，那个 property 读**它自己**的 `engine_gate.freq`（`weekly`）⇒ 恒返回 0.65，**调用方传的 `freq` 被完全忽略**。
+
+`turnover_thresholds_by_freq` 这张「按频率分档」的表，在 daily 频率上**从 2026-09-22 起就没生效过**。
+
+### 44.5 为什么没造成实际漏拦：纯属样本侥幸
+
+那 21 个 run 的 `avg_daily_turnover` 全部 < 0.25，没有任何一个落在 `0.50 ~ 0.65` 这个「daily 该拦、weekly 不拦」的区间里。
+
+**如果有一个 run 的换手是 0.55，它会被 daily 的 0.50 拦下，实际却按 0.65 放行。** 样本恰好都远低于两条线，所以 8 个月没人发现。
+
+这和第 44 轮主题一致：**缺陷不等于立刻出错，缺陷等于「在特定样本上会出错，而现有样本恰好没踩中」。**
+
+### 44.6 顺带查清：换手门在 ML 链路上 0 次拦截
+
+85 个 `gate.enabled` 的 run，`gate.fail_reasons` 全量计数：
+
+```
+excess_sharpe 27 | excess_annual 22 | hold_overlap 13
+max_drawdown 9   | tail_stability 7 | execution_infeasible 7
+high_turnover 0  ← 从未出现
+```
+
+- **21 个**物化了门槛（2026-10-22 之前，默认 `enforce_turnover_gate=True`）
+- **64 个**完全没物化（2026-10-22 之后，默认 `False`）——这就是 `"max_avg_daily_turnover" in thresholds` 只有 21/85 的原因
+- **0 个**被换手门拦下
+
+所以换手门在 ML 链路上的完整履历是：**开着的 8 个月里（10-22 前）分档错位，关着的 7 周里（10-22 后）完全不判。** 两段都没有真正约束过换手。
+
+### 44.7 AL 的最终定性（推翻原判）
+
+| | 原判断（§31） | 修正后 |
+|---|---|---|
+| 数值语义 | 每调仓换手，「与日频门槛比较」= 维度错配 | **命名错误**（`avg_daily_turnover` 实为 per-rebalance），语义本身自洽 |
+| 门槛表 | 递增设计有问题 | **递增设计是对的**，与实测分布同向 |
+| 门的有效性 | 因维度错配而 inert | **逻辑正确，但因 BJ 在 daily 上恒取 weekly 值、且样本全在两条线以下，从未被触发** |
+| 是否 bug | 是（维度错配） | **是（BJ 分档不看 freq）**，但与「维度错配」无关 |
+
+**这是「结论被推翻」，不是「猜测被推翻」**：§31 把 AL 记成「per-rebalance vs per-day 维度错配」，是基于「变量名说的是日换手」这个**未经验证的读法**。查完数据和源码，那个读法本身是错的，因此建立在其上的结论一并作废。
+
+教训与前几轮同源（§40.11、§41.2）：**一个指标的含义必须从源码读出，不能从变量名读出。** `avg_daily_turnover` 这个名字误导了我整整十几轮。
+
+### 44.8 建议（不改代码，先说清楚取舍）
+
+两件事分开：
+
+1. **改名（低成本、零风险、高收益）**：`avg_daily_turnover` → `avg_rebalance_turnover`（`diagnostics` 与 `thresholds` 两处键名），或至少在 `ruler` 里加一条 `turnover_basis="per_rebalance"` 标签。**存量 133 条 registry 记录不可回填**（同 BG），但新记录立刻可读。改键名要同步 UI 与 `mcp_server/tools.py:273`，属小范围。
+2. **BJ 已修（`3bb45b1`）**：现在 `policy["freq"]="daily"` 会正确拿到 0.50。**但换手门仍默认关闭**（2026-10-26 定调），所以修好 BJ 之后门还是不开——这是有意的口径选择，不是遗留 bug。要不要重开是另一个决定，不在本节范围。
+
+### 44.9 缺陷索引追加
+
+| 编号 | 缺陷 | 状态 |
+|---|---|---|
+| **AL** | ~~`avg_daily_turnover` 维度错配导致门 inert~~ → **定性推翻**：数值语义自洽（per-rebalance），真错的是命名 + BJ | **本节省略修正**；命名问题降级为「可读性缺陷」 |
+| **BJ** | 换手分档回落值读 `DeliveryCriteria.defaults()` 自己的 `freq`（weekly）⇒ daily 恒拿 0.65，`turnover_thresholds_by_freq` 在 daily 上八个月未生效 | 已修（`3bb45b1`）；**21 个 run 为实证** |
+| **BM** | 换手门在 ML 链路 85 个 run 上 0 次拦截：开着的 8 个月分档错位、关着的 7 周完全不判 | 前半由 `3bb45b1` 修；后半是 2026-10-26 口径选择，需单独决定 |
+| **BN** | 指标命名与语义不符（`avg_daily_turnover` 实为 per-rebalance），误导诊断十余轮 | 未修；建议改名或加 `turnover_basis` 标签 |
+
+### 44.10 §36.7 清单第 8 问
+
+> ⑧ **这个指标的名字和它的算法一致吗？我是从源码确认的，还是从名字推断的？**
+>
+> `avg_daily_turnover` 的名字说的是「日换手」，算的是「每调仓单边换手」。我从名字推断，据此写下「维度错配」这个结论，一路带到 §31。数据（daily 0.21 < weekly 0.49 < monthly 0.67）只要拉出来看一眼就能否掉——**但我直到第 44 轮才拉。**
