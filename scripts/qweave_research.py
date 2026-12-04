@@ -178,10 +178,13 @@ def main() -> int:
     parser.add_argument("--skip-eval", action="store_true", help="跳过 evaluate 只算因子")
     parser.add_argument("--train-model", action="store_true", help="训练 LightGBM 并导出分数")
     parser.add_argument("--model-horizon", type=int, default=5)
-    parser.add_argument("--fit-start", default=None, help="模型训练起始（默认区间前 70% 分位）")
-    parser.add_argument("--fit-end", default=None, help="模型训练截止（默认区间前 70% 分位）")
-    parser.add_argument("--test-start", default=None, help="模型测试起始（默认区间后 30% 分位）")
-    parser.add_argument("--test-end", default=None, help="模型测试截止（默认区间后 30% 分位）")
+    # 注意：argparse 的 help 会做 % 格式化，裸 % 会让整个 --help 抛
+    # ValueError: unsupported format character。要表示百分号必须写 %%；
+    # 这里改用「前七成 / 后三成」避免两个 % 连写时的可读性问题。
+    parser.add_argument("--fit-start", default=None, help="模型训练起始（默认区间前七成分位）")
+    parser.add_argument("--fit-end", default=None, help="模型训练截止（默认区间前七成分位）")
+    parser.add_argument("--test-start", default=None, help="模型测试起始（默认区间后三成分位）")
+    parser.add_argument("--test-end", default=None, help="模型测试截止（默认区间后三成分位）")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="预测分数输出 parquet")
     args = parser.parse_args()
 
