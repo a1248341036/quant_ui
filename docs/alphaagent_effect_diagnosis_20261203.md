@@ -5815,3 +5815,96 @@ GBK 解码成功，5523 字符
 > **⑥ 「这个改动能不能用在历史数据上」——你验证过历史产物里有回算所需的原始序列吗？**
 
 我这次就是漏了这一问：看到「只改报告字段」就默认历史数据够用，没去查 `report.json` 里究竟存了什么。**「改代码」和「已有数据可用」是两件事，必须分别验证。**
+## 43. 缺陷 BE 有两个实例：ML 链路没存净值，单因子链路没存口径
+
+上一节（§42.4）我说「净值序列不落盘」是比 BC/BD 更底层的一条。这一节要补：**同一个病在单因子链路上也发作了，而且更隐蔽**。
+
+### 43.1 133 条 gate 记录，每一条都只有一个孤零零的数字
+
+查 `artifacts/alphaagent/factorzoo/candidate_main/mining_candidate_registry.json`（152 个因子）：
+
+| 检查项 | 结果 |
+|---|---|
+| 条目里**顶层**有 `engine_gate` 键 | **0 / 152** |
+| `metrics.engine_gate` 存在 | **133 / 152** |
+| 该字段的全部内容 | `annual_return`、`excess_annual`、`sharpe`、`excess_sharpe`、`calmar`、`win_rate`、`total_return`、`max_drawdown`、`daily_overlap` |
+| 含 `ruler` | **0** |
+| 含 `nav_path` | **0** |
+| 含 `freq` / `amount_q` / `window` / ST mask 标记 | **0** |
+
+举个真实的：`vwselfz250_lvl250_2leg` 的 `metrics.engine_gate` 是
+
+```
+annual_return 0.0381   excess_annual -0.0353   sharpe 0.2998
+excess_sharpe 0.1698   calmar 0.0740           win_rate 0.5114
+total_return 0.0767    max_drawdown -0.5142    daily_overlap 0.2677
+```
+
+**九个数字，没有一个告诉你这些数是在什么口径下算出来的。**
+
+### 43.2 根因：一行 `get("metrics")` 把标签拦腰砍掉
+
+`submit.py:1170` 调用 gate 时明明传了全套标签：
+
+```python
+ruler_source="submit",
+ruler_extra={"st_mask": True, "materialize": "split_aware"},
+```
+
+`:1186` 也把**完整**结果存进了 `payload["engine_backtest"] = engine_gate_result`。然后在 `:1195`：
+
+```python
+_eg = engine_gate_result.get("metrics")     # ← 只取 metrics 子字典
+if isinstance(_eg, dict):
+    metrics["engine_gate"] = dict(_eg)      # ← ruler / diagnostics / thresholds 全丢
+```
+
+写 registry 的时候只搬了 `metrics`，`ruler`、`diagnostics`、`thresholds` 三个兄弟键一个没带。
+
+**这条比 §37 记的更严重。** §37 说「同一个因子有五个口径源让 `excess_annual` 在 0.1622~0.5276 之间移动（3.25 倍）」，我当时的判断是「没打标签所以分不清谁对」。实际比这更糟：**133 条记录里一个标签都没有**，不是「分不清」，是**连分的前提都不存在**——你甚至不知道这 9 个数里哪个是 weekly 哪个是 monthly。
+
+### 43.3 两处修复
+
+| 提交 | 链路 | 修了什么 |
+|---|---|---|
+| `d154ade` | ML 组合（stacking） | `run_engine_gate` 新增 `nav_out_path`，写 `date/nav/bench` 三列 parquet，路径回填 `diagnostics.nav_path` + `ruler.nav_path`；`train_ml_composite` 的 gate 调用点接上 `out_dir/nav.parquet` |
+| `0879f9f` | 单因子交付（submit） | `metrics.engine_gate` 保持原样（UI 读它，不改结构），另加 `engine_gate_ruler` + `engine_gate_diagnostics` 两个平级键 |
+
+`nav_out_path` 的三条边界是刻意设计的：
+
+- **不传就不写**——向后兼容，旧脚本行为一字不变
+- **写盘失败不改裁决**——只记 `nav_write_error`。落盘是附加能力，不能反过来让一次成功的回测变成失败
+- **`nav_path` 同时进 `diagnostics` 和 `ruler`**——两个入口都能查到，避免「存了但找不到」
+
+### 43.4 缺陷 BG：口径标签在落库环节被丢弃
+
+| 编号 | 缺陷 | 状态 |
+|---|---|---|
+| **BG（新）** | `submit.py:1195` 只搬 `engine_gate_result["metrics"]`，`ruler`/`diagnostics`/`thresholds` 全丢 ⇒ 133 条 gate 记录零口径标注 | 已修（`0879f9f`）；**存量 133 条不可回填**——ruler 从未存在过 |
+
+**为什么存量不可回填**：`ruler` 里的 `freq`、`amount_q`、`val_start/val_end`、ST mask 标记都是**回测时才知道的事实**。事后看 9 个数字，反推不出这些。要补齐只有一条路：**重新跑一遍 gate**。而重跑就撞上 §42.4 那个死循环——重跑产生的又是只存点估计的记录。
+
+**这就是 BE 和 BG 必须一起修的原因**：BE 让新数据可回算，BG 让新数据可追溯。两者都是「先停止继续制造不可复现的记录」，而不是「修复历史」。
+
+### 43.5 顺手修正：既有测试失败是 11 个，不是 10 个
+
+跑 submit 相关测试时多出来一个 `test_submit_metrics_cache.py::test_stage_one_turnover_gate`：
+
+```
+assert not bad.passed
+E   assert not True
+E    +  where True = StageResult(passed=True, fail_reasons=[], extra={}).passed
+```
+
+测试写死「日单边换手 1.2 > 0.5 必须被拒」，而 `turnover_gate_limit` 现在按 freq 分档返回（weekly = 0.65）。**与 `test_engine_gate_buffer_band.py` 那两个失败同源**（那里是 `assert 0.65 == 0.5`）——门槛改了分档，三个测试没同步。
+
+核实过与我的改动无关：`delivery_criteria.py` 最后一次修改是 `9c3fe75`（模块化重构，很早），我这几轮只动过 `submit.py` / `engine_gate.py` / `core/metrics.py` / `train_ml_composite.py` 和测试。
+
+**所以既有失败清单由 10 修正为 11。** 这条本身值得记一笔：**我前几轮报的「10 个既有失败」是漏报的**，因为我只跑了 4 个 gate 测试文件和 `test_delivery_checker.py`，没跑 submit 那一组。清单是「我跑过的范围」而不是「全部」，这个区别我此前没交代清楚。
+
+### 43.6 缺陷索引追加
+
+| 编号 | 缺陷 | 状态 |
+|---|---|---|
+| **BG** | 口径标签在 `submit.py:1195` 被丢弃 ⇒ 133 条 gate 记录零标注 | 已修；存量不可回填 |
+| **BH** | 既有测试失败是 11 个而非 10 个（漏跑 submit 组）；`turnover_gate_limit` 分档后三个测试未同步 | 已核实来源；测试未修 |
