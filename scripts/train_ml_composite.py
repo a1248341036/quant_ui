@@ -283,6 +283,15 @@ def main() -> None:
         no_candidate=args.no_candidate,
         max_corr=args.max_corr,
         llm_assist=args.llm_assist,
+        # 门禁口径入档（docs §39）：这三个参数直接决定 gate 数字，旧版不落盘，
+        # 导致事后无法判断某个 excess_annual 是 amount_q=0 还是 0.2 量出来的
+        # （缺陷 AH/AQ 在 ML 链路上的复现）。None = 未显式传，走引擎默认。
+        gate_amount_q=args.gate_amount_q,
+        gate_top_n=args.gate_top_n,
+        gate_capital=args.gate_capital,
+        gate_selection_pct=args.gate_selection_pct,
+        include_ml_increment=args.include_ml_increment,
+        no_gate=args.no_gate,
     )
 
     screening_summary: dict | None = None  # ④c Null Importance 筛选摘要（report.json 引用）
@@ -1118,7 +1127,18 @@ def main() -> None:
         print(f"engine_gate（{first_oos.date()} ~ {end.date()}，freq={policy.get('freq')}，"
               f"{sel_desc}，capital={capital:,.0f}）…")
         gate_result = run_engine_gate(
-            panel, stacked, val_start=str(first_oos.date()), val_end=str(end.date()), policy=policy
+            panel, stacked, val_start=str(first_oos.date()), val_end=str(end.date()), policy=policy,
+            # 口径来源标签（docs §37/§39）。ML gate 是独立裁决链路：freq=daily、
+            # selection_pct=ML_GATE_SELECTION_PCT、capital=GATE_CAPITAL，与单因子
+            # submit（weekly / 0.001）不是同一把尺，不能与 submit 数字裸比。
+            ruler_source="ml_gate",
+            ruler_extra={
+                "gate_amount_q_arg": args.gate_amount_q,
+                "gate_top_n_arg": args.gate_top_n,
+                "gate_capital": capital,
+                "isolation": str(args.isolation),
+                "eval_mode": str(args.eval_mode),
+            },
         )
         gm = gate_result.get("metrics") or {}
         print(f"gate passed={gate_result.get('passed')} fail_reasons={gate_result.get('fail_reasons')}")
