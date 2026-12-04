@@ -127,13 +127,15 @@ def test_engine_gate_criteria_defaults():
     assert eg.no_trade_band == 0.15
     # 执行换手硬门：裸构造为 None（由 DeliveryCriteria 派生填充）
     assert eg.max_avg_daily_turnover is None
-    # 2026-10-22 ML 终局：收益回测门槛默认不裁决（回测照跑仅诊断，见字段注释）
-    assert eg.enforce_nav_gates is False
+    # 2026-12-05 翻回 True：收益回测门槛默认裁决（推翻 2026-10-22 的 False）。
+    # 理由见 EngineGateCriteria.enforce_nav_gates 注释：ML 层实测 −17.48% 被判
+    # passed=True，上下游都在推，没有任何一层对「最终交付物是否赚钱」负责。
+    assert eg.enforce_nav_gates is True
     # 默认 spec 也物化该键（与判定回落同源）
     from alphaagent.factor.mining.research_spec import default_research_spec
     assert (
         default_research_spec("technical")["delivery_policy"]["production"]
-        ["engine_gate"]["enforce_nav_gates"] is False
+        ["engine_gate"]["enforce_nav_gates"] is True
     )
 
 
@@ -433,23 +435,45 @@ _NAV_FAIL_POLICY = {
 _NAV_KEYS = ("excess_annual", "excess_sharpe", "max_drawdown")
 
 
-def test_engine_gate_nav_gates_off_by_default_diagnostic_only(panel):
-    """enforce_nav_gates=False（默认回落）：收益类判据只记 thresholds 供诊断，
-    不产生 fail_reasons、不阻断晋升；回测照跑、metrics 全量输出。"""
+def test_engine_gate_nav_gates_default_blocks(panel):
+    """enforce_nav_gates 默认 True（2026-12-05 翻回）：收益类判据恢复裁决。
+
+    这是「亏损因子不被放进生产库」的核心护栏——旧默认 False 会让收益必失败值
+    也判 passed=True（docs §20.5：ML 实测超额 −17.48% 通过晋升）。
+    """
     from alphaagent.factor.mining.delivery.engine_gate import run_engine_gate
 
     mi_panel, factor_values = _nav_gate_panel(panel)
     res = run_engine_gate(
         mi_panel, factor_values, val_start=START, val_end=END, direction=1,
-        policy=dict(_NAV_FAIL_POLICY),  # 不传 enforce_nav_gates → 回落默认 False
+        policy=dict(_NAV_FAIL_POLICY),  # 不传 enforce_nav_gates → 回落默认 True
     )
-    # 回测照跑：metric 键存在（None 也保留，诊断可见）
+    # 回测照跑：metric 键存在（诊断可见）
     assert "metrics" in res and res["metrics"].get("excess_annual") is not None
-    # 收益类判据不再裁决
+    # 收益类判据必须裁决
+    assert res["passed"] is False, res["fail_reasons"]
+    for k in _NAV_KEYS:
+        assert k in res["fail_reasons"], (k, res["fail_reasons"])
+    # thresholds 仍记录
+    assert res["thresholds"]["min_excess_annual"] == 10.0
+    assert res["thresholds"]["min_excess_sharpe"] == 10.0
+    assert res["thresholds"]["max_drawdown"] == 0.0
+
+
+def test_engine_gate_nav_gates_off_is_diagnostic_only(panel):
+    """显式 enforce_nav_gates=False（逃生门）：收益类判据只记 thresholds 供诊断，
+    不产生 fail_reasons、不阻断晋升。供无 ML 管线的独立用法。"""
+    from alphaagent.factor.mining.delivery.engine_gate import run_engine_gate
+
+    mi_panel, factor_values = _nav_gate_panel(panel)
+    res = run_engine_gate(
+        mi_panel, factor_values, val_start=START, val_end=END, direction=1,
+        policy={**_NAV_FAIL_POLICY, "enforce_nav_gates": False},
+    )
+    assert "metrics" in res and res["metrics"].get("excess_annual") is not None
     assert res["passed"] is True, res["fail_reasons"]
     for k in _NAV_KEYS:
         assert k not in res["fail_reasons"], res["fail_reasons"]
-    # thresholds 仍记录（保留"若开裁决会卡在哪里"的诊断信息）
     assert res["thresholds"]["min_excess_annual"] == 10.0
     assert res["thresholds"]["min_excess_sharpe"] == 10.0
     assert res["thresholds"]["max_drawdown"] == 0.0
@@ -564,7 +588,7 @@ def test_engine_gate_nav_gates_invalid_type_rejected():
 
     spec = default_research_spec("technical")
     eg = spec["delivery_policy"]["production"]["engine_gate"]
-    assert eg["enforce_nav_gates"] is False  # 默认物化（唯一真源）
+    assert eg["enforce_nav_gates"] is True  # 默认物化（唯一真源，2026-12-05 翻回）
     eg["enforce_nav_gates"] = "yes"  # 字符串不是 bool → 必须被拒
     with pytest.raises(ValueError, match="enforce_nav_gates_must_be_boolean"):
         normalize_research_spec(spec)

@@ -143,12 +143,13 @@ def run_engine_gate(
     reasons: list[str] = []
     thresholds: dict[str, Any] = {}
 
-    # 收益回测门槛裁决开关（2026-10-22 ML 终局定调）：enforce_nav_gates=False 时
-    # 收益类判据（excess_annual/excess_sharpe/max_drawdown 及旧键）仍记录 thresholds
-    # 供诊断（回测照跑、指标全量输出），但不再生成 fail_reasons → 不阻断晋升；
-    # 执行可行性/换手/持仓重叠等非收益硬约束不受影响，照常裁决。
-    # 默认值由上方回落注入（EngineGateCriteria.enforce_nav_gates，唯一真源）。
-    enforce_nav = bool(policy.get("enforce_nav_gates", False))
+    # 收益回测门槛裁决开关（2026-12-05 翻回 True，推翻 2026-10-22 定调）：
+    # False 时收益类判据仅记 thresholds 供诊断、不产生 fail_reasons（旧行为）；
+    # True 时恢复净值裁决。翻回理由与 IS→OOS 实测见
+    # EngineGateCriteria.enforce_nav_gates 的注释（唯一真源）。
+    # 这里的 `.get` 默认必须与真源一致；判定侧不允许依赖未赋值的属性
+    # （AGENTS.md「统一配置中心纪律」）。
+    enforce_nav = bool(policy.get("enforce_nav_gates", True))
 
     # 净值超额年化（vs 全市场等权基准，扣全费）：alpha 的核心裁决项
     excess = m.get("超额年化")

@@ -205,20 +205,32 @@ class EngineGateCriteria:
     # 因子层门槛（stage_one/two）继续用原口径换手，两层分离。
     buffer_ratio: float = 0.5
     no_trade_band: float = 0.15
-    # ── 收益回测门槛裁决开关（2026-10-22 ML 终局定调）────────────────────────
-    # 背景：因子库最终消费者是 ML 组合（stacking），回撤/净值评估上移 ML score 层
-    # （2026-10-20 定调：筛选判据改为 permutation importance；业界共识：单因子层
-    #  只做 IC/ICIR/去冗余/盲测保留，净值回测在组合层做，见 2026-10-21 调研结论）。
-    # engine_gate 回测本身照跑——metrics/thresholds/diagnostics 全量输出供报告与
-    # 模拟盘对照，仅收益类判据（excess_annual/excess_sharpe/max_drawdown 及旧键
-    # annual_return/sharpe）不再产生 fail_reasons、不再阻断晋升。
-    # False = 不裁决收益类（默认，当前技术/研报主线全走 ML 合成）；
-    # True  = 恢复旧净值裁决（逃生门，供无 ML 管线的独立用法）。
-    # 执行可行性（min_invested_ratio）、持仓重叠（min_daily_overlap）等非收益
-    # 硬约束不受本开关影响，照常裁决；执行换手（max_avg_daily_turnover）自
-    # 2026-10-26 起由下方 enforce_turnover_gate 单独控制（同为 ML 终局口径：
-    # 单因子换手交给 ML 组合层消化，不再阻断晋升）。
-    enforce_nav_gates: bool = False
+    # ── 收益回测门槛裁决开关（2026-12-05 翻回 True，推翻 2026-10-22 定调）──────
+    # 【旧定调】False —— 理由是「因子库最终消费者是 ML 组合，回撤/净值评估上移到
+    # ML score 层；单因子层只做 IC/ICIR/去冗余/盲测保留」。engine_gate 回测照跑、
+    # metrics 全量输出，仅收益类判据（excess_annual / excess_sharpe / max_drawdown
+    # 及旧键 annual_return / sharpe）不产生 fail_reasons、不阻断晋升。
+    #
+    # 【为什么翻回 True】这条定调的前提是「净值在 ML 层裁决」，但 ML 层同样没裁决：
+    # 唯一一次 ML 实测超额 **−17.48%**，因 enforce_nav_gates=False 被判
+    # `passed=True`（docs §20.5）。上下游都以为对方在管，实际没有任何一层对
+    # 「最终交付物是否赚钱」负责 —— 这是 §20.7 五处断裂里最要命的一处，
+    # 也是「效果太差」最直接的解释：亏损的因子被合法地放进了生产库。
+    #
+    # 【翻回后 IS→OOS 实测】（docs §24，n=151，门槛 excess_annual≥3% /
+    # excess_sharpe≥0.5 / max_drawdown=0.30，IS=val 2023-2024）：
+    #   · IS 通过 5 个 → OOS 超额中位 **+16.56%**、正收益 **80%**、OOS 回撤中位 −24.81%；
+    #   · IS 未通过 146 个 → OOS **+7.59%**、正收益 62%；
+    #   · 差额 **+8.97pp** —— 门槛在 IS→OOS 上是有效的，不是拟合噪声。
+    #
+    # 【为什么不一起放宽 max_drawdown】实测 0.30 与 0.45 的 OOS 质量几乎相同
+    # （+16.56% vs +16.37%），但 0.45 放进来 31 个（噪声多 6 倍）。§19 的 16 个
+    # 幸存者 OOS 回撤全部落在 [−21.75%, −29.97%]，**都在 0.30 以内**。
+    # 0.30 不需要动，放宽反而变差。
+    #
+    # 【代价】存量链路会有大量因子变成 stage_two/engine_gate 失败。这是**预期行为**
+    # ——它们本来就该失败。要恢复旧行为（无 ML 管线的独立用法）显式传 False。
+    enforce_nav_gates: bool = True
     # 引擎执行换手硬门开关（2026-10-26 ML 终局定调）：False = 回测照跑、
     # avg_daily_turnover 仅记 thresholds 诊断，不产生 high_turnover fail_reasons；
     # True = 恢复 2026-09-22 硬门。与 candidate.enforce_turnover_gate 同理由同日，
