@@ -130,6 +130,17 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--end", default=None, help="数据截止日（默认取数据源最新交易日）")
     ap.add_argument("--decay-months", type=int, default=12, help="衰减对照表的 mining 窗口长度")
     ap.add_argument("--train-months", type=int, default=18)
+    ap.add_argument(
+        "--min-oos-months", type=int, default=12,
+        help="OOS 覆盖窗口的告警下限（月，默认 12）。只告警不改折生成：低于此值时打印"
+             "放大倍数与成因（docs §40.9/§40.10，缺陷 AY）。成因是 tuning 模式 "
+             "mining_end 对齐 DEFAULT_TRAIN_END 以「留出 2023~2024 作为安全 OOS 验证段」"
+             "（24 个月），而 --train-months 默认 18 会吃掉其中四分之三，实测 "
+             "20261204_204824 只剩 183 天。excess_annual 是年化指标，按 "
+             "compute_metrics 的 (1+total)**(244/n_trading_days) 放大：183 日历天约 "
+             "122 交易日 ⇒ 指数 2.00。调小 --train-months（12 ⇒ 366 天）或前推 "
+             "--mining-end（接受 in-sample 风险）",
+    )
     ap.add_argument("--step-months", type=int, default=6, help="OOS 折长")
     ap.add_argument("--purge-days", type=int, default=5, help="train/OOS 之间 purge gap 交易日数")
     ap.add_argument("--warmup-days", type=int, default=250, help="panel 起点提前量（因子窗口预热）")
@@ -825,6 +836,39 @@ def main() -> None:
             purge_days=max(args.purge_days, args.label_days),
         )
     print(f"walk-forward 折数：{len(folds)}")
+    # ── OOS 覆盖窗口体检（docs §40.9/§40.10，缺陷 AY）──────────────────────────
+    # 设计与默认参数在这里互相矛盾：tuning 模式把 mining_end 对齐
+    # DEFAULT_TRAIN_END 以「留出 2023~2024 作为安全 OOS 验证段」（24 个月），
+    # 但 --train-months 默认 18 会吃掉其中 75%。实测 20261204_204824 只剩
+    # 183 天，excess_annual 因此被放大 2 倍（年化指标，W 天放大 250/W）。
+    # 安全段本身稀缺（tuning 模式 panel_end 硬锁 2024-12-31，不能延长），
+    # 浪费即永久损失。
+    # **只算、只告警、只落盘，不改折生成** —— 改折会让历史 run 不可比。
+    oos_days: int | None = None
+    short_oos = False
+    if folds:
+        _first_oos = pd.Timestamp(folds[0].oos_dates.min())
+        oos_days = int((end - _first_oos).days)
+        _min_oos_days = int(args.min_oos_months) * 30
+        short_oos = oos_days < _min_oos_days
+        if short_oos:
+            _avail = int((end - mining_end).days)
+            print(
+                f"[warn] OOS 覆盖仅 {oos_days} 天（{oos_days / 30.4:.1f} 个月，"
+                f"约 {round(oos_days * 244 / 365)} 个交易日），"
+                f"低于 --min-oos-months={args.min_oos_months}（≈{_min_oos_days} 天）。"
+                f"excess_annual 是年化指标，指数 244/n = "
+                f"×{244.0 / max(round(oos_days * 244 / 365), 1):.2f}。"
+            )
+            print(
+                f"       成因：mining_end={mining_end.date()}、"
+                f"train_months={args.train_months}、panel_end={end.date()} ⇒ "
+                f"可留 OOS 共 {_avail} 天，实际只留到 {oos_days} 天"
+                f"（训练吃掉 {_avail - oos_days} 天）。"
+                f"调小 --train-months 或前推 --mining-end 可拉长，见 docs §40.9/§40.10。"
+            )
+        else:
+            print(f"OOS 覆盖 {oos_days} 天（{oos_days / 30.4:.1f} 个月），满足 --min-oos-months={args.min_oos_months}")
     if not folds:
         latest = max((_to_utc_naive(e.created_at) for e in entries if e.created_at), default=None)
         print(
@@ -873,6 +917,19 @@ def main() -> None:
         total_folds=len(folds),
         isolation=args.isolation,
         models=kinds if kinds else [args.scheme],
+        # OOS 覆盖窗口（docs §40.9/§40.10，缺陷 AY）：excess_annual 是年化指标，
+        # 按 compute_metrics 的 (1+total)**(244/n_trading_days) 放大，窗口本身
+        # 不落盘就无法横向比较。
+        oos_days=oos_days,
+        oos_trading_days=(round(oos_days * 244 / 365) if oos_days else None),
+        oos_months=(round(oos_days / 30.4, 1) if oos_days is not None else None),
+        oos_annualize_factor=(
+            round(244.0 / max(round(oos_days * 244 / 365), 1), 2) if oos_days else None
+        ),
+        min_oos_months=args.min_oos_months,
+        short_oos=short_oos,
+        train_months=args.train_months,
+        mining_end=str(mining_end.date()),
         message=f"共 {len(folds)} 折滚动区间，隔离模式：{args.isolation}",
     )
 
