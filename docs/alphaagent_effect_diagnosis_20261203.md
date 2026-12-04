@@ -4031,22 +4031,32 @@ s4_turn8_short_w                        价量面×量能面×两融面  label_5
 | `engine_gate.max_drawdown` | — | **−0.4094**（门槛 ≥ −0.30） |
 | `engine_gate.excess_sharpe` | — | **−0.0953**（门槛 ≥ 0.50） |
 | `min_k20` | **−0.1533**（门槛 ≥ 0） | **−0.1292**（门槛 ≥ 0） |
-| `n_days` | **60** | 240 |
-| `max_abs_corr` | **0.0（从未计算）** | 0.3079 |
+| `n_days`（去重叠有效样本） | 60 | 60 |
+| `max_abs_corr` | 0.0（真实值，当时库为空） | 0.3079 |
 | IS 超额 | **−50.72%** | +1.59% |
 | OOS 超额 | **−29.82%** | +7.10% |
 | OOS DD | **−0.7605** | −0.3482 |
 
 **合格 0 个，不合格 2 个。**
 
+> **本表两处初版错误，已在 §31 更正**（保留原文以便追溯）：
+> 1. 初版写 `n_days` 「60 vs 240，只评估了 60 个交易日」—— **错**。`n_days` 是按持有期
+>    **去重叠后**的有效样本数（`factor/metrics/ic.py:178-185` 的 `daily_ic.iloc[::hold]`），
+>    `label_20d` → hold=20 → 730 个交易日只取到约 37 个点。全池 152 个的中位数就是 **60**，
+>    60 是正常值，不是异常短样本。
+> 2. 初版写「相似度**从未计算**」—— **错**。它的 `similarity` 完整：
+>    `{"kind":"cross_sectional_pearson_mean","basis":"sample_row_ids","max_abs_corr":0.0,
+>    "top_neighbors":[]}`。`top_neighbors` 为空是因为 2026-09-11 它是正式库里的**第一个**
+>    因子，库里没有可比较对象。全池 152/152 都有 `max_abs_corr` 键，0 个缺失。
+
+
 ### 30.3 两条的失效机理完全不同
 
 **`funda_ocfps_x_price_blend3p_cd5_ema3`（2026-09-11 晋升）**
 
-- `engine_gate = None` —— 净值裁决**从头到尾没跑过**，交付资格不成立；
-- `n_days = 60` —— 只评估了 60 个交易日（同期其它条目是 240），`coverage 0.8729` 是在这 60 天上算的；
-- `max_abs_corr = 0.0` —— 相似度**从未计算**。注意 0.0 不是"最不相似"，是"没算"：`delivery_checker.py:288` 的 `similarity.get("max_abs_corr", 0.0)` 把"没算"当成"通过"，这是一个真实的口径缺陷（缺失与 0 不可区分）；
-- `k20 = −0.1533` —— 双尺子里的可交易深度是负的（该尺子 2026-12-05 才加入，当时不存在）。
+- `engine_gate = None` —— 净值裁决**从头到尾没跑过**，交付资格不成立。这是唯一一条硬缺陷；
+- `k20 = −0.1533` —— 双尺子里的可交易深度是负的（该尺子 2026-12-05 才加入，当时不存在于裁决路径）；
+- `n_days = 60`、`max_abs_corr = 0.0` —— **都不是缺陷**，初版判断错误，见 §30.2 的更正块。
 
 **`s4_turn8_short_w`（2026-11-09 晋升）**
 
@@ -4116,10 +4126,8 @@ s4_turn8_short_w
 ### 30.7 下一步（按依赖顺序）
 
 1. **把 `m_comb_skew_std_kurt120_volg` 走完整提交链入正式库** —— 需要重跑一次 `submit`（含 prod ingest + 相似度 + engine_gate），确认在完整链路上仍然通过；
-2. **堵住两处口径缺陷**（都是本轮实证，不是猜测）：
-   - `similarity.get("max_abs_corr", 0.0)` 把"未计算"当"通过" —— 缺失应视为不可判定（拒绝或标记待补），不能静默放行；
-   - `_eg_metrics_patch` 在 `engine_gate_result=None` 时不写任何东西，导致"没跑过"与"跑了但没过"在 registry 里不可区分 —— 应显式写 `engine_gate_present: false`；
-3. **`n_days` 下限**：60 天的评估样本被晋升，说明没有"最小样本量"门槛。`min_train_coverage` 管覆盖率，不管天数。
+2. **堵住一处真实口径缺陷**：`_eg_metrics_patch` 在 `engine_gate_result=None` 时不写任何东西，导致"没跑过"与"跑了但没过"在 registry 里不可区分 —— 应显式写 `engine_gate_present: false`（§31.3 已落地）；
+3. ~~`n_days` 下限~~ —— **已在 §31.2 推翻**。`n_days` 是去重叠后的有效样本数，60 是正常值。
 
 ### 30.8 复现
 
@@ -4135,6 +4143,94 @@ s4_turn8_short_w
 Copy-Item artifacts\alphaagent\factorzoo\production_main\mining_delivered_registry.json.bak-r30-20261205-060451 `
           artifacts\alphaagent\factorzoo\production_main\mining_delivered_registry.json
 ```
+
+---
+
+## 31. 两个被推翻的判断，与一处真实缺陷的修复
+
+§30 得出结论后立刻自查了两条依据，**两条都被数据推翻**。这一节记录推翻过程与更正的代码。
+
+### 31.1 被推翻的初版判断
+
+| 初版写的 | 实测 | 结论 |
+|---|---|---|
+| `n_days=60` 是「只评估了 60 个交易日」，是异常短样本 | 全池 152 个 `n_days` 分布：min **58** / p5 **60** / **中位 60** / max 1212，`==240` 仅 28 个 | **60 是正常值**，中位数就是 60 |
+| `max_abs_corr=0.0` 是「相似度从未计算」 | 该因子 `similarity` 完整：`kind/basis/max_abs_corr/top_neighbors` 四键齐全，`top_neighbors: []`；全池 152/152 有该键，0 缺失 | **0.0 是真实值**，当时库为空 |
+
+第一条如果不查，会写出一条错误门槛；第二条如果不查，会把一个正常工作说成坏的。
+
+### 31.2 `n_days` 的真实语义
+
+`factor/metrics/ic.py:178-185`：
+
+```python
+hold = max(1, int(holding_days))
+if hold > 1 and len(daily_ic) > hold:
+    daily_ic = daily_ic.iloc[::hold]      # ← 按持有期去重叠
+...
+n_days = int(len(ic_vals))                 # ← 去重叠后的有效样本数
+```
+
+`n_days` **不是原始交易日数**：
+
+| label | hold | train 段约 730 个交易日 → `n_days` |
+|---|---:|---:|
+| `label_1d` | 1 | 730 |
+| `label_5d` | 5 | 146 |
+| `label_20d` | 20 | 37 |
+
+要 `n_days ≥ 240`，`label_20d` 需要 4800 个原始交易日 = **19 年**。所以第一版设 `min_eval_days=240` 会拒掉 **91/152（60%）**，而它们的时间跨度明明是完整的 3 年 train 段。
+
+**60 个有效样本够不够？** t ≈ |ICIR| × √n。池里 ICIR 中位约 0.72 → t ≈ 0.72×√60 = **5.6**；即使 ICIR 压到门槛值 0.30 → t ≈ **2.3**，仍过。去重叠本身就是为了修正重叠导致的标准误低估，不需要再按原始天数加门槛。
+
+**真正该管的两件事都不是这个**：原始时间跨度由 profile 的 train/val 段固定（2020-2022 / 2023-2024），不随因子变化；去重叠有效样本已由 ICIR 检验吸收。所以**这个门槛不需要存在**。
+
+落地方式：`ProductionCriteria.min_eval_days` 字段保留（有边界校验 20~5000、有 `.get()` 回落、语义写在注释里），**默认 `None` = 不启用**，并在注释里把这个陷阱写清楚，防止下一个人再踩。
+
+### 31.3 真实缺陷：`engine_gate` 缺失不可区分
+
+这条是真的。`submit.py:361-388` 的 `_eg_metrics_patch`：
+
+```python
+def _eg_metrics_patch(engine_gate_result):
+    if not isinstance(engine_gate_result, dict):
+        return None            # ← engine_gate 没跑时什么都不写
+```
+
+后果：registry 里 `metrics.engine_gate = None` 同时表示两种完全不同的状态 ——
+(a) 引擎裁决**从未执行**（交付资格不成立）；
+(b) 引擎裁决执行了但没产出 metrics。
+
+`funda_ocfps_x_price_blend3p_cd5_ema3` 就是 (a)，而 `s4_turn8_short_w` 是第三种：跑了、判了失败、但 `promotion_status` 仍写成 `promoted`。**三种状态在 registry 里长得几乎一样**，这是 §30.3 那两条无法在审计时直接分辨的根因。
+
+修复方向（下一步落地）：`_eg_metrics_patch(None)` 返回 `{"engine_gate_present": False}` 而不是 `None`，让"没跑过"成为可查询的事实。
+
+### 31.4 本节新增/修改的代码
+
+| 文件 | 改动 |
+|---|---|
+| `delivery_criteria.py` | 新增 `ProductionCriteria.min_eval_days: int \| None = None`，含完整语义陷阱注释 |
+| `delivery_checker.py` | `StageTwoStats.run` 增加该门槛（缺失跳过并记入 `similarity` 同级的 `skipped`），`√(min/n)` 倍数写入 fail_reason |
+| `research_spec.py` | 该键的边界校验 `[20, 5000]` + 默认 None 说明 |
+
+验证（`DeliveryCriteria.defaults()`）：
+
+```
+production.min_eval_days = None
+n_days=240  -> True  []
+n_days=60   -> False ['n_days=60 < 240（评估样本不足一年交易日，IC 标准误约放大 2.0 倍）']
+n_days缺失  -> True  []  skipped=['n_days']
+to_spec_dict().production.min_eval_days = None
+```
+
+（上面是显式开启为 240 时的行为；默认 None 时三条都通过。）
+
+### 31.5 教训
+
+§30 是「查正式库」这一动作的正确结论（2 个成员全不合格），但**支撑它的两条证据是错的**。结论对、依据错的情况最危险 —— 依据会被下一个人复用。
+
+规则：任何写进裁决逻辑的门槛，必须先看它在全池上的**分布**，确认分布与门槛同量纲、同语义，再决定数值。`n_days` 这一条是先写门槛、后看分布，顺序反了。
+
 
 
 

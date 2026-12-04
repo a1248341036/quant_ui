@@ -368,15 +368,34 @@ def _eg_metrics_patch(engine_gate_result: dict[str, Any] | None) -> dict[str, An
     实测 registry 里 ``metrics.engine_gate.metrics.excess_annual`` 覆盖 0/152，
     导致 §11.3 的 AUC 0.739 / ρ=+0.470 无法从磁盘复核，每次都要重算。
 
-    返回 ``None`` 时 ``set_candidate_promotion`` 不写该键（保持旧行为）。
+    返回 ``None`` 时 ``set_candidate_promotion`` 不写该键（此行为已废止，见下）。
+
+    ── 缺陷 AA（2026-12-05，docs §31.3）────────────────────────────────────
+    原实现在 ``engine_gate_result`` 不是 dict（即引擎裁决**从未执行**）时返回
+    ``None``，于是 registry 里 ``metrics.engine_gate = None`` 同时表示三种完全
+    不同的状态，审计时无法分辨：
+
+      (a) 引擎裁决**从未执行** —— 交付资格不成立（实测
+          `funda_ocfps_x_price_blend3p_cd5_ema3` 就是这种，却停在 promoted）；
+      (b) 执行了但没产出 metrics（回测报错 / policy 缺键）；
+      (c) 执行了、判了失败 —— 这条会被 ``engine_gate_passed=False`` 标出来，
+          但 (a)(b) 没有任何标记。
+
+    现在无论哪条路径都写一个显式标记：
+      · ``engine_gate_present``：引擎裁决是否**真的执行过**；
+      · ``engine_gate_status``：``"missing"`` / ``"no_metrics"`` / ``"executed"``。
+
+    这样"没跑过"变成可查询的事实，而不是靠 `engine_gate is None` 猜。
     """
     if not isinstance(engine_gate_result, dict):
-        return None
+        return {"engine_gate_present": False, "engine_gate_status": "missing"}
     metrics = engine_gate_result.get("metrics")
     if not isinstance(metrics, dict) or not metrics:
-        return None
+        return {"engine_gate_present": False, "engine_gate_status": "no_metrics"}
     return {
         "engine_gate": metrics,
+        "engine_gate_present": True,
+        "engine_gate_status": "executed",
         "engine_gate_passed": bool(engine_gate_result.get("passed")),
         "engine_gate_fail_reasons": list(engine_gate_result.get("fail_reasons") or []),
         "engine_gate_window": engine_gate_result.get("window"),

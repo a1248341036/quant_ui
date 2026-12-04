@@ -889,6 +889,17 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
             production[_k] = _bounded_number(
                 production.get(_k), f"delivery_policy.production.{_k}", _lo, _hi
             )
+    # 最小有效样本数（2026-12-05，docs §31）。默认 None = 不启用，**不建议启用**：
+    # 它数的是 `cs_ic_summary` 按持有期去重叠后的有效样本数（`label_20d` → hold=20，
+    # 730 个交易日只取到约 37 个点），不是原始天数。全池实测 min 58 / 中位 60 /
+    # max 1212，设 240 会拒掉 91/152。语义陷阱详见 ProductionCriteria 同名字段注释。
+    # 下限 20、上限 5000，防止误写成 0（静默关闭）或离谱大值（静默清空候选池）。
+    if production.get("min_eval_days") is not None:
+        production["min_eval_days"] = int(
+            _bounded_number(
+                production.get("min_eval_days"), "delivery_policy.production.min_eval_days", 20, 5000
+            )
+        )
     # 兼容旧 spec 的遗留键：存在则归一化（新默认值不再生成它们）
     for key, lo, hi in (
         ("min_abs_ic", 0, 1), ("min_icir", -10, 20),

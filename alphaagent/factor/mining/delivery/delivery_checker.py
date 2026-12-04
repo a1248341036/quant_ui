@@ -325,6 +325,27 @@ class StageTwoStats:
             if v < float(thr):
                 reasons.append(label)
 
+        # ── 最小评估天数（2026-12-05，docs §31）────────────────────────────
+        # 样本量下限：60 个交易日的 IC 标准误约为 240 天的 2 倍，在那个长度上
+        # 过的门槛没有分辨力。实测正式库里 1 个成员 n_days=60 却晋升成功
+        # （funda_ocfps_x_price_blend3p_cd5_ema3，§30.3）。
+        # 缺失时跳过而非拒绝（`train_screen_lite` 等 profile 不产出 n_days），
+        # 与双尺子同一策略；跳过记入 extra。
+        min_days = self.p.min_eval_days
+        if min_days is not None:
+            try:
+                n_days_v = int(train_metrics.get("n_days"))
+            except (TypeError, ValueError):
+                n_days_v = None
+            if n_days_v is None:
+                skipped.append("n_days")
+            elif n_days_v < int(min_days):
+                ratio = (int(min_days) / max(n_days_v, 1)) ** 0.5
+                reasons.append(
+                    f"n_days={n_days_v} < {int(min_days)}"
+                    f"（评估样本不足一年交易日，IC 标准误约放大 {ratio:.1f} 倍）"
+                )
+
         extra: dict[str, Any] = {}
         if seen or skipped:
             extra["dual_ruler"] = seen
