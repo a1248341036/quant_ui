@@ -50,9 +50,10 @@ PROMOTED = {"promoted"}
 SKIP_STATES: set[str] = set()
 
 
-def _mode_config(mode: str) -> MiningConfig:
+def _mode_config(mode: str, include_fundamentals: bool | None = None) -> MiningConfig:
     spec = effective_research_spec(mode)
     label_col = str(spec.get("recommended_label_col") or DEFAULT_LABEL_COL)
+    funda = _resolve_funda(mode, include_fundamentals)
     ctx = StockEvalContext(
         panel_path=CNE_SOURCE,
         train_start=DEFAULT_TRAIN_START,
@@ -60,9 +61,25 @@ def _mode_config(mode: str) -> MiningConfig:
         val_start=DEFAULT_VAL_START,
         val_end=DEFAULT_VAL_END,
         label_col=label_col,
-        include_fundamentals=mode.startswith("fundamental"),  # 数据面语义（含 fundamental_daily/weekly）
+        include_fundamentals=funda,
     )
     return MiningConfig(eval=ctx, research_spec=spec, max_tokens=4096)
+
+
+def _resolve_funda(mode: str, include_fundamentals: bool | None) -> bool:
+    """决定 panel 是否带基本面列。
+
+    默认按数据面语义（fundamental* 模式 True，其余 False）。**但 technical 模式
+    默认 False 会命中不了任何缓存** —— 2026-12-05 实测：`funda=False` 的缓存只有
+    3 个，最早从 2024-12-13 起；而候选 ingest_config 普遍要求 2020-01-01 起，
+    于是必然触发 `B-01 全量重建`（峰值 ≥14.2GB，整机卡死）。
+    现有 `panel_v11_d0ce05c81aad...all`（2019-10-01~2026-11-30）是 funda=True。
+    因此提供 `--include-fundamentals` 强制走 funda=True 以命中该缓存；
+    多出来的 funda_* 列对 technical 表达式无害（不引用即不参与计算）。
+    """
+    if include_fundamentals is not None:
+        return bool(include_fundamentals)
+    return mode.startswith("fundamental")  # 数据面语义（含 fundamental_daily/weekly）
 
 
 def _candidate_dates(entry: dict) -> dict[str, str]:
@@ -85,6 +102,7 @@ def _promote_one(
     entry: dict,
     *,
     dry_run: bool,
+    include_fundamentals: bool | None = None,
 ) -> dict:
     dates = _candidate_dates(entry)
     ctx = StockEvalContext(
@@ -94,7 +112,7 @@ def _promote_one(
         val_start=dates["val_start"],
         val_end=dates["val_end"],
         label_col=dates["label_col"],
-        include_fundamentals=mode.startswith("fundamental"),  # 数据面语义（含 fundamental_daily/weekly）
+        include_fundamentals=_resolve_funda(mode, include_fundamentals),
     )
     cfg.eval = ctx
     root = ROOT
@@ -160,6 +178,15 @@ def main() -> int:
     ap.add_argument("--mode", choices=list(factor_categories.all_categories()), default=None)
     ap.add_argument("--dry-run", action="store_true", help="只列出待晋升候选，不执行")
     ap.add_argument("--all", action="store_true", help="也重放已 stage_two_failed/engine_gate_failed 的候选")
+    ap.add_argument(
+        "--include-fundamentals", action="store_true", default=None,
+        help=(
+            "强制 panel 带基本面列（走 funda=True）。technical 模式默认 funda=False，"
+            "但现有 funda=False 缓存最早只到 2024-12-13，候选要 2020-01-01 起时"
+            "必然触发 B-01 全量重建（峰值 ≥14GB）。加此开关可命中 "
+            "panel_v11_d0ce05c81aeb1493_all（2019-10-01~2026-11-30）。"
+        ),
+    )
     args = ap.parse_args()
 
     # 2026-09-03 统一大库：两模式指向同一 candidate_main registry，
@@ -187,14 +214,17 @@ def main() -> int:
             print(f"[{mode}] 无待晋升候选")
             continue
 
-        cfg = _mode_config(mode)
+        cfg = _mode_config(mode, args.include_fundamentals)
         service = StockEvalService(max_parallel_eval=1)
-        print(f"[{mode}] 待晋升候选 {len(pending)} 个")
+        print(f"[{mode}] 待晋升候选 {len(pending)} 个（include_fundamentals={cfg.eval.include_fundamentals}）")
         for fid in sorted(pending):
             entry = pending[fid]
             prev = str(entry.get("promotion_status") or "pending")
             print(f"  - {fid} (prev={prev})")
-            result = _promote_one(service, cfg, mode, fid, entry, dry_run=args.dry_run)
+            result = _promote_one(
+                service, cfg, mode, fid, entry,
+                dry_run=args.dry_run, include_fundamentals=args.include_fundamentals,
+            )
             if args.dry_run:
                 print(f"      → dry-run：{result['expr_head'][:80]}")
                 continue
