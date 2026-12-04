@@ -8,6 +8,8 @@ core.panel_schema 负责，本模块不再重复实现。
 """
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -187,6 +189,7 @@ def run_engine_gate(
     asset_type: str = "stock",
     ruler_source: str = "unknown",
     ruler_extra: dict[str, Any] | None = None,
+    nav_out_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """验证集窗口的旧引擎 TopN 回测门禁（完整 T+1/涨跌停/停牌/整手约束）。
 
@@ -228,6 +231,22 @@ def run_engine_gate(
     标签是**纯诊断元数据**，不参与任何判定（不改 `passed` / `fail_reasons` /
     `thresholds`）。`ruler` 里同时落本次实际生效的 `freq` / `amount_q` /
     `min_daily_overlap`，以及调用方用 `ruler_extra` 补的物化/掩码信息。
+
+    ## nav_out_path：把净值序列落盘（docs §42.4，缺陷 BE）
+
+    历史 88 个 `report.json` **一个都没存净值序列**，只存 `metrics` 点估计。
+    后果是任何口径变更（累计超额、月度胜率、超额回撤、置信区间）都无法对
+    历史 run 回算，换判据就必须全量重跑——而重跑又会引入新的口径漂移，于是
+    永远做不了「同一批 run 在不同判据下的对比」。qlib/MLflow 的做法是反的：
+    一次回测把净值/持仓/成交/参数全部落盘，之后所有分析都在落盘产物上重算，
+    永不重跑。
+
+    本参数给出落盘出口：传路径就写一份 parquet（`date`/`nav`/`bench` 三列，
+    183 天约 5 KB），并把路径落到返回值 `nav_path`，同时进 `ruler`。不传则
+    完全不写文件，行为与旧版一致。
+
+    **写盘失败不影响裁决**——只记 `nav_path=None` 与 `nav_write_error`，
+    因为落盘是附加能力，不能反过来让一次成功的回测变成失败。
     """
     policy = dict(policy or {})  # 副本：缺键回落写回不得污染调用方传入的配置（审计 F-040）
     # 合并 EngineGateCriteria 默认值：旧 spec 文件无 buffer_ratio/no_trade_band 等新字段，
@@ -418,9 +437,10 @@ def run_engine_gate(
         # 累计超额 / 超额最大回撤 / 月度超额胜率 / 覆盖月数。同样只测量不裁决。
         "excess_profile": None,
     }
-    # 提到 try 外面：下面 _build_ruler 要用它算 nav_days（docs §41 缺陷 BD），
-    # 而 try 有任何异常时它就没定义。
+    # 提到 try 外面：下面 _build_ruler 与 nav 落盘都要用它们算（docs §41/§42），
+    # 而 try 有任何异常时它们就没定义。
     nav_bt: Any = None
+    bench_bt: Any = None
     try:
         nav_bt = result.get("nav")
         cash_hist = result.get("cash_history") or []
@@ -543,6 +563,29 @@ def run_engine_gate(
         nav_days=_nav_days,
         excess_sharpe=(m.get("超额夏普") if isinstance(m, dict) else None),
     )
+
+    # 净值序列落盘（docs §42.4，缺陷 BE）。历史 88 个 report.json 零个存 nav，
+    # 导致任何口径变更都必须全量重跑。这里给一个出口：传 nav_out_path 就写
+    # date/nav/bench 三列 parquet（183 天约 5 KB），之后所有分析都能在落盘产物
+    # 上重算。写盘失败只记录、不影响裁决——落盘是附加能力。
+    _nav_path: str | None = None
+    if nav_out_path is not None:
+        try:
+            _nav_s = pd.Series(nav_bt) if nav_bt is not None else pd.Series(dtype=float)
+            _bench_s = pd.Series(bench_bt) if bench_bt is not None else pd.Series(dtype=float)
+            _nav_df = pd.concat(
+                [_nav_s.rename("nav"), _bench_s.rename("bench")], axis=1
+            ).dropna(how="all")
+            if len(_nav_df):
+                _out = Path(nav_out_path)
+                _out.parent.mkdir(parents=True, exist_ok=True)
+                _nav_df.index.name = "date"
+                _nav_df.to_parquet(_out)
+                _nav_path = str(_out)
+        except Exception as exc:  # noqa: BLE001
+            diag["nav_write_error"] = f"{type(exc).__name__}: {exc}"
+    diag["nav_path"] = _nav_path
+    _ruler["nav_path"] = _nav_path
 
     return {
         "enabled": True,

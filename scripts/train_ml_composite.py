@@ -1196,6 +1196,11 @@ def main() -> None:
                 "isolation": str(args.isolation),
                 "eval_mode": str(args.eval_mode),
             },
+            # 净值序列落盘（docs §42.4，缺陷 BE）：历史 88 个 report.json 零个
+            # 存 nav，导致换判据必须全量重跑、且无法做「同一批 run 在不同判据下
+            # 的对比」。这里存一份 parquet（date/nav/bench，183 天约 5 KB），
+            # 以后所有口径分析都在落盘产物上重算，永不重跑。
+            nav_out_path=out_dir / "nav.parquet",
         )
         gm = gate_result.get("metrics") or {}
         print(f"gate passed={gate_result.get('passed')} fail_reasons={gate_result.get('fail_reasons')}")

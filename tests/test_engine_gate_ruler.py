@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from conftest import END, START
@@ -304,3 +305,43 @@ def test_diagnostics_records_excess_profile(panel):
         assert (prof["累计超额"] > 0) == (ea > 0)
     # 月度数按窗口覆盖，最多不会超过窗口月数 + 1
     assert 0 <= prof["覆盖月数"] <= 12
+
+
+def test_nav_out_path_writes_parquet(panel, tmp_path):
+    """传 nav_out_path 就把净值序列落盘（docs §42.4，缺陷 BE）。
+
+    历史 88 个 report.json 零个存 nav，任何口径变更都必须全量重跑。这里守
+    三件事：文件确实写了、列名是契约（date/nav/bench）、路径回填到
+    diagnostics 与 ruler。
+    """
+    out = tmp_path / "nested" / "nav.parquet"
+    res = _run(panel, nav_out_path=str(out))
+    assert out.exists(), "nav.parquet 未生成（父目录也应自动创建）"
+    df = pd.read_parquet(out)
+    assert list(df.columns) == ["nav", "bench"]
+    assert len(df) > 0
+    assert df["nav"].notna().any()
+    # 路径回填两处
+    assert res["diagnostics"]["nav_path"] == str(out)
+    assert res["ruler"]["nav_path"] == str(out)
+    # 落盘不得影响裁决
+    assert res["passed"] == _run(panel)["passed"]
+
+
+def test_nav_out_path_absent_by_default(panel, tmp_path):
+    """不传路径 ⇒ 不写文件、nav_path 为 None，行为与旧版一致。"""
+    res = _run(panel)
+    assert res["diagnostics"]["nav_path"] is None
+    assert res["ruler"]["nav_path"] is None
+    assert not list(tmp_path.iterdir())
+
+
+def test_nav_write_failure_does_not_change_verdict(panel, tmp_path):
+    """写盘失败只记录，不把成功的回测变成失败（落盘是附加能力）。"""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a dir", encoding="utf-8")
+    bad = blocker / "nav.parquet"     # 父路径是文件 ⇒ mkdir 必失败
+    res = _run(panel, nav_out_path=str(bad))
+    assert res["passed"] == _run(panel)["passed"]
+    assert res["diagnostics"]["nav_path"] is None
+    assert "nav_write_error" in res["diagnostics"]
