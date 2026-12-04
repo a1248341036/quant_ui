@@ -5908,3 +5908,73 @@ E    +  where True = StageResult(passed=True, fail_reasons=[], extra={}).passed
 |---|---|---|
 | **BG** | 口径标签在 `submit.py:1195` 被丢弃 ⇒ 133 条 gate 记录零标注 | 已修；存量不可回填 |
 | **BH** | 既有测试失败是 11 个而非 10 个（漏跑 submit 组）；`turnover_gate_limit` 分档后三个测试未同步 | 已核实来源；测试未修 |
+### 43.7 §43.5 的「11 个」被推翻：真实基线是 13 个，现已全部清零
+
+§43.5 我写「既有测试失败是 11 个，不是 10 个」，这句话本身又错了一次——**真实基线是 13 个**。原文保留作对照，下面是完整账。
+
+| 阶段 | 数量 | 构成 |
+|---|---|---|
+| 我前几轮报的 | 10 | `test_engine_gate_buffer_band` 2 + `test_delivery_checker` 8 |
+| §43.5 报的 | 11 | 追加 `test_submit_metrics_cache::test_stage_one_turnover_gate` |
+| **真实全量** | **13** | 再追加 `test_yield_improvements::TestTurnoverPreflightHint` 2 |
+| **现在** | **0** | 12 个相关测试文件全绿 |
+
+**连续两次漏报的原因一样**：我把「我跑过的文件」当成了「全部文件」。第一次跑了 4 个 gate 测试 + `test_delivery_checker`；第二次补了 submit 那一组，但没想到 `test_yield_improvements.py` 里也有换手相关断言。**这是我这次犯的第二个方法论错误**（第一个是 §42.3 的「改代码≠历史数据可用」）。
+
+正确的做法不是「再想一个可能漏掉的目录」，而是**先枚举与本次改动语义相关的测试文件全集**：改「换手门」就 grep 全仓 `turnover_gate_limit|enforce_turnover_gate` 找所有测试，而不是凭印象挑文件。
+
+### 43.8 13 个失败一个都不是代码 bug——全是测试没跟上语义变更
+
+这是本节最值得记的结论。逐个查完，**零个是产品逻辑错误**：
+
+| 组 | 数量 | 过时的原因 | 修法 |
+|---|---|---|---|
+| `test_delivery_checker::test_stage_one_stats_parity` | 8 | 参照实现 `_old_stage_one_stats` 只复刻 raw 门，而 2026-10-20 起 `stage_one_stats` 多了**增量轨**：raw 门未过时若对现有库有明显增量仍放行，增量轨也没过才追加 `increment:<reason>`。12 个 mutant 里 raw 门失败的 8 个都会多出 `increment:missing_metrics`（`GOOD_STAGE1` 不带增量字段） | 断言只比 raw 门部分，另补一条「raw 全过时不该出现 `increment:` 前缀」，顺手钉住增量轨的触发条件 |
+| `test_yield_improvements::TestTurnoverPreflightHint` | 2 | `_attach_yield_hints` 本来就有 `turnover_gate_limit` 形参，测试却没传，走 `criteria.turnover_gate_limit`——2026-10-26 关闭换手门后返回 `inf`，于是 0.70 也拿到 promising 文案 | 显式传 0.65。本类想验的是「硬门 0.65 时文案正确」，与开关默认状态本来就该解耦 |
+| `test_engine_gate_buffer_band` | 2 | 依赖 `enforce_turnover_gate` 默认开启；且注释说「恢复 daily 分档值」却没设 `freq=daily` | 显式开启 + 钉死 `freq` |
+| `test_submit_metrics_cache` | 1 | 用 `DeliveryCriteria.defaults()` 拿到关闭态 | 显式开启 |
+
+**共同病根是两次语义变更，各自只改了实现，没同步受影响的三组测试**：
+
+- **2026-10-20 增量轨上线**：`_old_stage_one_stats` 这个参照实现没跟上
+- **2026-10-26 单因子换手门默认关闭**：三组测试都假设「门默认开着」
+
+### 43.9 「默认关闭的逃生门」是最危险的测试失效形态
+
+这一轮暴露的东西比「修了 13 个测试」更值钱：
+
+**一个默认 `False` 的开关，会让断言静默失效而不是报错。**
+
+`enforce_turnover_gate=False` 之后：
+
+- `test_submit_metrics_cache` 的 `assert not bad.passed` 失败信息是 `assert not True`
+- `TestTurnoverPreflightHint` 的失败信息是「文案里没有『请勿提交』」
+- 两者**都在测试报告里长成一棵普通的断言失败树**，看不出「这个门根本没开」
+
+更要命的是**如果断言方向反了**（比如写成 `assert bad.passed` 或 `assert "inf" in hint`），关闭态下测试会**通过**——而它验证的已经不是原本的语义了。
+
+上一节（§43.4）的 BI/BJ 也是同一个模式的产物：`enforce_turnover_gate` 传了不生效、分档不看 `freq`，两个 bug 在默认关闭状态下**都不可能被触发**，一直藏着，直到测试显式打开开关才冒出来。
+
+**所以凡是「默认关闭的逃生门」，必须成对验两件事：**
+
+1. 关着的时候行为正确（不拦截、`turnover_gate_limit` 返回 `inf`）——已有测试覆盖
+2. **打开的时候真的生效**（BI：开关确实被读到；BJ：分档确实按本次 `freq`）——这轮才补上
+
+只验第 1 条等于只验了「关着的时候是关着的」，第 2 条才是这个开关存在的理由。
+
+### 43.10 缺陷索引追加
+
+| 编号 | 缺陷 | 状态 |
+|---|---|---|
+| **BI** | `engine_gate.py:269` 门控读类默认值（恒 `False`）而非调用方 policy ⇒ `enforce_turnover_gate=True` 传了不生效 | 已修（`3bb45b1`） |
+| **BJ** | 换手门回落值用 `DeliveryCriteria.defaults().turnover_gate_limit`，读它自己的 `freq`（weekly）⇒ `policy["freq"]="monthly"` 也拿 0.65，分档形同虚设 | 已修（`3bb45b1`） |
+| **BK** | 既有测试失败真实基线 13 个（我连续两轮报 10、11）；病根是「把跑过的文件当全部」 | 已修（`32f5eb1`）；方法已记入 §43.7 |
+| **BL** | 两次语义变更（2026-10-20 增量轨 / 2026-10-26 换手门默认关闭）均未同步受影响测试，且默认关闭让断言静默失效 | 已修（`32f5eb1`）；检查项已记入 §43.9 |
+
+### 43.11 §36.7 清单再加第 7 问
+
+原 6 问之后追加：
+
+> ⑦ **这个改动有没有默认关闭的开关？如果有，我验过「打开之后」的行为吗？**
+>
+> 默认 `False` 的开关是测试失效的温床：关着的时候所有断言都在验「关着是对的」，而开关存在的意义恰恰是打开之后。BI/BJ 两个真 bug 都藏在这个形态里整整两周，默认值一翻就全暴露。
