@@ -230,6 +230,28 @@ class EngineGateCriteria:
     min_excess_annual: float = trading_config.GATE_MIN_EXCESS_ANNUAL
     min_excess_sharpe: float = trading_config.GATE_MIN_EXCESS_SHARPE
     max_drawdown: float = trading_config.GATE_MAX_DRAWDOWN
+    # ── 超额回撤门槛（2026-12-12，docs §70.12，缺陷 DM 的替换方案）────────────
+    # None = **不启用**（默认）。默认值故意不是数字：阈值必须先测分布再定。
+    #
+    # 【为什么需要这一项】绝对回撤 `max_drawdown` 在本项目不是独立风险量：
+    #   ① `metrics` 里 `max_drawdown` 与 `-年化收益/卡玛` 逐点恒等（§66，82/82 成立），
+    #      它是收益的代数变换，不是风险的独立度量；
+    #   ② 它与超额年化 Spearman **+0.5762（OOS）/ +0.6700（val）** ⇒ 调它的阈值
+    #      本质是在调「允许多少收益」；
+    #   ③ 门槛 0.30 落在支撑集里面：全池 OOS 回撤 p25/p50/p75 =
+    #      −0.4380 / −0.3576 / −0.3006，只比 p75 略严（38/151 过线）；
+    #   ④ 净挡 37/151，而**被它单独挡下的那批超额中位 +22.00%**，比放行的
+    #      （+19.33%）还高 —— 它删的正好是最好的一批。
+    # 真正对应「风险」的量是**跑输基准的失血幅度**：
+    # `engine_gate.diagnostics.excess_profile["超额最大回撤"]`（不年化、跨窗口可比）。
+    #
+    # 【怎么定阈值】先在全池上量 `超额最大回撤` 的分布（产物已开始落盘，
+    # `scripts/engine_gate_full_pool.py` 2026-12-12 起记录），按目标通过率取分位。
+    # **不要凭直觉写数**——本项目已经踩过一次「0.30 在支撑集外」（DM）。
+    #
+    # 【与 enforce_nav_gates 的关系】同属收益类判据，开关一并受其控制：
+    # False 时只记录 `thresholds` 里的值，不产生 fail_reasons。
+    max_excess_drawdown: float | None = None
     min_daily_overlap: float = trading_config.GATE_MIN_DAILY_OVERLAP
     min_invested_ratio: float = trading_config.GATE_MIN_INVESTED_RATIO
     # 引擎执行换手硬门（2026-09-22）：diag 的 avg_daily_turnover（回测 trades

@@ -941,7 +941,7 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
             raise ValueError("research_spec.engine_gate.freq_not_in_allowed")
     for key in ("min_excess_annual",):
         eg[key] = _bounded_number(eg.get(key), f"engine_gate.{key}", -1, 5)
-    for key in ("min_excess_sharpe", "max_drawdown", "min_daily_overlap"):
+    for key in ("min_excess_sharpe", "max_drawdown", "max_excess_drawdown", "min_daily_overlap"):
         if eg.get(key) is not None:
             eg[key] = _bounded_number(eg.get(key), f"engine_gate.{key}", 0, 10)
     if eg.get("min_invested_ratio") is not None:

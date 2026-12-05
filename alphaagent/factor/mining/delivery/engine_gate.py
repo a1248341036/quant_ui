@@ -122,6 +122,9 @@ def _build_ruler(
         "freq": str(policy.get("freq", trading_config.GATE_FREQ)),
         "amount_q": float(_aq),
         "min_daily_overlap": policy.get("min_daily_overlap"),
+        # 超额回撤门槛（docs §70.12）：None = 未启用，与「启用且恰好通过」
+        # 必须可在产物里区分（缺陷 BQ 的教训：没检查 ≠ 检查通过）。
+        "max_excess_drawdown": policy.get("max_excess_drawdown"),
         "window_start": str(val_start),
         "window_end": str(val_end),
         # 判定条件本身必须入档（docs §46.3，缺陷 BR）。history: 88 个 report
@@ -568,6 +571,24 @@ def run_engine_gate(
             diag["excess_profile"] = compute_excess_profile(nav_bt, bench_bt)
     except Exception as exc:  # noqa: BLE001
         diag["error"] = f"{type(exc).__name__}: {exc}"
+
+    # ── 超额回撤门槛（2026-12-12，docs §70.12，缺陷 DM 的替换方案）──────────
+    # 绝对回撤 `max_drawdown` 不是独立风险量：它与 `-年化/卡玛` 恒等（§66），
+    # 收益当量（与超额 Spearman +0.58），且门槛 0.30 落在支撑集内 —— 实测全池
+    # 净挡 37/151，被它单独挡下的超额中位 **+22.00%** 高于放行的 +19.33%。
+    # 真正对应风险的是 active_nav 的回撤（跑输基准的失血幅度），不年化、跨窗口
+    # 可比。默认 None = 不启用（阈值必须先测分布再定，见 DeliveryCriteria 注释）。
+    #
+    # 取值口径：用 `abs()`，与 `max_drawdown` 同形（门槛写正数 0.20 表示 20%）。
+    # 数据缺失（无 bench / diag 异常）时**判失败**而不是跳过——「量不到风险」
+    # 不能等价于「风险达标」，这是缺陷 AT（只看诊断不裁决）的教训。
+    _max_exc_dd = policy.get("max_excess_drawdown")
+    thresholds["max_excess_drawdown"] = _max_exc_dd
+    if _max_exc_dd is not None and enforce_nav:
+        _ep = diag.get("excess_profile") or {}
+        _exc_dd = _ep.get("超额最大回撤")
+        if _exc_dd is None or not np.isfinite(float(_exc_dd)) or abs(float(_exc_dd)) > float(_max_exc_dd):
+            reasons.append("excess_drawdown")
 
     # 执行可行性硬门：平均仓位利用率过低说明大量目标单被拒、现金闲置，
     # 此时的净值超额被踏空损耗污染，不可作为因子质量的裁决依据。
