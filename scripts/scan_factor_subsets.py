@@ -380,6 +380,7 @@ def main() -> None:
             gate_result = run_engine_gate(
                 panel, score, val_start=str(first_clean.date()), val_end=str(end.date()),
                 policy=spec_policy,
+                ruler_source="subset_scan",
             )
             print(f"gate passed={gate_result.get('passed')} fail_reasons={gate_result.get('fail_reasons')}")
         except Exception as exc:  # 门禁异常不吞扫描结果

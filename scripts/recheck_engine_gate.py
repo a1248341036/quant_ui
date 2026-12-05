@@ -122,6 +122,7 @@ def main() -> int:
             val_end=args.val_end,
             direction=ic_sign,
             policy=policy,
+            ruler_source="recheck",
         )
         gate["direction"] = ic_sign
         report[factor_id] = {"ok": True, **gate}

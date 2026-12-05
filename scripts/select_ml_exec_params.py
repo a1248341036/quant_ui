@@ -152,6 +152,7 @@ def main() -> None:
                       "freq": freq, "capital": cap}
             res = run_engine_gate(
                 panel, stacked, val_start=tv_start, val_end=tv_end, policy=policy,
+                ruler_source="ml_exec_select",
             )
             gm = res.get("metrics") or {}
             gd = res.get("diagnostics") or {}

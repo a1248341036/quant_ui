@@ -247,14 +247,31 @@ def run_engine_gate(
     标注**，于是「同一个因子两个数字」无法判断谁对，也不可能做全池 vs 子集的
     一致性检验（§36 就差点因此把生产门槛改错）。
 
-    本参数让每条调用链路自报来源，返回值落在 `result["ruler"]["source"]`：
+    本参数让每条调用链路自报来源，返回值落在 `result["ruler"]["source"]`。
 
-    - `"submit"`：`submit.py` 的交付链路（ST mask 开、分段物化、因子自身 freq）。
-      **这是交付权威口径**——只有它写 registry。
-    - `"pool_screen"`：`scripts/engine_gate_full_pool.py` 的批量粗筛（ST mask 关、
-      全量物化、读因子 rebalance_freq）。**仅用于排序与探索，不得与 submit 值混比。**
-    - `"promote_replay"`：`scripts/promote_candidates.py` 的重放链路。
-    - `"unknown"`：未声明（旧脚本、临时探针）。出现即表示该数字不可追溯来源。
+    **只有 `"submit"` 写 registry，其余全部是诊断读数，不得与 submit 值混比**：
+
+    | 值 | 调用点 | 口径特征 |
+    |---|---|---|
+    | `"submit"` | `delivery/submit.py`（两处） | ST mask 开、分段物化、因子自身 freq。**交付权威口径** |
+    | `"pool_screen"` | `scripts/engine_gate_full_pool.py` | ST mask 关、全量物化、读因子 `rebalance_freq`。仅排序探索 |
+    | `"ml_gate"` | `scripts/train_ml_composite.py` | ML 组合门禁（`--gate-amount-q 0`、top_n 10、日频） |
+    | `"ab_4variants"` | 四口径消融（V0/V1/V2/V3，见 docs §54/§57） | 同因子同窗口跑四档，用于量口径 spread |
+    | `"probe_rescan"` | `scripts/probe_amount_q_gate.py` 等探针重扫 | 只改单参数（如 `amount_q`）的重扫 |
+    | `"eval_plugin"` | `evaluation/plugins.py` 多频率稳健性插件 | 同因子跑多 freq，产出 `_BASE_METRICS` 的一项 |
+    | `"engine_preview"` | `mining/eval/service.py` 挖掘循环预览 | 实时预览，非交付判定 |
+    | `"recheck"` | `scripts/recheck_engine_gate.py` | 存量 registry 按新门槛重检 |
+    | `"baseline"` | `scripts/alpha158_baseline.py` | 外部因子集对照 |
+    | `"combo_scan"` / `"subset_scan"` | `scripts/scan_factor_combos.py` / `scan_factor_subsets.py` | 组合与子集扫描 |
+    | `"ml_exec_select"` | `scripts/select_ml_exec_params.py` | ML 执行参数选择 |
+    | `"unknown"` | 未声明（旧脚本、临时探针） | **出现即表示该数字不可追溯来源**，审计时应视为缺陷 |
+
+    > **2026-12 补记（缺陷 CQ）**：原注释只列 4 个值，实际代码里已有 6 个（漏
+    > `ml_gate` / `ab_4variants` / `probe_rescan`），且 `"promote_replay"` 描述的
+    > `scripts/promote_candidates.py` **根本不调用 `run_engine_gate`**（只跑
+    > stage_two），该值从未被产出。同时 12 处调用里有 **9 处未传**，其中
+    > `evaluation/plugins.py` 与 `eval/service.py` 是生产链路 —— 即生产代码算出的
+    > `engine_gate` 数字在生产链路上是 `unknown`。本轮已全部补齐并删除悬空值。
 
     标签是**纯诊断元数据**，不参与任何判定（不改 `passed` / `fail_reasons` /
     `thresholds`）。`ruler` 里同时落本次实际生效的 `freq` / `amount_q` /

@@ -411,7 +411,8 @@ def main() -> int:
                    "enforce_nav_gates": bool(args.enforce_nav),
                    "freq": args.freq}
             r = run_engine_gate(panel, arr, val_start=val_start, val_end=val_end,
-                                direction=direction, policy=pol, engine_frame=eframe)
+                                direction=direction, policy=pol, engine_frame=eframe,
+                                ruler_source="baseline")
             m = r.get("metrics") or {}
             d = r.get("diagnostics") or {}
             rec.update({

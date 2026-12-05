@@ -397,6 +397,9 @@ def topn_portfolio(context: EvaluationContext, params: dict[str, Any]) -> dict[s
         gate = run_engine_gate(
             panel, values, val_start=start, val_end=end, direction=direction,
             policy={**lenient, "freq": freq}, engine_frame=engine_frame,
+            # 缺陷 CQ：本插件对同一因子跑多 freq，正是 docs §54/§57 四口径
+            # 消融里 V3 变体的来源，必须自报来源，否则并存的多条读数全是 unknown。
+            ruler_source="eval_plugin",
         )
         m = gate.get("metrics") or {}
         return {

@@ -417,6 +417,10 @@ class StockEvalService:
                 direction=sign,
                 policy=policy,
                 asset_type=getattr(session.ctx, "asset_type", "stock"),
+                # 缺陷 CQ：挖掘循环的实时预览，与 submit 交付口径不同
+                # （此处 ST mask 已在上面手工施加、物化方式随 session 走），
+                # 必须自报来源，避免预览数字被误当成交付数字。
+                ruler_source="engine_preview",
             )
             m = gate.get("metrics") or {}
             result["engine_preview"] = {

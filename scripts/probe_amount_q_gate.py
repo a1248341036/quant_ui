@@ -155,6 +155,7 @@ def main() -> int:
                     panel, arr,
                     val_start=val_start, val_end=val_end,
                     direction=1, policy=pol, engine_frame=None,
+                    ruler_source="probe_rescan",
                 )
             except Exception as exc:  # noqa: BLE001
                 rec["aq_%.1f" % aq] = {"error": "%s: %s" % (type(exc).__name__, exc)}
