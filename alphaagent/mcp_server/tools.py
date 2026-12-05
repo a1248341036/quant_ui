@@ -651,10 +651,9 @@ def library_similarity(ctx: ServerContext, multi_line_expr: str, mode: str = "te
     """
     from alphaagent.factor.mining.delivery.submit import (
         _candidate_registry_similarity,
-        _materialize_split_aware,
+        _materialize_for_submit,
         _visible_range_of,
     )
-    from alphaagent.factor.ingest import materialize_factor
     from core import factor_categories
 
     universe = _norm_universe(universe)  # 入口规范化+早校验（OCR D2）
@@ -662,9 +661,8 @@ def library_similarity(ctx: ServerContext, multi_line_expr: str, mode: str = "te
     session = svc.sessions.get(sid)
     panel = session.panel
     expr = str(multi_line_expr)
-    materialized = _materialize_split_aware(expr, session, panel, name="mcp_similarity")
-    if materialized is None:
-        materialized = materialize_factor(expr, panel, cache=getattr(session, "factor_cache", None))
+    # 全量口径（docs §70）：相似度必须与交付门禁量的是同一个值
+    materialized = _materialize_for_submit(expr, session, panel, name="mcp_similarity")
     visible = _visible_range_of(session)
     sim = _candidate_registry_similarity(
         materialized.values, panel, factor_categories.candidate_registry_path(mode),

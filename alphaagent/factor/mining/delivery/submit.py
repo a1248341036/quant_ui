@@ -45,81 +45,40 @@ from alphaagent.factor.mining.runlog import log_step
 from core import factor_categories
 
 
-def _materialize_split_aware(
+def _materialize_for_submit(
     expr: str, session: Any, panel: pd.DataFrame, *, name: str = ""
 ):
-    """S1 分段物化：train/val/test 三段切片分别求值后按行序拼回全量。
+    """S1 交付物化：**全量口径**——一次对完整面板求值，与实盘/入库同一个值。
 
-    与评估引擎**同切片对象**（``session.get_split_panel(split)``）：
-    - ``FactorValueCache`` 的 key ＝ expr + 切片面板指纹 → train/val 段命中
-      评估期（train_screen/validation）留下的磁盘/共享缓存，免重复 DSL 求值；
-    - ``@1w`` 辅助聚合表 key＝ ``id(切片 panel)`` → 与评估引擎命中同一份
-      ``session.get_aux_cache(split)``，不再每次全量重建；
-    - **未命中时** DSL 中间数组也只按段大小暂驻峰值（train 25.2MB / val 16MB /
-      test 20MB 每份，段间顺序执行），而不是全量 62MB/份 的叠加。
+    历史与推翻过程（诊断文档 §70，2026-12-12）：本函数前身 ``_materialize_split_aware``
+    把 train/val/test 三段切片**分别求值**再拼回，理由有三条——与评估引擎同切片对象、
+    命中 ``FactorValueCache``、DSL 中间数组按段暂驻。2026-12 实测把第一条前提推翻了：
 
-    语义（2026-10-07 OCR review M-1 实测补正）：
-    - 三段独立求值 = 评估引擎的 split 口径（TS 窗口在段边界按段截断），与
-      train_screen/validation 一致 → **指标口径** ``compute_ingest_metrics`` 与引擎对齐；
-    - 代价是**物化值本身**在段首 ``window-1`` 天与全量物化不同：实测 60 日 × 20 只面板上
-      ``TS_MEAN($close, 5)`` 有 160/1200 行不同，差异恰为 val/test 段首各 4 日。这些行
-      **不是 NaN**（只有 ``min_periods == window`` 的算子才出 NaN），是窗口被截断后的数值变化。
-      因此本路径产出的 ``values_by_key`` / ``values_fp`` 与库入库路径
-      （``ingest.prepare_stored_values`` → ``materialize_to_canonical``，全量口径，供
-      ``ingest_factor`` 与因子实验室使用）在段界处**故意不同**——后者拿不到 session 的分段
-      窗口；若要「同一表达式全库同值」，须先改库入库路径口径，本分支不做统一。
-    - **三段未完全覆盖全量时回退全量物化**（旧行为）：缺口 → 行数不等；重叠 → 重复标签
-      ``reindex`` 抛错。两条都安全回退，不会静默产出 NaN 行。
+    - **分段求值不提供任何前视保护**。TS 算子只回看历史，把每段改成「带全部前置历史
+      求值再切片」后与全量求值**逐点完全相同**（``aj_split_materialize.py`` 实测 6/6
+      因子 0 行差异，含 ``TS_RANK(...,500)`` / ``EMA`` / ``CHIP_ENTROPY``）。截断的是
+      历史，不是未来。
+    - **代价是真实的**：段首 ``min(window-1, 段长)`` 天的值不真实。val 段 484 天里，
+      窗口 120 的因子有 24.6% 的天数受影响、窗口 250 有 51.4%、窗口 500 整段 100%；
+      全池 152 个因子有 20 个（13.2%）过半、1 个整段。
+    - **后果不是小扰动**：同一因子 ``m_comb_skew_std_kurt120_volg`` 的 ``excess_annual``
+      在 val 上差 **−23.8pp**、在 OOS 上差 **+22.9pp**——**符号随窗口翻**。纯损伤不该
+      有方向翻转；翻转说明它注入的是与窗口位置相关的随机损伤，而非恒定偏移。
 
-    返回 ``MaterializeResult`` 或 ``None``（任一异常 → 调用方回退全量物化），并落一条
-    ``submit.materialize`` 步骤日志（``mode=split`` / ``mode=full`` + 回退原因）——
-    否则「分段优化静默失效、峰值回到 22GB」在生产端不可观测（OCR review M-2）。
+    于是改为全量口径：**一个表达式在整个仓库里只有一个值**（与库入库路径
+    ``ingest.prepare_stored_values`` → ``materialize_to_canonical`` 一致），交付门禁量的
+    就是这个值。内存代价实测（7.07M 行 / 23–26 列，psutil ``peak_wset``）：全量比分段
+    多 **+0.40~+1.20 GB**（绝对峰值 3.9→4.6GB），远小于 submit 链路自身峰值，
+    不构成取舍理由。
+
+    落一条 ``submit.materialize`` 步骤日志（``mode=full``），保持该步骤在生产可观测。
     """
-    from alphaagent.dsl import eval_factor
-    from alphaagent.dsl.eval import collect_aux_intervals_from_expr
-    from alphaagent.factor.align import align_series_to_panel
-    from alphaagent.factor.types import MaterializeResult
-
     started = time.perf_counter()
-    try:
-        parts: list[pd.Series] = []
-        for split in ("train", "val", "test"):
-            sub, _, _ = session.get_split_panel(split)
-            if sub is None or len(sub) == 0:
-                continue
-            aux_cache = session.get_aux_cache(split)
-            cache = getattr(session, "factor_cache", None)
-
-            def _eval(sub=sub, aux_cache=aux_cache):
-                return eval_factor(expr, sub, aux_cache=aux_cache)
-
-            out = cache.evaluate(expr, sub, _eval) if cache is not None else _eval()
-            if not isinstance(out, pd.Series):
-                raise TypeError(f"因子输出须为 Series，得到 {type(out)!r}")
-            parts.append(out)
-        if not parts:
-            raise ValueError("split 物化：三段切片均为空")
-        if sum(len(p) for p in parts) != len(panel):
-            raise ValueError("split 物化：三段未完全覆盖全量行")
-        merged = pd.concat(parts)
-        values = align_series_to_panel(merged, panel)
-        result = MaterializeResult(
-            values=values,
-            expr=expr.strip(),
-            aux_tags=collect_aux_intervals_from_expr(expr),
-        )
-    except Exception as exc:  # noqa: BLE001 — 任何失败回退全量物化（旧行为），不新增失败点
-        log_step(
-            "submit.materialize",
-            name,
-            mode="full",
-            reason=f"{type(exc).__name__}:{str(exc)[:80]}",
-        )
-        return None
+    result = materialize_factor(expr, panel, cache=getattr(session, "factor_cache", None))
     log_step(
         "submit.materialize",
         name,
-        mode="split",
+        mode="full",
         ms=round((time.perf_counter() - started) * 1000),
     )
     return result
@@ -632,15 +591,12 @@ class FactorSubmitService:
             ctx, max_cs_corr=self.criteria.candidate.max_abs_corr, similar_top_k=self.similar_top_k
         )
         # ①+③ 会话域物化：长度恒等于 panel 行数，指标直接可算。
-        # S1 分段物化优先：train/val/test 三段切片分别求值，命中评估期
-        # FactorValueCache（同切片指纹）且 DSL 中间数组按段约占 1/3；
-        # 任何异常/覆盖不全回退全量物化（旧行为），两条路径都有 submit.materialize 日志。
-        # 注意：分段口径会让段首 window-1 天的**物化值**与全量物化不同（详见函数 docstring）
-        # → 与库入库路径（prepare_stored_values，全量）在段界处故意不同。
+        # 全量口径（2026-12-12 缺陷 AJ 收口，docs §70）：一个表达式全仓一个值。
+        # 旧的分段物化（train/val/test 分别求值）实测不提供任何前视保护，只是把段首
+        # min(window-1,段长) 天的历史截断（val −23.8pp / OOS +22.9pp，符号随窗口翻）；
+        # 内存代价实测只有 +0.4~1.2GB，不是取舍理由。
         t_mat = time.perf_counter()
-        materialized = _materialize_split_aware(expr, session, panel, name=name)
-        if materialized is None:
-            materialized = materialize_factor(expr, panel, cache=getattr(session, "factor_cache", None))
+        materialized = _materialize_for_submit(expr, session, panel, name=name)
         mat_ms = round((time.perf_counter() - t_mat) * 1000)
         cand_values = materialized.values
         if stage_one_policy.clip_pct is not None:
@@ -1176,12 +1132,11 @@ class FactorSubmitService:
                 policy={**engine_gate_cfg, "freq": chosen_freq},
                 asset_type=getattr(ctx, "asset_type", "stock"),
                 # 口径来源标签（docs §33.7 待办 1 / §36 缺陷 AF+AP）：告诉下游
-                # 「这个 excess_annual 出自交付链路」，并落清本链路特有的两件事——
-                # ST mask 己开（:656 metric_values 来自 _st_mask_values）与物化方式
-                # （:641 _materialize_split_aware）。全池脚本那条链路这两项都不同，
-                # 不加标签则两个数字无法区分谁是谁（§33 实测同一因子 0.1622/0.5276）。
+                # 「这个 excess_annual 出自交付链路」。ST mask 已开（:656 metric_values
+                # 来自 _st_mask_values）；物化方式自 2026-12-12 起改回**全量口径**
+                # （§70），与全池脚本一致——两条链路的差从此只剩 st_mask 一项。
                 ruler_source="submit",
-                ruler_extra={"st_mask": True, "materialize": "split_aware"},
+                ruler_extra={"st_mask": True, "materialize": "full"},
                 # 净值序列落盘（docs §42.4/§43 缺陷 BE，单因子链路实例）。
                 # 落盘约定对齐现有 candidate_main 布局：expressions/<name>.dsl 已经
                 # 是按因子名分文件，净值同样按名分文件；val/test 两段分目录——
@@ -1362,13 +1317,13 @@ class FactorSubmitService:
                         ruler_source="submit",
                         ruler_extra={
                             "st_mask": True,
-                            "materialize": "split_aware",
+                            "materialize": "full",
                             "segment": "test",
                         },
                         nav_out_path=self.candidate_expr_dir.parent
                         / "nav"
                         / "test"
-                        / f"{name}.parquet",
+                        / f"{name}.parquet"
                     )
                     test_report["engine_gate"] = {
                         "passed": test_gate.get("passed"),
