@@ -87,8 +87,14 @@ class BacktestConfig:
     # ── P1 换手降低（2026-09 新增，默认 0.0 向后兼容）──
     # buffer_ratio：buffer zone 比例（M = round(long_n × buffer_ratio)）。
     # 调仓日老持仓落在 top-(N+M) 内则保留，空缺从 top-N 补足。默认 0.0 = 严格 top-N。
-    # no_trade_band：no-trade band 阈值。调仓日权重偏离 ≤ band 时不调（沿用老持仓）。
-    # 默认 0.0 = 总是调。等权组合下权重偏离 ≈ 成员变化比例。
+    # no_trade_band：no-trade band 阈值。调仓日「权重偏离」≈ 成员变化比例
+    #   `len(新成员−老成员)/len(新成员)`，≤ band 则整天不调（沿用老持仓、换手记 0）。
+    # 默认 0.0 = 总是调。
+    # **生效粒度是 1/top_n**（成员数只能是整数）：top_n=10 时 changed ∈ {0,0.1,0.2,…}
+    #   ⇒ band ∈ (0, 0.1] 只在「0 换人」时生效（等价于从不跳过）、band ∈ (0.1, 0.2]
+    #   等价于「换 1 只仍调、换 2 只才跳」。2026-12-06 实测 band=0.15 与 band=0.10
+    #   **逐位相同**（换手 43.46 / 费用 8.49%/年 / 超额 −10.29%），band=0.02~0.08
+    #   与 band=0 逐位相同 ⇒ 写非 1/top_n 整倍数的值等于写它所在区间的下界。
     buffer_ratio: float = 0.0
     no_trade_band: float = 0.0
     # max_swaps：硬换手上限——每次调仓最多换入 max_swaps 只新标的，其余名额强制
@@ -135,10 +141,14 @@ class BacktestConfig:
     #   "rebalanced"）；同时买入段对已持仓改为按“目标市值−当前市值”增量
     #   补足，避免卖出释放的现金当天被整额买回同一持仓。（仅 cash_mode=True
     #   的现金撮合路径生效；long_short 多空与旧权重连续模型不受影响。）
-    # weight_band：权重容差带（占组合市值的小数）。超额权重 ≤ band 不交易，
-    #   避免微小偏离反复产生换手。默认 0.15，量级对齐 no_trade_band（容忍
-    #   15% 成员变化不调仓）。调小 → 更贴近目标、换手/费用上升；调大 →
-    #   更省换手、偏离持续更久。
+    # weight_band：权重容差带（占组合市值的小数，注意**不是**目标权重的倍数）。
+    #   判据是 `shares·open − pv·pct > pv·band` 才减（core/execution.py），
+    #   ⇒ 单票触发减仓的阈值 = 目标权重 + band，折成相对倍数 = 1 + band·top_n
+    #   （top_n=10 / band=0.15 ⇒ 2.5 倍目标；top_n=20 ⇒ 4 倍）。
+    # 调小 → 更贴近目标、换手/费用上升；调大 → 更省换手、偏离持续更久。
+    # 2026-12-06 实测（val 123 天、top_n=10、daily、含费用）：实际单票权重
+    #   最大/目标 = 1.02×（p95 1.10×）、HHI 0.0891、等权 10 名满仓 ⇒
+    #   本参数在现役口径下**从未被触及**，减仓段开关与否逐位相同。
     sell_down_to_target: bool = False
     weight_band: float = 0.15
 
