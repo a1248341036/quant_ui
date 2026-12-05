@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**104 个缺陷编号**、**24 条复核问**。
+当前收录：**107 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -125,6 +125,9 @@
 | **EB** | 分数有信息，但信息几乎全在负侧 —— §70.32「排序无可测信息」只能限缩到组合层 | — | [:L13520](alphaagent_effect_diagnosis_20261203.md#L13520) |
 | **EC** | 引擎全程用原始价，不做复权：core/engine/prepare.py:137 是 close = pivot("close")，adj_close/adjfactor 在 core/engine/ 全目录 grep 零命中 ⇒ 除权除息 / 送转的 ex-date 跳空被当成真实亏损且永不回补。全样本调整事件 28464 个（占 (票,日) 的 0.644%），gap = raw_ret − adj_ret 均值 −2.25%、1% 分位 −31.58%、 | 已定位，未改口径（§70.43）：组合层 top10 年化被低估 +2.29pp / +9.01pp（两窗同向）、夏普 1.43→1.49 / 3.15→3.47、窗口二最大回撤 −20.10%→−19.71%。机制确定（记账错误，不是随机效应）但量级随窗口内送转分布不稳（2.29 vs 9.01）⇒ 所有绝对年化/夏普/回撤读数一律是下界。超额读数不受影响：组内基准下 D1/D10 差 ≤1.07%、Q5 D1 差 ≤0.56% ⇒ §70.35 / §70.41 的负侧结论不受污染。修复不能简单换成 adj_close（会破坏整手取整与现金一致性），正解是在除权日按 adjfactor 调持股数 + div_cash_div 入现金，属改口径、须独立 A/B | [:L13239](alphaagent_effect_diagnosis_20261203.md#L13239) |
 | **ED** | ST 免于 5% 涨跌停判定：st_mask 静默失效 + 策略 ST 超配 5.7 倍：core/engine/prepare.py:215 的 st_mask 只从 CNE trading_status 取（_load_st_mask_for），而 except (CneUnavailable, Exception) 把失败静默吞掉 ⇒ 当前环境实测直接抛 CneUnavailable: CNE trading_status 无数据 ⇒ build_limit_flags 退化用板块 10% 判 ST 涨跌停 ⇒ 引擎以为 ST 涨停还能买入、跌停还能卖出。面板本身有 is_st（覆盖率 100%、ST 占 (票,日) 2.9345%），但 alpha_panel_to_engine_frame 从不带出该列（ENGINE_PANEL_OPTIONAL 无 is_st）⇒ 引擎拿不到。而 top10 组合 ST 持仓权重 14.96% / 14.79%（池里只有 2.6%，超配 ≈5.7×）、买入命中 ST 13.66% | ≥2）⇒ 改默认。修复后四窗超额 +12.13% / +15.56% / +17.17% / +5.57%、HAC t +0.74 / +0.78 / +0.91 / +0.43 ⇒ 旧口径下那点「超额」全部落在噪声里 | [:L13240](alphaagent_effect_diagnosis_20261203.md#L13240) |
+| **EE** | AST 解析器把 re.match 放在字符级热循环里（O(L²)，且藏两个语义 bug） | — | [:L14965](alphaagent_effect_diagnosis_20261203.md#L14965) |
+| **EF** | 自引用变量赋值让结构分析死循环（内存检索 / 因子诊断挂死） | — | [:L15008](alphaagent_effect_diagnosis_20261203.md#L15008) |
+| **EG** | list_fields 的缓存发现规则过期 ⇒ 工具永久失效 | — | [:L15065](alphaagent_effect_diagnosis_20261203.md#L15065) |
 
 ## 复核清单（§36.7）
 

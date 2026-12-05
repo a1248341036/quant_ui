@@ -248,13 +248,21 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **104 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **107 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（14.93k 行，§1–§70.46）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（15.1k 行，§1–§70.51）。
   **读之前先看索引**，别从第一行读。
+- **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
+  DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
+  （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /
+  `compute_saturation` / `_saturation_block` / 因子诊断全部挂死，表现为「pytest 卡在 2%」
+  「线程烧 CPU 20 分钟」。已修（`c9318a6`），全库分类 2.12s。`_split_binop` 的字符级
+  正则也是 O(L²)，已换字面量集合（37~142 倍）。`mcp_server/tools.py::_panel_parquet`
+  写死 `panel_v9_*` 而缓存早已是 v11 ⇒ `list_fields` 长期失效，已改为 `panel_v*` 发现
+  （`47583a7`）。**定位手段**：看门狗线程 + `faulthandler.dump_traceback`，5 秒分得开。
 - **判读任何净值差异之前，先做组合层随机零分布（§70.32/§70.35–§70.38，缺陷 DZ/EB）**：
   `scripts/probe_random_null.py --mode fixed` = **信号零分布**（固定随机排序、保留 NaN 掩码、
   可交易集合逐日同）；`--mode day` = **成本零分布**（只量「全换手的代价」）。**报零分布必须同时

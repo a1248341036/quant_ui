@@ -14925,3 +14925,180 @@ $env:PYTHONPATH='D:\Quant\quant_ui'
 
 回归：`pytest tests\test_engine_gate_no_trade_band.py tests\test_engine_gate_buffer_band.py
 tests\test_buffer_band.py tests\test_max_swaps.py -q`。
+
+---
+
+## §70.47 基准公允性：负超额**不是**「基准不可交易」造成的（已证伪）
+
+用户的核心抱怨是「效果太差」。§70.25 已把主语定到「组合与基准」——超额中位 −4.4%，
+而基准是**等权全池**（含 ST、含不可交易、含微盘），天然怀疑「基准不可交易 ⇒ 超额天然为负」。
+本节用五把尺子同窗口对撞，把这条猜想**证伪**。
+
+口径：主力模型 `20260914_123346`、面板 `panel_v11_3af83473db603745_all`、`no_trade_band=0.25`、
+`top_n=10`、资本 10 万、换手 `slippage_bps=0`、超额用引擎口径（`metrics.py:39-50` 的
+**净值比年化**，不是年化收益之差）。
+
+| 窗口 | top10 绝对年化 | 引擎超额 | B_all 全池等权 | B_st 剔ST | B_fix500 固定前500 | B_st500 固定前500剔ST |
+|---|---|---|---|---|---|---|
+| W1 2024-01-02~2025-06-30（359 天 / 1.47 年） | +33.11%（引擎 33.22%） | +20.74%（引擎 20.80%），t 0.96 | bench 10.07% / 超额 20.93% / t 1.34 / 5,043 名 | 9.45% / 21.61% / 1.36 / 4,943 | 7.44% / 23.90% / 1.23 / 500 | 6.97% / 24.44% / 1.24 / 494 |
+| W2 2025-07-01~2026-06-30（225 天 / 0.92 年） | +21.75%（引擎 21.86%） | +3.53%（引擎 3.54%），t 0.24 | 18.45% / 2.79% / 0.23 / 5,139 | 18.68% / 2.59% / 0.21 / 4,977 | 13.05% / 7.70% / 0.35 / 500 | 13.88% / 6.91% / 0.32 / 498 |
+
+五条结论：
+
+1. **探针已校准**：top10 绝对年化与引擎自报逐位吻合到 **0.06pp**（33.11 vs 33.22、21.75 vs 21.86），
+   超额同样到 0.06pp ⇒ 纪律②「探针必须复现一个已知引擎格子」通过。
+2. **猜想证伪**：把基准换成**可交易版本**（剔 ST、固定流动性前 500）**不会让超额变负，
+   反而变正**——W1 从 +20.93% 升到 +24.44%（+3.5pp）、W2 从 +2.79% 升到 +7.70%（+4.9pp）。
+   「基准偏强」这个机制**方向是反的**。
+3. **固定流动性 500 的年化比全池更低**（W1 7.44% vs 10.07%、W2 13.05% vs 18.45%）⇒
+   等权全池的「强」来自微盘与小票行情，而不是「含不可交易票」。
+4. **全部 HAC t < 1.4**（五个尺子、两个窗口）⇒ 按纪律⑨，这两窗的超额**都判不动**，
+   只能说方向为正、量级未知。
+5. **与 §70.44 修复后的四窗不矛盾**：那四窗超额 +12.13% / +15.56% / +17.17% / +5.57%
+   （t 0.74~0.91）与本节同号同量级；W1→W2 的超额衰减（+20.7% → +3.5%）与
+   §70.46 七里 W1/W2 **日换手 0.154 → 0.035** 的骤降同时出现，机制待查（不是本轮任务）。
+
+复现：`artifacts\_tmp\probe_bench.py`（~4 分钟，两窗 × 五个尺子）。日志 `artifacts\_tmp\probe_bench.log`。
+
+---
+
+## §70.48 缺陷 EE：AST 解析器把 `re.match` 放在字符级热循环里（O(L²)，且藏两个语义 bug）
+
+`alphaagent/dsl/core/ast.py::_split_binop` 是「从右向左按字符扫、找最低优先级运算符」的热循环。
+原实现对**每个字符位置**调两次 `re.match(f'^{op_pattern}$', candidate)`：
+
+```python
+for op_len in (2, 1):
+    if i + op_len <= len(text):
+        candidate = text[i:i + op_len]
+        if re.match(f'^{op_pattern}$', candidate):   # ← 字符级正则
+```
+
+实测代价（`artifacts\_tmp\bench_parse.py`，7 个用例）：10 项加法 **1.60ms**、40 项 **17.87ms**、
+120 项 **159.27ms**（长度 ×12 ⇒ 时间 ×100，典型 O(L²)）、1219 字符组合式 ML 因子 **26.66ms**。
+
+**后果不是「慢一点」**：`tests/test_alphaagent_mcp_server.py` 被拖到 **>75s**，整套
+`pytest tests`（2,561 项）卡在 2% 完不成，`-o faulthandler_timeout=90` 抓到的栈就停在本函数。
+「挖掘一轮要多久」「为什么 MCP 工具卡死」都从这里开始。
+
+**同一条 `re.match` 还藏着两个语义 bug**：
+
+1. `>=|<=|>|<` 编译成 `^>=|<=|>|<` —— 只有**第一个分支**被锚定（裸 alternation 的经典陷阱），
+   于是候选 `"> "` 会命中未锚定的 `>`，`ASTNode.op` 变成**带尾空格的** `"> "`；
+2. `a>b`（带尾空格）能过，但 `a>b` 紧贴写法候选是 `">b"`，仍命中 `>` ⇒ `right` 为空 ⇒
+   `_split_binop` 返回 `None` ⇒ **旧解析器根本解析不了紧贴写法的比较运算**。
+
+**修复**（三处，全部行为保持）：
+- 模块级 `_BINOP_LEVELS`：档键 → **字面量 frozenset**（`{"||"}`、`{"&&"}`、`{"==","!="}`、
+  `{">=","<=",">","<"}`、`{"+","-"}`、`{"*","/"}`），与原 6 条正则逐字等价；
+- `_parse_expr` 先用 `set(text)` 预筛档位（整档字符不在文本里就跳过），`len>4096` 时关闭预筛；
+- `_split_binop` 里 `re.match(...)` → `if candidate in ops:`，并缓存 `n = len(text)`。
+
+**修复后**：0.06 / 0.27 / 1.12 / 0.71 ms ⇒ **约 37~142 倍**；顺带修好上面两个语义 bug。
+**语料中性**：`artifacts\_tmp\check_ast_corpus.py` 对四个 registry（candidate / production /
+ml_increment / removed，226 条去重）逐条比对 `parse_ast` 形状、`structure_fingerprint`、
+`classify_family_coarse`、`terminal_smoothing`、`classify_family_ast` ⇒ **差异 0 / 0 / 0 / 0 / 0**；
+另查「比较运算符 + 空格」写法的表达式：**0 条**（因子库从不这么写）⇒ 存库指纹与家族不受影响。
+
+**顺带一条静默失效面**：任何调用方把**正则**当 `op_pattern` 传进来（如 `"||"`），
+`^||$` 恒真 ⇒ 逐字符都被判成运算符。修复后按字面量比较，这类调用直接不匹配。
+
+---
+
+## §70.49 缺陷 EF：自引用变量赋值让结构分析**死循环**（内存检索 / 因子诊断挂死）
+
+`terminal_smoothing` 与 `classify_family_ast` 里各有一个 `_resolve_var`，模式相同：
+
+```python
+def _resolve_var(node):                      # ← 旧实现
+    seen = set()                             # 每次调用都新建
+    while node is not None and node.type == "var" and node.value in var_table:
+        if node.value in seen: return None
+        seen.add(node.value); node = parse_ast(var_table[node.value])
+    return node
+...
+while node is not None:                      # 外层 while 没有守卫
+    ... node = _resolve_var(node) ...
+```
+
+### 一、机制
+
+`_parse_var_table` 是 **dict**，同一变量被赋值两次时**后一条覆盖前一条**。于是 LLM 极常见的
+「增量平滑」写法就成环：
+
+```
+rot = CS_ZSCORE(ADD(EMA(lowvol,10), EMA(illiq2,10)))
+rot = EMA(rot, 15)          # ⇒ var_table["rot"] = "EMA(rot, 15)"
+```
+
+剥掉外层 EMA 又回到 var `rot`，再调 `_resolve_var` 又拿到**全新的空 `seen`** ⇒ **永不退出**。
+`faulthandler` 实证（`artifacts\_tmp\repro_cycle_vars.py`）：`terminal_smoothing` 与
+`classify_family_ast` 在 `x = EMA(x, 5)` 上 5 秒不返回、线程持续烧 CPU；
+`all_smoothing_ops` / `structure_fingerprint` **安全**（它们本来就把 `seen` 传进递归）。
+
+**不是个例**：全库体检（`artifacts\_tmp\audit_cycle_vars.py`）——`research_memory.db`
+**68,584 条里 193 条（0.281%）**有自引用赋值（`ret` / `cap` / `il` / `vol_leg` / `gap` / `exp_roe` …）。
+而调用链是：
+
+- `memory_search` / `context_for` → `compute_saturation`（`retrieval.py:1096`，全表扫）
+  → `classify_family` → `classify_family_ast` ⇒ **每次注入上下文都会撞上这 193 颗雷**；
+- 因子诊断 `diagnostics/__init__.py:517` 直接调 `terminal_smoothing` ⇒ 单个因子也能挂死。
+
+这解释了长期现象：**`tests/test_alphaagent_mcp_server.py` 不限时挂死、整套 pytest 卡在 2%、
+faulthandler 显示线程 CPU 20 分钟不返回**（此前误判为「只是解析器慢」）。
+
+### 二、修复
+
+`visited` 集合随**回溯链**传递（`_resolve_var(node, visited)`）。关键细节——**每条 walk 一份**：
+`terminal_smoothing` 有两条独立回溯链（层数统计 / 信号根），共享一份会让第二条链把
+第一次已解析的变量当成环、**静默丢掉 signal_root**（实测会改变 94/225 条语料读数，
+故必须分成 `visited_layers` / `visited_signal`）。
+
+### 三、修复后读数
+
+全库 `classify_family_ex` **2.12s**（0.031ms/行）跑完；真实语料 A/B 差异 0；
+`test_alphaagent_mcp_server.py` 从 >750s 降到 **秒级**，15 个受影响文件 **279 项全通过（41s）**；
+新增回归 `tests/test_dsl_self_ref_vars.py`（16 项，看门狗线程 + 超时断言，防再次死循环）。
+
+---
+
+## §70.50 缺陷 EG：`list_fields` 的缓存发现规则过期 ⇒ 工具**永久失效**
+
+`alphaagent/mcp_server/tools.py::_panel_parquet` 写死 `panel_v9_*_all.parquet`，而缓存在
+2026-10 已升级到 `panel_v11_*`（`artifacts/panel/cache/` 里 **v9 一个都不剩**，现存 6 个全是 v11）
+⇒ `list_fields` 恒抛 `panel cache not found`。**写 DSL 前查真实列名的工具一直是坏的**，
+挖掘只能退回 prompt 里的静态字段表（列名与真实面板漂移时无法发现）。
+
+**修复**：按 `panel_v<数字>_*_all.parquet` 发现，取「版本号最高 + 体积最大」
+（版本号 = 列最全；体积 = 时间跨度最长，全历史缓存优先于短窗口缓存）。错误消息同步改成实际模式。
+回归：`tests/test_alphaagent_mcp_server.py` 26 项全通过（含 `list_fields` / `describe_operator`）。
+
+---
+
+## §70.51 三条缺陷（EE / EF / EG）的共同形状与新纪律
+
+⑱**「慢」和「挂死」必须分开定性**：EE 是 O(L²)（能跑完），EF 是**死循环**（永远跑不完）——
+用 `faulthandler.dump_traceback` + 看门狗线程 5 秒就能分开，不要靠「等它跑完」。
+⑲**凡是 `seen` / `visited` 集合写在递归（或被调）函数内部的，一律检查外层循环有没有守卫**；
+「环保护」放在被调函数里、每次调用新建，等于没有保护。
+⑳**任何 `glob("某前缀_*")` 的发现逻辑都必须有反向验证**（目录里真的还有那个前缀吗）——
+「工具在跑」不等于「工具能返回数据」；`is_error` 的 payload 没有业务键，
+测试里的 `KeyError` 就是它的指纹（`test_list_fields_and_describe_operator` 已长期这样失败）。
+
+### 复现
+
+```powershell
+$env:PYTHONPATH='D:\Quant\quant_ui'
+# 死循环复现（5 秒看门狗 + 栈 dump，不挂死）
+.venv\Scripts\python.exe artifacts\_tmp\repro_cycle_vars.py
+# 全库自引用体检 + classify_family 计时（~40 秒）
+.venv\Scripts\python.exe artifacts\_tmp\audit_cycle_vars.py
+# 解析器微基准（EE）
+.venv\Scripts\python.exe artifacts\_tmp\bench_parse.py
+# 真实语料 A/B（EE + EF，~30 秒）
+.venv\Scripts\python.exe artifacts\_tmp\check_ast_corpus.py
+# 回归
+.venv\Scripts\python.exe -m pytest tests\test_dsl_self_ref_vars.py tests\test_alphaagent_mcp_server.py -q
+```
+
+改动：`c9318a6`（EE + EF）、`47583a7`（EG）。
