@@ -238,11 +238,11 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **77 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **78 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **23 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（9.2k 行，§1–§65）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（9.5k 行，§1–§66）。
   **读之前先看索引**，别从第一行读。
 
 **改动下列任一处之前，先过一遍索引里的 23 条复核问**（变更后极易再次踩坑）：
@@ -251,12 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 |---|---|
 | `excess_annual` / 年化口径 | 窗口长度是第一号放大器（AX / BD）；分母是 244 交易日不是日历天（BB） |
 | `benchmark` 定义 | 等权池非指数，小票行情下基准被拉到年化 72%（BT）；`bench_metrics` 未落盘（BU） |
-| `excess_sharpe` / 显著性判据 | 有解析上界 `t_max=√(2T)`，短窗口下数学上不可能显著（CS / BC）；对偏度不敏感（BO）；**86 个 run 实算 `t` 最大只有 +0.940，Bonferroni 阈值 3.440 > `t_max` 上界 2.308 ⇒ 结构上不可能显著（DA）** |
+| `excess_sharpe` / 显著性判据 | 有解析上界 `t_max=√(2T)`，短窗口下数学上不可能显著（CS / BC）；对偏度不敏感（BO）；**86 个 run 实算 `t` 最大只有 +0.940，Bonferroni 阈值 3.440 > `t_max` 上界 2.308 ⇒ 结构上不可能显著（DA）**；**恒等式 `t_agg = SR·√D/√(1+SR²/2)` 与窗口切法无关，D 固定时「多跑实验」不增加统计功效（DB）—— 当前 `SR=0.0757`/`D=7.16` 年 ⇒ `t_agg=0.2023`，要显著需 `SR=0.68`（9.0 倍）或 474 年数据（66 倍）** |
 | 准入门槛 | 必须同时检查 `folds`（CA）与基准公允性（BW）；新判据先验增量（CT）；`min4>0` 只在 92 子集上验过，全池中位从 +0.2248 掉到 +0.1229（CZ） |
 | 任何 `run_engine_gate` 调用 | 必传 `ruler_source` + `ruler_extra{st_mask, materialize}`，否则口径不可追溯（CQ / CR / CE）；`gate.thresholds` 只落 6 个键，`min_window_days`/`min_folds`/`top_n`/`freq`/`amount_q` 全缺（CY） |
 | 换手 / 成本估算 | `avg_daily_turnover` 是**每次调仓单边换手**，非日均（BN）；成本第一驱动是年调仓次数（CD） |
 | 回撤类门槛 | 选股层判别力弱，且 `max_drawdown=0.30` 可能落在支撑集之外（AM / AN） |
 | **任何新写的判据 / 检测器** | 必须测**反方向**失效（㉕）：GBK 字节有 9.2% 是合法 UTF-8（CV）；我自造的字符打分把 2 个正常文件判成 GBK，准备写坏（CW） |
+| **定实验方案之前** | 先算 `t_max_theoretical = SR·√D/√(1+SR²/2)`（SR 用当前最好观测值、D 用数据覆盖年数）。小于 1.645 则这套方案无论怎么跑都不可能显著（DB）——本项目算出 1.4437 < 1.645，**在 7.16 年数据上数学不可能产出显著结论** |
 
 
 ## 依赖
