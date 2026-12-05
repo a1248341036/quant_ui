@@ -13,7 +13,7 @@ from alphaagent.factor.metrics._label_cache import label_f64
 from alphaagent.factor import metrics_fast as _mf
 from alphaagent.factor.types import DEFAULT_LABEL_COL
 
-from ._core import coverage, pearson_ic, spearman_ic
+from ._core import COLLAPSE_RATIO_UNAVAILABLE, coverage, pearson_ic, spearman_ic
 from .decile import decile_mean_label, _compute_daily_decile_mean_labels
 from .mls import newey_west_mean_tstat
 
@@ -463,10 +463,18 @@ def annualized_long_group_excess_return(
     ``annualization_factor / hold``（与 quantile_portfolio 口径一致），
     避免 20 日收益被逐日重叠计入并虚高年化 ~3.6 倍。label_1d 时 hold=1
     完全退化为原行为。
+
+    分箱塌缩的天（实际组数 < ``n_deciles``）不参与累计，与
+    ``quantile_portfolio`` 同一判据、同一常量；塌缩天数占比超过
+    ``COLLAPSE_RATIO_UNAVAILABLE`` 时返回 ``nan``。此前无塌缩检测，
+    ``duplicates="drop"`` 静默减箱 + ``rank(method="first")`` 兜底会把常数簇
+    伪造成十分位，产出虚假数字（缺陷 DE）。
     """
     hold = max(1, int(holding_days))
     eff_annual = annualization_factor / hold
     excesses: list[float] = []
+    processed_days = 0
+    collapse_days = 0
     for i, (_, f_sub) in enumerate(factor.groupby(level="datetime", sort=False)):
         # 持有期 >1 时按节奏采样，去掉重叠收益
         if hold > 1 and i % hold != 0:
@@ -477,14 +485,27 @@ def annualized_long_group_excess_return(
         mask = np.isfinite(xf) & np.isfinite(yl)
         if int(mask.sum()) < max(min_stocks, n_deciles):
             continue
+        processed_days += 1
         xf = xf[mask]
         returns = yl[mask]
         try:
             bins = pd.qcut(pd.Series(xf), n_deciles, labels=False, duplicates="drop")
         except ValueError:
-            bins = pd.qcut(pd.Series(xf).rank(method="first"), n_deciles, labels=False, duplicates="drop")
+            # 整天同值：qcut 建不出任何区间。**不要回落到 rank(method="first")** ——
+            # 那会按索引顺序打破并列，把常数簇伪造成十分位。实测
+            # clv_rev_gated_chip_wma3 因此报出 59.3% 的多头组年化超额，而同一因子的
+            # quantile_portfolio 是 collapse_ratio=0.9858 / available=0
+            # （2026-12-05，缺陷 DE）。常数簇上「最高十分位」不存在，只能计入塌缩。
+            collapse_days += 1
+            continue
         valid_bins = np.asarray(bins, dtype=float)
         if not np.isfinite(valid_bins).any():
+            collapse_days += 1
+            continue
+        if int(np.nanmax(valid_bins)) + 1 < n_deciles:
+            # duplicates="drop" 后实际组数不足 n_deciles：该天十分位边界已失真，
+            # 与 quantile_portfolio（portfolio.py 同一判据、同一常量）一致跳过并计数。
+            collapse_days += 1
             continue
         chosen = np.nanmax(valid_bins) if direction >= 0 else np.nanmin(valid_bins)
         long_returns = returns[valid_bins == chosen]
@@ -492,6 +513,8 @@ def annualized_long_group_excess_return(
             continue
         excesses.append(float(np.mean(long_returns) - np.mean(returns)))
     if not excesses:
+        return float("nan")
+    if processed_days > 0 and collapse_days / processed_days > COLLAPSE_RATIO_UNAVAILABLE:
         return float("nan")
     arr = np.asarray(excesses, dtype=np.float64)
     if np.any(arr <= -1.0):
