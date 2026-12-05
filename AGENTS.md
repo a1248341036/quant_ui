@@ -389,12 +389,31 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   （weekly 更差）。存量语料里 daily −17.4% vs weekly +11.9% 的频率效应是窗口/universe/超参共线
   的产物，受控条件下不复现。**处置：ML 门禁 freq 保持 spec 默认 `daily` 不动**，
   `--gate-freq` 留作记录口径。
-  **顺带钉死一条硬约束：名数不是参数，是资本约束的影子**——`--gate-top-n 10` 在 10 万资本下
-  实际平均只持 **4.90** 名（weekly 7.30 名），`σ_ann` 38.77% 是 4.9 只票的波动。
-  DU 说「提高名数是唯一可控项」，但在当前资本档**物理上走不通**；要验「名数 → 超额」必须
-  换资本档（`--gate-capital 1000000`）或把 `top_n` 降到 5 与资本匹配。
+  **订正（2026-12-05 深夜，§70.29 四 / §70.30）：名数不是资本约束的影子。** arm C（只把资本
+  10 万 → 100 万）实测名数 **4.90 → 5.00**（拒单 906 → 893），资本 ×10 几乎不改名数；
+  真正的绑定约束是**买入段不复用现金**——`core/engine/simulate.py:232-244` 默认
+  `sell_down_to_target=False`，名单内的老持仓既不卖也不减，买入段却仍按 `budget = pv·pct`
+  全额下单 ⇒ 名单前半截吃光现金，后半截 `lots=0` 记 `现金不足/预算过小`。同一份 scores、
+  同一窗口，只开该开关：名数 **4.88 → 9.84**（100 万下也正好 9.84，与资本无关）、拒单 906 → 456。
+  ⇒ **纪律：任何「名数 / 分散度 / 换手」敏感性实验必须显式开 `sell_down_to_target=True`
+  （+`reject_fallback=True`）并记录这两个开关**，否则量到的是拒单抖动，不是被研究变量的效应。
+  这与红线#1 是同一机制的两端（满仓目标下「重复买入吃光现金」，降仓目标下「重复买入顶回满仓」）。
+  默认口径不动（动了历史 registry 全部净值数字都变口径），写进纪律即可。
   复现：`artifacts/_tmp/probe_ab_freq.py <A>/report.json <B>/report.json`；
-  run 目录 `artifacts/alphaagent/stacking/ab_freq_{A_daily,B_weekly}`（含 `nav.parquet`）。
+  run 目录 `artifacts/alphaagent/stacking/ab_freq_{A_daily,B_weekly}` 与 `ab_name_C_cap1m`（均含 `nav.parquet`）。
+- **门禁 A/B 不必重训：2 分钟探针 + 10 臂执行矩阵（§70.30，2026-12-05）**：
+  `scripts/probe_gate_matrix.py` 直接读 panel parquet 的 8 列 + 既有 `scores.parquet`
+  复刻 `engine_gate.py:374-405` 的 `bt_kwargs` 调 `run_backtest`，**对 arm A 的 nav 最大偏差
+  = 0.00e+00**（名数/拒单/年化/夏普/回撤逐项吻合）。此前每次口径实验都要白等 18 分钟训练。
+  10 臂读数（同窗口 T=0.504y，全表 |z| ≤ 0.30）：名数 4.88 / 9.84 / 12.11 / 24.06 各档下
+  `SE(超额)` 只在 48~56pp 徘徊、无单调趋势 ⇒ **提高名数降的是绝对侧尾部（夏普 1.47→1.71、
+  回撤 −13.33%→−9.88%），降不了超额跟踪误差**（超额方差压在等权小票池的 β 差上）。
+  ⇒ **DU 的「提高名数 = 唯一可控项」只对绝对口径成立**；点估计最好的一臂
+  （`top_n=20 + 资本 100 万`：超额 −7.69%→−2.16%、超额夏普 0.031→0.167）z=−0.04 判不动，
+  只能作为下一轮正式 A/B 的候选假设。
+  **两条实现坑**：`scores.parquet` 的 `code` 是 6 位数字、引擎面板 `instrument` 是 `000001.SZ`
+  （不对齐直接报「所选区间/股票池内没有数据」）；门禁读的是 `result["metrics"]`
+  （含 `超额年化`/`超额夏普`），不是 `compute_metrics(nav)`。
 - **口径分叉的第一手读数（§70.19，2026-12-05）**：同一批 151 个因子、同一 val 窗口，
   「研究脚本 aq0/st_mask=False」非回撤门通过 **40/151**、超额中位 **+1.59%**；
   「生产交付 aq0.2/st_mask=True」只有 **19/151**、超额中位 **−11.48%**，名单交集 **11**。
