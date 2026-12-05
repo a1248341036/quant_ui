@@ -198,8 +198,13 @@ cd static && npm run dev
 >
 > **三条代码红线（违反即静默出错，无一例外）**：
 > 1. `run_backtest(position_scale=...)` 是唯一有效回撤控制路径。`<1` 时**必须**强制
->    `sell_down_to_target`（已内置）；默认关闭时买入段按 `pv*pct` 全额下单、不扣已有市值，
->    每次调仓重复买入，仓位一路顶回 100%（实测 0.5 档仍是 99.9%）。
+>    `sell_down_to_target`（已内置，负责把超目标的持仓**减**下来）。
+>    **2026-12-06 起买入段已修（§70.31 / 缺陷 DY）**：目标权重是「目标市值」语义，买入预算
+>    无条件按 `pv*pct − 已持市值` 增量下单（股票腿、基金腿、`core/paper/rebalance.py` 三处同改），
+>    不再「每天按 pv*pct 再买一次」。修复前默认口径下 `top_n=10` 实测单票权重达目标的
+>    **6.23 倍（62%）**、HHI 0.6108（等效 1.6 只票）、有效名数 3.95；修复后 2.32× / 0.1835 / 8.51
+>    且 `top_n=10` 吃到 9.84 名（`top_n=20` → 19.68）。⇒ **2026-12-06 之前的全部净值读数都是
+>    「单票 6 成」口径，跨修复日期不可与新数字同表比较。**
 > 2. **禁止** `getattr(cfg,"position_scale",1.0) or 1.0`，也禁止 `risk.get("equity_weight",1.0) or 1.0`
 >    ——会把 0.0（清仓）变成 1.0（满仓），本仓库已踩过两次。统一走
 >    `core.paper.allocation.resolve_position_scale` / `_resolve_scale`。
@@ -242,12 +247,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **98 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **99 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.9k 行，§1–§70.29）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（13.1k 行，§1–§70.31）。
   **读之前先看索引**，别从第一行读。
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
@@ -398,7 +403,11 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   ⇒ **纪律：任何「名数 / 分散度 / 换手」敏感性实验必须显式开 `sell_down_to_target=True`
   （+`reject_fallback=True`）并记录这两个开关**，否则量到的是拒单抖动，不是被研究变量的效应。
   这与红线#1 是同一机制的两端（满仓目标下「重复买入吃光现金」，降仓目标下「重复买入顶回满仓」）。
-  默认口径不动（动了历史 registry 全部净值数字都变口径），写进纪律即可。
+  **订正（2026-12-06，§70.31 / 缺陷 DY）：本节量到的「开 `sell_down` 才到 9.84 名」是绕过 bug，
+  不是口径选择。**买入段已改为**无条件**增量预算（`pv·pct − 已持市值`）⇒ 修复后 default 臂
+  与修复前 `sell_down` 臂**逐项相同**（9.84 名 / 456 拒单 / +52.42% / −10.29% / 1.52 / −11.49%），
+  `top_n=20` 也真的吃到 19.68 名。上述「必须显式开 `sell_down`」的纪律**作废**；
+  **2026-12-06 之前的净值读数一律是旧口径（单票 62% 集中）**，不可与新数字同表。
   复现：`artifacts/_tmp/probe_ab_freq.py <A>/report.json <B>/report.json`；
   run 目录 `artifacts/alphaagent/stacking/ab_freq_{A_daily,B_weekly}` 与 `ab_name_C_cap1m`（均含 `nav.parquet`）。
 - **门禁 A/B 不必重训：2 分钟探针 + 10 臂执行矩阵（§70.30，2026-12-05）**：
@@ -414,6 +423,23 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **两条实现坑**：`scores.parquet` 的 `code` 是 6 位数字、引擎面板 `instrument` 是 `000001.SZ`
   （不对齐直接报「所选区间/股票池内没有数据」）；门禁读的是 `result["metrics"]`
   （含 `超额年化`/`超额夏普`），不是 `compute_metrics(nav)`。
+- **买入段「整额预算」是硬错误：`top_n=10` 实际是单票 62% 的组合（§70.31，缺陷 DY；2026-12-06 已修）**：
+  旧买入段 `budget = pv·pct` **不扣已持市值**（且只在 `sell_down_to_target=True` 时才扣），
+  名单内老持仓每天被追买、现金在前半截吃光 ⇒ 名数 ≈ top_n/2、拒单 `现金不足` ≈ 7.3 次/日。
+  权重层实测（`positions_history` × `close` ÷ 净值，同窗口 123 天）：
+  **修复前**平均最大权重 = 目标的 **6.23 倍（62%）**、HHI **0.6108**（等效 1.6 只票）、
+  权重≥0.5% 名数 **3.95**；**修复后** 2.32× / 0.1835 / 8.51。
+  ⇒ 修复前所有净值读数是「1~2 只票扛满仓」，`σ_ann=38.77%`／回撤 −13.33% 都不是组合读数。
+  **修复**：股票腿、基金腿、`core/paper/rebalance.py` 三处买入预算**无条件**改为
+  `pv·pct − 已持市值`（`budget<=0` 直接跳过、不记拒单）；`sell_down_to_target` 保留「只减仓」原义。
+  **修复后同窗口读数**：default = 9.84 名 / 456 拒单 / +52.42% / 超额 −10.29% / 夏普 1.52 /
+  −11.49%，且与修复前 `sell_down` 臂逐项相同（⇒ 满仓口径下减仓段本就冗余）；
+  `n20_cap1m` 从 8.07 → **19.68 名**（不再需要 `reject_fallback` 凑数）。
+  **超额变更差、绝对侧变好**（−7.69% → −10.29%，夏普 1.47 → 1.52）⇒ 过去的超额有一部分是
+  集中度带来的 β；z 仍 −0.21 判不动，不可读成「分散化有害」。
+  **残留（记录未处置）**：修复后最大权重仍是目标 2.32×（满仓不减仓 ⇒ 上涨漂移），
+  且 `weight_band=0.15` 的单位是 pv 绝对比例（10% 目标下等于 1.5 倍目标），收窄属口径选择，需单独 A/B。
+  复现：`artifacts\_tmp\probe_weight_drift.py`、`scripts\probe_gate_matrix.py`。
 - **口径分叉的第一手读数（§70.19，2026-12-05）**：同一批 151 个因子、同一 val 窗口，
   「研究脚本 aq0/st_mask=False」非回撤门通过 **40/151**、超额中位 **+1.59%**；
   「生产交付 aq0.2/st_mask=True」只有 **19/151**、超额中位 **−11.48%**，名单交集 **11**。
