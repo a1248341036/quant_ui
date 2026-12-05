@@ -369,11 +369,15 @@ def test_every_call_declares_ruler_extra():
 
 
 def test_ruler_extra_values_are_sane():
-    """`st_mask` 必须是 bool 字面量，`materialize` 必须在已知集合内。
+    """`st_mask` 必须是 bool 字面量（或 `bool(...)` 显式转换），`materialize` 必须在已知集合内。
 
     这两个值决定下游能不能重建口径，所以要求它们是**常量**——写成变量就等于
     "这一项在运行期才知道"，落盘后无法阅读。其余键（`segment`/`probe`/`aq` …）
     允许变量，测试不管。
+
+    2026-12-12 放宽一档（缺陷 DQ 同批改动）：`st_mask=bool(args.st_mask)` 这类
+    **显式布尔转换**放行——CLI 开关的口径标记只能这样写，它仍然把值收敛成 bool，
+    与"裸变量"（口径未知）不是一回事。放行的形态严格限定为 `bool(<单个参数>)`。
     """
     allowed_materialize = frozenset({
         "split_aware",   # submit 分段物化（交付权威）
@@ -381,6 +385,18 @@ def test_ruler_extra_values_are_sane():
         "inherited",     # 不自己物化，继承上游传入的 panel
         "precomputed",   # 只对已算好的分数做扫描，本链路不物化因子
     })
+
+    def _is_boolish(n: ast.AST) -> bool:
+        if isinstance(n, ast.Constant) and isinstance(n.value, bool):
+            return True
+        return (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "bool"
+            and len(n.args) == 1
+            and not n.keywords
+        )
+
     bad = []
     for rel, lineno, keys, node in _ruler_extra_calls():
         if node is None:
@@ -390,8 +406,8 @@ def test_ruler_extra_values_are_sane():
             if isinstance(k, ast.Constant) and isinstance(k.value, str):
                 kv[k.value] = v
         st = kv.get("st_mask")
-        if st is not None and not (isinstance(st, ast.Constant) and isinstance(st.value, bool)):
-            bad.append(f"{rel}:{lineno} st_mask 不是 bool 字面量")
+        if st is not None and not _is_boolish(st):
+            bad.append(f"{rel}:{lineno} st_mask 不是 bool 字面量也不 bool(...) 显式转换")
         mat = kv.get("materialize")
         if mat is not None:
             if not (isinstance(mat, ast.Constant) and isinstance(mat.value, str)):
