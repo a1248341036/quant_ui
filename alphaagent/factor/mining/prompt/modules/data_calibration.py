@@ -13,7 +13,13 @@ _LABEL_DESCRIPTIONS: dict[str, str] = {
 }
 
 
-def _label_section_markdown(label_col: str, *, include_fundamentals: bool = True, max_turnover: float = 0.5) -> str:
+def _label_section_markdown(
+    label_col: str,
+    *,
+    include_fundamentals: bool = True,
+    max_turnover: float = 0.5,
+    turnover_gate_enabled: bool = True,
+) -> str:
     mt = str(max_turnover)
     desc = _LABEL_DESCRIPTIONS.get(label_col, "panel 内预计算的前瞻收益列")
     lines = [
@@ -46,7 +52,23 @@ def _label_section_markdown(label_col: str, *, include_fundamentals: bool = True
             "",
             "本次会话已配置为上表「本次」行；勿在 tool 参数中切换 label。",
             "",
-            f"**实盘调仓与持有期协调**：weekly 调仓持有 5 日，纯 1d 短脉冲反转会因周度调仓产生极高换手而被拒，应构建中慢长窗结构（背离、筹码峰距离、资金积累）使信号兼具 1d 灵敏度与 5d 延续性。换手硬门槛为 `avg_daily_side_turnover <= {mt}`，降换手完整规则见行为准则「换手红线」节。",
+            # 2026-12-12 修缺陷 DJ（prompt 幻影硬门）：换手门禁用后此处仍在宣称
+            # 「换手硬门槛为 `avg_daily_side_turnover <= <format_turnover_gate 的说明文字>`」
+            # ——一句话里既称「硬门槛」又给不出数字，且指标名还停留在 2026-10-04 已废弃的
+            # `avg_daily_side_turnover`（交付口径是 `avg_rebalance_side_turnover`）。
+            # 现在按开关分支渲染，指标名同步，禁用时不出现「被拒」这类幻影后果。
+            (
+                f"**实盘调仓与持有期协调**：weekly 调仓持有 5 日，纯 1d 短脉冲反转会因周度调仓"
+                f"产生极高换手而被拒，应构建中慢长窗结构（背离、筹码峰距离、资金积累）使信号"
+                f"兼具 1d 灵敏度与 5d 延续性。换手硬门槛为 "
+                f"`avg_rebalance_side_turnover <= {mt}`，降换手完整规则见行为准则「换手红线」节。"
+                if turnover_gate_enabled
+                else f"**实盘调仓与持有期协调**：weekly 调仓持有 5 日，纯 1d 短脉冲反转会因周度"
+                     f"调仓产生极高换手；**单因子换手门已禁用（2026-10-26 ML 终局口径，由组合层"
+                     f"消化），高换手不再阻断交付**，但喂 ML 时信噪比更差、组合成本更高——同等 "
+                     f"IC/ICIR 下仍优先中慢长窗结构（背离、筹码峰距离、资金积累）。换手预算与"
+                     f"频率匹配见「换手预算与调仓频率匹配」节。"
+            ),
         ]
     )
     if label_col.startswith("label_") and "d_close_to_close" in label_col and label_col not in (
@@ -91,7 +113,10 @@ def render(ctx) -> str:  # noqa: ANN001
 
     mls_block = mls_fmb_thresholds_markdown(label_col=ctx.label_col)
     label_block = _label_section_markdown(
-        ctx.label_col, include_fundamentals=ctx.include_fundamentals, max_turnover=max_turnover
+        ctx.label_col,
+        include_fundamentals=ctx.include_fundamentals,
+        max_turnover=max_turnover,
+        turnover_gate_enabled=bool(crit.candidate.enforce_turnover_gate),
     )
     return f"""### 数据与评估口径
 

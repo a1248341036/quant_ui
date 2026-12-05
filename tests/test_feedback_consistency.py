@@ -18,7 +18,11 @@ from alphaagent.factor.mining.diagnostics import (
 
 
 def test_turnover_block_suppresses_submit_decision():
-    """P0 验证：换手率超标时，必须压制普通 submit 提示，并标记 submit_suppressed=True。"""
+    """P0 验证：换手率超**已启用的硬门**时，必须压制普通 submit 提示，并标记 submit_suppressed=True。
+
+    2026-12-12：换手硬门默认已禁用（`turnover_gate_limit=inf`，2026-10-26 ML 终局口径），
+    压制提交属于「幻影硬门」的另一面，默认口径下必须不再发生（见下一条用例）。
+    """
     ctx = DiagnosticContext(
         expr="RANK(TS_PCTCHANGE($close, 1))",
         result={"ok": True, "split": "train"},
@@ -30,6 +34,7 @@ def test_turnover_block_suppresses_submit_decision():
         abs_icir=0.35,
         coverage=0.95,
         turnover=0.72,  # 严重超标
+        turnover_gate_limit=0.65,
     )
     mediator = DiagnosticMediator()
     fields = mediator.arbitrate(ctx)
@@ -39,6 +44,31 @@ def test_turnover_block_suppresses_submit_decision():
     assert "请勿提交" in fields.get("submit_decision_required", "")
     assert fields.get("diagnostic_verdict") == "RESTRUCTURE_REQUIRED"
     assert fields.get("bottleneck") == "HIGH_TURNOVER"
+
+
+def test_turnover_above_redline_not_suppressed_when_gate_disabled():
+    """默认口径（换手门禁用）：超红线只给建议，不压制提交、不印 inf。"""
+    ctx = DiagnosticContext(
+        expr="RANK(TS_PCTCHANGE($close, 1))",
+        result={"ok": True, "split": "train"},
+        arguments={},
+        passed=True,
+        ic=0.03,
+        abs_ic=0.03,
+        icir=0.35,
+        abs_icir=0.35,
+        coverage=0.95,
+        turnover=0.72,
+        turnover_gate_limit=float("inf"),
+    )
+    fields = DiagnosticMediator().arbitrate(ctx)
+
+    hint = fields.get("submit_decision_required", "")
+    assert not fields.get("submit_suppressed"), fields.get("submit_suppressed")
+    assert "请勿提交" not in hint
+    assert "inf" not in hint
+    # 归因与建议仍要照发（只是不再阻断）
+    assert "日单边换手 0.72 超标" in hint
 
 
 def test_contradicted_prediction_has_highest_veto():

@@ -41,7 +41,15 @@ sys.path.insert(0, str(ROOT))
 # （2026-10-19 实测：15/15 因子 turn=None）。
 # 宿主直驱是「少量因子精测、要真实全门判定」，省算力的两段式在这里没有收益、
 # 只有信息损失，故默认关 lite；确实要省算力时显式 `ALPHA_EVAL_LITE=1` 覆盖。
-os.environ.setdefault("ALPHA_EVAL_LITE", "0")
+#
+# 2026-12-12 修缺陷 DJ（import 期副作用）：这行原本是模块级
+# `os.environ.setdefault("ALPHA_EVAL_LITE", "0")`，于是**任何 import 本模块的代码
+# 都会顺手把全局评估口径改成单段**——测试里 `test_turnover_prescreen` 系列被别的
+# 用例先 import 本模块后集体失效（`eval_train` 走 `_run_one` 分支，
+# `screen_stage` 直接是 None）。改成显式函数，只在 CLI 入口调用。
+def _apply_cli_eval_defaults() -> None:
+    """CLI 入口专用：把 `ALPHA_EVAL_LITE` 默认设为 0（不覆盖用户显式设置）。"""
+    os.environ.setdefault("ALPHA_EVAL_LITE", "0")
 
 from alphaagent.data.adapters.cnequity import CNE_SOURCE  # noqa: E402
 from alphaagent.factor.mining.delivery.delivery_criteria import DeliveryCriteria  # noqa: E402
@@ -116,9 +124,18 @@ def _increment_flags(mode: str, row: dict) -> list[str]:
     return fails
 
 
-def _flags(mode: str, row: dict) -> list[str]:
-    """按真源门槛逐门判定，返回未过门说明（空列表 = 全部通过）。"""
-    c = DeliveryCriteria.from_spec(effective_research_spec(mode))
+def _flags(mode: str, row: dict, spec: dict | None = None) -> list[str]:
+    """按真源门槛逐门判定，返回未过门说明（空列表 = 全部通过）。
+
+    2026-12-12 修缺陷 DJ（门开关漂移）：换手门此前无条件判，不读
+    `candidate.enforce_turnover_gate` —— 与交付侧 `delivery_checker`/`tools.py`
+    的 `if c.candidate.enforce_turnover_gate and ...` 写法不一致。2026-10-26 起该开关
+    默认 False、`turnover_gate_limit` 退化为 inf，于是这里变成「永远过门，但失败文案会
+    印出 `turnover>inf`」。现按开关分支：禁用即不判、不留幻影文案；文案走
+    `format_turnover_gate`（inf 永不直达人类/模型）。
+    ``spec`` 仅用于测试注入口径，缺省取 run 有效 spec。
+    """
+    c = DeliveryCriteria.from_spec(spec if spec is not None else effective_research_spec(mode))
     cand = c.candidate
     ic, icir, cov = row.get("ic"), row.get("icir"), row.get("coverage")
     ac, turn = row.get("cs_autocorr"), row.get("turnover_rebalance")
@@ -131,8 +148,11 @@ def _flags(mode: str, row: dict) -> list[str]:
         fails.append(f"cov<{cand.min_coverage}")
     if ac is None or ac < cand.min_cs_autocorr:
         fails.append(f"cs_autocorr<{cand.min_cs_autocorr}")
-    if turn is None or turn > c.turnover_gate_limit:
-        fails.append(f"turnover>{c.turnover_gate_limit}")
+    if cand.enforce_turnover_gate:
+        from alphaagent.factor.mining.delivery.delivery_criteria import format_turnover_gate
+
+        if turn is None or turn > c.turnover_gate_limit:
+            fails.append(f"turnover>{format_turnover_gate(c.turnover_gate_limit)}")
     return fails
 
 
@@ -498,6 +518,8 @@ def _cold_track_eval(
 
 
 def main() -> int:
+    # CLI 口径默认（import 期不做任何 env 副作用，见文件头缺陷 DJ 注释）
+    _apply_cli_eval_defaults()
     ap = argparse.ArgumentParser(description="Harness 挖掘：批量评估自研因子")
     ap.add_argument("--mode", default="technical", choices=sorted(MODE_LABEL))
     ap.add_argument("--factors", required=True, help="JSON: [{name, expr, why?}, ...]")

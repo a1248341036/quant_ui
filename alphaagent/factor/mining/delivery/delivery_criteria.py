@@ -621,10 +621,13 @@ class DeliveryCriteria:
         )
         # 换手与收益段按各自开关条件渲染（数值全部同源，禁用时不给模型留
         # 已失效的门槛数字，避免模型按幻影门槛自我审查）。
+        # 2026-12-12 修缺陷 DJ 之一：两个分支此前都以 `、` 结尾，而调用处是
+        # `...{turnover_txt}）` ⇒ 渲染出 `…>= 80.0%、单因子换手不设门（…）、）`
+        # 这种断在括号前的多余顿号。分隔符交给调用处拼接，本变量只出内容。
         if self.candidate.enforce_turnover_gate:
-            turnover_txt = f"调仓口径单边换手 <= {gate_max_to}、"
+            turnover_txt = f"调仓口径单边换手 <= {gate_max_to}"
         else:
-            turnover_txt = "单因子换手不设门（ML 终局口径，组合层消化）、"
+            turnover_txt = "单因子换手不设门（ML 终局口径，组合层消化）"
         if eg.enforce_nav_gates:
             nav_txt = (
                 f"净超额年化 >= {_pct(eg.min_excess_annual)}、超额夏普 >= {eg.min_excess_sharpe}、"
@@ -636,7 +639,9 @@ class DeliveryCriteria:
             f"最终还需通过 engine_gate 完整回测（调仓频率 {eg.freq}、"
             f"动态 top {_pct(eg.selection_pct)} 选股、{nav_txt}"
             f"仓位利用率 >= {_pct(eg.min_invested_ratio)}、"
-            f"{turnover_txt}）"
+            # 句号此前随「、」一起丢了：渲染成 `…（ML 终局口径，组合层消化））submit_factor`
+            # ——两个右括号直接粘下一句。括号收口后补回句读。
+            f"{turnover_txt}）。"
             f"submit_factor 的 rebalance_freq 必须传 \"{eg.freq}\""
             f"（用户指定档位；可选范围 {', '.join(eg.allowed_freqs)}）。"
         )

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """测试 Prompt 静态自相矛盾消除与规范对齐（对应 docs/specs/alphaagent_prompt_contradictions_repair_spec_v2.md S1~S8）。"""
 
+import copy
+
 import pytest
 from alphaagent.factor.mining.prompts import build_system_prompt
 from alphaagent.factor.mining.research_spec import default_research_spec
@@ -45,12 +47,20 @@ def test_batch_size_parameterized_in_prompt():
 
 
 def test_turnover_threshold_aligned():
-    """S4（2026-09-22 分档版）/ 2026-10-04（label↔freq 强制一致）: 换手硬红线按
-    engine_gate.freq 分档渲染，与 delivery_checker 零漂移。
+    """换手口径与交付门零漂移——**两个开关状态都要验**。
 
-    2026-10-04 起 label 与调仓频率强制一致：technical 档默认已从 weekly 收成
-    **daily**（label_1d）→ 渲染 0.50；weekly 档由 label_5d 的 technical_weekly 承担 → 0.65。
-    指标名同步为调仓口径 `avg_rebalance_side_turnover`（daily↔1d 时数值与日频一致）。
+    历史：S4（2026-09-22 分档版）/ 2026-10-04（label↔freq 强制一致），换手硬红线按
+    `engine_gate.freq` 分档渲染（daily→0.50 / weekly→0.65），指标名 `avg_rebalance_side_turnover`。
+    2026-10-26「ML 终局口径」把 `candidate.enforce_turnover_gate` 默认置 False、
+    `turnover_gate_limit` 退化为 `inf` ⇒ prompt 里**故意不再出现任何换手门槛数字**
+    （幻影硬门会让模型按一条不存在的门自我审查，纯浪费算力）。
+
+    本测试原先只断言「数字在不在」，随 2026-10-26 口径变更静默失效（缺陷 DJ 存量红）。
+    改为**按开关分支各自断言**：
+    - 默认（门禁用）：不出现 `<= 数字` 形式的换手门；出现「不设门/已禁用」说明；
+      且**不得**残留 `avg_daily_side_turnover` 这个 2026-10-04 已废弃的指标名。
+    - 显式启用（`enforce_turnover_gate=True`，daily/weekly 两档）：渲染分档数字，
+      与 `DeliveryCriteria.turnover_gate_limit` 同源。
     """
     spec = default_research_spec("technical")
     assert spec["delivery_policy"]["production"]["engine_gate"]["freq"] == "daily"
@@ -59,18 +69,39 @@ def test_turnover_threshold_aligned():
         research_spec=spec,
         asset_type="stock",
     )
-    # daily 档（technical 默认，label_1d）：渲染分档值 0.5
-    assert "avg_rebalance_side_turnover <= 0.5" in prompt
-    # behavior_rules 中 0.4 带反引号渲染（预警线固定，不随 freq 分档）
-    assert "`0.4` 为 diagnostics 诊断预警线" in prompt
+    # 默认口径：换手门禁用 ⇒ 不给数字
+    assert "avg_rebalance_side_turnover <= 0.5" not in prompt
+    assert "单因子换手门已禁用" in prompt or "不设门" in prompt
+    # 指标名不得回退到 2026-10-04 已废弃的日频口径名
+    assert "avg_daily_side_turnover <=" not in prompt
+    # behavior_rules 的诊断预警线（固定 0.4，不随 freq 分档、与换手门开关无关）。
+    # 禁用分支的措辞是「`0.4` **仍**为 diagnostics 诊断预警线」，故按「数值 + 语义」
+    # 分别断言，不锁死连接词（锁措辞正是本测试上一版静默失效的原因）。
+    assert "0.4" in prompt
+    assert "diagnostics 诊断预警线" in prompt
 
-    # weekly 档（label_5d 的 technical_weekly）：渲染 0.65
+    # 显式启用换手门：daily → 0.50、weekly → 0.65（分档，与交付门同源）
+    enabled = copy.deepcopy(spec)
+    enabled["delivery_policy"]["candidate"]["enforce_turnover_gate"] = True
+    prompt_daily = build_system_prompt(
+        include_operator_catalog=False,
+        research_spec=enabled,
+        asset_type="stock",
+    )
+    assert "avg_rebalance_side_turnover <= 0.5" in prompt_daily
+    # 断在括号前的多余顿号（2026-12-12 修）：禁用/启用两条路径都不得出现
+    assert "、）" not in prompt_daily
+
+    enabled_weekly = copy.deepcopy(enabled)
+    enabled_weekly["delivery_policy"]["production"]["engine_gate"]["freq"] = "weekly"
     prompt_weekly = build_system_prompt(
         include_operator_catalog=False,
-        research_spec=default_research_spec("technical_weekly"),
+        research_spec=enabled_weekly,
         asset_type="stock",
     )
     assert "avg_rebalance_side_turnover <= 0.65" in prompt_weekly
+    assert "、）" not in prompt_weekly
+    assert "、）" not in prompt
 
 
 def test_orthogonality_tiers_clarified():

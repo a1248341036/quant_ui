@@ -269,7 +269,14 @@ class TurnoverDiagnostic(BaseDiagnostic):
             else DeliveryCriteria.defaults().turnover_gate_limit
         )
         if ctx.turnover is not None and ctx.turnover > self._REDLINE:
-            if ctx.turnover >= gate_limit:
+            # 2026-12-12 修缺陷 DJ（inf 泄漏进模型可见文案）：2026-10-26 起
+            # `turnover_gate_limit` 默认 = inf（换手门禁用），但下面两处文字都用
+            # `{gate_limit:.2f}` 直接格式化 ⇒ 渲染出「尚在交付硬门（inf）内」
+            # 「交付硬门 inf」这种把魔法值塞给模型的句子。禁用该门时不再提「硬门」。
+            gate_disabled = gate_limit == float("inf")
+            if gate_disabled:
+                gate_line = f"超建议红线（{self._REDLINE:.2f}）"
+            elif ctx.turnover >= gate_limit:
                 gate_line = f"必被 stage_one 换手硬门槛拦截（>{gate_limit:.2f}）"
             else:
                 gate_line = f"超建议红线（{self._REDLINE:.2f}），且此区间多半止步精筛/engine_gate"
@@ -311,7 +318,13 @@ class TurnoverDiagnostic(BaseDiagnostic):
                 except Exception:
                     pass
 
-            if ctx.turnover >= gate_limit:
+            if gate_disabled:
+                # 门禁用：不得渲染 `inf`，也不得升格为禁令（缺陷 DJ）
+                close_line = (
+                    "单因子换手门已禁用（2026-10-26 ML 终局口径，由组合层消化）不阻断提交，"
+                    "但高换手喂 ML 时信噪比更差、组合成本更高，建议先降换手；推荐降噪路径："
+                )
+            elif ctx.turnover >= gate_limit:
                 close_line = "调用 submit_factor 纯浪费算力。请勿提交：推荐降噪路径："
             else:
                 # 红线区间（0.40 ~ 分档硬门）：在硬门内，措辞不得升格为禁令
@@ -333,17 +346,22 @@ class TurnoverDiagnostic(BaseDiagnostic):
                 "CS_ZSCORE 或 RANK 截面变换（压制尾部不塌分布）",
                 "缩短信号窗口或 TS_QUANTILE 降翻转频率",
             ]
+            # 2026-12-12：门禁用时不得再发 block_submit —— 那正是「回撤/换手降到记录层
+            # 却又在措辞里留一道幻影硬门」的同一类错误（缺陷 DJ）。降级为 warning：
+            # 照常给降换手建议与归因，但不压制 submit 提示、不置 submit_suppressed。
+            _opinion_type = "warning" if gate_disabled else "block_submit"
             return DiagnosticOpinion(
                 source=self.name,
-                opinion_type="block_submit",
-                title="换手率超标",
+                opinion_type=_opinion_type,
+                title="换手率偏高" if gate_disabled else "换手率超标",
                 message=msg,
                 hints=hints,
-                priority=85,  # 高优先级阻断
+                priority=60 if gate_disabled else 85,  # 高优先级阻断
                 extra_fields={
                     "submit_decision_required": msg,
                     "turnover_reduction_hints": hints,
-                    "submit_suppressed": True,  # P0-1 标记让下游 advisory 知晓
+                    # P0-1 标记让下游 advisory 知晓（门禁用时不再压制提交）
+                    "submit_suppressed": not gate_disabled,
                     # P0-prereq-1：结构化归因字段，供 prompt rule 2 "先读归因再选手段" 引用
                     "worst_col_autocorr": worst_col_autocorr,
                     "worst_col_name": worst_col_name,
@@ -618,8 +636,16 @@ class DiagnosticMediator:
                     else DeliveryCriteria.defaults().turnover_gate_limit
                 )
                 guidance = (
-                    f"日单边换手 {ctx.turnover:.2f} 超建议红线 0.40（交付硬门 {_gate:.2f}），"
-                    "请先降换手至硬门内再提交；优先使用慢信息源或加 CS_ZSCORE 连续化降噪。"
+                    (
+                        f"日单边换手 {ctx.turnover:.2f} 超建议红线 0.40，"
+                        "换手门已禁用（2026-10-26 ML 终局口径）不阻断提交；"
+                        "但仍建议先降换手（ML 信噪比与组合成本），优先使用慢信息源或加 CS_ZSCORE 连续化降噪。"
+                    )
+                    if _gate == float("inf")
+                    else (
+                        f"日单边换手 {ctx.turnover:.2f} 超建议红线 0.40（交付硬门 {_gate:.2f}），"
+                        "请先降换手至硬门内再提交；优先使用慢信息源或加 CS_ZSCORE 连续化降噪。"
+                    )
                 )
             elif ctx.abs_icir is not None and ctx.abs_icir < 0.28:
                 bottleneck = "LOW_ICIR"

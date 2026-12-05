@@ -176,7 +176,28 @@ def test_turnover_reduction_hints_present():
 
 
 def test_turnover_above_hard_gate_uses_forbidden_wording():
-    """换手 ≥ 分档硬门（weekly 0.65）时，措辞升格为"请勿提交"禁令。"""
+    """换手 ≥ 分档硬门（weekly 0.65）时，措辞升格为"请勿提交"禁令。
+
+    2026-12-12：硬门默认已禁用（`turnover_gate_limit=inf`，2026-10-26 ML 终局口径），
+    要测「升格为禁令」这条机制必须显式传门；默认口径见下一条用例。
+    """
+    res = {
+        "split": "train",
+        "passed": True,
+        "metrics": {
+            "cross_sectional_core": {"ic": 0.028, "icir": 0.35, "factor_coverage": 0.95},
+            "quantile_portfolio": {"avg_daily_side_turnover": 0.70},
+        },
+    }
+    _attach_yield_hints(res, "RANK(TS_PCTCHANGE($adj_close, 1))", {}, turnover_gate_limit=0.65)
+
+    hint = res["submit_decision_required"]
+    assert "请勿提交" in hint
+    assert "先降换手" not in hint
+
+
+def test_turnover_above_redline_but_gate_disabled_is_advisory():
+    """默认口径（换手门禁用）：超红线只给建议，不升格禁令、不印 inf。"""
     res = {
         "split": "train",
         "passed": True,
@@ -188,5 +209,7 @@ def test_turnover_above_hard_gate_uses_forbidden_wording():
     _attach_yield_hints(res, "RANK(TS_PCTCHANGE($adj_close, 1))", {})
 
     hint = res["submit_decision_required"]
-    assert "请勿提交" in hint
-    assert "先降换手" not in hint
+    assert "请勿提交" not in hint
+    assert "先降换手" in hint
+    assert "inf" not in hint
+    assert not res.get("submit_suppressed"), res.get("submit_suppressed")
