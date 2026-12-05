@@ -689,6 +689,34 @@ def run_engine_gate(
         _bench_metrics.get("年化收益") if _bench_metrics else None
     )
 
+    # 夏普的抽样误差与可判定性（docs §60，缺陷 CS）。
+    #
+    # Lo(2002) 正态假设下 SE = sqrt((1 + SR^2/2) / T)，于是
+    #     t = SR / SE = SR*sqrt(T) / sqrt(1 + SR^2/2)
+    # 对 SR 单调递增、上界是 sqrt(2T) —— **只由窗口长度决定，与策略好坏无关**。
+    #
+    # 这条上界此前没有被识别，导致 86 个历史 run 的 `t > 1.645` 数量为 0 被读成
+    # 「策略不够好」，而实际是 73.3% 的 run 所在窗口数学上不可能显著
+    # （T<=0.5 年时 t_max=1.00）。落盘 t_stat 与 t_max，让每一次判读都能看到
+    # 「这次最多能到多少」，避免把 t=0.9 但上界 1.0 误读成「接近显著」。
+    #
+    # 与 ruler["excess_sharpe_se"] 的关系：那个是 _build_ruler 里按传入
+    # nav_days 算的（可能为 None）；这里按本次回测真值算，两者同源同公式。
+    _t_stat: float | None = None
+    _t_max: float | None = None
+    if _nav_days is not None and int(_nav_days) > 0 and exc_sharpe is not None:
+        try:
+            _esr_f = float(exc_sharpe)
+            if np.isfinite(_esr_f):
+                _ty = float(_nav_days) / 244.0
+                if _ty > 0:
+                    _se_f = np.sqrt((1.0 + _esr_f * _esr_f / 2.0) / _ty)
+                    if _se_f > 0:
+                        _t_stat = round(float(_esr_f / _se_f), 4)
+                    _t_max = round(float(np.sqrt(2.0 * _ty)), 4)
+        except (TypeError, ValueError):
+            pass
+
     return {
         "enabled": True,
         "passed": len(reasons) == 0,
@@ -708,6 +736,12 @@ def run_engine_gate(
             "total_return": m.get("总收益"),
             "max_drawdown": drawdown,
             "daily_overlap": overlap,
+            # docs §60：可判定性三件套。nav_days 是精确交易日数（历史 88 个
+            # report.json 里 0 个有它，下游只能从 gate.window 日历天折算，
+            # 折算会引入 ±1 交易日误差）。
+            "nav_days": int(_nav_days) if _nav_days is not None else None,
+            "t_stat": _t_stat,
+            "t_max": _t_max,
         },
         "selection_mode": selection_mode,
         "selection_pct": selection_pct if selection_mode == "top_pct" else None,

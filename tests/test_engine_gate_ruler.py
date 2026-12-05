@@ -525,3 +525,66 @@ def test_min_folds_does_not_change_nav_verdict(panel):
     b = _run_f(panel, n_folds=3, min_folds=2)
     assert a["passed"] == b["passed"]
     assert a["fail_reasons"] == b["fail_reasons"]
+
+
+# ---------------------------------------------------------------------------
+# docs §60（缺陷 CS）：夏普的可判定性三件套 nav_days / t_stat / t_max
+# ---------------------------------------------------------------------------
+
+
+def test_metrics_records_nav_days_t_stat_t_max(panel):
+    """gate.metrics 必须落 nav_days / t_stat / t_max。
+
+    历史 88 个 report.json 里 0 个有 nav_days，下游只能从 gate.window 的日历天
+    折算交易日（会引入 ±1 交易日误差）。nav 就在手上，len(nav) 直接可得。
+    """
+    res = _run(panel)
+    met = res["metrics"]
+    for k in ("nav_days", "t_stat", "t_max"):
+        assert k in met, f"gate.metrics 缺 {k}"
+    assert isinstance(met["nav_days"], int) and met["nav_days"] > 0
+    assert met["t_stat"] is not None
+    assert met["t_max"] is not None
+
+
+def test_t_max_equals_sqrt_2T(panel):
+    """定理验证：t_max = sqrt(2T)，T = nav_days/244。
+
+    t(SR) = SR*sqrt(T)/sqrt(1+SR²/2) 对 SR 单调递增，上界 sqrt(2T) —— 只由窗口
+    长度决定，与策略好坏无关。这条上界此前未被识别，导致 86 个 run 里
+    t>1.645 数量为 0 被读成"策略不够好"。
+    """
+    res = _run(panel)
+    met = res["metrics"]
+    T = met["nav_days"] / 244.0
+    assert met["t_max"] == pytest.approx(np.sqrt(2.0 * T), abs=1e-4)
+
+
+def test_t_stat_equals_sharpe_over_se(panel):
+    """t_stat = excess_sharpe / SE，SE 对 Lo(2002)：sqrt((1+SR²/2)/T)。
+
+    按构造 t_stat <= t_max（因为 SR 有限），且两者同为 None 或同为数值。
+    """
+    res = _run(panel)
+    met = res["metrics"]
+    sr = met["excess_sharpe"]
+    if sr is None or met["t_stat"] is None:
+        pytest.skip("本面板回测未产出 excess_sharpe")
+    T = met["nav_days"] / 244.0
+    se = np.sqrt((1.0 + sr * sr / 2.0) / T)
+    assert met["t_stat"] == pytest.approx(sr / se, abs=1e-4)
+    # 上界性质：t <= sqrt(2T)
+    assert met["t_stat"] <= met["t_max"] + 1e-9
+
+
+def test_t_max_is_one_year_half_window_bound():
+    """把定理本身钉死：T=0.5 年 ⇒ t_max=1.0，永远达不到 5% 显著的 1.645。
+
+    这是 §60.4 的关键数字：本项目 52% 的 run 窗口 T<=0.5 年，
+    即"无论策略多好都拿不到 5% 显著"。
+    """
+    assert np.sqrt(2.0 * 0.5) == pytest.approx(1.0, abs=1e-9)
+    assert np.sqrt(2.0 * 0.5) < 1.645
+    # 反过来解：要多长窗口才够 t>1.645
+    T_needed = 1.645 ** 2 / 2.0
+    assert T_needed == pytest.approx(1.3530, abs=1e-3)
