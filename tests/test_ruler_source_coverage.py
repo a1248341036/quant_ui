@@ -270,3 +270,138 @@ def test_known_values_match_docstring():
         f"以下值在 KNOWN_VALUES 里但 engine_gate.py docstring 值表未收录：\n  "
         + "\n  ".join(failures)
     )
+
+
+# --------------------------------------------------------------------------
+# ruler_extra 契约（缺陷 CR）
+# --------------------------------------------------------------------------
+
+# `ruler_extra` 是调用方补"物化方式 / 掩码"信息的入口，`_build_ruler` 只保留
+# `source` 不被覆盖，其余原样并入。它是 §36 里两个最大放大器的唯一落点：
+#   物化方式  23.79pp（split_aware vs full）
+#   ST mask   12.78pp（开 vs 关）
+# 不填 ⇒ `ruler` 缺这两项 ⇒ 下游无法重建口径，`ruler_source` 标签也就只剩
+# "大概知道来自哪条链路"，不知道具体差在哪。
+#
+# 2026-12 实测：12 处里只有 4 处传了（engine_gate_full_pool / train_ml_composite
+# / submit×2），另 8 处全缺。
+RULER_EXTRA_REQUIRED_KEYS = ("st_mask", "materialize")
+
+
+def _ruler_extra_calls():
+    """[(rel, lineno, keys, values)] —— 传了 ruler_extra 的调用点。
+
+    **只解析键名**（要求字面量字符串），值允许是表达式（如 `aq`、`str(winner)`、
+    `len(...) if ... else None`）。契约关心的是"填了没有、键名对不对"，
+    不是"值是不是常量"——值本来就该跟着运行时状态走。
+    """
+    out = []
+    for p in sorted(_iter_py_files()):
+        rel = p.relative_to(REPO_ROOT).as_posix()
+        try:
+            src = p.read_text(encoding="utf-8", errors="strict")
+            tree = ast.parse(src)
+        except (UnicodeDecodeError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if (getattr(fn, "id", None) or getattr(fn, "attr", None)) != "run_engine_gate":
+                continue
+            kws = {k.arg: k for k in node.keywords if k.arg}
+            if "ruler_extra" not in kws:
+                continue
+            val_node = kws["ruler_extra"].value
+            if not isinstance(val_node, ast.Dict):
+                out.append((rel, node.lineno, "<not-a-dict>", None))
+                continue
+            keys = []
+            for k in val_node.keys:
+                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                    keys.append(k.value)
+                else:
+                    keys.append("<non-literal-key>")
+            out.append((rel, node.lineno, tuple(keys), val_node))
+    return out
+
+
+def test_ruler_extra_required_key_names_present_in_docstring():
+    """契约键名必须写进 `engine_gate.py`，否则后来者不知道要填什么。
+
+    用宽松匹配（不带引号）——docstring 里写成 `materialize="split_aware"` 或
+    `"materialize"` 都算说明了。
+    """
+    src = (REPO_ROOT / "alphaagent" / "factor" / "mining" / "delivery"
+           / "engine_gate.py").read_text(encoding="utf-8")
+    missing = [k for k in RULER_EXTRA_REQUIRED_KEYS if k not in src]
+    assert not missing, (
+        f"engine_gate.py 里找不到以下 ruler_extra 契约键名的说明：{missing}"
+    )
+
+
+def test_every_call_declares_ruler_extra():
+    """缺陷 CR 主守卫：每个调用点都必须传 `ruler_extra` 并含 st_mask + materialize。
+
+    缺任一项 ⇒ 该链路的数字无法与其他链路对比（§36 实测两项合计可差 23.79pp
+    与 12.78pp），而 `ruler_source` 只说明"来自哪条链路"，说明不了"差在哪一项"。
+    """
+    calls = _ruler_extra_calls()
+    n_gate = len(_all_calls())
+    assert len(calls) == n_gate, (
+        f"有 {n_gate - len(calls)} 个 run_engine_gate 调用点未传 ruler_extra"
+        f"（共 {n_gate} 个）。逐个补齐，不要靠默认值。"
+    )
+    bad = []
+    for rel, lineno, keys, _node in calls:
+        if keys == "<not-a-dict>":
+            bad.append(f"{rel}:{lineno} ruler_extra 不是 dict 字面量")
+            continue
+        if "<non-literal-key>" in keys:
+            bad.append(f"{rel}:{lineno} ruler_extra 含非字面量键名")
+            continue
+        miss = [k for k in RULER_EXTRA_REQUIRED_KEYS if k not in keys]
+        if miss:
+            bad.append(f"{rel}:{lineno} 缺 {miss}")
+    assert not bad, (
+        "以下调用点的 ruler_extra 不满足契约：\n  " + "\n  ".join(bad)
+    )
+
+
+def test_ruler_extra_values_are_sane():
+    """`st_mask` 必须是 bool 字面量，`materialize` 必须在已知集合内。
+
+    这两个值决定下游能不能重建口径，所以要求它们是**常量**——写成变量就等于
+    "这一项在运行期才知道"，落盘后无法阅读。其余键（`segment`/`probe`/`aq` …）
+    允许变量，测试不管。
+    """
+    allowed_materialize = frozenset({
+        "split_aware",   # submit 分段物化（交付权威）
+        "full",          # 全量物化（materialize_entries / 直接对整段 panel 求值）
+        "inherited",     # 不自己物化，继承上游传入的 panel
+        "precomputed",   # 只对已算好的分数做扫描，本链路不物化因子
+    })
+    bad = []
+    for rel, lineno, keys, node in _ruler_extra_calls():
+        if node is None:
+            continue
+        kv = {}
+        for k, v in zip(node.keys, node.values):
+            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                kv[k.value] = v
+        st = kv.get("st_mask")
+        if st is not None and not (isinstance(st, ast.Constant) and isinstance(st.value, bool)):
+            bad.append(f"{rel}:{lineno} st_mask 不是 bool 字面量")
+        mat = kv.get("materialize")
+        if mat is not None:
+            if not (isinstance(mat, ast.Constant) and isinstance(mat.value, str)):
+                bad.append(f"{rel}:{lineno} materialize 不是字符串字面量")
+            elif mat.value not in allowed_materialize:
+                bad.append(
+                    f"{rel}:{lineno} materialize={mat.value!r} "
+                    f"不在 {sorted(allowed_materialize)}"
+                )
+    assert not bad, (
+        "以下调用点的 ruler_extra 取值不合规：\n  " + "\n  ".join(bad)
+    )
+
