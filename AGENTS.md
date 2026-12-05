@@ -253,7 +253,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（13.7k 行，§1–§70.36）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（13.7k 行，§1–§70.37）。
   **读之前先看索引**，别从第一行读。
 - **判读任何净值差异之前，先做组合层随机零分布（§70.32，缺陷 DZ；2026-12-06）**：
   `scripts/probe_random_null.py --mode fixed`（固定随机排序，保留 NaN 掩码，
@@ -280,7 +280,16 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   且「先剔尾再选 top-N」不成立（幸存池 top10 +10.26%/年但 **t=+0.66**，名数不够照样测不出）。
   ⇒ 现役产品线的含义不变：**停止指望调好 top-10 多头赢过等权池**，成本层是唯一确定改善。
   复现：`artifacts\_tmp\probe_score_ic.py`（IC + 十分位画像 + 逐格 HAC t + 扣成本）、
-  `artifacts\_tmp\probe_neg_side.py`（池减尾的换手/成本/半样本/幸存池 top-N）。
+  `artifacts\_tmp\probe_neg_side.py`（池减尾的换手/成本/半样本/幸存池 top-N）、
+  `artifacts\_tmp\probe_neg_sweep.py`（切点扫描 + 名数阶梯）。
+  **切点与名数已扫完（§70.37）**：剔最差 5%/10%/15%/20%/30% 五档**全部同号为正**，
+  毛超额单调上升（+3.80%→+8.35%），但 t 从 **+2.66 掉到 +1.67**（代价跑得比信息快）
+  ⇒ 信噪最优在 **q=5%**（净 +3.49%/年、换手 **1.7 倍/年**、t=+2.66），
+  q 取 5%~15% 都在 t≥2 内；q=30% 净额最高（+6.97%）但已出可判读边界。
+  **「过滤器 + top-N」正式作废**：N=10/50/100/200/500 五档毛超额 +7%~+13%/年（点估计不差），
+  但换手 60→26 倍/年、成本 4.8%~10.8%/年 ⇒ 净 −4.4%~+4.5%、|t|≤0.42；
+  且年化 SE 从 16.1pp（10 名）只降到 7.9pp（500 名）⇒ 要 |z|≥2 需 **≈1500 名**，
+  而 1500 名时结构已退化成「池减尾」本身 ⇒ **中间没有甜点区**。
 - **成本是唯一符号已知的量（§70.32，缺陷 DZ）**：`scripts/probe_trade_cost.py` 做事后分账
   （`trades_detail.fee`）+ 零成本重跑毛/净分解。实测默认口径：单边换手 **46 倍/年**、
   费用 **4,282 元 = 资本 4.28%/0.512 年 ⇒ 8.36%/年**，毛超额 −6.85% → 净 −10.29%
