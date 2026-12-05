@@ -164,7 +164,8 @@ def parse_defects(lines: list[str]) -> dict[str, list[dict]]:
             if not cols:
                 continue
             # 5 列: 描述|性质|影响|状态 / 4 列: 描述|影响|状态 / 3 列: 描述|备注
-            status = _clean(cols[-1]) if len(cols) >= 3 else ""
+            # 2 列: 描述|状态 —— 状态永远取最后一列
+            status = _clean(cols[-1]) if len(cols) >= 2 else ""
             recs.setdefault(code, []).append(
                 {
                     "line": lineno,
@@ -200,6 +201,30 @@ def parse_doc(doc: Path) -> tuple[dict[str, list[dict]], list[tuple[str, str]]]:
     return parse_defects(lines), parse_questions(lines)
 
 
+_HEAD = re.compile(r"^#{1,6}\s*")
+_NUMPREFIX = re.compile(r"^§?\d+(?:\.\d+)*\s*")
+
+
+def _desc_of(code: str, raw: str) -> str:
+    """从一行文本里剥出「缺陷内容」，去掉标题标记与章节号。
+
+    为什么需要：一部分缺陷（CQ / CT / CS …）在正文里没有 3+ 列的表格行，
+    只有 `#### 缺陷 CQ：可追溯元数据…` 这种标题，或 `…（缺陷 CS）` 这种行内引用。
+    直接取整行会把章节标题或整段表格当描述，索引就没用了。
+    """
+    s = _clean(raw)
+    s = _HEAD.sub("", s)
+    s = _NUMPREFIX.sub("", s)
+    s = re.sub(r"^缺陷\s*[A-Z]{2}\s*[:：]?\s*", "", s)
+    # 行内引用：取「缺陷 XX」之后的部分
+    m = re.search(r"缺陷\s*[A-Z]{2}\s*[:：]?\s*", s)
+    if m:
+        tail = s[m.end() :].strip()
+        if len(tail) >= 6:
+            s = tail
+    return s.strip()
+
+
 def render(recs: dict[str, list[dict]], questions: list[tuple[str, str]]) -> str:
     codes = sorted(recs)
     out: list[str] = []
@@ -230,8 +255,26 @@ def render(recs: dict[str, list[dict]], questions: list[tuple[str, str]]) -> str
     ap("|---|---|---|---|")
     for code in codes:
         rows = recs[code]
-        first, last = rows[0], rows[-1]
-        desc = (first["desc"] or "—").replace("|", "／")
+        # 描述优先取表格行（cols_n>=3 的真定义），行内引用（cols_n=0，通常是
+        # 标题行 "### 32.4 缺陷 AB：..."）只在没有表格行时兜底。
+        # 不这样分层的话，AB/CQ/CT 的描述会变成章节标题而不是缺陷内容。
+        defined = [r for r in rows if r["cols_n"] >= 3] or [
+            r for r in rows if r["cols_n"] >= 2
+        ]
+        first = (defined or rows)[0]
+        last = rows[-1]
+        if defined:
+            desc = first["desc"]
+        else:
+            # 没有表格行 ⇒ 描述来自标题或行内引用，需要剥标签
+            desc = ""
+            for r in rows:
+                cand = _desc_of(code, r["desc"])
+                if len(cand) >= len(desc):
+                    desc = cand
+                    if len(desc) >= 12:
+                        break
+        desc = (desc or "—").replace("|", "／")
         status = (last["status"] or "—").replace("|", "／")
         link = f"[:L{first['line']}](alphaagent_effect_diagnosis_20261203.md#L{first['line']})"
         ap(f"| **{code}** | {desc} | {status} | {link} |")

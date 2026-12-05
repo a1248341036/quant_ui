@@ -21,77 +21,77 @@
 
 | 编号 | 描述 | 最终状态 | 正文 |
 |---|---|---|---|
-| **AB** | ### 32.4 缺陷 AB：撤销不回灌 zoo —— 合法因子被「幽灵邻居」挡住 | 已修（两个新脚本） | [:L4321](alphaagent_effect_diagnosis_20261203.md#L4321) |
-| **AC** | ### 32.2 缺陷 AC：正式库记录的指标位置有三种格式，审计读错就是假阳性 | 已修（_deep_merge） | [:L4260](alphaagent_effect_diagnosis_20261203.md#L4260) |
-| **AD** | 更细一层：即使改对了层，同一层内也可能缺键。ingest_metrics.quantile_portfolio 有完整的 depth_curve_tradable（k=5/10/20/50/100 全是 int），却没有派生的 tradable_depth_excess（缺陷 AD）。用 a or b 做整块回落会在  | 已修（回填 151/152） | [:L4283](alphaagent_effect_diagnosis_20261203.md#L4283) |
-| **AE** | ### 32.6 缺陷 AE：promoted_at 不随重写更新 | 待修 | [:L4402](alphaagent_effect_diagnosis_20261203.md#L4402) |
-| **AF** | engine_gate_full_pool.py 只输出 JSON、不写 registry | — | [:L4614](alphaagent_effect_diagnosis_20261203.md#L4614) |
-| **AG** | ### 33.3 缺陷 AG：promote_candidates.py 不传 rebalance_freq | 已修 + 单测 | [:L4484](alphaagent_effect_diagnosis_20261203.md#L4484) |
-| **AH** | amount_q 全池脚本默认 0.0、submit 默认 0.2 | — | [:L4615](alphaagent_effect_diagnosis_20261203.md#L4615) |
+| **AB** | 撤销不回灌 zoo | 已修（两个新脚本） | [:L4426](alphaagent_effect_diagnosis_20261203.md#L4426) |
+| **AC** | 正式库指标位置三种格式，审计整块 or 回落 | 已修（_deep_merge） | [:L4424](alphaagent_effect_diagnosis_20261203.md#L4424) |
+| **AD** | tradable_depth_excess 漏补（2/152） | 已修（回填 151/152） | [:L4425](alphaagent_effect_diagnosis_20261203.md#L4425) |
+| **AE** | promoted_at 不随重写更新 | 待修 | [:L4427](alphaagent_effect_diagnosis_20261203.md#L4427) |
+| **AF** | engine_gate_full_pool.py 只输出 JSON、不写 registry | 部分修复：不写 registry 照旧，但结果现在带 ruler 可追溯 | [:L4614](alphaagent_effect_diagnosis_20261203.md#L4614) |
+| **AG** | promote_candidates.py 不传 rebalance_freq | 已修 + 单测 | [:L4613](alphaagent_effect_diagnosis_20261203.md#L4613) |
+| **AH** | amount_q 全池脚本默认 0.0、submit 默认 0.2 | 标签层已堵（报实际生效值），配置层仍两套 | [:L4615](alphaagent_effect_diagnosis_20261203.md#L4615) |
 | **AI** | ST mask 只在 submit 侧 | 待修 | [:L4616](alphaagent_effect_diagnosis_20261203.md#L4616) |
-| **AJ** | 分段物化 vs 全量物化 | — | [:L4617](alphaagent_effect_diagnosis_20261203.md#L4617) |
+| **AJ** | 分段物化 vs 全量物化 | 未定论；ruler.materialize 让差异可见 | [:L4617](alphaagent_effect_diagnosis_20261203.md#L4617) |
 | **AK** | §32.5 把 36.5pp 归因为「panel 窗口衰减」 | 已更正 | [:L4618](alphaagent_effect_diagnosis_20261203.md#L4618) |
-| **AL** | engine_gate 用「每次调仓换手」比「日均换手门槛」 | — | [:L4769](alphaagent_effect_diagnosis_20261203.md#L4769) |
-| **AM** | max_drawdown = 0.30 落在 val 窗口 dd 支撑集之外 | — | [:L4768](alphaagent_effect_diagnosis_20261203.md#L4768) |
-| **AN** | 回撤类指标在选股层无 OOS 判别力（与算法无关） | — | [:L4896](alphaagent_effect_diagnosis_20261203.md#L4896) |
-| **AO** | §34.8 的推荐 (b) 无效 | — | [:L4897](alphaagent_effect_diagnosis_20261203.md#L4897) |
-| **AP** | — | — | [:L4977](alphaagent_effect_diagnosis_20261203.md#L4977) |
-| **AQ** | 历史 registry 数字无 ruler，无法判断当年口径 | — | [:L5148](alphaagent_effect_diagnosis_20261203.md#L5148) |
-| **AR** | 一次性诊断脚本硬编码 direction=1，负 IC 因子方向反 | — | [:L5231](alphaagent_effect_diagnosis_20261203.md#L5231) |
+| **AL** | engine_gate 用「每次调仓换手」比「日均换手门槛」 | 本节省略修正；命名问题降级为「可读性缺陷」 | [:L4769](alphaagent_effect_diagnosis_20261203.md#L4769) |
+| **AM** | max_drawdown = 0.30 落在 val 窗口 dd 支撑集之外 | 仅对 38 个 pending_recheck 成立。 全池通过率 4.0%，门槛落在 p10 之下——极严，但方向正确。§34 标题的「恒假门槛」是过度概括 | [:L4768](alphaagent_effect_diagnosis_20261203.md#L4768) |
+| **AN** | 回撤类指标在选股层无 OOS 判别力（与算法无关） | 改为「判别力弱」：全池 AUC 0.5462 / Spearman +0.1243，优于随机但弱于收益类（0.6162） | [:L4896](alphaagent_effect_diagnosis_20261203.md#L4896) |
+| **AO** | §34.8 的推荐 (b) 无效 | 维持，但理由要限定：38 子集上的 0.4517 本身不可信，全池未测；保留「不作门槛」的结论 | [:L4897](alphaagent_effect_diagnosis_20261203.md#L4897) |
+| **AP** | — | 探针样本偏差：拿 pending_recheck 这类已被上游筛过的子集做「门槛有效性」判断，会得出与全池相反的结论（AUC 0.4517 vs 0.5462、Spearman −0.10 vs +0.12）。任何「门槛该不该改」的评估必须用全池，不能用子集 | [:L4977](alphaagent_effect_diagnosis_20261203.md#L4977) |
+| **AQ** | 历史 registry 数字无 ruler，无法判断当年口径 | 已记录；回填不可行（信息已丢失），只能靠重跑来重建基线 | [:L5148](alphaagent_effect_diagnosis_20261203.md#L5148) |
+| **AR** | 一次性诊断脚本硬编码 direction=1，负 IC 因子方向反 | r36_ruler_ab.py 已修；r34_pending_rescan.py 不修（38 子集零负 IC，不影响已有结论） | [:L5231](alphaagent_effect_diagnosis_20261203.md#L5231) |
 | **AS** | direction 取训练期 IC，\ | 已记录；min_train_abs_ic=0.025 部分覆盖，engine_gate_failed 22 个里仍有 1 个漏网 | [:L5232](alphaagent_effect_diagnosis_20261203.md#L5232) |
-| **AT** | enforce_nav_gates=False（2026-10-22~12-05）让负超额组合合法进库 | — | [:L5330](alphaagent_effect_diagnosis_20261203.md#L5330) |
-| **AU** | (a) gate_amount_q 不落盘（缺陷 AU）。 20261204_204824 的 session_start 只有 11 个字段，gate_amount_q / gate_top_n / gate_capital 一个都没有。而 AGENTS.md 明写「ML 门禁必须带 --gate-amount-q  | — | [:L5308](alphaagent_effect_diagnosis_20261203.md#L5308) |
-| **AV** | (b) ML gate 无 ruler（缺陷 AV）。 train_ml_composite.py:1120 调 run_engine_gate 时没传 ruler_source，沿用 R37 之前的状态。ML gate 是独立裁决链路：freq=daily、selection_pct=ML_GATE_SELECTIO | — | [:L5312](alphaagent_effect_diagnosis_20261203.md#L5312) |
-| **AW** | 同窗口不同采样/拆分方式 OOS 超额跨度 27pp，但采样方式不入档 | — | [:L5333](alphaagent_effect_diagnosis_20261203.md#L5333) |
-| **AX** | excess_annual 在 <365 天窗口上被放大 2–4 倍，53% 的历史 run 落在 <7 个月窗口 | — | [:L5469](alphaagent_effect_diagnosis_20261203.md#L5469) |
-| **AY** | 这个判断在 §40.9 被推翻。 「挖掘期吃掉大半历史」是错的：mining_end 在 tuning 模式下被硬编码对齐到 DEFAULT_TRAIN_END，panel_end − mining_end 有完整的 24 个月，源码注释也明说要「留出 2023~2024 作为安全 OOS 验证段」。是 --train | — | [:L5424](alphaagent_effect_diagnosis_20261203.md#L5424) |
-| **AZ** | 「2 折滚动」事件与「实际 1 折有效」不一致，事件流不报空转折 | — | [:L5471](alphaagent_effect_diagnosis_20261203.md#L5471) |
-| **BA** | --help 对 help= 里的裸 % 无防护，一个百分号即让整页帮助崩成 traceback；py_compile 与训练跑都测不出 | — | [:L5597](alphaagent_effect_diagnosis_20261203.md#L5597) |
-| **BB** | 前期文档把年化指数写成 250/日历天，实际是 244/交易日数；两者差 46%（183 天例） | — | [:L5598](alphaagent_effect_diagnosis_20261203.md#L5598) |
-| **BC** | min_excess_sharpe=0.5 在 183 天窗口上检验力仅 50%，误判率 27.5%，通过率与纯噪声不可区分（p=0.38） | — | [:L5727](alphaagent_effect_diagnosis_20261203.md#L5727) |
-| **BD** | gate 指标只存点估计，不存 n（交易日数）/ T（年数），无法回算置信区间 | — | [:L5728](alphaagent_effect_diagnosis_20261203.md#L5728) |
-| **BE** | ### 42.4 缺陷 BE：净值序列不落盘，所有口径变更都是单向的 | — | [:L5777](alphaagent_effect_diagnosis_20261203.md#L5777) |
-| **BF** | ### 42.5 缺陷 BF：至少一个 report.json 是 GBK 写的 | — | [:L5792](alphaagent_effect_diagnosis_20261203.md#L5792) |
-| **BG** | ### 43.4 缺陷 BG：口径标签在落库环节被丢弃 | — | [:L5883](alphaagent_effect_diagnosis_20261203.md#L5883) |
-| **BH** | 既有测试失败是 11 个而非 10 个（漏跑 submit 组）；turnover_gate_limit 分档后三个测试未同步 | — | [:L5914](alphaagent_effect_diagnosis_20261203.md#L5914) |
-| **BI** | engine_gate.py:269 门控读类默认值（恒 False）而非调用方 policy ⇒ enforce_turnover_gate=True 传了不生效 | — | [:L5973](alphaagent_effect_diagnosis_20261203.md#L5973) |
-| **BJ** | 换手门回落值用 DeliveryCriteria.defaults().turnover_gate_limit，读它自己的 freq（weekly）⇒ policy["freq"]="monthly" 也拿 0.65，分档形同虚设 | — | [:L5974](alphaagent_effect_diagnosis_20261203.md#L5974) |
-| **BK** | 既有测试失败真实基线 13 个（我连续两轮报 10、11）；病根是「把跑过的文件当全部」 | — | [:L5975](alphaagent_effect_diagnosis_20261203.md#L5975) |
-| **BL** | 两次语义变更（2026-10-20 增量轨 / 2026-10-26 换手门默认关闭）均未同步受影响测试，且默认关闭让断言静默失效 | — | [:L5976](alphaagent_effect_diagnosis_20261203.md#L5976) |
-| **BM** | 换手门在 ML 链路 85 个 run 上 0 次拦截：开着的 8 个月分档错位、关着的 7 周完全不判 | — | [:L6094](alphaagent_effect_diagnosis_20261203.md#L6094) |
-| **BN** | 指标命名与语义不符（avg_daily_turnover 实为 per-rebalance），误导诊断十余轮 | — | [:L6095](alphaagent_effect_diagnosis_20261203.md#L6095) |
-| **BO** | excess_sharpe 对偏度不敏感，系统性偏袒左尾厚的组合（13/85 实测，100% 单向）⇒ 这是 §41「检验力 50%」的机制解释，不是噪声问题 | — | [:L6175](alphaagent_effect_diagnosis_20261203.md#L6175) |
-| **BP** | 6 个 ML run 的 thresholds 三项俱全却 fail_reasons=[]，因 enforce_nav_gates=False 整段跳过（AT 的实测受害者，时间窗 2026-11-08~11-28 完全吻合） | — | [:L6176](alphaagent_effect_diagnosis_20261203.md#L6176) |
-| **BQ** | gate.passed 无版本标记：存量 47 个 passed=True 里 30 个（63.8%） 按当前 nav 门槛应 fail，因 AT 窗口内 nav 门整段跳过 | — | [:L6283](alphaagent_effect_diagnosis_20261203.md#L6283) |
-| **BR** | report.json 缺 policy 快照（enforce_nav_gates/freq/amount_q 等判定条件未存），导致判据口径不可追溯 | — | [:L6284](alphaagent_effect_diagnosis_20261203.md#L6284) |
-| **BS** | 我自己的重裁脚本漏 abs()（dd > max_dd 应为 abs(dd) > max_dd），首次把 max_drawdown 失败数误报为 0 | — | [:L6285](alphaagent_effect_diagnosis_20261203.md#L6285) |
-| **BT** | benchmark 是合格池等权收益而非市值加权指数，小票行情下基准被拉到年化 72%，导致 excess_annual 系统性偏负（主评估窗口 33/85 个 run 受影响，超额中位 −17.48%；同策略在公允基准下 +9.18%） | — | [:L6411](alphaagent_effect_diagnosis_20261203.md#L6411) |
-| **BU** | bench_metrics 在 result.py:113 算出但 train_ml_composite 未落库，88 个 report.json 零个有基准信息，基准强度 8 个月无人核算 | — | [:L6412](alphaagent_effect_diagnosis_20261203.md#L6412) |
-| **BV** | daily_overlap 命名误导：实为「相邻调仓的持仓重合率」（topn_selection_overlap），不是「与基准的持仓重合」。与 BN（avg_daily_turnover）、max_drawdown 同属「从名字推断语义」类的第三次踩坑 | — | [:L6515](alphaagent_effect_diagnosis_20261203.md#L6515) |
-| **BW** | §47.4 把 bench<20% 当「基准公允」，混入 bench<0 的躲跌 run，得出「策略有效 +9.18%」的错误结论；真实 FAIR 子集 −3.44%（全样本）/ +1.18%（≥2025） | — | [:L6516](alphaagent_effect_diagnosis_20261203.md#L6516) |
-| **BX** | 88 个 stacking run 的实验设计存在系统性混杂：freq 与窗口一一对应（19 个窗口里 18 个只含单一 freq），amount_q/top_n/模型族同样随批次整体变动，导致任何跨批次比较都在比较批次而非参数 | — | [:L6627](alphaagent_effect_diagnosis_20261203.md#L6627) |
-| **BY** | §48.2 用 freq 分组得出「daily 灾难 / weekly 有效」，控制窗口后不成立（唯一同窗口对照 daily +0.66% vs weekly −7.43%，n=1 vs n=1） | — | [:L6628](alphaagent_effect_diagnosis_20261203.md#L6628) |
-| **BZ** | --train-months 18（默认值）导致 folds=1，8 个 run 的 OOS IC 中位 −0.031（1/8 为正）、净 alpha −48%，却被当作「策略失效」的证据；folds>=2 的 317 条记录 IC 中位 +0.0683、84/86 为正 | — | [:L6775](alphaagent_effect_diagnosis_20261203.md#L6775) |
+| **AT** | enforce_nav_gates=False（2026-10-22~12-05）让负超额组合合法进库 | 已修（bbe1716）；6 周窗口内 8 个 run 判错；历史入库组合未回溯审计 | [:L5330](alphaagent_effect_diagnosis_20261203.md#L5330) |
+| **AU** | ML 训练 run 不落盘 gate_amount_q / gate_top_n / gate_capital | 已修（本轮）：session_start 补 7 字段 | [:L5331](alphaagent_effect_diagnosis_20261203.md#L5331) |
+| **AV** | ML gate 调用无 ruler，与单因子 submit 口径混淆 | 已修（本轮）：ruler_source="ml_gate" + 5 项 extra | [:L5332](alphaagent_effect_diagnosis_20261203.md#L5332) |
+| **AW** | 同窗口不同采样/拆分方式 OOS 超额跨度 27pp，但采样方式不入档 | 已记录；ruler_extra["eval_mode"] 部分覆盖，采样对齐方式尚未入档 | [:L5333](alphaagent_effect_diagnosis_20261203.md#L5333) |
+| **AX** | excess_annual 在 <365 天窗口上被放大 2–4 倍，53% 的历史 run 落在 <7 个月窗口 | 已标记（ruler.window_days / short_window）；硬门/换指标未做 | [:L5469](alphaagent_effect_diagnosis_20261203.md#L5469) |
+| **AY** | strict 模式 train_start=mining_end + train_months=18 ⇒ 第一折 OOS 只剩 183 天，第二折空转 | 已记录；方案 A/B/C 待用户定 | [:L5470](alphaagent_effect_diagnosis_20261203.md#L5470) |
+| **AZ** | 「2 折滚动」事件与「实际 1 折有效」不一致，事件流不报空转折 | 已记录；total_folds 应区分「生成折数」与「有效折数」 | [:L5471](alphaagent_effect_diagnosis_20261203.md#L5471) |
+| **BA** | --help 对 help= 里的裸 % 无防护，一个百分号即让整页帮助崩成 traceback；py_compile 与训练跑都测不出 | 已修（aea934c，改汉字表述）；通用规矩：argparse help 的 % 写 %% | [:L5597](alphaagent_effect_diagnosis_20261203.md#L5597) |
+| **BB** | 前期文档把年化指数写成 250/日历天，实际是 244/交易日数；两者差 46%（183 天例） | 已订正（本节）；结论不变，公式表述已改 | [:L5598](alphaagent_effect_diagnosis_20261203.md#L5598) |
+| **BC** | min_excess_sharpe=0.5 在 183 天窗口上检验力仅 50%，误判率 27.5%，通过率与纯噪声不可区分（p=0.38） | 已量化；换判据方案见 §41.6，未落地 | [:L5727](alphaagent_effect_diagnosis_20261203.md#L5727) |
+| **BD** | gate 指标只存点估计，不存 n（交易日数）/ T（年数），无法回算置信区间 | 已记录；ruler 已有 window_days（§40.5），缺 nav_days 与 excess_sharpe 的 SE | [:L5728](alphaagent_effect_diagnosis_20261203.md#L5728) |
+| **BE** | 净值序列不落盘，report.json 只有点估计 ⇒ 历史 run 无法按新口径回算，换判据必须全量重跑 | 已量化（88 个 run 零个存 nav）；修复方案见 §42.4，未落地 | [:L5812](alphaagent_effect_diagnosis_20261203.md#L5812) |
+| **BF** | 20260905_173343/report.json 以 GBK 写盘，UTF-8 读取崩；扫库脚本若用 try/except 会静默漏掉 | 已定位；未清洗 | [:L5813](alphaagent_effect_diagnosis_20261203.md#L5813) |
+| **BG** | submit.py:1195 只搬 engine_gate_result["metrics"]，ruler/diagnostics/thresholds 全丢 ⇒ 133 条 gate 记录零口径标注 | 已修；存量不可回填 | [:L5887](alphaagent_effect_diagnosis_20261203.md#L5887) |
+| **BH** | 既有测试失败是 11 个而非 10 个（漏跑 submit 组）；turnover_gate_limit 分档后三个测试未同步 | 已核实来源；测试未修 | [:L5914](alphaagent_effect_diagnosis_20261203.md#L5914) |
+| **BI** | engine_gate.py:269 门控读类默认值（恒 False）而非调用方 policy ⇒ enforce_turnover_gate=True 传了不生效 | 已修（3bb45b1） | [:L5973](alphaagent_effect_diagnosis_20261203.md#L5973) |
+| **BJ** | 换手门回落值用 DeliveryCriteria.defaults().turnover_gate_limit，读它自己的 freq（weekly）⇒ policy["freq"]="monthly" 也拿 0.65，分档形同虚设 | 已修（3bb45b1）；21 个 run 为实证 | [:L5974](alphaagent_effect_diagnosis_20261203.md#L5974) |
+| **BK** | 既有测试失败真实基线 13 个（我连续两轮报 10、11）；病根是「把跑过的文件当全部」 | 已修（32f5eb1）；方法已记入 §43.7 | [:L5975](alphaagent_effect_diagnosis_20261203.md#L5975) |
+| **BL** | 两次语义变更（2026-10-20 增量轨 / 2026-10-26 换手门默认关闭）均未同步受影响测试，且默认关闭让断言静默失效 | 已修（32f5eb1）；检查项已记入 §43.9 | [:L5976](alphaagent_effect_diagnosis_20261203.md#L5976) |
+| **BM** | 换手门在 ML 链路 85 个 run 上 0 次拦截：开着的 8 个月分档错位、关着的 7 周完全不判 | 前半由 3bb45b1 修；后半是 2026-10-26 口径选择，需单独决定 | [:L6094](alphaagent_effect_diagnosis_20261203.md#L6094) |
+| **BN** | 指标命名与语义不符（avg_daily_turnover 实为 per-rebalance），误导诊断十余轮 | 未修；建议改名或加 turnover_basis 标签 | [:L6095](alphaagent_effect_diagnosis_20261203.md#L6095) |
+| **BO** | excess_sharpe 对偏度不敏感，系统性偏袒左尾厚的组合（13/85 实测，100% 单向）⇒ 这是 §41「检验力 50%」的机制解释，不是噪声问题 | 未修；excess_profile 已提供代理字段，需改准入判据 | [:L6175](alphaagent_effect_diagnosis_20261203.md#L6175) |
+| **BP** | 6 个 ML run 的 thresholds 三项俱全却 fail_reasons=[]，因 enforce_nav_gates=False 整段跳过（AT 的实测受害者，时间窗 2026-11-08~11-28 完全吻合） | AT 已修（bbe1716）；本节补上量化：ML 链路 6 个 | [:L6176](alphaagent_effect_diagnosis_20261203.md#L6176) |
+| **BQ** | gate.passed 无版本标记：存量 47 个 passed=True 里 30 个（63.8%） 按当前 nav 门槛应 fail，因 AT 窗口内 nav 门整段跳过 | 未修；bbe1716 只影响新 run，存量不可回填 | [:L6283](alphaagent_effect_diagnosis_20261203.md#L6283) |
+| **BR** | report.json 缺 policy 快照（enforce_nav_gates/freq/amount_q 等判定条件未存），导致判据口径不可追溯 | 已修：ruler 追加 enforce_nav_gates / enforce_turnover_gate / max_avg_daily_turnover 三键（_build_ruler，延迟 import EngineGateCriteria），25 个 ruler 单测锁定；存量 88 个 report 不可回填 | [:L6284](alphaagent_effect_diagnosis_20261203.md#L6284) |
+| **BS** | 我自己的重裁脚本漏 abs()（dd > max_dd 应为 abs(dd) > max_dd），首次把 max_drawdown 失败数误报为 0 | 已修（本节内）；方法教训记入 §46.5 | [:L6285](alphaagent_effect_diagnosis_20261203.md#L6285) |
+| **BT** | benchmark 是合格池等权收益而非市值加权指数，小票行情下基准被拉到年化 72%，导致 excess_annual 系统性偏负（主评估窗口 33/85 个 run 受影响，超额中位 −17.48%；同策略在公允基准下 +9.18%） | 未修；三条修法见 47.7 | [:L6411](alphaagent_effect_diagnosis_20261203.md#L6411) |
+| **BU** | bench_metrics 在 result.py:113 算出但 train_ml_composite 未落库，88 个 report.json 零个有基准信息，基准强度 8 个月无人核算 | 已修：run_engine_gate 返回值追加 bench_metrics（含 年化收益 等全套），ruler 同步加 bench_annual；train_ml_composite 的 "gate": gate_result 是整体赋值故自动带上；4 个新单测含恒等式验证 (1+annual)/(1+excess) == 1+bench；存量不可回填 | [:L6412](alphaagent_effect_diagnosis_20261203.md#L6412) |
+| **BV** | daily_overlap 命名误导：实为「相邻调仓的持仓重合率」（topn_selection_overlap），不是「与基准的持仓重合」。与 BN（avg_daily_turnover）、max_drawdown 同属「从名字推断语义」类的第三次踩坑 | 未改名；已在 §48.3 注明真实语义 | [:L6515](alphaagent_effect_diagnosis_20261203.md#L6515) |
+| **BW** | §47.4 把 bench<20% 当「基准公允」，混入 bench<0 的躲跌 run，得出「策略有效 +9.18%」的错误结论；真实 FAIR 子集 −3.44%（全样本）/ +1.18%（≥2025） | 已修（本节 + scripts/audit_bench_fairness.py）；§47.4 原文保留作对照 | [:L6516](alphaagent_effect_diagnosis_20261203.md#L6516) |
+| **BX** | 88 个 stacking run 的实验设计存在系统性混杂：freq 与窗口一一对应（19 个窗口里 18 个只含单一 freq），amount_q/top_n/模型族同样随批次整体变动，导致任何跨批次比较都在比较批次而非参数 | 未修；需按 §49.5 做 12-run 矩阵 | [:L6627](alphaagent_effect_diagnosis_20261203.md#L6627) |
+| **BY** | §48.2 用 freq 分组得出「daily 灾难 / weekly 有效」，控制窗口后不成立（唯一同窗口对照 daily +0.66% vs weekly −7.43%，n=1 vs n=1） | 已修（本节）；§48.2 原文保留作对照 | [:L6628](alphaagent_effect_diagnosis_20261203.md#L6628) |
+| **BZ** | --train-months 18（默认值）导致 folds=1，8 个 run 的 OOS IC 中位 −0.031（1/8 为正）、净 alpha −48%，却被当作「策略失效」的证据；folds>=2 的 317 条记录 IC 中位 +0.0683、84/86 为正 | 已修：默认 18 → 12（638 天里 550 → 366，剩 88 → 272 天，折数 1 → 2，年化指数 4.14 → 1.34）。§50.3 同时订正两处原文错误（min_oos_months 默认 12 不是 6、且只告警不改折生成）。新增 tests/test_train_ml_defaults.py（5 个守卫：默认值、训练窗≥折长、help 无裸 %） | [:L6775](alphaagent_effect_diagnosis_20261203.md#L6775) |
 | **CA** | 准入门槛无折数下限：EngineGateCriteria 不检查 folds，folds=1 的 run 可以和 folds=11 的 run 用同一套 thresholds 通过裁决 | None = None；run_engine_gate(..., n_folds=...)；四态裁决 ①None不检查 ②n_folds<min → insufficient_folds ③>= 通过 ④配了但没传 → folds_unknown（不静默通过，同 BI 教训）；ruler/thresholds 同时记 n_folds+min_folds；train_ml_composite 传 len(folds)；5 个新单测，合计 34 passed。默认 None 保持单因子链路向后兼容（它没有 fold 概念） | [:L6776](alphaagent_effect_diagnosis_20261203.md#L6776) |
-| **CB** | §49.4 把 folds=1 的 8 个 run 的崩溃读成「选股方向反了」，实际是单折 + 29~63 个交易日样本导致 IC 估计不可靠；同窗口多折的 IC 是 +0.1099 | — | [:L6777](alphaagent_effect_diagnosis_20261203.md#L6777) |
-| **CC** | 两类污染（基准口径、折数不足）叠在同一批 run 上：FAIR & folds=1 n=10 净 −48.32%，FAIR & folds≥2 n=23 净 +5.55%，差 53.87pp；全样本中位 −3.44% 因此比干净池低 8.99pp | — | [:L6890](alphaagent_effect_diagnosis_20261203.md#L6890) |
-| **CD** | 换手率对净 alpha 的影响被系统性低估：phase1_smooth15 换手 0.3629 → 成本 2.83%、净 −1.43%（毛 +1.40%）；对照 weekly 中位换手 0.4907 → 成本 3.83%。换手 0.49→0.30 可让净 alpha +2pp，超过多数参数调整的收益 | — | [:L6891](alphaagent_effect_diagnosis_20261203.md#L6891) |
-| **CE** | 历史 88 个 report 的 gate.ruler 全是空 {}：window_start/window_end/freq/amount_q/enforce_* 一个都没有。任何按「口径标签」分组的分析在这批数据上都做不了，只能靠 gate.window（恰好有）和 gate.freq（恰好有） | — | [:L7030](alphaagent_effect_diagnosis_20261203.md#L7030) |
-| **CF** | 口径开关（ST mask / amount_q / freq）使同一因子同一窗口的 excess_annual spread 中位 19.66pp、p90 35.77pp、max 63.49pp，是判定门槛 3pp 的 6.55 倍；每档 vs V0 有 14~18/86 个符号翻转；m_instft_v20_ret5 从 V0 −17.71% 到某档 +39.87% | — | [:L7276](alphaagent_effect_diagnosis_20261203.md#L7276) |
-| **CG** | 但「约 2/3 因子超额为负」是真实分布（V0 21/86 正、最好档 V1 31/86 正），不能把「效果太差」全部归因于测量 | — | [:L7277](alphaagent_effect_diagnosis_20261203.md#L7277) |
-| **CH** | §53.4 第 4 项「移植 qlib EnhancedIndexingOptimizer」方向错误；QP 换手惩罚在 docs/ens9_research_log.md:122 与 AGENTS.md 已列入「已证伪 36 条」，三重证据封死（对偶于持仓惯性 / 方向指向 semiannual −21.68pp 悬崖 / 作用域只有 5.72% 方差） | — | [:L7364](alphaagent_effect_diagnosis_20261203.md#L7364) |
-| **CI** | 污染双向性：folds=1 的短窗口使年化指数达 4.14，产出 excess_sharpe = +2.2643、净 α +189.89%，是全表最亮数字；es > 1.2 的 7 个 run 0 个通过准入，干净池 23 个全部 ≤ 1.2。按夏普排序选 run 会 100% 选中污染样本 | — | [:L7473](alphaagent_effect_diagnosis_20261203.md#L7473) |
-| **CJ** | §41.4 正文写「85 个 run 里 excess_sharpe > 1.2 的只有 4 个」，实际 86 个里 7 个（漏算 3、总数错 1）。此前已发现未修，本轮修 | — | [:L7474](alphaagent_effect_diagnosis_20261203.md#L7474) |
+| **CB** | §49.4 把 folds=1 的 8 个 run 的崩溃读成「选股方向反了」，实际是单折 + 29~63 个交易日样本导致 IC 估计不可靠；同窗口多折的 IC 是 +0.1099 | 已修（§50.4）；§49.4 原文保留作对照 | [:L6777](alphaagent_effect_diagnosis_20261203.md#L6777) |
+| **CC** | 两类污染（基准口径、折数不足）叠在同一批 run 上：FAIR & folds=1 n=10 净 −48.32%，FAIR & folds≥2 n=23 净 +5.55%，差 53.87pp；全样本中位 −3.44% 因此比干净池低 8.99pp | 已定位；修法 1 已做、修法 2 半做、修法 3 未做 | [:L6890](alphaagent_effect_diagnosis_20261203.md#L6890) |
+| **CD** | 换手率对净 alpha 的影响被系统性低估：phase1_smooth15 换手 0.3629 → 成本 2.83%、净 −1.43%（毛 +1.40%）；对照 weekly 中位换手 0.4907 → 成本 3.83%。换手 0.49→0.30 可让净 alpha +2pp，超过多数参数调整的收益 | 未做；建议在下一轮 A/B 里加 buffer_ratio / no_trade_band 两档 | [:L6891](alphaagent_effect_diagnosis_20261203.md#L6891) |
+| **CE** | 历史 88 个 report 的 gate.ruler 全是空 {}：window_start/window_end/freq/amount_q/enforce_* 一个都没有。任何按「口径标签」分组的分析在这批数据上都做不了，只能靠 gate.window（恰好有）和 gate.freq（恰好有） | 已定位；修法 = 新 run 起会带 ruler，老 run 不可回溯 | [:L7030](alphaagent_effect_diagnosis_20261203.md#L7030) |
+| **CF** | 口径开关（ST mask / amount_q / freq）使同一因子同一窗口的 excess_annual spread 中位 19.66pp、p90 35.77pp、max 63.49pp，是判定门槛 3pp 的 6.55 倍；每档 vs V0 有 14~18/86 个符号翻转；m_instft_v20_ret5 从 V0 −17.71% 到某档 +39.87% | 已实测（86/152）；修法 3 条均未落地 | [:L7276](alphaagent_effect_diagnosis_20261203.md#L7276) |
+| **CG** | 但「约 2/3 因子超额为负」是真实分布（V0 21/86 正、最好档 V1 31/86 正），不能把「效果太差」全部归因于测量 | 已实测；结论需与 CF 同时报告，单报任一方都会误导 | [:L7277](alphaagent_effect_diagnosis_20261203.md#L7277) |
+| **CH** | §53.4 第 4 项「移植 qlib EnhancedIndexingOptimizer」方向错误；QP 换手惩罚在 docs/ens9_research_log.md:122 与 AGENTS.md 已列入「已证伪 36 条」，三重证据封死（对偶于持仓惯性 / 方向指向 semiannual −21.68pp 悬崖 / 作用域只有 5.72% 方差） | 已修正（作废） | [:L7364](alphaagent_effect_diagnosis_20261203.md#L7364) |
+| **CI** | 污染双向性：folds=1 的短窗口使年化指数达 4.14，产出 excess_sharpe = +2.2643、净 α +189.89%，是全表最亮数字；es > 1.2 的 7 个 run 0 个通过准入，干净池 23 个全部 ≤ 1.2。按夏普排序选 run 会 100% 选中污染样本 | 已实测；min_folds>=2 已能拦住（3e4b829），但「按夏普排序」这类人工流程无强制约束 | [:L7473](alphaagent_effect_diagnosis_20261203.md#L7473) |
+| **CJ** | §41.4 正文写「85 个 run 里 excess_sharpe > 1.2 的只有 4 个」，实际 86 个里 7 个（漏算 3、总数错 1）。此前已发现未修，本轮修 | 已修正 | [:L7474](alphaagent_effect_diagnosis_20261203.md#L7474) |
 | **CK** | §54.8 修法 1「min_excess_annual 改四档全 > 0」不成立：四档全过的上限是 19/89（V2 最差档），比 V0（21/89）更严但不更合理；且 Pearson( | 已作废（本节） | [:L7636](alphaagent_effect_diagnosis_20261203.md#L7636) |
-| **CL** | §54 把 spread 整体归因为「口径不确定性」，实际主因是频率错配：monthly 因子 spread 中位 0.2325 是 weekly 0.1310 的 1.77 倍；spread 应重新定义为「频率稳健性」指标 | — | [:L7637](alphaagent_effect_diagnosis_20261203.md#L7637) |
-| **CM** | V0（当前探针口径：自身 freq + ST 开 + aq 0.2）是四档里 >0 最少的口径之一（21/89），比强制 weekly（V3, 32/89）和关 ST mask（V1, 31/89）都差 10~11 个因子 | — | [:L7638](alphaagent_effect_diagnosis_20261203.md#L7638) |
-| **CN** | §57.7「spread 小 = 频率稳健 = 好，应优先选 spread 小的因子」方向反了：spread<0.15 的 30 个因子 V0 中位 −0.1627、仅 3/30 为正，是所有分档里最差；机理是 spread 与 max4 的 Spearman +0.6513、与 min4 +0.0003——spread 由「最好那一档」驱动，大 spread 意味着「有一口径能起来」 | — | [:L7744](alphaagent_effect_diagnosis_20261203.md#L7744) |
-| **CO** | §57.4 对「四档全过」的作废结论只对「当硬门」成立；作为筛子它是最强的一条（7 个 passers 的 V0 中位 +0.2248 vs V0>0 组 +0.0982，2.29 倍） | — | [:L7745](alphaagent_effect_diagnosis_20261203.md#L7745) |
-| **CP** | V0 vs mean4 Pearson +0.9405 ⇒ V0 单点读数与四档平均几乎等价；§57.5「V0 是最差口径」的表述需限定为「V0 的通过率最低」，不是「V0 的读数最差」 | — | [:L7746](alphaagent_effect_diagnosis_20261203.md#L7746) |
-| **CQ** | #### 缺陷 CQ：可追溯元数据「有基建、有设计、没人用」 | — | [:L7909](alphaagent_effect_diagnosis_20261203.md#L7909) |
-| **CR** | #### 缺陷 CR：materialize 硬报成 full 也是「名字骗人」 | — | [:L7923](alphaagent_effect_diagnosis_20261203.md#L7923) |
-| **CS** | ／ 成因 ／ 口径污染（enforce_nav_gates=False 持续 44 天，缺陷 AT） ／ 统计功效不足（窗口太短，缺陷 CS） ／ | — | [:L8138](alphaagent_effect_diagnosis_20261203.md#L8138) |
-| **CT** | ### 61.6 §60.7 第 3 项作废（缺陷 CT） | — | [:L8340](alphaagent_effect_diagnosis_20261203.md#L8340) |
+| **CL** | §54 把 spread 整体归因为「口径不确定性」，实际主因是频率错配：monthly 因子 spread 中位 0.2325 是 weekly 0.1310 的 1.77 倍；spread 应重新定义为「频率稳健性」指标 | 已修正（§57.7） | [:L7637](alphaagent_effect_diagnosis_20261203.md#L7637) |
+| **CM** | V0（当前探针口径：自身 freq + ST 开 + aq 0.2）是四档里 >0 最少的口径之一（21/89），比强制 weekly（V3, 32/89）和关 ST mask（V1, 31/89）都差 10~11 个因子 | 已实测，根因未定（ST mask 过严？还是因子声明的 freq 不可信？） | [:L7638](alphaagent_effect_diagnosis_20261203.md#L7638) |
+| **CN** | §57.7「spread 小 = 频率稳健 = 好，应优先选 spread 小的因子」方向反了：spread<0.15 的 30 个因子 V0 中位 −0.1627、仅 3/30 为正，是所有分档里最差；机理是 spread 与 max4 的 Spearman +0.6513、与 min4 +0.0003——spread 由「最好那一档」驱动，大 spread 意味着「有一口径能起来」 | 已推翻（本节） | [:L7744](alphaagent_effect_diagnosis_20261203.md#L7744) |
+| **CO** | §57.4 对「四档全过」的作废结论只对「当硬门」成立；作为筛子它是最强的一条（7 个 passers 的 V0 中位 +0.2248 vs V0>0 组 +0.0982，2.29 倍） | 已修正（§58.5） | [:L7745](alphaagent_effect_diagnosis_20261203.md#L7745) |
+| **CP** | V0 vs mean4 Pearson +0.9405 ⇒ V0 单点读数与四档平均几乎等价；§57.5「V0 是最差口径」的表述需限定为「V0 的通过率最低」，不是「V0 的读数最差」 | 已修正 | [:L7746](alphaagent_effect_diagnosis_20261203.md#L7746) |
+| **CQ** | 可追溯元数据「有基建、有设计、没人用」 | — | [:L7909](alphaagent_effect_diagnosis_20261203.md#L7909) |
+| **CR** | materialize 硬报成 full 也是「名字骗人」 | — | [:L7923](alphaagent_effect_diagnosis_20261203.md#L7923) |
+| **CS** | ） ／ 统计功效不足（窗口太短，缺陷 CS） ／ | — | [:L8138](alphaagent_effect_diagnosis_20261203.md#L8138) |
+| **CT** | §60.7 第 3 项作废（缺陷 CT） | — | [:L8340](alphaagent_effect_diagnosis_20261203.md#L8340) |
 
 ## 复核清单（§36.7）
 
