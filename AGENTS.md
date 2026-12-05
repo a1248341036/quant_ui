@@ -238,11 +238,11 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **85 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **86 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（9.9k 行，§1–§67）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（10.4k 行，§1–§68）。
   **读之前先看索引**，别从第一行读。
 
 **改动下列任一处之前，先过一遍索引里的 24 条复核问**（变更后极易再次踩坑）：
@@ -253,7 +253,8 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 | `benchmark` 定义 | 等权池非指数，小票行情下基准被拉到年化 72%（BT）；`bench_metrics` 未落盘（BU） |
 | `excess_sharpe` / 显著性判据 | 有解析上界 `t_max=√(2T)`，短窗口下数学上不可能显著（CS / BC）；对偏度不敏感（BO）；**86 个 run 实算 `t` 最大只有 +0.940，Bonferroni 阈值 3.440 > `t_max` 上界 2.308 ⇒ 结构上不可能显著（DA）**；**恒等式 `t_agg = SR·√D/√(1+SR²/2)` 与窗口切法无关，D 固定时「多跑实验」不增加统计功效（DB）—— 当前 `SR=0.0757`/`D=7.16` 年 ⇒ `t_agg=0.2023`，要显著需 `SR=0.68`（9.0 倍）或 474 年数据（66 倍）** |
 | 准入门槛 | 必须同时检查 `folds`（CA）与基准公允性（BW）；新判据先验增量（CT）；`min4>0` 只在 92 子集上验过，全池中位从 +0.2248 掉到 +0.1229（CZ） |
-| 任何 `run_engine_gate` 调用 | 必传 `ruler_source` + `ruler_extra{st_mask, materialize}`，否则口径不可追溯（CQ / CR / CE）；`gate.thresholds` 只落 6 个键，`min_window_days`/`min_folds`/`top_n`/`freq`/`amount_q` 全缺（CY） |
+| 任何 `run_engine_gate` 调用 | 必传 `ruler_source` + `ruler_extra{st_mask, materialize}`，否则口径不可追溯（CQ / CR / CE）；`gate.thresholds` 只落 6 个键，`min_window_days`/`min_folds`/`top_n`/`freq`/`amount_q` 全缺（CY）；**registry 里 `engine_gate`/`engine_gate_test` 只剩 9 个指标，`submit.py:1399-1401` 把已算好的 `ruler` 丢掉 ⇒ 登记数字不可复现、不可跨记录比较（DL）** |
+| **跨来源对账数字前** | 先确认两边是同一把尺子：`materialize` 一维在 val 上差 **+23.8pp**、在 OOS 上差 **−22.9pp**（同一因子、`split_aware` vs `full`），**符号跟窗口翻**，不是常数偏移（§68.8） |
 | 换手 / 成本估算 | `avg_daily_turnover` 是**每次调仓单边换手**，非日均（BN）；成本第一驱动是年调仓次数（CD） |
 | 回撤类门槛 | 选股层判别力弱，且 `max_drawdown=0.30` 可能落在支撑集之外（AM / AN） |
 | **分箱塌缩 / `collapse_ratio` / `long_group_annual_excess_return`** | `collapse_ratio` 原先只在「已判不可用」分支返回，让两处写着 30% 的门槛实际生效于 50%（**DF**）；`annualized_long_group_excess_return` 用 `duplicates="drop"` + `rank(method="first")` 把常数簇伪造成十分位，100% 塌缩的因子报出 **59.3%**（**DG**）；前端「年化超额」排序列的 COALESCE 恒回退到该毛值量（0/152 有主键，**DH**）；「逐日 <10 组」与 stage_one 的 `decile_bins<8` 是两个不同口径（**DI**）；`GATED_SIGNAL`「每一次合法调用都必然塌缩」被候选池否证（4 塌缩 / 2 不塌缩，分水岭是下游 `WMA` 窗口，**DE**）——`_precheck` 已改为只拦「门控输出上一个跨时间平滑都没有」的结构必然情形，带平滑的降级为告警交 `collapse_ratio` 实测，静态判据不再替测量下结论（§67.3.1） |

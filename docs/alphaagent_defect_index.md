@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**85 个缺陷编号**、**24 条复核问**。
+当前收录：**86 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -105,7 +105,8 @@
 | **DG** | annualized_long_group_excess_return 用 duplicates="drop" + rank(method="first") 把常数簇伪造成十分位，报出 59.3% | 已修（c1e6c99）：加塌缩检测，collapse_ratio>0.5 或 k < n_deciles 即返回 nan；6 个测试 | [:L9535](alphaagent_effect_diagnosis_20261203.md#L9535) |
 | **DH** | 前端「年化超额」列 COALESCE 恒回退到毛值十分组多头超额（0/152 有主键） | 未修（记录在案）：需前端排序列改用 engine_gate.excess_annual，属独立改动 | [:L9537](alphaagent_effect_diagnosis_20261203.md#L9537) |
 | **DI** | collapse_ratio 的「10 组」与 stage_one 的「8 组」是两个口径，文案混用 | 已部分修（20b95ae）：_collapse_hint 同时点名两个口径，不再把逐日组数推成「stage_one 必然失败」；两个阈值的统一属口径决策，未动 | [:L9536](alphaagent_effect_diagnosis_20261203.md#L9536) |
-| **DJ** | 主分支上挂着 3 个红测试 | — | [:L9921](alphaagent_effect_diagnosis_20261203.md#L9921) |
+| **DJ** | 主分支上挂着 3 个红测试 | — | [:L9922](alphaagent_effect_diagnosis_20261203.md#L9922) |
+| **DL** | 交付落盘丢掉口径标签：submit.py:1373-1379 把 ruler 写进 test_report，但 :1396-1401 只取 .get("metrics") 入库 ⇒ registry 的 engine_gate / engine_gate_test 各只有 9 个指标，没有窗口/频率/top_n/amount_q/st_mask/materialize | 未修（记录在案，§68.9）：数字不可复现、不可跨记录比较；这次要靠读 submit.py 才知道 test 段是 test_start~test_end + split_aware，才发现同一因子 split_aware +0.1622 / full +0.4000 的 ~23pp 物化差。修法是补 engine_gate_ruler / engine_gate_test_ruler 两个键 + 回填需重跑 | [:L9539](alphaagent_effect_diagnosis_20261203.md#L9539) |
 
 ## 复核清单（§36.7）
 

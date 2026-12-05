@@ -9536,6 +9536,7 @@ materialize:"full"})`。耗时约 9 秒（面板 1.6s + 求值 + 回测 9.4s）�
 | **DI** | `collapse_ratio` 的「10 组」与 stage_one 的「8 组」是两个口径，文案混用 | 已部分修（`20b95ae`）：`_collapse_hint` 同时点名两个口径，不再把逐日组数推成「stage_one 必然失败」；两个阈值的统一属口径决策，未动 |
 | **DH** | 前端「年化超额」列 COALESCE 恒回退到毛值十分组多头超额（0/152 有主键） | 未修（记录在案）：需前端排序列改用 `engine_gate.excess_annual`，属独立改动 |
 | **DC** | 池里存着当前代码无法求值的表达式（`threshold=0.9` 越界） | 未修（记录在案）：待决策「静默跳过 or 报错」 |
+| **DL** | 交付落盘丢掉口径标签：`submit.py:1373-1379` 把 `ruler` 写进 `test_report`，但 `:1396-1401` 只取 `.get("metrics")` 入库 ⇒ registry 的 `engine_gate` / `engine_gate_test` 各只有 9 个指标，没有窗口/频率/`top_n`/`amount_q`/`st_mask`/`materialize` | 未修（记录在案，§68.9）：数字不可复现、不可跨记录比较；这次要靠读 `submit.py` 才知道 test 段是 `test_start~test_end` + `split_aware`，才发现同一因子 `split_aware` +0.1622 / `full` +0.4000 的 ~23pp 物化差。修法是补 `engine_gate_ruler` / `engine_gate_test_ruler` 两个键 + 回填需重跑 |
 
 ### 67.1 一个算子在自己的文档里否定自己
 
@@ -10161,3 +10162,70 @@ ICC = 0.03299 / (0.03299+0.01288) = 0.7192
 过去把两层混着说，于是每次"效果差"都得到一个万能答案"再挖一批因子"——
 而 §68.2 显示新挖的因子落在同一个池子里，中位仍然是负的。**先修尺子，再谈产能**，
 否则分不清是挖得不够还是量错了。
+
+### 68.8 但这一节的四档，全都站在错误的物化口径上（自查）
+
+写完 §68.1–68.7 之后我去核对唯一交付成员的数字，发现一个必须立刻披露的问题：
+**上面四个变体用的都是 `materialize="full"`，而交付链路用的是 `split_aware`**
+（`submit.py:1363-1367`）。§36 量过这一维中位 **23.79pp**，我的推进脚本覆盖不到
+它（需要 `Session` + `factor_cache`，纯脚本构造不出来），当时记为"已知残留"。
+现在有办法量它了——用**登记里的数字**对照**我重跑的数字**，因为同一个因子在
+两个口径下都有值：
+
+| 口径 × 窗口 | `excess_annual` | 与登记（split_aware）之差 |
+|---|---|---|
+| val 2023-01-01~2024-12-31，`split_aware`（登记 `ingest_metrics.engine_gate`） | **+0.16220** | — |
+| val 2023-01-01~2024-12-31，`full`（本节 V0） | +0.40006 | **+0.23786** |
+| OOS 2025-01-01~2026-11-30，`split_aware`（登记 `engine_gate_test`） | **+0.10033** | — |
+| OOS 2025-01-01~2026-11-30，`full`（本节 V0） | −0.12852 | **−0.22885** |
+
+三条结论，一条比一条难受：
+
+1. **量级对上了**：两个窗口各量到 23.8pp / 22.9pp，与 §36 的中位 23.79pp
+   独立吻合（不同因子集合、不同计算方法，一个来自消融、一个来自登记对账）。
+   这一维确实是所有维度里最大的。
+2. **方向不稳定**：val 里 `full` 比 `split_aware` **高** 24pp，OOS 里 **低** 23pp。
+   所以它不是"`full` 系统性偏乐观"这种可以事后加个偏置修正的偏差——**连符号都
+   跟着窗口翻**。§36 报的 23.79pp 是中位数，这一段说明中位数掩盖了符号翻转。
+3. **因此 §68.3 的"四档稳健"只在 `full` 这个世界里成立**。真实的稳健性需要
+   第五维（物化），而这一维在本脚本里做不出来。§68.3 的结论不能升级成
+   "换任何口径都稳健"，只能说"换这四个口径都稳健，且交付口径两段都为正"。
+
+第 3 条里那个附加说明是这轮唯一的正面结论：`m_comb_skew_std_kurt120_volg` 在
+**交付口径（`split_aware`）下 val +16.2% / OOS +10.0%，两段都为正**，在
+`full` 下 val +40.0% / OOS −12.9%。六个"口径×窗口"组合里四个为正，且交付用的
+那两段都是正的——它是目前唯一经得起这种交叉核对的东西。但这只是 n=1。
+
+**顺带纠一个我自己的书写错误**：登记里 `excess_sharpe=0.5837`、`excess_annual=0.1622`，
+而我前几轮的笔记把前者缩写成了 `es`、后者缩写成了 `ea`。§65/§66 里的 `es` 一直指
+`excess_sharpe`，§68 里的 `es` 指 `excess_annual`——**同一个缩写跨节指两个量**，
+我因此一度以为"登记 +0.4577 与我重跑 −0.1285 互相矛盾"。实际 0.4577 是夏普、
+0.1622/0.1003 才是年化超额，两边并不矛盾，差的是物化口径。这正是索引里
+「同名不同口径」（缺陷 92 条那类）的复发，只是这次发生在缩写上。
+
+### 68.9 缺陷 DL：交付落盘把已算好的口径标签丢了
+
+上面那个对照之所以要靠"读 `submit.py` 才知道 `engine_gate_test` 是
+`test_start~test_end` + `split_aware`"，是因为**落盘时把口径丢了**：
+
+- `submit.py:1373-1379` 明明把 `ruler` 写进了 `test_report["engine_gate"]`
+  （注释还写着「口径标签一并落盘：test 段与 val 段数字不得裸比较」）；
+- 但 `submit.py:1399-1401` 取 `enriched_metrics["engine_gate_test"]` 时只取
+  `.get("metrics")`，`ruler` 在这里被丢掉；val 段 `:1396-1398` 同样只取
+  `eb["metrics"]`。
+- 结果：registry 里 `engine_gate` / `engine_gate_test` 各只有 9 个指标
+  （`annual_return / excess_annual / excess_sharpe / calmar / win_rate /
+  total_return / max_drawdown / daily_overlap / sharpe`），**没有窗口、频率、
+  `top_n`、`amount_q`、`st_mask`、`materialize`**。
+
+后果不是"不够好看"，是**数字不可复现、不可比较**：同一个因子在 registry 里躺着
++0.1622 和 +0.1003 两个数，看记录无法判断它们是不是同一把尺子量的；这次能对上
+纯属我另外知道 `submit.py` 的调用参数。这与缺陷 CY（`gate.thresholds` 只落 6 个键）
+是同一族，但更严重——CY 丢的是门槛，DL 丢的是**这把尺子的定义**。
+
+修法很小（本分支不动，留给专门的分支，避免主题混杂）：
+`enriched_metrics["engine_gate_ruler"] = (eb or {}).get("ruler")` 与
+`enriched_metrics["engine_gate_test_ruler"] = ((test_report or {}).get("engine_gate") or {}).get("ruler")`，
+同时给 `gate.metrics` 补 `nav_days/t_stat/t_max`（§66.9 已在引擎侧写好，只是
+registry 这条路径早于那次改动）。回填历史记录需要重跑，代价是每个因子一次
+`run_engine_gate`。
