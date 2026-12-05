@@ -307,12 +307,22 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   标准命令 `--modes technical fundamental` ⇒ `freq="daily"`，**静默覆盖
   `trading_config.GATE_FREQ="weekly"`**（那个「门禁周频」默认值从没在 ML 链路上生效过）。
   分层实测（滑点 10bps）：daily 52 个 run 年成本中位 **10.2%**、超额中位 **−17.4%**（36/52 负）；
-  weekly 32 个 **4.9% / +12.3%**；monthly **+17.3%**。同一 run 内改 label 期限
+  weekly 32 个 **4.9% / +11.9%**；monthly 2 个 **1.6% / +3.7%**。同一 run 内改 label 期限
   （`split_models_icir_20261030`，1d/5d/20d 各 56 折组）多空日均价差 **0.194% / 0.514% / 0.961%**
   ⇒ **5d 标签的信息量是 1d 的 2.65 倍，而门禁付的是日频成本**。
   `Spearman(年成本, 超额年化)=−0.278`，48 个亏损 run 里成本能单独解释的只有 11 个（23%）
-  ⇒ 成本是贡献项不是全部，大头在「日频换来的信号更短命」。**下一步 A/B（需面板）**：
-  同一条命令只把门禁口径 daily→weekly + 名数抬到 10/20，比组合层净值与 z。
+  ⇒ 成本是贡献项不是全部。
+  **但频率效应在存量语料里与窗口长度共线，不能直接读成「日频必然吃亏」**：短窗（≤200 天）
+  daily n=43 −18.49% vs weekly n=2 −14.81%（层内差 3.7pp）；长窗（>200 天）daily n=9 +0.66%
+  vs weekly n=30 +11.87%（11.2pp）——weekly 的 30/32 是长窗、daily 的 43/52 是短窗。
+  秩偏相关（控制 IC 与窗口天数）**+0.3755** 与裸相关 **+0.3760** 几乎相同，但共线性下
+  偏相关不可读成因果。反直觉读数：**daily 的 IC 中位 7.04% 反而高于 weekly 的 3.87%**，
+  超额却差 29pp ⇒ 与「信号不差、组合层吃亏」一致，也可能只是短窗把同一个 σ 年化放大。
+  **所以处置不是「改成 weekly」**，而是 2026-12-05 新增的 `--gate-freq {daily,weekly,monthly}`
+  （`91095ab`）：同一条命令、同一面板、同一窗口、**只改 freq** 跑受控 A/B，看
+  `excess_annual` + `excess_sharpe` + 分辨率 z 三项（对比脚本 `artifacts/_tmp/probe_ab_freq.py`）。
+  存量 86 个 run 做不到这件事——它们是不同时段、不同 universe、不同超参。
+  另：这些 run 的 `excess_annual` 全是**零滑点毛值**（`SLIPPAGE_BPS=0.0`，表里的年成本是另算的估算）。
   旁证（不是缺陷）：20d 那 54 条 fold 有 15 条多空价差为负、9 条「IC 正价差负」，
   全在 `blind_*`/`holdout` 这种**窗口极短 + 20 日重叠标签**的 run 上；1d/5d 的 112 条 fold 零冲突
   —— 看到「IC 正价差负」先看 fold 的 `n_days`，别先怀疑指标实现。
