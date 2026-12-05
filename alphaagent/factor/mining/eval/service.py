@@ -47,9 +47,32 @@ def _collapse_prescreen_enabled() -> bool:
 
     lite 过线后那次 quantile_portfolio 本就带 ``collapse_ratio``（此前被丢弃），
     此处复用同一份结果做短路，零额外算力：把塌缩反馈从「submit 阶段（分钟~小时级）」
-    提前到「首次评估（≤3 秒）」，避免模型在必然失败的常数簇结构上自旋。
+    提前到「首次评估（≤3 秒）」，避免模型在高塌缩的常数簇结构上自旋。
     """
     return (os.environ.get("ALPHA_EVAL_COLLAPSE_PRESCREEN") or "").strip() != "0"
+
+
+def _collapse_hint(collapse: float) -> str:
+    """短路时回给模型的塌缩说明。
+
+    措辞校正（2026-12-05，缺陷 DI）：旧文案写「该结构在 stage_one（要求组数 ≥ 8）
+    必然失败」——把两个不同口径当成一个。``collapse_ratio`` 是**逐日**统计
+    （``portfolio.py`` 数的是当天 qcut 实际组数 < n_groups 的天），而 stage_one 的
+    ``decile_bins`` 是**聚合**口径（``delivery_checker`` 数的是
+    ``decile_mean_label`` 的长度）。30% 的日级塌缩率推不出聚合后 < 8 组。
+    抽成独立函数是为了让文案本身可被单测锁定（此前它埋在一个 40 行的分支里，
+    没有任何测试碰过）。
+    """
+    return (
+        f"分箱塌缩：{float(collapse):.0%} 的交易日十分位切不满 10 组"
+        "（截面常数簇扎堆，等频切分会把它们并进同一箱、边界失真）。"
+        "注意这是**逐日**口径，与 stage_one 的 decile_bins"
+        "（**聚合**口径，要求 ≥ 8）不是同一个量，要等 stage_one 实测才知道。"
+        "但别押它自己会好起来：池内塌缩率 > 0.5 的 6 个因子全部 "
+        "available=0（连逐日都用不了）。"
+        "修法请改用 SOFT_GATE(signal, state, strength=0.5) 做连续加权，"
+        "或 CS_GROUP_RANK(signal, CS_BUCKET(state, 5)) 做组内排名。"
+    )
 
 
 def _engine_result_to_legacy(raw: dict[str, Any]) -> dict[str, Any]:
@@ -316,12 +339,8 @@ class StockEvalService:
                         resp = format_eval_response(legacy, expected_sign=None)
                         resp["screen_stage"] = "collapse_rejected"
                         resp["decile_collapse_ratio"] = float(collapse)
-                        resp["collapse_hint"] = (
-                            f"分箱塌缩：{float(collapse):.0%} 的交易日十分位组数不足 10"
-                            "（截面常数簇扎堆）。该结构在 stage_one（要求组数 ≥ 8）必然失败，"
-                            "不必继续变异。请改用 SOFT_GATE(signal, state, strength=0.5) "
-                            "做连续加权，或 CS_GROUP_RANK(signal, CS_BUCKET(state, 5)) 做组内排名。"
-                        )
+                        # 措辞校正见 _collapse_hint 的 docstring（缺陷 DI）。
+                        resp["collapse_hint"] = _collapse_hint(float(collapse))
                         resp["skipped_diagnostics"] = [
                             m["plugin"] for m in self.evaluation_engine.profile("train_screen").metrics
                             if m["plugin"] not in ("cross_sectional_core", "quantile_portfolio")

@@ -194,3 +194,42 @@ class TestLongGroupExcessReturnCollapseGuard:
         down = annualized_long_group_excess_return(fac, label, direction=-1)
         assert np.isfinite(up) and np.isfinite(down)
         assert up != pytest.approx(down, rel=1e-6)
+
+
+class TestCollapseHintWording:
+    """短路文案不得把两个口径当成一个（缺陷 DI，㉖ 号复核问的实例）。
+
+    旧文案写「该结构在 stage_one（要求组数 ≥ 8）必然失败」。逐日塌缩率与聚合
+    分箱数之间没有必然关系，这句全称断言既高估了确定性，也会把模型推向
+    「反正必然失败」的错误归因。
+    """
+
+    def test_does_not_claim_stage_one_must_fail(self):
+        from alphaagent.factor.mining.eval.service import _collapse_hint
+
+        text = _collapse_hint(0.42)
+        assert "必然失败" not in text
+        assert "必然" not in text
+
+    def test_names_both_calibers(self):
+        """必须同时点名逐日口径与聚合口径，并写清不是同一个量。"""
+        from alphaagent.factor.mining.eval.service import _collapse_hint
+
+        text = _collapse_hint(0.42)
+        assert "逐日" in text
+        assert "聚合" in text
+        assert "decile_bins" in text
+        assert "不是同一个量" in text
+
+    def test_percentage_rendered(self):
+        from alphaagent.factor.mining.eval.service import _collapse_hint
+
+        assert "42%" in _collapse_hint(0.42)
+
+    def test_keeps_actionable_fix(self):
+        """软化断言不等于放弃引导：修法建议必须还在。"""
+        from alphaagent.factor.mining.eval.service import _collapse_hint
+
+        text = _collapse_hint(0.9)
+        assert "SOFT_GATE" in text
+        assert "CS_GROUP_RANK" in text
