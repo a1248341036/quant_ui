@@ -242,12 +242,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **94 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **96 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.3k 行，§1–§70.24）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.5k 行，§1–§70.25）。
   **读之前先看索引**，别从第一行读。
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
@@ -287,6 +287,35 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **另一个已否掉的猜想**：`promotion_status` 不卡 ML——`collect_factor_entries` 只跳过
   `dropped_from_ml`，38 条 `pending_recheck` 早就在训练池里（所以不要为「只有 1 条 promoted」
   去批量重放，那是 5~8 小时的无效功）。
+- **「效果太差」的读数本身没有分辨力（§70.25，缺陷 DU / DV；2026-12-05）**：86 个历史 ML run
+  实测 OOS IC 中位 **6.2%**（80/86 为正）、绝对年化中位 **+21.6%**、**超额中位 −4.4%（48/86 负）**
+  ⇒ 主语不是信号，是组合与基准（等权池）。两个口径级病根：
+  **DU：裁决窗口中位只有 0.50 年**，`SE(年化超额) = σ_ann/√T` 中位 **50.7pp**，
+  **84/86（98%）的 |z|<2**（`σ_ann = annual_return/sharpe`）；唯二过噪声底的两条
+  （`phase1_icir` z=−6.81、`retrain_20261017_r12inc` z=−3.49）**方向都是负的**，
+  与 DT「只有否决方向有据」同构。历史上被记住的 `+213.7%` / `−79.5%` 全是
+  **92~183 天净值的年化**（年化把半年噪声放大 √2）。
+  ⇒ **判读前先算 z**：`alphaagent/factor/stacking/resolution.py`
+  （`resolution_stats` / `format_line`，阈值 `MIN_ABS_Z=2.0` 为模块常量，改它=改口径），
+  `train_ml_composite.py` 会自动打印「组合超额分辨率」并把 `report["judgement_resolution"]` 落盘，
+  **它不参与 `passed`**。|z|<2 的读数**可以记录、不得裁决**。
+  要变精密只有两条路：拉长窗口（T 0.25→1.62 年把 SE 压到十几 pp）或**提高持仓名数降 σ_ann**
+  （名数中位 6.5 ⇒ σ_ann 25%~77%；σ=25% 时要 2SE 收到 10pp 需 T≈6.3 年，
+  **靠等数据救不回来，名数是唯一可控项**）。
+  **DV：ML 门禁固定按 `freq=daily` 调仓**——`train_ml_composite.py` 取
+  `default_research_spec(args.modes[0])["delivery_policy"]["production"]["engine_gate"]`，
+  标准命令 `--modes technical fundamental` ⇒ `freq="daily"`，**静默覆盖
+  `trading_config.GATE_FREQ="weekly"`**（那个「门禁周频」默认值从没在 ML 链路上生效过）。
+  分层实测（滑点 10bps）：daily 52 个 run 年成本中位 **10.2%**、超额中位 **−17.4%**（36/52 负）；
+  weekly 32 个 **4.9% / +12.3%**；monthly **+17.3%**。同一 run 内改 label 期限
+  （`split_models_icir_20261030`，1d/5d/20d 各 56 折组）多空日均价差 **0.194% / 0.514% / 0.961%**
+  ⇒ **5d 标签的信息量是 1d 的 2.65 倍，而门禁付的是日频成本**。
+  `Spearman(年成本, 超额年化)=−0.278`，48 个亏损 run 里成本能单独解释的只有 11 个（23%）
+  ⇒ 成本是贡献项不是全部，大头在「日频换来的信号更短命」。**下一步 A/B（需面板）**：
+  同一条命令只把门禁口径 daily→weekly + 名数抬到 10/20，比组合层净值与 z。
+  旁证（不是缺陷）：20d 那 54 条 fold 有 15 条多空价差为负、9 条「IC 正价差负」，
+  全在 `blind_*`/`holdout` 这种**窗口极短 + 20 日重叠标签**的 run 上；1d/5d 的 112 条 fold 零冲突
+  —— 看到「IC 正价差负」先看 fold 的 `n_days`，别先怀疑指标实现。
 - **口径分叉的第一手读数（§70.19，2026-12-05）**：同一批 151 个因子、同一 val 窗口，
   「研究脚本 aq0/st_mask=False」非回撤门通过 **40/151**、超额中位 **+1.59%**；
   「生产交付 aq0.2/st_mask=True」只有 **19/151**、超额中位 **−11.48%**，名单交集 **11**。
