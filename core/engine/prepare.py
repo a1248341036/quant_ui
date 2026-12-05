@@ -12,6 +12,29 @@ from ..limit import build_limit_flags
 from ..selection import PortfolioBuilder, SelectionPolicy
 
 
+def _st_mask_from_panel(
+    sub: pd.DataFrame,
+    cal: pd.DatetimeIndex,
+    cols: pd.Index,
+) -> pd.DataFrame | None:
+    """从引擎面板的 ``is_st`` 列构造 st_mask（index=交易日, columns=代码, True=ST）。
+
+    面板口径覆盖率满，是首选来源；``is_st`` 缺失或全为 NaN 时返回 None，
+    由调用方回落到 CNE trading_status。缺失日/代码按非 ST 处理（与
+    ``build_limit_flags`` 的契约一致），不要用 ``fillna(True)``。
+    """
+    if "is_st" not in sub.columns:
+        return None
+    flag = pd.to_numeric(sub["is_st"], errors="coerce")
+    if not flag.notna().any():
+        return None
+    wide = (flag > 0.5).astype(float).unstack()
+    if wide.empty:
+        return None
+    wide = wide.reindex(index=cal, columns=cols).fillna(0.0)
+    return pd.DataFrame(wide.to_numpy() > 0.5, index=cal, columns=cols)
+
+
 def _load_st_mask_for(
     cal: pd.DatetimeIndex,
     codes_used: list[str],
@@ -212,7 +235,16 @@ def _prepare_backtest(cfg) -> dict:
         exec_dates = sorted(set(exec_dates) | {start_idx})
     limit_up = limit_down = None
     if use_cash and limit_flags:
-        st_mask = _load_st_mask_for(cal, codes_used, calc_start, end_ts)
+        # ST 标记优先取面板自带的 is_st：面板覆盖率满（实测 100%），而
+        # CNE trading_status 会整体取不到（CneUnavailable）⇒ 静默退化成
+        # 「ST 按板块 10% 判涨跌停」，于是引擎会以为 ST 涨停还能买入、
+        # 跌停还能卖出（缺陷 ED，2026-12-06：四窗超额因此被高估 6.0~14.5pp）。
+        st_mask = _st_mask_from_panel(sub, cal, close.columns)
+        if st_mask is None:
+            st_mask = _load_st_mask_for(cal, codes_used, calc_start, end_ts)
+        if st_mask is None:
+            print("警告: 无 ST 标记来源（面板无 is_st 且 CNE trading_status 不可用），"
+                  "ST 涨跌停按板块比例近似 → 可成交性偏乐观", file=sys.stderr)
         limit_up, limit_down, _, _ = build_limit_flags(close, open_, st_mask=st_mask)
     # 预热模式：窗口起点不继承预热段持仓，也不在窗口起点当天调仓，
     # 与"全量算因子、窗口起点从零开始"的旧脚本语义一致。

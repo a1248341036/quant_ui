@@ -248,12 +248,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **103 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **104 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（14.5k 行，§1–§70.43）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（14.65k 行，§1–§70.44）。
   **读之前先看索引**，别从第一行读。
 - **判读任何净值差异之前，先做组合层随机零分布（§70.32，缺陷 DZ；2026-12-06）**：
   `scripts/probe_random_null.py --mode fixed`（固定随机排序，保留 NaN 掩码，
@@ -413,6 +413,32 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   ⇒ 「符号已知的损失」由一项变**两项**：成本 −8.36%/年 + 不复权（少算 2.29~9.01pp），
   两者都与选股 alpha 无关。复现 `artifacts\_tmp\probe_adjust.py`（~40 秒）与
   `probe_adjust2.py`（组合层两窗 + 组内基准，~2 分钟）。
+- **ST 免于 5% 涨跌停判定：`st_mask` 静默失效，超额被高估 6.0~14.5pp（§70.44，缺陷 ED；2026-12-06）**：
+  `core/engine/prepare.py` 的 `st_mask` **只有一个来源**（CNE `trading_status`），而
+  `_load_st_mask_for` 里 `except (CneUnavailable, Exception): return None` 把失败静默吞掉
+  ⇒ 当前环境实测直接抛 `CneUnavailable: CNE trading_status 无数据` ⇒ `build_limit_flags`
+  退化用板块 **10%** 判 ST 涨跌停（真实 **5%**）⇒ **引擎以为 ST 涨停还能买入、跌停还能卖出**。
+  触发它的第 4 处在 `core/panel_schema.alpha_panel_to_engine_frame`：面板里 `is_st` **覆盖率 100%**
+  （ST 占 (票,日) **2.9345%**）却从不带出 ⇒ 引擎拿不到本地表，只能去求取不到的远端源。
+  **而策略恰好把 ST 买到 5.7 倍**：top10 买入命中 ST **13.66%**、持仓 ST 权重 **14.96%/14.79%**
+  （池里 2.6%）、ST 贡献份额 **50.8%/40.0%**。四窗 A/B（同一份分数、只改 ST 判定）差值序列 HAC t =
+  **−2.21 / −1.94 / −2.15 / −2.01**、超额被高估 **11.99 / 14.53 / 11.22 / 6.04 pp/年**
+  （4/4 同号、3/4 |t|≥2、熊市窗也有 −6.04pp）⇒ **已改默认**（面板 `is_st` 优先 → CNE 后备 → 显式告警）。
+  修复后四窗超额 **+12.13% / +15.56% / +17.17% / +5.57%**、HAC t **+0.74 / +0.78 / +0.91 / +0.43**
+  ⇒ **正确口径下这四个窗口的超额全部判不动**，改它不是变好，是把此前的乐观读数收回去。
+  **受污染读数**：所有**经引擎跑的 top-N 净值口径**超额（§70.32 的 −10.29%、§70.39 的 +23.80/+24.53%、
+  §70.30 的 10 臂矩阵、§70.25 那些组合层 z）一律偏乐观 6~14.5pp；
+  **不受污染**：§70.36–§70.42 的**池减尾等权**系列（探针层截面前向收益，**不做涨跌停判定**）
+  ⇒ **负侧产品的结论全部站得住**。顺带定案两条「不是缺陷」：`limit_down` 卖出口径本来就对
+  （`core/execution.py:180/225` 有「跌停卖不出」，拒单里看得到 13/7/2/8 次，先前「传入却从不使用」
+  是看漏 adapter 层）；除权日被误判跌停 1,478 次（占全部跌停标记 **24.4%**）但换成复权价后
+  四窗**逐位无差异**（top10 只撞上 2/1 次）⇒ 只记录，等 EC 正解一起做。
+  **新纪律**：①`return None` 式降级**必须在调用处留一行可见告警**；②对每个 mask/flag 变量先问
+  「**本地表里有没有**」；③**先算超配倍数，再决定要不要细查那类的判定逻辑**。
+  复现 `artifacts\_tmp\probe_ed_windows.py`（四窗 A/C + 差值 HAC，~55 秒）、
+  `probe_st_ab.py`、`probe_st_contrib.py`、`probe_stmask_limit.py`、`probe_ed_after.py`；
+  回归 `tests/test_engine_st_mask.py`。
+
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
   **0.33 倍**（夏普，/2SE，按 1SE 算是 0.663）；151 个因子四角实测 `excess_sharpe`

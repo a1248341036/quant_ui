@@ -105,3 +105,21 @@ def test_conversion_rejects_bad_datetime():
         ["not-a-date", "2026-01-06"], level=0)
     with pytest.raises(ValueError, match="alpha_panel_invalid_datetime"):
         alpha_panel_to_engine_frame(panel)
+def test_conversion_carries_st_and_adjfactor():
+    """is_st / adjfactor 必须随引擎帧带出，否则引擎只能退回 CNE trading_status。"""
+    panel = _alpha_panel(n_days=6)
+    panel["is_st"] = 0.0
+    loc = panel.columns.get_loc("is_st")
+    panel.iloc[:3, loc] = 1.0
+    out = alpha_panel_to_engine_frame(panel)
+    assert {"is_st", "adjfactor"} <= set(out.columns)
+    assert out["is_st"].to_numpy()[:3].tolist() == [1.0, 1.0, 1.0]
+    assert out["adjfactor"].notna().all()
+
+
+def test_conversion_omits_optional_columns_when_absent():
+    """面板没有 is_st / adjfactor 时不写入该列（缺失 != 全非 ST，交给引擎显式降级）。"""
+    panel = _alpha_panel(n_days=6).drop(columns=["adjfactor"])
+    out = alpha_panel_to_engine_frame(panel)
+    assert "is_st" not in out.columns
+    assert "adjfactor" not in out.columns

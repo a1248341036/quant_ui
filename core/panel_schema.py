@@ -57,7 +57,7 @@ ENGINE_PANEL_SPEC = PanelSpec(
     name="engine",
     required_columns=("date", "code", "open", "close", "turnover", "amount",
                       "turn20", "am20"),
-    optional_columns=("high", "low", "volume"),
+    optional_columns=("high", "low", "volume", "is_st", "adjfactor"),
     index=("date", "code"),
     units={"open": "元", "close": "元", "high": "元", "low": "元",
            "amount": "元", "am20": "元",
@@ -158,4 +158,11 @@ def alpha_panel_to_engine_frame(
         lambda s: s.rolling(20, min_periods=5).mean())
     out["turn20"] = grouped["turnover"].transform(
         lambda s: s.rolling(20, min_periods=5).mean())
+    # 可选执行口径列：is_st 供引擎按 5% 判 ST 涨跌停（缺陷 ED：面板口径
+    # 覆盖率满，而 CNE trading_status 会整体取不到 ⇒ 静默退化为 10% 判限）；
+    # adjfactor 供涨跌停/除权判定使用（缺陷 EC/EE 的修复入口）。缺失即不写入，
+    # 由引擎按「无标记」降级，不要在这里补默认值。
+    for opt in ("is_st", "adjfactor"):
+        if opt in df.columns:
+            out[opt] = pd.to_numeric(df[opt], errors="coerce").to_numpy()
     return out
