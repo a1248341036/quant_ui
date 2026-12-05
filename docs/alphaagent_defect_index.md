@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**89 个缺陷编号**、**24 条复核问**。
+当前收录：**90 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -108,8 +108,9 @@
 | **DJ** | 主分支上挂着 3 个红测试 | — | [:L9930](alphaagent_effect_diagnosis_20261203.md#L9930) |
 | **DL** | 交付落盘丢掉口径标签：submit.py:1373-1379 把 ruler 写进 test_report，但 :1396-1401 只取 .get("metrics") 入库 ⇒ registry 的 engine_gate / engine_gate_test 各只有 9 个指标，没有窗口/频率/top_n/amount_q/st_mask/materialize | 已修（§70.10，2026-12-12）：根因比原记录更窄也更严重——不是单纯「忘了写」，而是三条退出路径与入库路径不是同一段代码。实测 candidate_main 152 条里 engine_gate 覆盖 133、engine_gate_ruler 覆盖 0、engine_gate_test 覆盖 0；production_main 那 1 条 ingest_metrics.engine_gate / _test 都有、两个 ruler 都没有。133 条走的是 set_candidate_promotion(metrics_patch=_eg_metrics_patch(...))，而该函数只打包真值；入库路径的 test 段也只搬 .get("metrics")，把已写好 ruler 丢掉。修法：新增纯函数 _gate_caliber_patch(gate, prefix=...) 统一打包 ruler/thresholds/diagnostics，退出路径、val 入库段、test 入库段三处调用 ⇒ 从此每条记录都带尺子。存量 133+1 条不回填（ruler 不可从 9 个数字反推、按时间戳推得到的是混合口径、artifacts/ 不进 git 无法 revert），处置是让「不知道」可查询：engine_gate_ruler 缺失 = 口径未知。顺带发现并修正一条过期测试（test_eg_patch_none_and_empty 仍断言 AA 修复前的 is None），新增 3 条锁 | [:L9546](alphaagent_effect_diagnosis_20261203.md#L9546) |
 | **DM** | GATE_MAX_DRAWDOWN = 0.30 是绝对阈值，位置错在支撑集之外：val 中位回撤 −0.4669、p95 已是 −0.314，连 95 分位都过不了；OOS 中位 −0.3576、p75 −0.301 | 已定量、未改默认（§70.11，2026-12-12）。三条实测结论：①我原来那句「量的不是因子而是窗口」说过头了——方差分解窗口只解释 12.8%、因子之间 87.2%，跨窗 Spearman +0.2510，回撤其实是这批因子里样本外最稳的量（比 excess_annual 的 +0.14~+0.22 还高），错的是阈值位置不是被量的对象；②净贡献只有 3/151，且两窗这 3 个互不相交；③它也不是当时的主约束——hold_overlap 才是（那份产物里 OOS 净增量 21/151，被它拒的 119 个超额中位 +9.79%、留下的 32 个 −4.52%，p=0.0037），但那条门槛已在 e29a81a（2026-12-05 05:30）关掉，我读的是它关掉前三小时的快照（§70.11 七已订正；该结论本身由本轮滑点实验独立验证：20bps 下差额不缩，仍 +15.2pp）。另外原记录的「42 倍」在盘产物里复现不出来（V0 OOS 产物已不在盘，同窗口同口径给 6.3 倍）。处置见 §70.11 六：先并入 AF 的八格重跑（滑点 0/10/20bps × aq 0/0.2 × 两窗口）再定阈值；excess_annual 净贡献为 0（被 excess_sharpe 吞，φ=+0.63/+0.69）也应一并摘 | [:L9547](alphaagent_effect_diagnosis_20261203.md#L9547) |
-| **DN** | 增量轨免死通道在数据层不可用：resid_ic / increment 全池 152 条 152 条皆为 None ⇒ StageOneStats._increment_track 永远返回 missing_metrics，该分支从未生效；只有 harness_mine.py --increment / harness_submit.py 会算，submit 与 promote_candidates.py 都不传 increment_metrics | 待决策（补算 or 显式关闭并删 prompt 承诺；详见 §70.18 四） | [:L11554](alphaagent_effect_diagnosis_20261203.md#L11554) |
-| **DO** | min_eval_days 默认 None ⇒ delivery_checker 的 n_days 下界从不生效（注释点名「正式库 1 个成员 n_days=60 却晋升成功」，防线装了没通电）；DEFAULT_RESEARCH_SPEC['delivery_policy']['production']['min_eval_days'] 与 ProductionCriteria.min_eval_days 双 None | 待决策（给默认值需先定「多少天算够」；详见 §70.18 四） | [:L11555](alphaagent_effect_diagnosis_20261203.md#L11555) |
+| **DN** | 增量轨免死通道在数据层不可用：resid_ic / increment 全池 152 条 152 条皆为 None ⇒ StageOneStats._increment_track 永远返回 missing_metrics，该分支从未生效；只有 harness_mine.py --increment / harness_submit.py 会算，submit 与 promote_candidates.py 都不传 increment_metrics | 待实施（§70.19 七已定量：剔除反号后真实产能只有 2 条；通电前必须先修 DP，且库内因子须做 leave-one-out 残差化） | [:L11553](alphaagent_effect_diagnosis_20261203.md#L11553) |
+| **DO** | min_eval_days 默认 None ⇒ delivery_checker 的 n_days 下界从不生效（注释点名「正式库 1 个成员 n_days=60 却晋升成功」，防线装了没通电）；DEFAULT_RESEARCH_SPEC['delivery_policy']['production']['min_eval_days'] 与 ProductionCriteria.min_eval_days 双 None | 待决策（给默认值需先定「多少天算够」；详见 §70.18 四） | [:L11554](alphaagent_effect_diagnosis_20261203.md#L11554) |
+| **DP** | 增量轨用 abs() 抹掉符号一致性：raw_ic 与 resid_ic 反号（组合吃光信号、残差变反向噪声）时仍判通过 ⇒ 实测 43 条达标里 20 条反号、13 条是救援条目，DN 一旦通电等于导入噪声 | 已修（2026-12-12：_increment_track 增 raw*resid<0 ⇒ increment:resid_ic_sign_flip，harness_mine._increment_flags 同口径，阈值未动；存量 152 条无 resid_ic 故零影响） | [:L11721](alphaagent_effect_diagnosis_20261203.md#L11721) |
 
 ## 复核清单（§36.7）
 

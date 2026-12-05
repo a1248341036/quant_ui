@@ -242,12 +242,19 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **89 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **90 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（10.5k 行，§1–§70）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（11.7k 行，§1–§70.19）。
   **读之前先看索引**，别从第一行读。
+- **口径分叉的第一手读数（§70.19，2026-12-12）**：同一批 151 个因子、同一 val 窗口，
+  「研究脚本 aq0/st_mask=False」非回撤门通过 **40/151**、超额中位 **+1.59%**；
+  「生产交付 aq0.2/st_mask=True」只有 **19/151**、超额中位 **−11.48%**，名单交集 **11**。
+  平均持仓名数 **4.5 → 3.6**（145/151 变少）。⇒ 看到「脚本里过得多、实盘没货」先查尺子：
+  `scripts/engine_gate_full_pool.py --amount-q 0.2 --st-mask 1` 才是交付口径（逐位复现
+  submit 读数，`sml_fsirev_atc3` +0.0534/−0.4567/0.987）。**默认参数的全池数字不得与
+  registry 的 submit 值同表比较。**
 
 **改动下列任一处之前，先过一遍索引里的 24 条复核问**（变更后极易再次踩坑）：
 
