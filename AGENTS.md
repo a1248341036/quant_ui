@@ -238,11 +238,11 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **75 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **76 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **23 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（8.8k 行，§1–§63）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（9.0k 行，§1–§64）。
   **读之前先看索引**，别从第一行读。
 
 **改动下列任一处之前，先过一遍索引里的 23 条复核问**（变更后极易再次踩坑）：
@@ -252,7 +252,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 | `excess_annual` / 年化口径 | 窗口长度是第一号放大器（AX / BD）；分母是 244 交易日不是日历天（BB） |
 | `benchmark` 定义 | 等权池非指数，小票行情下基准被拉到年化 72%（BT）；`bench_metrics` 未落盘（BU） |
 | `excess_sharpe` / 显著性判据 | 有解析上界 `t_max=√(2T)`，短窗口下数学上不可能显著（CS / BC）；对偏度不敏感（BO） |
-| 准入门槛 | 必须同时检查 `folds`（CA）与基准公允性（BW）；新判据先验增量（CT） |
+| 准入门槛 | 必须同时检查 `folds`（CA）与基准公允性（BW）；新判据先验增量（CT）；`min4>0` 只在 92 子集上验过，全池中位从 +0.2248 掉到 +0.1229（CZ） |
 | 任何 `run_engine_gate` 调用 | 必传 `ruler_source` + `ruler_extra{st_mask, materialize}`，否则口径不可追溯（CQ / CR / CE）；`gate.thresholds` 只落 6 个键，`min_window_days`/`min_folds`/`top_n`/`freq`/`amount_q` 全缺（CY） |
 | 换手 / 成本估算 | `avg_daily_turnover` 是**每次调仓单边换手**，非日均（BN）；成本第一驱动是年调仓次数（CD） |
 | 回撤类门槛 | 选股层判别力弱，且 `max_drawdown=0.30` 可能落在支撑集之外（AM / AN） |
