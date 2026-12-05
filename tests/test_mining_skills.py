@@ -33,11 +33,13 @@ def test_s1_gate_collapse_detected():
 
 
 def test_s1_gate_low_threshold_also_flagged():
-    """2026-09-27 标定修正：合法区间内 GATED_SIGNAL 必然塌缩，threshold=0.5 同样要报。
+    """2026-09-27 标定修正：threshold=0.5 同样要报（不带下游平滑时）。
 
-    旧断言是 `no risk`——那正是把 bug 编码成测试：实测 threshold=0.5 → 常数簇 50%
-    → 十分位只有 6 组 < 8，必然 stage_one 失败。
-    详见 docs/specs/alphaagent_decile_collapse_root_fix_spec.md §2.1。
+    ⚠ 措辞已于 2026-12-05 更正（缺陷 DE）：旧 docstring 写「合法区间内
+    GATED_SIGNAL 必然塌缩」，全称量词是错的 —— 池里 4 塌 2 不塌，分水岭是下游
+    有没有跨时间平滑。本用例的表达式**没有**下游平滑，所以仍应 high + 拦截，
+    但它证明的是「裸门控必然塌缩」，不是「合法调用必然塌缩」。
+    详见 docs §67.3 / §67.3.1。
     """
     r = _precheck("GATED_SIGNAL($ret, $volume, 0.5)")
     assert any(x["kind"] == "gate_collapse" and x["risk"] == "high" for x in r["risks"])

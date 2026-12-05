@@ -262,6 +262,119 @@ def test_precheck_piecewise_boundary():
     assert edge["blocked"] is False
 
 
+# ── 缺陷 DE：门控塌缩只在「输出没有跨时间平滑」时才是结构必然 ──────────────
+# 旧版把「GATED_SIGNAL 合法调用 ⇒ 必然塌缩」当全称断言硬拦，被候选池否证：
+# 6 处合法调用 4 塌缩 / 2 不塌缩，分水岭是下游 WMA 窗口（14/16 不塌、3 与无平滑必塌）。
+
+
+def test_precheck_gate_with_downstream_smoothing_is_warning_not_block():
+    """门控输出被跨时间平滑过 → 塌缩变成数据相关，降级为告警而非硬拦。"""
+    from alphaagent.factor.mining.tools._precheck import precheck_expression
+
+    for expr in (
+        # 同一行内下游平滑
+        "CS_ZSCORE(WMA(GATED_SIGNAL($ret, RANK($volume), 0.6), 14))",
+        # 跨行赋值（候选池 vwap_smart_gated_wma14 的形状）
+        "g = GATED_SIGNAL($ret, RANK($volume), 0.5)\nsm = WMA(g, 14)\nCS_ZSCORE(sm)",
+        # 时序均值也算跨时间平滑
+        "TS_MEAN(GATED_SIGNAL($ret, RANK($volume), 0.7), 20)",
+    ):
+        res = precheck_expression(expr)["result"]
+        assert res["blocked"] is False, f"有下游平滑仍被硬拦：{expr}"
+        gate = [r for r in res["risks"] if r["kind"] == "gate_collapse"]
+        assert gate and gate[0]["risk"] == "medium"
+        assert gate[0]["downstream_smoothing"], "未记录下游平滑算子"
+        assert "collapse_ratio" in gate[0]["hint"]
+
+
+def test_precheck_smoothing_inside_gate_args_does_not_count():
+    """门控**参数内部**的平滑（平滑 state）帮不了输出，仍应硬拦。"""
+    from alphaagent.factor.mining.tools._precheck import precheck_expression
+
+    res = precheck_expression(
+        "GATED_SIGNAL($ret, RANK(WMA($volume, 5)), 0.6)"
+    )["result"]
+    assert res["blocked"] is True
+    gate = [r for r in res["risks"] if r["kind"] == "gate_collapse"]
+    assert gate and gate[0]["downstream_smoothing"] == []
+
+
+def test_precheck_upstream_smoothing_feeding_state_does_not_count():
+    """喂给门控 state 的上游平滑同样帮不了输出（候选池 conc_gate_volshrunk 形状）。"""
+    from alphaagent.factor.mining.tools._precheck import precheck_expression
+
+    expr = (
+        "vshr = DIVIDE(TS_MEAN($volume, 20), TS_MEAN($volume, 120))\n"
+        "GATED_SIGNAL(RANK($holder_count_chg_pct), RANK(vshr), 0.5, false, 0)"
+    )
+    res = precheck_expression(expr)["result"]
+    assert res["blocked"] is True
+    gate = [r for r in res["risks"] if r["kind"] == "gate_collapse"]
+    assert gate and gate[0]["downstream_smoothing"] == []
+
+
+def test_precheck_cs_transforms_never_count_as_smoothing():
+    """CS_ZSCORE / RANK 是截面逐元素单调变换，打不散常数簇，不能当平滑。"""
+    from alphaagent.factor.mining.tools._precheck import precheck_expression
+
+    res = precheck_expression(
+        "CS_ZSCORE(RANK(CS_WINSORIZE(GATED_SIGNAL($ret, RANK($volume), 0.7), 0.01, 0.99)))"
+    )["result"]
+    assert res["blocked"] is True
+    gate = [r for r in res["risks"] if r["kind"] == "gate_collapse"]
+    assert gate and gate[0]["downstream_smoothing"] == []
+
+
+def test_precheck_piecewise_smoothing_aware():
+    """PIECEWISE_STATE 走同一套平滑感知：无平滑硬拦、有平滑降级。"""
+    from alphaagent.factor.mining.tools._precheck import precheck_expression
+
+    bare = precheck_expression(
+        "PIECEWISE_STATE($ret, $volume, 0.3, 0.7, -1, 1, 0.0)"
+    )["result"]
+    assert bare["blocked"] is True
+
+    smoothed = precheck_expression(
+        "p = PIECEWISE_STATE($ret, $volume, 0.3, 0.7, -1, 1, 0.0)\nWMA(p, 10)"
+    )["result"]
+    assert smoothed["blocked"] is False
+    band = [r for r in smoothed["risks"] if r["kind"] == "piecewise_middle_band"]
+    assert band and band[0]["risk"] == "medium"
+
+
+def test_precheck_pool_regression_gated_signal_verdicts():
+    """候选池实测回归：旧版 6/6 全拦；新版只拦「无平滑」的 2 个。
+
+    被放开的 4 个里，2 个实战完全可用（n_days=1619），2 个仍塌缩但由首次评估的
+    collapse_ratio 实测兜底 —— 静态判据不该替测量下结论。
+    """
+    from alphaagent.factor.mining.tools._precheck import precheck_expression
+
+    # 塌缩且无输出平滑 → 仍硬拦（conc / predsurp 两个的真实形状）
+    for expr in (
+        "conc = RANK(NEG($holder_count_chg_pct))\n"
+        "vshr = DIVIDE(TS_MEAN($volume, 20), TS_MEAN($volume, 120))\n"
+        "GATED_SIGNAL(conc, RANK(vshr), 0.5, false, 0)",
+        "surp_r = RANK(CS_WINSORIZE(FILLNA($pred_surprise, 0), 0.01, 0.99))\n"
+        "attn = RANK(TS_MEAN($amount, 20))\n"
+        "GATED_SIGNAL(surp_r, attn, 0.5, false, 0)",
+    ):
+        assert precheck_expression(expr)["result"]["blocked"] is True
+
+    # 实测可用的两个（n_days=1619）→ 不能再被拦
+    for expr in (
+        "raw = NEG(DIVIDE(SUBTRACT($adj_close, $adj_vwap), $adj_close))\n"
+        "res = CS_RESIDUALIZE(CS_WINSORIZE(raw, 0.01, 0.99), LOG($float_cap))\n"
+        "gated = GATED_SIGNAL(res, RANK($ff_super_net), 0.5, true, 0.0)\n"
+        "sm = WMA(gated, 14)\nCS_ZSCORE(sm)",
+        "clv = DIVIDE(SUBTRACT($adj_close, $adj_low), MAXIMUM(SUBTRACT($adj_high, $adj_low), 1e-4))\n"
+        "res = CS_RESIDUALIZE(NEG(clv), TS_STD($ret, 20), LOG($float_cap))\n"
+        "signal = GATED_SIGNAL(res, RANK($float_cap), 0.6, true, 0.0)\n"
+        "sm_sig = WMA(signal, 16)\nCS_ZSCORE(sm_sig)",
+    ):
+        assert precheck_expression(expr)["result"]["blocked"] is False
+
+
 def test_precheck_block_switch_disables_hard_block(monkeypatch):
     """逃生阀：ALPHA_PRECHECK_BLOCK_COLLAPSE=0 时降级为仅警告。"""
     monkeypatch.setenv("ALPHA_PRECHECK_BLOCK_COLLAPSE", "0")
