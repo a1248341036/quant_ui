@@ -9496,3 +9496,393 @@ dt_agg/dSR ≈ √D · (1 - SR²/2·... )  ≈ √D = 2.68
 （9.0 倍），扩数据那条路要 474 年。生产库那唯一的成员 `SR=0.5837` 已经接近，
 但它的 `t` 只有 0.7591，且 val→test 衰减 21.6% —— 「接近」是外推出来的，
 不是测出来的。
+
+## 67. 分箱塌缩：一条被仓库自身否证的绝对断言，加四个静默降级
+
+§66 量化了「效果无法被测量」。这一节换到最具体的一层：**池里有一类因子，
+它们的指标是算错的**。规模不大（152 个里 6 个），但这是「逻辑错误导致结果错误」
+里最确定、最容易修、证据链最完整的一块。
+
+### 67.1 一个算子在自己的文档里否定自己
+
+`alphaagent/dsl/core/operators.py:2583-2590`，`GATED_SIGNAL` 的 docstring：
+
+> ⚠ **分箱安全警告（2026-09-27 实测标定）**：本算子把未激活端压成同一个常数，
+> 而等频十分位分箱要求组数 ≥ 8，对应常数簇占比必须 < 30%。但 threshold 合法区间
+> 是 [0.5, 0.85]，即常数簇占比 15%~50%——**每一次合法调用都必然塌缩**
+> （实测 threshold 0.5/0.6/0.8/0.85 → 6/5/3/2 组）。
+>
+> **新因子请优先用 `SOFT_GATE`（连续加权，数学上不塌缩）或
+> `CS_GROUP_RANK`（组内排名，全截面连续）。** 本算子保留仅为兼容历史因子复现。
+
+`alphaagent/factor/mining/tools/_precheck.py:9-29` 有同一份标定，并给出完整表格：
+
+| 常数簇占比 | 实际组数 | 判定(>=8) |
+|---|---|---|
+| 0% | 10 | OK |
+| 20% | 9 | OK |
+| **30%** | **8** | **OK（临界点）** |
+| 40% | 7 | COLLAPSE |
+| 50% | 6 | COLLAPSE |
+| 85% | 2 | COLLAPSE |
+
+`_precheck` 是**硬拦**的：`"blocked": True`、`"risk": "high"`、
+`_MAX_CONSTANT_CLUSTER = 0.3`。也就是说：新写一个 `neutral` 为常数的
+`GATED_SIGNAL(...)`，静态预检**零算力成本**就拒掉，并回传可抄写的替代写法。
+
+写入口这一层是好的。问题在下面五处。
+
+### 67.2 池里 7 处调用
+
+全池 152 个候选里，表达式含 `GATED_SIGNAL` 的共 **7 个**：
+
+| 因子 | `threshold` | `neutral` | 下游平滑 | `available` | `collapse_ratio` |
+|---|---|---|---|---|---|
+| `conc_gate_volshrunk` | 0.5 | 0 | 无 | **0.0** | **1.0** |
+| `predsurp_x_lowattn_gate` | 0.5 | 0 | 无 | **0.0** | **1.0** |
+| `inst_absorb_retail_panic_wma3` | 0.6 | 0.0 | `WMA(·, 3)` | **0.0** | **1.0** |
+| `clv_rev_gated_chip_wma3` | 0.6 | 0.0 | `WMA(·, 3)` | **0.0** | **0.9858** |
+| `vwap_smart_gated_wma14` | 0.5 | 0.0 | `WMA(·, 14)` | **1.0** | 无（≤0.5） |
+| `clv_rev_gated_chip60_wma16` | 0.6 | 0.0 | `WMA(·, 16)` | **1.0** | 无（≤0.5） |
+| `funda_oqual_x_lhbuy_gate_t90` | **0.9**（越界） | 0 | 无 | 1.0（`n_days=80`） | 无 |
+
+**4 个塌缩，2 个不塌缩。** 6 个合法 threshold 的调用里，断言说「每一次都必然」，
+实测有 2 次没有。
+
+### 67.3 新缺陷 DE：「每一次合法调用都必然塌缩」被仓库自己的候选池否证
+
+两个不塌缩的都合法，按上表常数簇占比应为 40%（→7 组 COLLAPSE）和 50%
+（→6 组 COLLAPSE），但实测**完整可分组、全样本 1619 个交易日**：
+
+- `vwap_smart_gated_wma14`：`threshold=0.5` ⇒ 常数簇 50%，实测 `available=1`、`n_days=1619`
+- `clv_rev_gated_chip60_wma16`：`threshold=0.6` ⇒ 常数簇 40%，实测 `available=1`、`n_days=1619`
+
+**区别只有一个：下游 `WMA` 窗口长度。**
+
+- `WMA(·, 14)` / `WMA(·, 16)` → 不塌缩
+- `WMA(·, 3)` → 塌缩（0.9858 / 1.0）
+- 无平滑 → 塌缩（1.0 / 1.0）
+
+**机制**：`GATED_SIGNAL` 每天把未激活端压成同一常数 0，激活端保留连续值。经过
+窗口 `W` 的移动平均后，某只股票当天的值是过去 `W` 天「激活 / 未激活」组合的加权，
+**可用取值数约按 `2^W` 展开**——`W=3` 最多 8 种组合，切不满 10 组；`W=14` 有
+16384 种，足够切满。所以塌不塌缩不是 `threshold` 的性质，而是
+**`threshold` 与下游平滑窗口的联合性质**。
+
+这个解释是机制推断（用 4 塌缩 / 2 不塌缩的排序验证过方向），不是逐日实测的组数
+分布。写在这里是为了说明「为什么 2 个会例外」，不当作已验证的定量关系。
+
+**因此这条断言的准确形式是**：`GATED_SIGNAL(neutral=常数)` 若下游不做足够长的平滑，
+必然塌缩。「每一次合法调用」这个全称量词是错的。
+
+而且 `_precheck` 看的是 AST 里 `neutral` 的常数簇占比，**看不见下游平滑**，
+于是**两个方向都错**：它会拦掉 `vwap_smart_gated_wma14` 这类实际可用的写法，
+也会放行 `WMA(·, 3)` 这种必然塌缩的写法。
+
+> 复核问 ㉓（「这个判据在当前样本量下能不能给出正确答案」）与 ㉕（「我这个判据
+> 有反方向的失败模式吗」）在这里同时命中。这条断言的原始标定是单点的
+> （测 `threshold` → 直接看 `qcut` 组数），没有经过下游算子，于是把「算子本身的
+> 性质」写成了「整条表达式的性质」。
+
+### 67.4 新缺陷 DF：`collapse_ratio` 声明 30%，实际生效 50%
+
+`alphaagent/factor/metrics/portfolio.py` 里 `collapse_days / processed_days` 有两个
+返回点，**都不在成功分支**：
+
+- `:503-511` —— `n_days == 0`（有处理过天数但全部塌缩）⇒ 比值必为 1.0
+- `:524` 注释「阈值为 50%：过半交易日无法稳定分箱」；
+  `:525` `if processed_days > 0 and collapse_days / processed_days > COLLAPSE_RATIO_UNAVAILABLE`
+  （修复前是裸 `0.5`）⇒ `:526-535` 才带这个键
+
+成功分支（`:547` 起的返回字典）**原本完全没有 `collapse_ratio`**。于是：
+
+- `alphaagent/factor/mining/delivery/delivery_checker.py:482-484`
+  `if collapse_ratio is not None and ... > 0.30: reasons.append(...)`
+- `alphaagent/factor/mining/eval/service.py:41-42`
+  `# 与 delivery_checker 的 collapse_ratio 门槛同源，杜绝口径漂移。`
+  `_COLLAPSE_GATE_LIMIT = 0.30`，`:313-314` 读 `qp.get("collapse_ratio")`
+
+**两处都写着 0.30，都拿 `None` 做 `is not None` 守卫——落在 `(0.30, 0.50]`
+区间的因子拿到 `None`，两道门槛都不触发。** 声明的阈值 0.30，实际生效 0.50。
+
+`:41` 那句「同源，杜绝口径漂移」在字面上成立（两处都读同一个键），但它防的是
+**两处代码写不同常数**，防不住**那个键在大多数情况下根本不存在**。
+这是本项目反复出现的「同名不同口径」（核心论点第 92 条）的第 N 次复现。
+
+**追溯影响 = 0**：现有 152 池里带 `collapse_ratio` 的 6 个因子，比值分别是
+`0.9858 / 1.0 / 1.0 / 1.0 / 1.0 / 1.0`，全部 > 0.5，**没有一个落在
+`(0.30, 0.50]`**。所以这条错误从未被任何产物暴露——它是一条**还没咬到人的
+错误**，但下一次就会咬到。
+
+### 67.5 新缺陷 DG：59.3% 的多头组年化超额是伪造的
+
+`clv_rev_gated_chip_wma3` 的元数据自相矛盾：
+
+- `metrics.quantile_portfolio`：`available=0.0`、
+  `error="insufficient_distinct_values"`、`collapse_ratio=0.9858`，原文
+  「因子截面离散度不足：**1598/1621 天**因分箱塌缩跳过（每天唯一值少于 10 组），
+  等频十分位组合指标不可信」
+- `metrics.long_group_annual_excess_return`：**`+0.5931`（59.3%）**
+
+同一个因子、同一份 metrics，一个说「分位组合指标不可信」，另一个报出 59.3%。
+原因是 `alphaagent/factor/metrics/ic.py` 的 `annualized_long_group_excess_return`
+**完全没有塌缩检测**（修复前）：
+
+```python
+try:
+    bins = pd.qcut(pd.Series(xf), n_deciles, labels=False, duplicates="drop")
+except ValueError:
+    bins = pd.qcut(pd.Series(xf).rank(method="first"), n_deciles, labels=False, duplicates="drop")
+valid_bins = np.asarray(bins, dtype=float)
+if not np.isfinite(valid_bins).any():
+    continue
+chosen = np.nanmax(valid_bins) if direction >= 0 else np.nanmin(valid_bins)
+```
+
+两条路径都在伪造：
+
+1. `duplicates="drop"` —— 塌缩时**静默减少箱数**，`chosen = np.nanmax(valid_bins)`
+   取到的是「现存最高箱」，不是最高十分位。只剩 2 箱时它就是「上半截」。
+2. `except ValueError` —— 整天同值时 `qcut` 建不出边界抛错，这里回落到
+   `rank(method="first")`。它**按索引顺序打破并列**，于是常数簇被切成 10 个
+   「伪十分位」，最高组就是**按 `instrument` 排序的前 10%**——一个系统性、
+   与因子值无关的选股偏差，不是随机噪声。
+
+`clv_rev_gated_chip_wma3` 的 `WMA(·, 3)` 让截面每天只剩 2-3 个唯一值，正好落进
+第 2 条路径。59.3% 是这么来的。
+
+**它不是准入门槛**（`delivery_criteria.py:108-113` 已明确把它列为「已移除的
+摆设/失真门槛」，理由是「毛值十分组口径系统性高估可交易性」）。所以这不是
+**准入**错误，但它是**信息**错误。它的消费者有五个：
+
+| 位置 | 用途 |
+|---|---|
+| `alphaagent/factor/ingest.py:184` | 生产（写入 metrics） |
+| `alphaagent/factor/mining/prompt/modules/tool_contracts.py:31` | **`submit_factor` 返回字段清单，模型看得到** |
+| `alphaagent/factor/mining/memory/schema.py:747` | 落库字段 |
+| `alphaagent/factor/mining/memory/advisory.py:90-93` | **前端排序列 `annualized_excess_return` 的回退值**（见 67.6） |
+| `scripts/blind_test_factors.py:244` | 盲测报告的 `test_long_excess` 一列 |
+
+一个 100% 塌缩的因子，把 59.3% 报给模型，模型得到的结论是「这个方向极好，
+只是净值回测那步没过」。**这正是「在必然失败的结构上自旋」的成本来源**——
+`eval/service.py:308-311` 的注释自己记了这件事：
+
+> 此前只读 turnover、把同一份结果里的 `collapse_ratio` 丢弃，导致模型在探索期
+> 拿到虚高 IC（lite 只看 core，不含分箱），一路自旋到 submit 才被 decile_collapse 拦下。
+
+那条修复（2026-09-27）只加了 `collapse_ratio` 预筛短路，**没有修
+`long_group_annual_excess_return` 这个数字本身**。预筛能拦住「继续变异」，
+但拦不住模型第一次看到 59.3% 时形成的判断。
+
+### 67.6 新缺陷 DH：一个叫「年化超额」的前端列，实际是毛值十分组多头超额
+
+`advisory.py:67-98` 是前端 `recent()` 表格的**服务端排序列白名单**，注释写着
+「覆盖率/年化超额存在双键（新键缺失时回退旧键）」：
+
+```python
+"annualized_excess_return": (
+    "COALESCE(CAST(json_extract(metrics_json, '$.annualized_excess_return') AS REAL), "
+    "CAST(json_extract(metrics_json, '$.long_group_annual_excess_return') AS REAL))"
+),
+```
+
+**实测 152 个因子里含 `annualized_excess_return` 的是 0 个，含
+`long_group_annual_excess_return` 的是 152 个。** 也就是说 COALESCE 的
+**第一个分支永远走不到**，「双键」实际上是一个键挂两个名字。
+
+后果：前端那列「年化超额」，排的是**毛值十分组多头超额**——一个已被
+`delivery_criteria` 明确判定「系统性高估可交易性」而移出准入的量。
+两者语义不同：`excess_annual` 是净值口径的组合超额（含成本、含选股与权重），
+`long_group_annual_excess_return` 是毛值、等权、十分位最高组的超额（不含成本、
+不含可交易性筛选）。对 67.5 的 6 个因子，后者的值是伪造的。
+
+按「总部是 A、实际是 B」这个标准，这是一次口径替换，不只是命名含糊。
+
+### 67.7 新缺陷 DI：`collapse_ratio` 的「10 组」与 stage_one 的「8 组」是两个口径
+
+`delivery_checker.py:475-484` 里连续两个检查，看起来是同一件事，实际不是：
+
+```python
+# 分箱塌缩防御（2026-09-15，decile_collapse_spec）：
+dml = metrics_train.get("decile_mean_label")
+if isinstance(dml, (list, dict)):
+    n_bins = len(dml)
+    if n_bins < 8:
+        reasons.append(f"decile_bins={n_bins} < 8 (等频十分位严重塌缩，极端组失真不可信)")
+collapse_ratio = qp.get("collapse_ratio") if isinstance(qp, dict) else None
+if collapse_ratio is not None and np.isfinite(float(collapse_ratio)) and float(collapse_ratio) > 0.30:
+    reasons.append(f"decile_collapse_ratio={float(collapse_ratio):.2f} > 0.30 (截面常数簇扎堆导致分箱频繁塌缩)")
+```
+
+- 第一个统计的是**聚合 `decile_mean_label` 的长度** < 8
+- 第二个统计的是**逐日唯一值 < 10 的天数占比** > 30%
+
+一个因子可以有 30% 的交易日只有 9 个唯一值（`collapse_ratio = 0.30`，边界上），
+而它每天的组数都 ≥ 8 —— 第一个检查完全不会触发。
+
+所以 `eval/service.py:319-324` 那句 `collapse_hint`：
+
+> 分箱塌缩：X% 的交易日十分位组数不足 10（截面常数簇扎堆）。
+> **该结构在 stage_one（要求组数 ≥ 8）必然失败**，不必继续变异。
+
+**「必然」是过度断言。** 它把一个「逐日 <10 组」的比例，直接推成「聚合 <8 组」。
+在 30%~50% 这个区间，这个推理不成立。
+
+这一条与 67.3 是同一个错误的两种形态：**把「某个数的性质」写成「整条链的性质」**。
+
+### 67.8 为什么一直没被发现：一个名不符实的绿测试
+
+`tests/test_eval_dedup_and_collapse.py:74-92`：
+
+```python
+def test_partial_collapse_still_available(self):
+    """部分天塌缩（<50%）→ 仍可用（跳过塌缩天），并记录 collapse_ratio。"""
+    ...
+    assert out["available"] is True
+    # 60 天 - 10 塌缩天 - 尾部 label NaN 的 2 天 = 48 天有效
+    assert out["n_days"] == 48
+```
+
+**docstring 写着「并记录 `collapse_ratio`」，断言里从来没有检查过这个字段。**
+测试是绿的，名字给了「这项已被验证」的信心，而被验证的只有 `available` 与
+`n_days`。缺键因此活了三个月（`delivery_checker.py:475` 记录的规格日期是
+2026-09-15）。
+
+这是「假绿」的第三种形态（R42 是 pytest glob 匹配不到文件；§57.4 是断言过宽）：
+**测试名与断言不一致，名字承诺的覆盖面大于断言实际覆盖的覆盖面。**
+
+`tests/test_decile_collapse_guard.py` 是另一种情形：它构造
+`{"quantile_portfolio": {"collapse_ratio": 0.60}}` **手写字典**，因此从来不经过
+`portfolio.py` 的返回路径——**门槛侧被测了，生产侧没被联动**。0.60 这个数永远
+> 0.5，所以它也永远碰不到 `(0.30, 0.50]` 那个真正的盲区。
+
+### 67.9 新缺陷 DC：池里存着当前代码无法求值的表达式
+
+同一类「存量没被回扫」的另一面。`funda_oqual_x_lhbuy_gate_t90` 的表达式是
+`GATED_SIGNAL(oqual, lh_r, 0.9, true, 0)`，而 `operators.py:2597` 的校验是
+`if not (0.5 <= q <= 0.85): raise ValueError(...)`。
+
+`threshold=0.9` 越界 ⇒ 求值抛 `MultiLineFactorEvalError`。全池 7 个
+`GATED_SIGNAL` 调用点里**只有这 1 个越界**，其余 6 个都在合法区间内——
+也就是说**它不是一类问题，就是一个孤例**。
+
+它的 `promotion_status` 是 `engine_gate_failed`，已经是死因子；但 `metrics`
+还在（`quantile_portfolio.available=1`、`n_days=80`），来自允许 `0.9` 的旧版本。
+三重痕迹叠加：**死状态 + 活指标 + 当前代码求值即崩**。
+
+发现路径值得记一笔：OOS 消融跑到第 24 个因子时打出一行 `求值失败`，
+stderr 是空的——因为驱动脚本把异常吞进 `rec["error"]` 而不打印。也就是**任何
+按池遍历的批量任务都会在这一格静默跳过，日志里只留三个字**。
+
+**未决问题**（本节不回答）：`collect_factor_entries` 消费的是全池 152 个
+（含这个不可求值的），它是静默跳过还是整体报错？ML 组合训练用的正是这条路径。
+
+### 67.10 共同病根：入口守住了，存量从未回扫
+
+五个缺陷（DC 不可求值 / DE 绝对断言被否证 / DF 30% 门槛不可达 / DG 59.3% 伪造 /
+DH 年化超额被替换 / DI 两个组数口径混用）指向同一件事：
+
+> **静态预检（`_precheck`）与动态门槛（`delivery_checker` / `eval` 预筛）
+> 都只在「写入时」或「评估时」生效，没有任何机制对已存在的候选池做一次重新校验。**
+
+`scripts/rescreen_candidate_pool.py` 存在，但它复用的是 `DeliveryChecker`——
+也就是**依然读 `quantile_portfolio.collapse_ratio`**，依然受 DF 影响；
+且它不重新求值（抓不到 DC），不重算 `long_group_annual_excess_return`
+（抓不到 DG），也不碰前端排序列（抓不到 DH）。**重筛工具本身就在同一条盲区里。**
+
+### 67.11 已实现的修法
+
+三处改动，都在 `fix/decile-collapse-ratio` 分支：
+
+1. **`alphaagent/factor/metrics/_core.py` 新增 `COLLAPSE_RATIO_UNAVAILABLE = 0.5`**，
+   注释写清它有**两个**消费者（`quantile_portfolio_metrics` 与
+   `annualized_long_group_excess_return`），必须同源，否则又是一次
+   「同名不同口径」。放在 `_core.py` 是因为它只 import numpy/pandas、没有环依赖，
+   而两个消费者本来就从这里 import。
+2. **`portfolio.py` 成功分支补 `collapse_ratio`**（真值
+   `round(collapse_days / processed_days, 4)`；`processed_days == 0` 时为 `None`）。
+   这使 `delivery_checker` / `eval` 预筛声明的 `> 0.30` **第一次真正可触发**；
+   `:524` 那条注释里的裸 `0.5` 改为引用常量。
+3. **`ic.py::annualized_long_group_excess_return` 加塌缩检测**：删掉
+   `rank(method="first")` 兜底；`duplicates="drop"` 后实际组数 `< n_deciles`
+   的天计入塌缩并**跳过**（不是减箱计入）；塌缩占比
+   `> COLLAPSE_RATIO_UNAVAILABLE` 时返回 `nan`。与 `quantile_portfolio` 同判据、
+   同常量。
+
+**口径变化必须说清**：第 3 条会改变**所有**含塌缩天的因子的
+`long_group_annual_excess_return`（此前那些天用降级箱数计入，此后跳过）。
+该指标**不是准入门槛**（`delivery_criteria.py:108-113` 已移除），影响面是
+prompt / 记忆 / 前端排序列 / 盲测报告这类信息字段。全塌缩因子从「59.3%」变成
+「无值」是**修正**，不是回归。
+
+新增 `tests/test_decile_collapse_ratio_contract.py`（11 个用例），覆盖：
+
+- `COLLAPSE_RATIO_UNAVAILABLE == 0.5`（常量存在且值对）
+- 干净因子 → `collapse_ratio == 0.0`
+- 10/58 塌缩 → 成功分支报 `0.1724`（修复前 KeyError）
+- **24/58 = 0.4138 落在 `(0.30, 0.50]` ⇒ 键必须存在且 `> 0.30`**（修复主目标）
+- 全塌缩 → `available=False` + `collapse_ratio == 1.0`
+- 常数因子 / 两值因子 → `long_group_ea` 为 `nan`（修复前是伪造数字）
+- `> 0.5` 塌缩 → `nan`；`≤ 0.5` → 有限值
+- **「跳过」而非「降级减箱」**：把塌缩天整段从面板删掉，结果必须与「跳过」完全一致
+  （这条锁死实现方式：减箱会用到这些天，删掉就会变值）
+- 方向翻转仍生效
+
+并给 `test_partial_collapse_still_available` 补上它 docstring 承诺的那条断言。
+
+### 67.12 新缺陷 DJ：主分支上挂着 3 个红测试
+
+为验证本次改动无回归，跑了 10 个相关测试文件。3 个失败，**用 `git stash` 回到
+改动前重跑，同样 3 个失败**——与本次改动无关，是基线就红的：
+
+| 用例 | 现象 |
+|---|---|
+| `test_promotion_metrics_patch.py::test_eg_patch_none_and_empty` | 断言 `_eg_metrics_patch(None) is None`，实际返回 `{'engine_gate_present': False, 'engine_gate_status': 'missing'}` |
+| `test_depth_curve.py::test_tradable_mask_liquidity` | `depth_curve_tradable` 为 `None` |
+| `test_depth_curve.py::test_quantile_portfolio_plugin_depth_lens` | 同上 |
+
+第一个是**契约漂移**：代码侧新增了「缺失即上报 `engine_gate_present: False`」
+的行为，测试仍断言旧契约。后两个说明 `depth_curve_tradable` 这条深度可交易性曲线
+**静默变成 `None`**——而它是 §48「alpha 集中在极端尾部 / 深度问题」那条诊断的
+输入之一。三条都不在本次范围，登记待查。
+
+### 67.13 与「效果太差」的关系：不是主因，是唯一「确定能修」的那块
+
+按比例算：塌缩因子 **6/152 = 3.9%**，其中与 `GATED_SIGNAL` 相关的 4 个。
+相对 §34 的 13pp 毛 alpha 缺口、§66 的 `SR` 9.02 倍差距，**它不是「效果太差」
+的主因**——说它是主因就是又把局部当整体（缺陷 CZ 的形态）。
+
+它值得单写一节，是因为三件事同时成立：
+
+1. **错误是确定的**：59.3% 与 `available=0` 并存，不需要任何假设就能判为错。
+2. **修法是确定的**：同判据、同常量、11 个测试锁死，不涉及任何
+   「也许能提 alpha」的赌注。
+3. **它是「效果无法被测量」的一部分**：模型看到 59.3% 会继续在这个方向投产能，
+   而方向本身在结构上不可能过。§65 说「效果无法被测量」——被伪造数字污染的
+   信息流，正是让「跑更多实验」既贵又无效的机制之一。
+
+正确定位是：**在讨论「怎么把 `SR` 提高 9 倍」之前，先把已经算错的数字修对。**
+修它不会让 `t_agg` 从 0.2023 变成 1.645，但会让后续每一次实验的输入是干净的。
+
+### 67.14 §36.7 清单加第 26 问
+
+> **㉖ 「我这个判据是不是只在某个特定下游接法下成立？」**
+>
+> `GATED_SIGNAL` 的塌缩标定只测了「算子直接输出 → `qcut`」，没有接下游 `WMA`。
+> 于是把「算子的性质」写成了「整条表达式的性质」，全称量词「每一次合法调用都
+> 必然塌缩」被仓库自己的候选池否证（4 塌缩 / 2 不塌缩）。静态预检按 `neutral`
+> 常数簇占比判定、不感知下游平滑，因此**两个方向都错**：拦掉可用的
+> （`WMA 14/16`），放行必塌的（`WMA 3`）。
+>
+> 检查方式：写任何「X 必然导致 Y」的判据时，先在**真实池子**里找反例——
+> 本仓库的候选池就是最方便的反例集。找不到反例才算「必然」。
+
+### 67.15 §67 的一句话
+
+**`GATED_SIGNAL` 的「必然塌缩」被它自己的候选池否证（4 塌缩 / 2 不塌缩，分水岭是
+下游 `WMA` 窗口）；`collapse_ratio` 只在「已判不可用」时才返回，让两道写着 30% 的
+门槛实际生效于 50%；`annualized_long_group_excess_return` 用 `duplicates="drop"`
+与 `rank(method="first")` 把常数簇伪造成十分位，让一个
+`collapse_ratio=0.9858 / available=0` 的因子报出 59.3% 的多头超额；前端那列
+「年化超额」因为 COALESCE 永远回退，排的就是这个曾被判定「系统性高估」的毛值量。**
+六个缺陷的共同病根：入口守住了，存量从未回扫，而重筛工具复用同一条盲区。
