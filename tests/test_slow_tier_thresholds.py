@@ -186,8 +186,10 @@ def test_fundamental_scale_free_matches_monthly() -> None:
         assert _get(fund, path, key) == _get(m20, path, key), f"{path}.{key} 应同值"
     eg_f = (fund["delivery_policy"]["production"] or {}).get("engine_gate") or {}
     eg_m = (m20["delivery_policy"]["production"] or {}).get("engine_gate") or {}
-    assert eg_f["min_excess_annual"] == eg_m["min_excess_annual"] == 0.03
-    assert eg_f["min_excess_sharpe"] == eg_m["min_excess_sharpe"] == 0.5
+    # 2026-12-12（缺陷 DQ，docs §70.21）：超额两阈值降级为记录量 ⇒ 两档均为 None，
+    # 仍然一致（"尺度无关项同值"这条规则不变，只是同值变成了 None）。
+    assert eg_f["min_excess_annual"] is None and eg_m["min_excess_annual"] is None
+    assert eg_f["min_excess_sharpe"] is None and eg_m["min_excess_sharpe"] is None
     pd_f = (fund["delivery_policy"]["production"] or {})
     pd_m = (m20["delivery_policy"]["production"] or {})
     assert pd_f["max_winsorized_abs_ic_decay"] == pd_m["max_winsorized_abs_ic_decay"] == 0.10

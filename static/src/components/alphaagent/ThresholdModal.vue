@@ -135,10 +135,10 @@
               <label>参与率 ≤
                 <input type="number" step="0.01" min="0.001" class="threshold-input" v-model.number="thresholdDraft.delivery_policy.production.engine_gate.max_participation">
               </label>
-              <label>净超额年化 ≥
+              <label>净超额年化 ≥（留空 = 仅记录）
                 <input type="number" step="0.01" class="threshold-input" v-model.number="thresholdDraft.delivery_policy.production.engine_gate.min_excess_annual">
               </label>
-              <label>超额夏普 ≥
+              <label>超额夏普 ≥（留空 = 仅记录）
                 <input type="number" step="0.05" class="threshold-input" v-model.number="thresholdDraft.delivery_policy.production.engine_gate.min_excess_sharpe">
               </label>
               <label>最大回撤 ≤（留空 = 仅记录）

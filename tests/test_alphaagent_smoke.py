@@ -166,10 +166,10 @@ class TestResearchSpec:
 
         # 换手性硬门：与 technical_monthly 同值
         assert fund["delivery_policy"]["candidate"]["min_cs_autocorr"] == m20["delivery_policy"]["candidate"]["min_cs_autocorr"] == 0.18
-        # engine_gate：月频、年化 0.03/夏普 0.5，与 technical_monthly（及 technical）一致
+        # engine_gate：月频；超额两阈值已降级为记录量（None，缺陷 DQ / docs §70.21）
         assert fund["delivery_policy"]["production"]["engine_gate"]["freq"] == "monthly"
-        assert fund["delivery_policy"]["production"]["engine_gate"]["min_excess_annual"] == 0.03
-        assert fund["delivery_policy"]["production"]["engine_gate"]["min_excess_sharpe"] == 0.5
+        assert fund["delivery_policy"]["production"]["engine_gate"]["min_excess_annual"] is None
+        assert fund["delivery_policy"]["production"]["engine_gate"]["min_excess_sharpe"] is None
         assert fund["delivery_policy"]["production"]["max_winsorized_abs_ic_decay"] == 0.10
 
     def test_fundamental_override_preserves_defaults(self) -> None:
@@ -178,7 +178,8 @@ class TestResearchSpec:
         fund = normalize_research_spec({"research_mode": "fundamental"})
         assert fund["delivery_policy"]["candidate"]["min_abs_ic"] == 0.053
         assert fund["delivery_policy"]["production"]["min_train_abs_ic"] == 0.0663
-        assert fund["delivery_policy"]["production"]["engine_gate"]["min_excess_annual"] == 0.03
+        # 超额阈值已降级为记录量（None），与 technical_monthly 一致（缺陷 DQ）
+        assert fund["delivery_policy"]["production"]["engine_gate"]["min_excess_annual"] is None
 
     def test_invalid_mode_raises(self) -> None:
         with pytest.raises(ValueError):

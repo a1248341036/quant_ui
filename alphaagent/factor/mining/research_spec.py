@@ -939,17 +939,19 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
         eg["freq"] = str(eg["freq"]).lower()
         if eg["freq"] not in eg["allowed_freqs"]:
             raise ValueError("research_spec.engine_gate.freq_not_in_allowed")
-    for key in ("min_excess_annual",):
-        eg[key] = _bounded_number(eg.get(key), f"engine_gate.{key}", -1, 5)
-    # 回撤/夏普/重叠四个阈值（2026-12-12）：`max_drawdown` 默认已降级为记录量
-    # （None，见 EngineGateCriteria 注释与 docs §70.14），前端表单留空时传回的是
-    # 空串 —— 必须归一成 None（不设门），否则 `_bounded_number("")` 直接报错或
-    # 更糟：把空串当 0 解释成「回撤必须为 0」，等于全拒。
-    for key in ("min_excess_sharpe", "max_drawdown", "max_excess_drawdown", "min_daily_overlap"):
+    # 五个净值阈值（2026-12-12）：`max_drawdown` 与 `min_excess_annual` /
+    # `min_excess_sharpe` 默认均已降级为**记录量**（None；见 EngineGateCriteria
+    # 注释、docs §70.14 与 §70.21/缺陷 DQ），前端表单留空时传回的是空串 ——
+    # 必须归一成 None（不设门），否则 `_bounded_number("")` 直接报错或更糟：
+    # 把空串当 0 解释成「回撤必须为 0 / 超额必须 >= 0」，等于全拒。
+    # 超额两项允许负值（排序诊断用得到），回撤/重叠仍限非负。
+    for key in ("min_excess_annual", "min_excess_sharpe", "max_drawdown",
+                "max_excess_drawdown", "min_daily_overlap"):
         if isinstance(eg.get(key), str) and eg.get(key).strip() == "":
             eg[key] = None
         if eg.get(key) is not None:
-            eg[key] = _bounded_number(eg.get(key), f"engine_gate.{key}", 0, 10)
+            _lo = -1.0 if key in ("min_excess_annual", "min_excess_sharpe") else 0.0
+            eg[key] = _bounded_number(eg.get(key), f"engine_gate.{key}", _lo, 10)
     if eg.get("min_invested_ratio") is not None:
         eg["min_invested_ratio"] = _bounded_number(eg.get("min_invested_ratio"), "engine_gate.min_invested_ratio", 0, 1)
     if eg.get("capital") is not None:

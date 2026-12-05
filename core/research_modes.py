@@ -116,8 +116,13 @@ _MONTHLY_20D_OVERRIDES: dict[str, dict] = {
     },
     "engine_gate_overrides": {
         "freq": "monthly",
-        "min_excess_annual": 0.03,    # 与 technical 同值（消除基本面档独有放宽 0.02）
-        "min_excess_sharpe": 0.5,     # 与 technical 同值（消除基本面档独有放宽 0.4）
+        # 2026-12-12（缺陷 DQ，docs §70.21）：月频两档的净值超额阈值**降级为记录量**
+        # （None = 不设门），与 `EngineGateCriteria` 的默认一致。原来的 0.03/0.5
+        # 在这两档里靠 "与 technical 同值" 对齐，但两者在 1.98 年裁决窗口里的
+        # 标准误分别是 38pp / 0.754（阈值只有 0.08 / 0.33 个 SE）——对齐一个
+        # 没有分辨力的刻度没有意义。要恢复硬门在这里显式写数字即可。
+        "min_excess_annual": None,
+        "min_excess_sharpe": None,
         "allowed_freqs": ["monthly"],
     },
     "blind_test_overrides": {

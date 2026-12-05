@@ -275,8 +275,10 @@ def test_fundamental_criteria_prompt_reflects_mode():
     assert c.production.min_train_abs_ic == 0.0663 == mc.production.min_train_abs_ic
     assert c.production.min_train_icir == 0.6964 == mc.production.min_train_icir
     assert c.engine_gate.freq == "monthly"
-    assert c.engine_gate.min_excess_annual == 0.03 == mc.engine_gate.min_excess_annual
-    assert c.engine_gate.min_excess_sharpe == 0.5 == mc.engine_gate.min_excess_sharpe
+    # 2026-12-12（缺陷 DQ，docs §70.21）：超额两阈值降级为记录量 ⇒ None，
+    # 两档仍然一致（判据口径同步，而不是各自写一个没有分辨力的数）。
+    assert c.engine_gate.min_excess_annual is None and mc.engine_gate.min_excess_annual is None
+    assert c.engine_gate.min_excess_sharpe is None and mc.engine_gate.min_excess_sharpe is None
 
     text = c.to_prompt_text()
     assert "0.0398" in text and "0.65" in text and "monthly" in text

@@ -434,20 +434,32 @@ def run_engine_gate(
     # （AGENTS.md「统一配置中心纪律」）。
     enforce_nav = bool(policy.get("enforce_nav_gates", True))
 
-    # 净值超额年化（vs 全市场等权基准，扣全费）：alpha 的核心裁决项
+    # 两个净值真值（供判据与返回值共用）
     excess = m.get("超额年化")
-    if "min_excess_annual" in policy:
-        thr = float(policy["min_excess_annual"])
-        thresholds["min_excess_annual"] = thr
+    exc_sharpe = m.get("超额夏普")
+
+    # 净值超额年化（vs 全市场等权基准，扣全费）。
+    # 2026-12-12 起**默认降级为记录量**（缺陷 DQ，docs §70.21）：policy 里没有该键
+    # （或为 None）时不裁决，但 thresholds 必须显式写 None——让「没检查」与
+    # 「检查通过」在产物里可区分（缺陷 BQ/BQ 的教训）。显式写数字才恢复硬门。
+    #
+    # 【为什么】该量在 1.98 年裁决窗口的 SE ≈ 38pp，阈值 3% 只有 0.08 个标准误；
+    # 全池 151 个实测中位 −11.48%、最大 +63.26%，整条分布躺在 ±1SE 内 ⇒
+    # 阈值切的是噪声。参数与证据见 EngineGateCriteria.min_excess_annual 注释。
+    thresholds["min_excess_annual"] = policy.get("min_excess_annual")
+    if thresholds["min_excess_annual"] is not None:
+        thr = float(thresholds["min_excess_annual"])
         if enforce_nav and (excess is None or not np.isfinite(float(excess)) or float(excess) < thr):
             reasons.append("excess_annual")
 
     # 超额夏普（active NAV 口径）：替代旧的绝对夏普门——样本含熊市时
     # 绝对收益/绝对夏普门会把所有因子拒之门外，与 alpha 无关。
-    exc_sharpe = m.get("超额夏普")
-    if policy.get("min_excess_sharpe") is not None:
-        thr = float(policy["min_excess_sharpe"])
-        thresholds["min_excess_sharpe"] = thr
+    # 2026-12-12 起同样**默认降级为记录量**（缺陷 DQ）：该量在 T=1.98 年的
+    # Lo(2002) SE = 0.754，阈值 0.5 只有 0.33 个标准误，2SE 噪声底 1.5~1.85，
+    # 而全池四角实测最大值仅 1.358 ⇒ 没有一个因子能触及噪声底。
+    thresholds["min_excess_sharpe"] = policy.get("min_excess_sharpe")
+    if thresholds["min_excess_sharpe"] is not None:
+        thr = float(thresholds["min_excess_sharpe"])
         if enforce_nav and (exc_sharpe is None or not np.isfinite(float(exc_sharpe)) or float(exc_sharpe) < thr):
             reasons.append("excess_sharpe")
 

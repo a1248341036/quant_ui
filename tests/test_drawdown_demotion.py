@@ -44,9 +44,12 @@ def test_default_is_none_and_absent_from_spec():
     assert EngineGateCriteria().max_drawdown is None
     eg = DeliveryCriteria.defaults().engine_gate_dict()
     assert "max_drawdown" not in eg, eg.get("max_drawdown")
-    # 对照：同组其他收益类判据仍在（证明过滤只作用于 None，不是整字段丢失）
-    assert eg["min_excess_annual"] == EngineGateCriteria().min_excess_annual
-    assert eg["min_excess_sharpe"] == EngineGateCriteria().min_excess_sharpe
+    # 2026-12-12（缺陷 DQ，docs §70.21）：两个超额阈值同样降级为记录量 ⇒
+    # 也一并不进 spec 字典。这里改成「同组仍有一项非 None 的收益类判据在」
+    # 的对照，证明过滤只作用于 None，而不是整组字段丢失。
+    assert "min_excess_annual" not in eg
+    assert "min_excess_sharpe" not in eg
+    assert eg["min_invested_ratio"] == EngineGateCriteria().min_invested_ratio
 
 
 def test_effective_spec_has_no_drawdown_threshold():

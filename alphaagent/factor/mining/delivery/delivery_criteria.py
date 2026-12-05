@@ -227,8 +227,41 @@ class EngineGateCriteria:
     # 0.0 = 不按分位剔除，只由 min_am20_yuan 兜底（实测负流动性因子的最优档，
     # 见 docs 12.15；ML 门禁必须显式用这个值）。
     amount_q: float | None = None
-    min_excess_annual: float = trading_config.GATE_MIN_EXCESS_ANNUAL
-    min_excess_sharpe: float = trading_config.GATE_MIN_EXCESS_SHARPE
+    # ── 净超额年化门槛：**降级为记录量**（2026-12-12，docs §70.21，缺陷 DQ）
+    # None = 不启用（默认）：超额照算、照落 `metrics`/`ruler`/`diagnostics`，
+    # 但**不产生 `excess_annual` fail_reason**。显式写数字才恢复硬门
+    # （老口径 0.03 = `trading_config.GATE_MIN_EXCESS_ANNUAL`，该常量保留为
+    # 「要恢复时的参照值」，**不再是默认**）。
+    #
+    # 【为什么降级：这个量的估计噪声是阈值的 12 倍】
+    # 裁决窗口是 val 段 483 个交易日 ⇒ T = 483/244 = **1.98 年**。该窗口下
+    # 年化超额的抽样标准误 ≈ 超额波动/√T；本库实测超额波动中位 40~55%/年
+    # ⇒ **SE ≈ 38pp**，而阈值是 3% ⇒ **阈值只有 0.08 个标准误**。
+    # 全池 151 个（生产口径 aq0.2/st1）`excess_annual` 中位 −11.48%、最大 +63.26%，
+    # 整条分布都躺在 ±1SE 里 ⇒ 「过 3%」与「不过 3%」的差别不含统计信息。
+    # 注意这与 DM（回撤阈值 0.30 落在分布左尾之外）**不是同一类错**：
+    # DM 是阈值位置错，这条是**量的精密度不够**，调阈值治不了——
+    # 调到 +20% 等于全拒，调到 −20% 等于全收。
+    #
+    # 【怎么变精密】只有两条路，都不在本字段里：
+    #   ① 拉长裁决窗口：T 1.98 → 7.16 年时 es=0.5 的 2SE 从 1.508 降到 0.793；
+    #   ② 提高持仓名数（`top_n` 5 → 20）：不降 Lo-SE（那是 T 的函数），
+    #      但把厚尾从「单票决定」拉回「组合决定」，让 iid 近似站得住、
+    #      超额波动从 50% 降到 15~20%，SE 同步降 2~3 倍。
+    #      ⚠ 这与 AGENTS.md「不要再试的方向」里的「提高分散度」不是同一件事：
+    #      那 36 条否证的是**加腿/加策略**的同质化分散，这里是同一因子内部的宽度。
+    # 判定逻辑仍在 `engine_gate._evaluate` 里，未删除。
+    min_excess_annual: float | None = None
+    # ── 超额夏普门槛：**降级为记录量**（同上，docs §70.21，缺陷 DQ）
+    # None = 不启用（默认）。老口径 0.5 = `trading_config.GATE_MIN_EXCESS_SHARPE`。
+    #
+    # 【为什么降级】Lo(2002) SE ≈ √((1+SR²/2)/T)。T=1.98 年、SR=0.5 时
+    # **SE = 0.754 ⇒ 阈值 0.5 只有 0.33 个标准误**；2SE「噪声底」= 1.508，
+    # SR=1.174 时 1.847。而全池 151 个、四个口径角实测 `excess_sharpe`
+    # **最大值只有 1.358（研究）/ 1.174（生产），没有任何一个触及自身噪声底**。
+    # `engine_gate._build_ruler` 早就在算这个数（`excess_sharpe_noise_floor`）
+    # 并注明「纯标记，不参与裁决」——本字段的降级就是把那句注释落到判定侧。
+    min_excess_sharpe: float | None = None
     # ── 绝对回撤门槛：**降级为记录量**（2026-12-12 用户定调，docs §70.14，缺陷 DM）
     # None = 不启用（默认）：`max_drawdown` 照常由引擎算出并落进
     # `ruler`/`metrics`/`diagnostics`，但**不产生 `max_drawdown` fail_reason**。
@@ -654,6 +687,18 @@ class DeliveryCriteria:
         else:
             turnover_txt = "单因子换手不设门（ML 终局口径，组合层消化）"
         if eg.enforce_nav_gates:
+            # 净超额年化 / 超额夏普同样按「是否有阈值」三分支（2026-12-12 降级为
+            # 记录，docs §70.21）：两个量在 1.98 年裁决窗口里的标准误分别是
+            # 阈值的 12 倍与 3 倍 ⇒ 默认不裁决，必须明说，否则模型会以为
+            # 有一道看不见的超额门。
+            def _nav_item(name: str, thr, unit: str) -> str:
+                if thr is None:
+                    return f"{name}仅记录、不裁决"
+                val = _pct(thr) if unit == "pct" else f"{thr}"
+                return f"{name} >= {val}"
+
+            nav_ex = _nav_item("净超额年化", eg.min_excess_annual, "pct")
+            nav_es = _nav_item("超额夏普", eg.min_excess_sharpe, "raw")
             # 回撤项按「是否有阈值」三分支（2026-12-12 降级为记录）：None 时
             # 必须明说「只记录不裁决」，否则模型会以为有一道看不见的回撤门。
             dd_txt = (
@@ -661,10 +706,7 @@ class DeliveryCriteria:
                 if eg.max_drawdown is not None
                 else "回撤仅记录、不裁决（2026-12-12 降级为诊断量）、"
             )
-            nav_txt = (
-                f"净超额年化 >= {_pct(eg.min_excess_annual)}、超额夏普 >= {eg.min_excess_sharpe}、"
-                f"{dd_txt}"
-            )
+            nav_txt = f"{nav_ex}、{nav_es}、{dd_txt}"
         else:
             nav_txt = "收益/回撤类净值门不裁决（ML 终局口径）、"
         engine = (
