@@ -29,7 +29,7 @@
 | **AG** | promote_candidates.py 不传 rebalance_freq | 已修 + 单测 | [:L4613](alphaagent_effect_diagnosis_20261203.md#L4613) |
 | **AH** | amount_q 全池脚本默认 0.0、submit 默认 0.2 | 标签层已堵（报实际生效值），配置层仍两套 | [:L4615](alphaagent_effect_diagnosis_20261203.md#L4615) |
 | **AI** | ST mask 只在 submit 侧 | 待修 | [:L4616](alphaagent_effect_diagnosis_20261203.md#L4616) |
-| **AJ** | 分段物化 vs 全量物化 | 未定论；ruler.materialize 让差异可见 | [:L4617](alphaagent_effect_diagnosis_20261203.md#L4617) |
+| **AJ** | 分段物化 vs 全量物化 | 已定论：判为缺陷。分段求值不提供前视保护（§70.3 实测 6/6 逐点相同），代价是段首 min(window-1, 段长) 天值不真实（20/152 因子过半，1 个整段），后果是 ±23pp 且方向随窗口翻（§70.5）；修法见 §70.7，推荐 C | [:L4617](alphaagent_effect_diagnosis_20261203.md#L4617) |
 | **AK** | §32.5 把 36.5pp 归因为「panel 窗口衰减」 | 已更正 | [:L4618](alphaagent_effect_diagnosis_20261203.md#L4618) |
 | **AL** | engine_gate 用「每次调仓换手」比「日均换手门槛」 | 本节省略修正；命名问题降级为「可读性缺陷」 | [:L4769](alphaagent_effect_diagnosis_20261203.md#L4769) |
 | **AM** | max_drawdown = 0.30 落在 val 窗口 dd 支撑集之外 | 仅对 38 个 pending_recheck 成立。 全池通过率 4.0%，门槛落在 p10 之下——极严，但方向正确。§34 标题的「恒假门槛」是过度概括 | [:L4768](alphaagent_effect_diagnosis_20261203.md#L4768) |
