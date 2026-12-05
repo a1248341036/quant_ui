@@ -247,7 +247,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.6k 行，§1–§70.26）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.7k 行，§1–§70.27）。
   **读之前先看索引**，别从第一行读。
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
@@ -323,7 +323,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `excess_annual` + `excess_sharpe` + 分辨率 z 三项（对比脚本 `artifacts/_tmp/probe_ab_freq.py`）。
   存量 86 个 run 做不到这件事——它们是不同时段、不同 universe、不同超参。
   另：这些 run 的 `excess_annual` 全是**零滑点毛值**（`SLIPPAGE_BPS=0.0`，表里的年成本是另算的估算）。
-- **「挑最好的那个 run」没有校正层（§70.26，缺陷 DW；2026-12-05）**：DU 只管「单条读数够不够
+- **「挑最好的那个 run」没有校正层（§70.26–§70.27，缺陷 DW；2026-12-05）**：DU 只管「单条读数够不够
   分辨力」，而本项目实际是「跑一堆组合挑最好的」——**这个动作需要另一把尺子，全仓没有**。
   对标：`mlfinlab` 有 `deflated_sharpe_ratio` + `minimum_track_record_length`；`vectorbt` 有
   `returns.metrics.deflated_sharpe_ratio` + `approx_exp_max_sharpe`；`metriq`(2026) 有
@@ -340,10 +340,22 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   1.88→0.78 年；现有裁决窗口中位 0.50 年 ⇒ 连最乐观情形都差 0.28 年。
   已实现 `alphaagent/factor/stacking/significance.py`（零依赖，正态 CDF 用 `math.erf`、
   分位数用二分法；`DSR_CONFIDENCE=0.95` 为模块常量）+ 10 个测试。
-  **刻意不接入 `passed`**（与 DU 同纪律：新判据先当记录量），下一步是打印进报告、
-  落 `report["judgement_significance"]`，以及 **PBO（CSCV）**——DSR 管最大值，
-  PBO 管排名稳定性，方向不同。**行为改变只有一条**：停止用「最好的那个 run」做决策；
-  能动的三件事是减少试验次数（先定假设）、提高名数降 σ、把裁决窗口拉到年为单位并固定口径。
+  交接方式：**已接入 `train_ml_composite`**（`--dsr-trials / --dsr-sr-std / --dsr-mean-sharpe`，
+  给了才算、打印「超额夏普显著性」、落 `report["judgement_significance"]`，仍不入 `passed`）。
+  **PBO / CSCV 也已实现**（`alphaagent/factor/stacking/pbo.py`，6 tests）：`cscv(perf, blocks=16)`
+  返回 `{pbo, n_splits, oos_rank_median, logits}`，阈值 `PBO_MAX_ACCEPTABLE=0.2`。
+  两条实测纪律：①**OOS 名次必须按升序**（1 = 最差）才与 `λ≤0 ⇒ 中位以下` 自洽，写成
+  「1 = 最好」会让「真有优势」的矩阵报 PBO=1.000（我自己踩过，已写成方向测试）；
+  ②**PBO 自己的采样误差与它要检测的效应同量级**（纯噪声 T=256/M=8/S=8，40 种子：
+  均值 0.418、极值 0.029~0.957、**20% 的种子给出 <0.2**）⇒ 报 PBO 必须同时报 `n_splits` 与 T，
+  单次 `PBO<0.2` 不是证据。
+  **PBO 现在跑不了真实数据**：`artifacts/alphaagent/stacking/*/nav.parquet` 一个都没有
+  （`nav_out_path` 是 §70.25 之后才加的）⇒ 它需要「同一批期间 × 多套参数」，
+  存量 86 个 run 是不同窗口/universe/超参（与 DV 的共线性同源）。下一个 run 起 `nav.parquet`
+  自动落盘，DV 的 `--gate-freq`、DT 的 veto 消融、名数 5/10/20 这三组 A/B 天然就是它的输入矩阵
+  ——**先跑 A/B，再算 PBO；不要用 PBO 替代 A/B**（PBO 判「择优流程稳不稳」，A/B 判「这一项改动
+  的方向」）。**行为改变只有一条**：停止用「最好的那个 run」做决策；能动的三件事是减少试验次数
+  （先定假设）、提高名数降 σ、把裁决窗口拉到年为单位并固定口径。
   旁证（不是缺陷）：20d 那 54 条 fold 有 15 条多空价差为负、9 条「IC 正价差负」，
   全在 `blind_*`/`holdout` 这种**窗口极短 + 20 日重叠标签**的 run 上；1d/5d 的 112 条 fold 零冲突
   —— 看到「IC 正价差负」先看 fold 的 `n_days`，别先怀疑指标实现。
