@@ -345,6 +345,13 @@ def _gate_caliber_patch(
         ("ruler", "ruler"),
         ("thresholds", "thresholds"),
         ("diagnostics", "diagnostics"),
+        # 缺陷 CY（2026-12-12 补全）：`thresholds` 只装**判定阈值**（6~10 个键），
+        # `min_window_days` / `top_n` / `freq` / `amount_q` / `capital` /
+        # `selection_pct` 这些**改变净值结果但不参与裁决**的执行参数不在里面。
+        # `run_engine_gate` 早就算好了 `eval_params`（§25.4），但过去没有任何
+        # 落库路径带上它 —— 于是「这个 +23% 是在 10 万本金 / top_n=5 / 日频下算的」
+        # 仍然只能靠猜。这里一并打包成 `engine_gate_eval_params`。
+        ("eval_params", "eval_params"),
     ):
         val = gate.get(src)
         if isinstance(val, dict) and val:

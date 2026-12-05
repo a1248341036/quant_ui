@@ -169,15 +169,34 @@ def test_caliber_patch_carries_ruler_thresholds_diagnostics():
     gate = {
         "metrics": {"excess_annual": 0.16},
         "ruler": {"source": "submit", "st_mask": True, "materialize": "full"},
-        "thresholds": {"min_excess_annual": 0.03, "max_drawdown": 0.30},
+        "thresholds": {"min_excess_annual": 0.03, "max_drawdown": None},
         "diagnostics": {"nav_days": 483},
     }
     out = _gate_caliber_patch(gate)
     assert out["engine_gate_ruler"]["materialize"] == "full"
-    assert out["engine_gate_thresholds"]["max_drawdown"] == 0.30
+    # 缺陷 DM：max_drawdown 降级为记录量 ⇒ 恒写 None（"没检查" ≠ "检查通过"）
+    assert out["engine_gate_thresholds"]["max_drawdown"] is None
     assert out["engine_gate_diagnostics"]["nav_days"] == 483
     # 不复制真值：真值由调用方单独搬运，避免同一条链路写两遍
     assert "engine_gate" not in out
+
+
+def test_caliber_patch_carries_eval_params():
+    """执行口径（缺陷 CY）：top_n/capital/slippage 不参与裁决但改净值，必须落库。"""
+    from alphaagent.factor.mining.delivery.submit import _gate_caliber_patch
+
+    gate = {
+        "ruler": {"source": "submit"},
+        "thresholds": {"max_drawdown": None},
+        "eval_params": {"top_n": 5, "capital": 100000.0, "slippage_bps": 0.0,
+                        "selection_mode": "top_pct", "window_start": "2023-01-01"},
+    }
+    out = _gate_caliber_patch(gate)
+    assert out["engine_gate_eval_params"]["top_n"] == 5
+    assert out["engine_gate_eval_params"]["capital"] == 100000.0
+    # test 段同名前缀，键名一致
+    test_out = _gate_caliber_patch(gate, prefix="engine_gate_test_")
+    assert test_out["engine_gate_test_eval_params"]["top_n"] == 5
 
 
 def test_caliber_patch_prefix_and_empty_guard():
