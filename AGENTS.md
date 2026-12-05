@@ -247,7 +247,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.8k 行，§1–§70.28）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.9k 行，§1–§70.29）。
   **读之前先看索引**，别从第一行读。
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
@@ -375,6 +375,26 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **正式库**口径，原文写「候选池」与实现不符）、`_detect_replacement` 的裸 `0.4` 收口成
   `REPLACEMENT_CORR_TRIGGER`、把死门写进纪律。**待用户定调的两个口径选项**：stage_one 改量候选池
   冗余（`candidate_similarity` 已算好但只作诊断），或两档合并成单档 0.40。
+- **DV 结案：频率不是那个病根（§70.29，2026-12-05）**：受控 A/B 已跑（同命令同面板同窗口，
+  只改 `--gate-freq`；两臂 `oos_ic` **逐位相同 0.07403572240048577** ⇒ 口径守卫通过，只动了一个变量）。
+  | 项 | daily A | weekly B | B−A |
+  |---|---|---|---|
+  | 超额年化 | −8.78% | −10.03% | **−1.25pp** |
+  | 超额夏普 | 0.0015 | −0.0651 | −0.0666 |
+  | 平均名数 | 4.90 | 7.30 | +2.40 |
+  | 最大回撤 | −13.33% | −11.70% | +1.63pp |
+  | `SE(超额)` | 54.38pp | 53.80pp | −0.58pp |
+  | **z** | **−0.16** | **−0.19** | — |
+  ⇒ **两臂都判不动**（差值只有 SE 的 2.3%；要判读需 T≈7400 年），**且点估计方向与 DV 假设相反**
+  （weekly 更差）。存量语料里 daily −17.4% vs weekly +11.9% 的频率效应是窗口/universe/超参共线
+  的产物，受控条件下不复现。**处置：ML 门禁 freq 保持 spec 默认 `daily` 不动**，
+  `--gate-freq` 留作记录口径。
+  **顺带钉死一条硬约束：名数不是参数，是资本约束的影子**——`--gate-top-n 10` 在 10 万资本下
+  实际平均只持 **4.90** 名（weekly 7.30 名），`σ_ann` 38.77% 是 4.9 只票的波动。
+  DU 说「提高名数是唯一可控项」，但在当前资本档**物理上走不通**；要验「名数 → 超额」必须
+  换资本档（`--gate-capital 1000000`）或把 `top_n` 降到 5 与资本匹配。
+  复现：`artifacts/_tmp/probe_ab_freq.py <A>/report.json <B>/report.json`；
+  run 目录 `artifacts/alphaagent/stacking/ab_freq_{A_daily,B_weekly}`（含 `nav.parquet`）。
 - **口径分叉的第一手读数（§70.19，2026-12-05）**：同一批 151 个因子、同一 val 窗口，
   「研究脚本 aq0/st_mask=False」非回撤门通过 **40/151**、超额中位 **+1.59%**；
   「生产交付 aq0.2/st_mask=True」只有 **19/151**、超额中位 **−11.48%**，名单交集 **11**。
