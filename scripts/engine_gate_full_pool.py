@@ -281,6 +281,11 @@ def main() -> int:
                 # hold_overlap 门槛（docs §27 定位门槛方向性错误时只能改用 registry 的
                 # daily_overlap，跨了口径）。engine_gate 的 metrics 里本来就算了它。
                 "daily_overlap": m.get("daily_overlap"),
+                # `excess_profile`（超额最大回撤 / 月度超额胜率 / 最差月 …）engine_gate
+                # 一直在算（`engine_gate.py:566`，「只测量、不裁决」），但从来不进产物，
+                # 于是「该用超额回撤还是绝对回撤当风险门槛」这个问题没有数据可答（§70.11
+                # 六的待办）。落盘成本约 200 字节/因子，先记录，不动判据。
+                "excess_profile": d.get("excess_profile"),
                 "avg_names": d.get("avg_num_hold"),
                 "invested_ratio": d.get("avg_invested_ratio"),
                 "n_rejections": d.get("n_rejections"),
