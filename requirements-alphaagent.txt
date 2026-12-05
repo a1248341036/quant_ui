@@ -13,3 +13,10 @@ numba>=0.60
 # CJK tokenization for research-memory BM25 retrieval.
 # research_memory.py falls back to built-in bigram segmentation when jieba is absent.
 jieba>=0.42.1
+
+# 编码探测（scripts/fix_report_encoding.py）。虽是 requests 的传递依赖，
+# 但显式声明避免上游改依赖时静默断掉。
+# 用途：历史 report.json 里混有 GBK 写盘的 run（缺陷 BF）。不能用「UTF-8 能解
+# 就是 UTF-8」判断 —— 实测 9.2%（1920/20902）的 GBK 常用汉字字节序列同时是
+# 合法 UTF-8，误判会把正常文件写坏。
+charset-normalizer>=3.0
