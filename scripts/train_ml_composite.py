@@ -222,6 +222,15 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--screening-report", default=None,
                     help="读取已有 screening.json 的 passed 名单过滤因子（与 --include-factors 叠加取交集）。"
                          "典型用法：先 --screen-only 出报告，确认后传本参数复用（缓存命中，秒级）")
+    ap.add_argument("--veto-val-pool", default=None,
+                    help="DT 否决过滤（docs §70.24）：传 engine_gate_full_pool 产出的 **val** 池 JSON，"
+                         "按 val 侧分位数剔掉底部因子。依据：择优方向无样本外依据、否决方向有"
+                         "（底 20%% OOS −6.80%% vs 全池 +7.30%%，p=0.0005）。缺省不启用")
+    ap.add_argument("--veto-quantile", type=float, default=None,
+                    help="DT 否决剔除比例（默认取 stacking.veto.VETO_KEEP_QUANTILE=0.20）。"
+                         "必须用分位数、不用绝对阈值——绝对阈值跨窗没有稳定分位含义（§70.14）")
+    ap.add_argument("--veto-freq", default=None, choices=["weekly", "monthly", "all"],
+                    help="DT 否决作用的频率层（默认 weekly：月频底部在数据里并不坏，剔它是白丢，§70.24 七）")
     ap.add_argument("--null-runs", type=int, default=None,
                     help="Null Importance 打乱标签重跑次数（默认取模块常量 80，最小 5；"
                          "调小提速但 75 分位数抖动、临界因子判定不稳）")
@@ -363,6 +372,30 @@ def main() -> None:
             "source": str(rep_path),
         }
     print(f"因子枚举：{len(entries)} 个（去重后）")
+    # ⓪ DT 否决过滤（docs §70.24）：按 val 侧分位数剔掉周频底部。默认关闭（不传池子即不生效）。
+    # 方向依据：择优无样本外依据、否决有（底 20% OOS −6.80% vs 全池 +7.30%，p=0.0005）。
+    if args.veto_val_pool:
+        from alphaagent.factor.stacking import veto as _veto
+
+        try:
+            _pool = _veto.load_pool(args.veto_val_pool)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"读取 --veto-val-pool 失败：{exc}")
+            sys.exit(1)
+        _set = _veto.build_veto_set(
+            _pool,
+            keep_quantile=(_veto.VETO_KEEP_QUANTILE if args.veto_quantile is None else args.veto_quantile),
+            # "all" 在 veto 模块里用 freq=None 表达（不限频率）
+            freq=(None if args.veto_freq == "all" else
+                  (_veto.VETO_FREQ if args.veto_freq is None else args.veto_freq)),
+        )
+        before = len(entries)
+        entries, _dropped = _veto.apply_veto(entries, _set)
+        print(f"DT 否决过滤：池 {args.veto_val_pool} 剔除名 {len(_set)} 个，"
+              f"实际命中 {len(_dropped)}/{before} 个（keep_quantile="
+              f"{_veto.VETO_KEEP_QUANTILE if args.veto_quantile is None else args.veto_quantile}、"
+              f"freq={_veto.VETO_FREQ if args.veto_freq is None else args.veto_freq}）；"
+              f"剩余 {len(entries)} 个")
     if len(entries) < 2:
         print("因子数不足（<2），无法组合。请先挖掘入库更多因子（或核对白名单拼写）。")
         sys.exit(1)
