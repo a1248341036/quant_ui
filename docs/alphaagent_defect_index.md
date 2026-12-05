@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**93 个缺陷编号**、**24 条复核问**。
+当前收录：**94 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -114,6 +114,7 @@
 | **DQ** | 交付门两个净值阈值（min_excess_annual=3% / min_excess_sharpe=0.5）各自只有该量在 2 年裁决窗口内标准误的 0.08 倍 / 0.33 倍；151 个因子四角实测 excess_sharpe 最大 1.358，无一触及自身 2SE 噪声底（1.5~1.85） ⇒ 通过与不通过是噪声分区，不是质量分区 | 已修（处置落地）：三门降级为记录量，1e0677f；降级后四角 151/151，裁决移交 stage_two + 跨窗同号性 | [:L11900](alphaagent_effect_diagnosis_20261203.md#L11900) |
 | **DR** | 持久化覆盖与「唯一真源」静默分叉：artifacts/alphaagent/research_specs/technical_monthly.json（2026-10-26 存）把 min_coverage / min_cs_autocorr / min_val_ic_retention 全设 0.0 并关掉 blind_test，而 fundamental 档无此覆盖 ⇒ 同 label 20d 的两档实际口径不同，该档 2026-10-26 之后的 run 没有盲测读数；拿 effective_research_spec 与文档「唯一真源」对账时表现为测试长期红 | 已定位（可见化）：两条测试改断言 default_research_spec，新增分叉守卫；是否清覆盖 / 是否强制显式确认 blind_test=false 待用户定调（§70.22 七） | [:L11999](alphaagent_effect_diagnosis_20261203.md#L11999) |
 | **DS** | 「跨窗同号为正」被当作准入判据引用，实际判别力 p=0.148（69.1% vs 基线 62.9%）；「21/21」是过门子集内的选择效应 | 已定位（§70.23），判据脚本化并降级为必要条件过滤器；措辞纠正 | [:L12188](alphaagent_effect_diagnosis_20261203.md#L12188) |
+| **DT** | 单因子门槛全部是「择优器」，而数据只在「否决」方向有支撑：全池底 20% OOS 均值 −6.80% vs 全池 +7.30%（p=0.0005），top20 择优 p=0.05~0.19、top10 不比 top20 更好；分层后否决力只属 weekly（底 20% −13.91%，p=0.026），monthly 无效 | 已定位（§70.24）；落点定为 ML 候选样本过滤（分位数），不进交付硬门；生产口径与组合层验收待跑 | [:L12314](alphaagent_effect_diagnosis_20261203.md#L12314) |
 
 ## 复核清单（§36.7）
 
