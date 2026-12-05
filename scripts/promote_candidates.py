@@ -75,7 +75,7 @@ def _resolve_funda(mode: str, include_fundamentals: bool | None) -> bool:
     （峰值 ≥14.2GB，整机卡死）。现役大缓存 `panel_v11_d0ce05c81aeb1493_all`
     （2019-10-01~2026-11-30）是 funda=True。
 
-    2026-12-12（docs §70.18）改为**默认 True**，两个理由：
+    2026-12-05（docs §70.18）改为**默认 True**，两个理由：
     ① 只有 funda=True 能命中现役大缓存，funda=False 等于必然重建；
     ② `_resolve_funda` 原先按模式猜面板成分（fundamental* → True，technical* → False），
        但**表达式可以跨数据面**——实测 `sml_fsirev_atc3`（research_mode=technical_monthly）
@@ -132,7 +132,7 @@ def _funda_cache_floor() -> tuple[str | None, bool]:
     - ``floor`` 最早 start；``has_any=False`` 时为 ``None``；
     - **`has_any=False`（盘上一份 funda=False 缓存都没有）必须当成"必拦"**，不能当成
       "未知放行"——没有任何 funda=False 缓存时，任何 funda=False 重放都会付费重建，
-      这正是本闸要防的场景（OCR 复审 medium，2026-12-12）。安全阀失败要关闭。
+      这正是本闸要防的场景（OCR 复审 medium，2026-12-05）。安全阀失败要关闭。
     """
     global _FUNDA_FALSE_FLOOR, _FUNDA_FALSE_SEEN, _FUNDA_FALSE_LOADED
     if _FUNDA_FALSE_LOADED:
@@ -208,7 +208,7 @@ def _promote_one(
     cfg.eval = ctx
     root = ROOT
 
-    # 全量重建阀门（2026-12-12，docs §70.18）。见 `_funda_cache_floor`：
+    # 全量重建阀门（2026-12-05，docs §70.18）。见 `_funda_cache_floor`：
     # technical* 模式解析成 funda=False，而盘上 funda=False 缓存最早 2024-12-13；
     # 候选 ingest_start 普遍 2020-01-01 ⇒ 不加此闸就会静默触发 14GB 重建。
     if not ctx.include_fundamentals and not allow_rebuild and not dry_run:
@@ -315,7 +315,7 @@ def _promote_one(
 def _load_factor_filter(raw: str | None) -> set[str] | None:
     """把 ``--factors`` 解析成因子名集合（支持逗号分隔或文件路径）。
 
-    2026-12-12 新增（docs §70.18）：本脚本此前只能"全量重放 152 条"或"不跑"，
+    2026-12-05 新增（docs §70.18）：本脚本此前只能"全量重放 152 条"或"不跑"，
     单条验证一条口径改动平均 30 分钟且会顺带改写他人不相干记录。定向重放是
     验证口径变更的最低成本路径（22 条 ≈ 4 分钟）。
     文件格式：每行一个因子名，``#`` 开头为注释，空行忽略。
@@ -393,7 +393,7 @@ def main() -> int:
         return 2
     results: list[dict] = []
 
-    # 定向重放时按**因子自己的 research_mode** 分组（2026-12-12，docs §70.18）。
+    # 定向重放时按**因子自己的 research_mode** 分组（2026-12-05，docs §70.18）。
     #
     # 为什么必须这样：`_promote_one` 里有一道硬保护——`--mode` 与因子记录的
     # `research_mode` 不一致就拒绝重放（改了会污染 n_days/ic/max_abs_corr/facets）。
@@ -429,7 +429,7 @@ def main() -> int:
 
     # 2026-09-03 统一大库：两模式指向同一 candidate_main registry，
     # 按 (registry路径) 去重，避免同一候选池被两个模式重复重放。
-    # 例外（2026-12-12）：按因子自身 research_mode 分组时，**每个分组都必须跑**
+    # 例外（2026-12-05）：按因子自身 research_mode 分组时，**每个分组都必须跑**
     # ——同一个 registry 文件里混着 7 个模式的因子，去重会把后续分组整组跳过
     # （实测：--factors 3 个跨模式因子只跑了第 1 个，另 2 个被"共享候选池"吞掉）。
     dedupe_registries = not want_by_mode
@@ -466,7 +466,7 @@ def main() -> int:
             continue
         ordered = sorted(pending)
         if args.limit is not None:
-            # `--limit` 是**跨模式全局**上限（OCR 复审 low，2026-12-12）：它是按
+            # `--limit` 是**跨模式全局**上限（OCR 复审 low，2026-12-05）：它是按
             # research_mode 分组重放的多轮循环，写在循环内会变成「每组各取 N 条」，
             # 与 `--limit 3` 的字面意思差一个模式数。
             remaining = int(args.limit) - executed

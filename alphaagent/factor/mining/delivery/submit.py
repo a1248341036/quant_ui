@@ -50,7 +50,7 @@ def _materialize_for_submit(
 ):
     """S1 交付物化：**全量口径**——一次对完整面板求值，与实盘/入库同一个值。
 
-    历史与推翻过程（诊断文档 §70，2026-12-12）：本函数前身 ``_materialize_split_aware``
+    历史与推翻过程（诊断文档 §70，2026-12-05）：本函数前身 ``_materialize_split_aware``
     把 train/val/test 三段切片**分别求值**再拼回，理由有三条——与评估引擎同切片对象、
     命中 ``FactorValueCache``、DSL 中间数组按段暂驻。2026-12 实测把第一条前提推翻了：
 
@@ -322,7 +322,7 @@ def _gate_caliber_patch(
 ) -> dict[str, Any]:
     """把一次门禁裁决的**口径**（ruler / thresholds / diagnostics）打包成平级键。
 
-    缺陷 DL（docs §68.9，2026-12-12 修）：``gate.metrics`` 里那 9 个裸数字
+    缺陷 DL（docs §68.9，2026-12-05 修）：``gate.metrics`` 里那 9 个裸数字
     （``excess_annual`` / ``max_drawdown`` / …）**不足以复现**——同一因子在不同
     口径下 ``excess_annual`` 能移动 3.25 倍（§33.6 五源台账），而 ``materialize``
     一维单独就能在 val 上差 −23.8pp、OOS 上差 +22.9pp 且**符号跟窗口翻**（§68.8）。
@@ -345,7 +345,7 @@ def _gate_caliber_patch(
         ("ruler", "ruler"),
         ("thresholds", "thresholds"),
         ("diagnostics", "diagnostics"),
-        # 缺陷 CY（2026-12-12 补全）：`thresholds` 只装**判定阈值**（6~10 个键），
+        # 缺陷 CY（2026-12-05 补全）：`thresholds` 只装**判定阈值**（6~10 个键），
         # `min_window_days` / `top_n` / `freq` / `amount_q` / `capital` /
         # `selection_pct` 这些**改变净值结果但不参与裁决**的执行参数不在里面。
         # `run_engine_gate` 早就算好了 `eval_params`（§25.4），但过去没有任何
@@ -636,7 +636,7 @@ class FactorSubmitService:
             ctx, max_cs_corr=self.criteria.candidate.max_abs_corr, similar_top_k=self.similar_top_k
         )
         # ①+③ 会话域物化：长度恒等于 panel 行数，指标直接可算。
-        # 全量口径（2026-12-12 缺陷 AJ 收口，docs §70）：一个表达式全仓一个值。
+        # 全量口径（2026-12-05 缺陷 AJ 收口，docs §70）：一个表达式全仓一个值。
         # 旧的分段物化（train/val/test 分别求值）实测不提供任何前视保护，只是把段首
         # min(window-1,段长) 天的历史截断（val −23.8pp / OOS +22.9pp，符号随窗口翻）；
         # 内存代价实测只有 +0.4~1.2GB，不是取舍理由。
@@ -1178,7 +1178,7 @@ class FactorSubmitService:
                 asset_type=getattr(ctx, "asset_type", "stock"),
                 # 口径来源标签（docs §33.7 待办 1 / §36 缺陷 AF+AP）：告诉下游
                 # 「这个 excess_annual 出自交付链路」。ST mask 已开（:656 metric_values
-                # 来自 _st_mask_values）；物化方式自 2026-12-12 起改回**全量口径**
+                # 来自 _st_mask_values）；物化方式自 2026-12-05 起改回**全量口径**
                 # （§70），与全池脚本一致——两条链路的差从此只剩 st_mask 一项。
                 ruler_source="submit",
                 ruler_extra={"st_mask": True, "materialize": "full"},

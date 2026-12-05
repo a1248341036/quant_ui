@@ -52,7 +52,7 @@ def _label_section_markdown(
             "",
             "本次会话已配置为上表「本次」行；勿在 tool 参数中切换 label。",
             "",
-            # 2026-12-12 修缺陷 DJ（prompt 幻影硬门）：换手门禁用后此处仍在宣称
+            # 2026-12-05 修缺陷 DJ（prompt 幻影硬门）：换手门禁用后此处仍在宣称
             # 「换手硬门槛为 `avg_daily_side_turnover <= <format_turnover_gate 的说明文字>`」
             # ——一句话里既称「硬门槛」又给不出数字，且指标名还停留在 2026-10-04 已废弃的
             # `avg_daily_side_turnover`（交付口径是 `avg_rebalance_side_turnover`）。

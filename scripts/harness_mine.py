@@ -42,7 +42,7 @@ sys.path.insert(0, str(ROOT))
 # 宿主直驱是「少量因子精测、要真实全门判定」，省算力的两段式在这里没有收益、
 # 只有信息损失，故默认关 lite；确实要省算力时显式 `ALPHA_EVAL_LITE=1` 覆盖。
 #
-# 2026-12-12 修缺陷 DJ（import 期副作用）：这行原本是模块级
+# 2026-12-05 修缺陷 DJ（import 期副作用）：这行原本是模块级
 # `os.environ.setdefault("ALPHA_EVAL_LITE", "0")`，于是**任何 import 本模块的代码
 # 都会顺手把全局评估口径改成单段**——测试里 `test_turnover_prescreen` 系列被别的
 # 用例先 import 本模块后集体失效（`eval_train` 走 `_run_one` 分支，
@@ -105,7 +105,7 @@ def _increment_flags(mode: str, row: dict) -> list[str]:
 
     返回空列表 = 增量轨通过。三条同时满足（缺一不可）：
     |raw_ic| >= floor（地板，防 increment 分母趋零爆表）/ |resid_ic| >= 门 / increment >= 门。
-    另加**同号条件**（缺陷 DP，2026-12-12）：`raw_ic` 与 `resid_ic` 反号即判失败
+    另加**同号条件**（缺陷 DP，2026-12-05）：`raw_ic` 与 `resid_ic` 反号即判失败
     —— 因子方向由 `sign(raw_ic)` 定，残差反号说明信号被组合吃光、残差是反向噪声，
     按 `abs()` 放过等于把噪声当产能（实测 43 条达标里 20 条反号，13 条还是救援条目）。
     与 `delivery_checker.StageOneStats._increment_track` 保持同一口径。
@@ -133,7 +133,7 @@ def _increment_flags(mode: str, row: dict) -> list[str]:
 def _flags(mode: str, row: dict, spec: dict | None = None) -> list[str]:
     """按真源门槛逐门判定，返回未过门说明（空列表 = 全部通过）。
 
-    2026-12-12 修缺陷 DJ（门开关漂移）：换手门此前无条件判，不读
+    2026-12-05 修缺陷 DJ（门开关漂移）：换手门此前无条件判，不读
     `candidate.enforce_turnover_gate` —— 与交付侧 `delivery_checker`/`tools.py`
     的 `if c.candidate.enforce_turnover_gate and ...` 写法不一致。2026-10-26 起该开关
     默认 False、`turnover_gate_limit` 退化为 inf，于是这里变成「永远过门，但失败文案会

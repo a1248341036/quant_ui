@@ -939,7 +939,7 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
         eg["freq"] = str(eg["freq"]).lower()
         if eg["freq"] not in eg["allowed_freqs"]:
             raise ValueError("research_spec.engine_gate.freq_not_in_allowed")
-    # 五个净值阈值（2026-12-12）：`max_drawdown` 与 `min_excess_annual` /
+    # 五个净值阈值（2026-12-05）：`max_drawdown` 与 `min_excess_annual` /
     # `min_excess_sharpe` 默认均已降级为**记录量**（None；见 EngineGateCriteria
     # 注释、docs §70.14 与 §70.21/缺陷 DQ），前端表单留空时传回的是空串 ——
     # 必须归一成 None（不设门），否则 `_bounded_number("")` 直接报错或更糟：

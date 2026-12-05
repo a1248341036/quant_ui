@@ -122,7 +122,7 @@ def _build_ruler(
         "freq": str(policy.get("freq", trading_config.GATE_FREQ)),
         "amount_q": float(_aq),
         "min_daily_overlap": policy.get("min_daily_overlap"),
-        # 绝对回撤门槛（缺陷 DM 处置，docs §70.15）：2026-12-12 起默认 None =
+        # 绝对回撤门槛（缺陷 DM 处置，docs §70.15）：2026-12-05 起默认 None =
         # 只记录不裁决。必须入档，否则产物无法分辨「回撤没量」与「量了没超」。
         "max_drawdown": policy.get("max_drawdown"),
         # 超额回撤门槛（docs §70.12）：None = 未启用，与「启用且恰好通过」
@@ -439,7 +439,7 @@ def run_engine_gate(
     exc_sharpe = m.get("超额夏普")
 
     # 净值超额年化（vs 全市场等权基准，扣全费）。
-    # 2026-12-12 起**默认降级为记录量**（缺陷 DQ，docs §70.21）：policy 里没有该键
+    # 2026-12-05 起**默认降级为记录量**（缺陷 DQ，docs §70.21）：policy 里没有该键
     # （或为 None）时不裁决，但 thresholds 必须显式写 None——让「没检查」与
     # 「检查通过」在产物里可区分（缺陷 BQ/BQ 的教训）。显式写数字才恢复硬门。
     #
@@ -454,7 +454,7 @@ def run_engine_gate(
 
     # 超额夏普（active NAV 口径）：替代旧的绝对夏普门——样本含熊市时
     # 绝对收益/绝对夏普门会把所有因子拒之门外，与 alpha 无关。
-    # 2026-12-12 起同样**默认降级为记录量**（缺陷 DQ）：该量在 T=1.98 年的
+    # 2026-12-05 起同样**默认降级为记录量**（缺陷 DQ）：该量在 T=1.98 年的
     # Lo(2002) SE = 0.754，阈值 0.5 只有 0.33 个标准误，2SE 噪声底 1.5~1.85，
     # 而全池四角实测最大值仅 1.358 ⇒ 没有一个因子能触及噪声底。
     thresholds["min_excess_sharpe"] = policy.get("min_excess_sharpe")
@@ -478,7 +478,7 @@ def run_engine_gate(
             reasons.append("sharpe")
 
     drawdown = m.get("最大回撤")
-    # 绝对回撤 2026-12-12 起**默认降级为记录量**（缺陷 DM，docs §70.14）：policy 里
+    # 绝对回撤 2026-12-05 起**默认降级为记录量**（缺陷 DM，docs §70.14）：policy 里
     # 没有该键（或为 None）时不裁决，但 thresholds 必须显式写 None——让「没检查」
     # 和「检查通过」在产物里可区分（缺陷 BQ 的教训）。显式写数字才恢复硬门。
     thresholds["max_drawdown"] = policy.get("max_drawdown")
@@ -590,7 +590,7 @@ def run_engine_gate(
     except Exception as exc:  # noqa: BLE001
         diag["error"] = f"{type(exc).__name__}: {exc}"
 
-    # ── 超额回撤门槛（2026-12-12，docs §70.12，缺陷 DM 的替换方案）──────────
+    # ── 超额回撤门槛（2026-12-05，docs §70.12，缺陷 DM 的替换方案）──────────
     # 绝对回撤 `max_drawdown` 不是独立风险量：它与 `-年化/卡玛` 恒等（§66），
     # 收益当量（与超额 Spearman +0.58），且门槛 0.30 落在支撑集内 —— 实测全池
     # 净挡 37/151，被它单独挡下的超额中位 **+22.00%** 高于放行的 +19.33%。

@@ -114,11 +114,40 @@ def test_tier_thresholds_increase_with_holding_period() -> None:
 
 
 def test_scale_free_thresholds_untouched() -> None:
-    """与 label 尺度无关的项在三个 technical 档间必须完全一致（本次标定刻意不动）。"""
-    specs = {m: effective_research_spec(m) for m in TIERS}
+    """与 label 尺度无关的项在三个 technical 档间必须完全一致（本次标定刻意不动）。
+
+    断言对象是 **`default_research_spec`（纯代码默认）**，不是 `effective_research_spec`：
+    后者会叠一份磁盘上的「用户保存覆盖」（`artifacts/alphaagent/research_specs/<mode>.json`），
+    那份覆盖是本机状态、不是代码口径（`artifacts/` 不进 git）。
+    实测该磁盘状态确实与本测试冲突：`technical_monthly.json`（2026-10-26 存）把
+    `min_coverage` / `min_cs_autocorr` / `min_val_ic_retention` 全设成 0.0 并关掉
+    `blind_test`，于是 `effective_research_spec("technical_monthly")` 与 fundamental
+    恒不相等（缺陷 DR，docs §70.22 七）。这类分叉要在「运行用哪份 spec」层面处理，
+    不能靠改代码默认值来"修绿"。
+    """
+    specs = {m: default_research_spec(m) for m in TIERS}
     for path, key in SCALE_FREE:
         vals = [_get(specs[m], path, key) for m in TIERS]
         assert len(set(vals)) == 1, f"{path}.{key} 被误改: {vals}"
+
+
+def test_saved_override_divergence_is_reported() -> None:
+    """磁盘覆盖造成的口径分叉必须**显式可见**，不能被静默吞掉（缺陷 DR）。
+
+    这条测试不做是非判断（用户有权用更松的门槛），只保证：
+    如果本机存在与纯默认不同的保存覆盖，`effective != default` 的那些键在这里被点出来，
+    免得以后又有人拿 `effective_research_spec` 的数字去和文档里的"唯一真源"对账。
+    """
+    for mode in TIERS:
+        eff, dft = effective_research_spec(mode), default_research_spec(mode)
+        for path, key in SCALE_FREE:
+            got, want = _get(eff, path, key), _get(dft, path, key)
+            if got != want:
+                # 存在覆盖 ⇒ 必须是我们已知的那份磁盘文件造成的，且值只会更松（0.0）
+                assert got == 0.0, (
+                    f"{mode}:{path}.{key} 被覆盖成 {got}（默认 {want}），"
+                    "既非默认也非「显式关闭」，请人工确认后再放行"
+                )
 
 
 def test_engine_gate_numeric_thresholds_inherit_main_tier() -> None:
@@ -179,14 +208,20 @@ def test_fundamental_bar_within_literature_range() -> None:
 
 def test_fundamental_scale_free_matches_monthly() -> None:
     """与 label 尺度无关的项：fundamental 与 technical_monthly（及主档）完全一致，
-    不再有基本面档独有放宽。"""
-    fund = effective_research_spec("fundamental")
-    m20 = effective_research_spec("technical_monthly")
+    不再有基本面档独有放宽。
+
+    同样断言 `default_research_spec`（代码默认）：`effective_research_spec` 会叠本机磁盘
+    上的用户保存覆盖，而 `technical_monthly.json` 现存一份把三项设成 0.0 的覆盖
+    （缺陷 DR，见 `test_scale_free_thresholds_untouched` 的说明）——拿 effective 比
+    会得到「代码分叉了」的错误结论。
+    """
+    fund = default_research_spec("fundamental")
+    m20 = default_research_spec("technical_monthly")
     for path, key in SCALE_FREE:
         assert _get(fund, path, key) == _get(m20, path, key), f"{path}.{key} 应同值"
     eg_f = (fund["delivery_policy"]["production"] or {}).get("engine_gate") or {}
     eg_m = (m20["delivery_policy"]["production"] or {}).get("engine_gate") or {}
-    # 2026-12-12（缺陷 DQ，docs §70.21）：超额两阈值降级为记录量 ⇒ 两档均为 None，
+    # 2026-12-05（缺陷 DQ，docs §70.21）：超额两阈值降级为记录量 ⇒ 两档均为 None，
     # 仍然一致（"尺度无关项同值"这条规则不变，只是同值变成了 None）。
     assert eg_f["min_excess_annual"] is None and eg_m["min_excess_annual"] is None
     assert eg_f["min_excess_sharpe"] is None and eg_m["min_excess_sharpe"] is None

@@ -1,6 +1,6 @@
 """绝对回撤门槛**降级为记录量**（缺陷 DM 的最终处置，docs §70.14）。
 
-背景（2026-12-12 用户定调 B 档）：`max_drawdown=0.30` 在两个窗口之间**没有稳定的
+背景（2026-12-05 用户定调 B 档）：`max_drawdown=0.30` 在两个窗口之间**没有稳定的
 分位含义**——
 
 - val（2023-01-01~2024-12-31，n=151）：`abs(max_drawdown)` 的 p5 = 0.3138 > 0.30
@@ -44,7 +44,7 @@ def test_default_is_none_and_absent_from_spec():
     assert EngineGateCriteria().max_drawdown is None
     eg = DeliveryCriteria.defaults().engine_gate_dict()
     assert "max_drawdown" not in eg, eg.get("max_drawdown")
-    # 2026-12-12（缺陷 DQ，docs §70.21）：两个超额阈值同样降级为记录量 ⇒
+    # 2026-12-05（缺陷 DQ，docs §70.21）：两个超额阈值同样降级为记录量 ⇒
     # 也一并不进 spec 字典。这里改成「同组仍有一项非 None 的收益类判据在」
     # 的对照，证明过滤只作用于 None，而不是整组字段丢失。
     assert "min_excess_annual" not in eg

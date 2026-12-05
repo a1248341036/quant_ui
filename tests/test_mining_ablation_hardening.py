@@ -178,7 +178,7 @@ def test_turnover_reduction_hints_present():
 def test_turnover_above_hard_gate_uses_forbidden_wording():
     """换手 ≥ 分档硬门（weekly 0.65）时，措辞升格为"请勿提交"禁令。
 
-    2026-12-12：硬门默认已禁用（`turnover_gate_limit=inf`，2026-10-26 ML 终局口径），
+    2026-12-05：硬门默认已禁用（`turnover_gate_limit=inf`，2026-10-26 ML 终局口径），
     要测「升格为禁令」这条机制必须显式传门；默认口径见下一条用例。
     """
     res = {

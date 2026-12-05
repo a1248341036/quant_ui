@@ -375,7 +375,7 @@ def test_ruler_extra_values_are_sane():
     "这一项在运行期才知道"，落盘后无法阅读。其余键（`segment`/`probe`/`aq` …）
     允许变量，测试不管。
 
-    2026-12-12 放宽一档（缺陷 DQ 同批改动）：`st_mask=bool(args.st_mask)` 这类
+    2026-12-05 放宽一档（缺陷 DQ 同批改动）：`st_mask=bool(args.st_mask)` 这类
     **显式布尔转换**放行——CLI 开关的口径标记只能这样写，它仍然把值收敛成 bool，
     与"裸变量"（口径未知）不是一回事。放行的形态严格限定为 `bool(<单个参数>)`。
     """

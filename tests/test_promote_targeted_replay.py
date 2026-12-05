@@ -3,7 +3,7 @@
 ## 背景
 
 `promote_candidates.py` 原本只有「全量重放 152 条」与「不跑」两档：验证一条口径改动
-要付改全库的代价。2026-12-12 补齐 `--factors` / `--limit` / `--out`，并加了两道保护：
+要付改全库的代价。2026-12-05 补齐 `--factors` / `--limit` / `--out`，并加了两道保护：
 
 1. **`_load_factor_filter`**：`--factors` 支持逗号串或文件路径（`#` 注释、空行跳过）；
 2. **`_funda_cache_floor` + `_promote_one` 的重建闸**：`include_fundamentals=False` 且
@@ -114,7 +114,7 @@ def test_funda_floor_takes_earliest(mod, tmp_path, monkeypatch):
 def test_funda_floor_absent_is_fail_closed(mod, tmp_path, monkeypatch):
     """没有任何 funda=False 缓存 ⇒ `has_any=False`（调用方据此**拦截**，不是放行）。
 
-    这是 OCR 复审的 medium（2026-12-12）：`None` 同时表示「读不到」和「盘上没有」，
+    这是 OCR 复审的 medium（2026-12-05）：`None` 同时表示「读不到」和「盘上没有」，
     而后者恰恰是任何 funda=False 重放都会付 14GB 重建的**最危险**情形，不能当"未知"放过。
     """
     _write_meta(tmp_path, start="2019-10-01", funda=True)

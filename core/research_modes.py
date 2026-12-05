@@ -116,7 +116,7 @@ _MONTHLY_20D_OVERRIDES: dict[str, dict] = {
     },
     "engine_gate_overrides": {
         "freq": "monthly",
-        # 2026-12-12（缺陷 DQ，docs §70.21）：月频两档的净值超额阈值**降级为记录量**
+        # 2026-12-05（缺陷 DQ，docs §70.21）：月频两档的净值超额阈值**降级为记录量**
         # （None = 不设门），与 `EngineGateCriteria` 的默认一致。原来的 0.03/0.5
         # 在这两档里靠 "与 technical 同值" 对齐，但两者在 1.98 年裁决窗口里的
         # 标准误分别是 38pp / 0.754（阈值只有 0.08 / 0.33 个 SE）——对齐一个

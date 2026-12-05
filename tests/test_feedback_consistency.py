@@ -20,7 +20,7 @@ from alphaagent.factor.mining.diagnostics import (
 def test_turnover_block_suppresses_submit_decision():
     """P0 验证：换手率超**已启用的硬门**时，必须压制普通 submit 提示，并标记 submit_suppressed=True。
 
-    2026-12-12：换手硬门默认已禁用（`turnover_gate_limit=inf`，2026-10-26 ML 终局口径），
+    2026-12-05：换手硬门默认已禁用（`turnover_gate_limit=inf`，2026-10-26 ML 终局口径），
     压制提交属于「幻影硬门」的另一面，默认口径下必须不再发生（见下一条用例）。
     """
     ctx = DiagnosticContext(

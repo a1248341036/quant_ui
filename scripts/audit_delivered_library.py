@@ -142,7 +142,7 @@ def main() -> int:
     prod = DeliveryCriteria.defaults().production
     thr = {name: float(getattr(prod, name)) for name, _, _ in _SPEC}
     gate = _load_gate_policy()
-    # 2026-12-12（docs §70.14 / §70.21）：回撤与两个超额阈值默认都已降级为记录量
+    # 2026-12-05（docs §70.14 / §70.21）：回撤与两个超额阈值默认都已降级为记录量
     # （None = 不设门）。这里不能沿用 `0.03` / `0.5` 兜底——那会把审计脚本自己的
     # 默认值伪装成生效口径，报出一堆「超额不达标」而门禁其实根本没判。
     # None 时按不裁决处理。

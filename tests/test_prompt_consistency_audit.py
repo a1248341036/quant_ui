@@ -89,7 +89,7 @@ def test_turnover_threshold_aligned():
         asset_type="stock",
     )
     assert "avg_rebalance_side_turnover <= 0.5" in prompt_daily
-    # 断在括号前的多余顿号（2026-12-12 修）：禁用/启用两条路径都不得出现
+    # 断在括号前的多余顿号（2026-12-05 修）：禁用/启用两条路径都不得出现
     assert "、）" not in prompt_daily
 
     enabled_weekly = copy.deepcopy(enabled)

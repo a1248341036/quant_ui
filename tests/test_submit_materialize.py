@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """S1 交付物化的回归门禁：**全量口径**（诊断文档 §70，缺陷 AJ 收口）。
 
-2026-12-12 之前本门禁钉的是相反的行为——`test_ts_expr_differs_only_at_segment_heads_and_is_not_nan`
+2026-12-05 之前本门禁钉的是相反的行为——`test_ts_expr_differs_only_at_segment_heads_and_is_not_nan`
 断言「TS 类表达式的差异恰好落在段首 window-1 天」，并把这句话写成「既定代价，不是 bug」。
 实测推翻了它：
 

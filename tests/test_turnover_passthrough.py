@@ -125,7 +125,7 @@ class TestHarnessDefaultsToFullEval:
         """harness 直驱必须默认单段全量：lite 两段式在规则不过时无 quantile_portfolio
         → 换手不可得 → 换手门失败信号与"没测换手"混同。
 
-        2026-12-12 修缺陷 DJ：这个默认值只在 **CLI 入口**（`_apply_cli_eval_defaults`）
+        2026-12-05 修缺陷 DJ：这个默认值只在 **CLI 入口**（`_apply_cli_eval_defaults`）
         生效，import 模块不再改全局 env —— 否则任何 import 方（含测试）的评估口径
         会被静默改成单段。
         """
@@ -154,7 +154,7 @@ class TestHarnessDefaultsToFullEval:
 class TestFlagsUseRealTurnover:
     """`harness_mine._flags` 的换手判据。
 
-    2026-12-12：换手门默认已禁用（`enforce_turnover_gate=False`、
+    2026-12-05：换手门默认已禁用（`enforce_turnover_gate=False`、
     `turnover_gate_limit=inf`，2026-10-26 ML 终局口径），`_flags` 已改为**按开关分支**
     （此前无条件判，与 `delivery_checker` 不一致，且会印出 `turnover>inf`）。
     因此「超门要报 fail」「换手未知要 fail」这两条机制断言必须显式给一个**开了门**的 spec；

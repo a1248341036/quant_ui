@@ -134,7 +134,7 @@ class TestIncrementTrack:
         assert res.extra.get("increment_track") is True
 
     def test_sign_flip_blocked(self):
-        """缺陷 DP（2026-12-12）：resid 与 raw 反号 ⇒ 不得放行。
+        """缺陷 DP（2026-12-05）：resid 与 raw 反号 ⇒ 不得放行。
 
         反号意味着因子信号被现有组合吃光、残差变成**反向噪声**；因子方向由
         `sign(raw_ic)` 定，所以这笔"增量"在交易方向上是负的。原实现全程 abs()，

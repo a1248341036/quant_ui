@@ -227,7 +227,7 @@ class EngineGateCriteria:
     # 0.0 = 不按分位剔除，只由 min_am20_yuan 兜底（实测负流动性因子的最优档，
     # 见 docs 12.15；ML 门禁必须显式用这个值）。
     amount_q: float | None = None
-    # ── 净超额年化门槛：**降级为记录量**（2026-12-12，docs §70.21，缺陷 DQ）
+    # ── 净超额年化门槛：**降级为记录量**（2026-12-05，docs §70.21，缺陷 DQ）
     # None = 不启用（默认）：超额照算、照落 `metrics`/`ruler`/`diagnostics`，
     # 但**不产生 `excess_annual` fail_reason**。显式写数字才恢复硬门
     # （老口径 0.03 = `trading_config.GATE_MIN_EXCESS_ANNUAL`，该常量保留为
@@ -262,7 +262,7 @@ class EngineGateCriteria:
     # `engine_gate._build_ruler` 早就在算这个数（`excess_sharpe_noise_floor`）
     # 并注明「纯标记，不参与裁决」——本字段的降级就是把那句注释落到判定侧。
     min_excess_sharpe: float | None = None
-    # ── 绝对回撤门槛：**降级为记录量**（2026-12-12 用户定调，docs §70.14，缺陷 DM）
+    # ── 绝对回撤门槛：**降级为记录量**（2026-12-05 用户定调，docs §70.14，缺陷 DM）
     # None = 不启用（默认）：`max_drawdown` 照常由引擎算出并落进
     # `ruler`/`metrics`/`diagnostics`，但**不产生 `max_drawdown` fail_reason**。
     # 显式写数字才恢复硬门（老口径 0.30 = `trading_config.GATE_MAX_DRAWDOWN`，
@@ -286,7 +286,7 @@ class EngineGateCriteria:
     # 恢复方式：显式传 `max_drawdown=0.30`（或任意数字），判定逻辑仍在
     # `engine_gate._evaluate` 里，未删除。
     max_drawdown: float | None = None
-    # ── 超额回撤门槛（2026-12-12，docs §70.12，缺陷 DM 的替换方案）────────────
+    # ── 超额回撤门槛（2026-12-05，docs §70.12，缺陷 DM 的替换方案）────────────
     # None = **不启用**（默认）。默认值故意不是数字：阈值必须先测分布再定。
     #
     # 【为什么需要这一项】绝对回撤 `max_drawdown` 在本项目不是独立风险量：
@@ -302,7 +302,7 @@ class EngineGateCriteria:
     # `engine_gate.diagnostics.excess_profile["超额最大回撤"]`（不年化、跨窗口可比）。
     #
     # 【怎么定阈值】先在全池上量 `超额最大回撤` 的分布（产物已开始落盘，
-    # `scripts/engine_gate_full_pool.py` 2026-12-12 起记录），按目标通过率取分位。
+    # `scripts/engine_gate_full_pool.py` 2026-12-05 起记录），按目标通过率取分位。
     # **不要凭直觉写数**——本项目已经踩过一次「0.30 在支撑集外」（DM）。
     #
     # 【⚠ 已实测：它不能当「风险闸」的替代】**全池 n=151 量完（docs §70.13）；
@@ -310,7 +310,7 @@ class EngineGateCriteria:
     # **更反向**；两者之间 +0.7523（几乎同一件事，只是刻度不同）。所以「回撤 ≤ 阈值」
     # 在这批因子上就是「收益 ≥ 某值」，换成相对量只会筛得更狠。
     # 本字段的正确定位：**用户自带风险偏好时的可选项**，不是修回撤闸的方案。
-    # 真处置已实施（2026-12-12）：`max_drawdown` 默认降级为记录量、风险交给下游
+    # 真处置已实施（2026-12-05）：`max_drawdown` 默认降级为记录量、风险交给下游
     # 仓位管理（见上文字段）；本字段继续默认 None，只在用户明确要一道相对回撤
     # 约束时才显式配置。
     #
@@ -679,7 +679,7 @@ class DeliveryCriteria:
         )
         # 换手与收益段按各自开关条件渲染（数值全部同源，禁用时不给模型留
         # 已失效的门槛数字，避免模型按幻影门槛自我审查）。
-        # 2026-12-12 修缺陷 DJ 之一：两个分支此前都以 `、` 结尾，而调用处是
+        # 2026-12-05 修缺陷 DJ 之一：两个分支此前都以 `、` 结尾，而调用处是
         # `...{turnover_txt}）` ⇒ 渲染出 `…>= 80.0%、单因子换手不设门（…）、）`
         # 这种断在括号前的多余顿号。分隔符交给调用处拼接，本变量只出内容。
         if self.candidate.enforce_turnover_gate:
@@ -687,7 +687,7 @@ class DeliveryCriteria:
         else:
             turnover_txt = "单因子换手不设门（ML 终局口径，组合层消化）"
         if eg.enforce_nav_gates:
-            # 净超额年化 / 超额夏普同样按「是否有阈值」三分支（2026-12-12 降级为
+            # 净超额年化 / 超额夏普同样按「是否有阈值」三分支（2026-12-05 降级为
             # 记录，docs §70.21）：两个量在 1.98 年裁决窗口里的标准误分别是
             # 阈值的 12 倍与 3 倍 ⇒ 默认不裁决，必须明说，否则模型会以为
             # 有一道看不见的超额门。
@@ -699,12 +699,12 @@ class DeliveryCriteria:
 
             nav_ex = _nav_item("净超额年化", eg.min_excess_annual, "pct")
             nav_es = _nav_item("超额夏普", eg.min_excess_sharpe, "raw")
-            # 回撤项按「是否有阈值」三分支（2026-12-12 降级为记录）：None 时
+            # 回撤项按「是否有阈值」三分支（2026-12-05 降级为记录）：None 时
             # 必须明说「只记录不裁决」，否则模型会以为有一道看不见的回撤门。
             dd_txt = (
                 f"回撤 <= {_pct(eg.max_drawdown)}、"
                 if eg.max_drawdown is not None
-                else "回撤仅记录、不裁决（2026-12-12 降级为诊断量）、"
+                else "回撤仅记录、不裁决（2026-12-05 降级为诊断量）、"
             )
             nav_txt = f"{nav_ex}、{nav_es}、{dd_txt}"
         else:

@@ -113,7 +113,7 @@ class StageOneStats:
     def _increment_track(self, metrics: dict[str, Any]) -> tuple[bool, list[str], dict[str, Any]]:
         """增量轨判定：返回 (是否通过, 失败原因, 附带证据)。
 
-        **符号一致性是硬条件（缺陷 DP，2026-12-12）**：`raw_ic` 与 `resid_ic` 必须同号。
+        **符号一致性是硬条件（缺陷 DP，2026-12-05）**：`raw_ic` 与 `resid_ic` 必须同号。
         原实现全程 `abs()`，于是「raw +0.053 / resid −0.028」这种**因子信号被组合吃光、
         残差变成反向噪声**的记录也能通过增量轨 —— 实测 150 条可算记录里 43 条达标的
         有 **20 条反号**，其中 **13 条还是「raw 门本来要挂、靠增量轨捞回」的救援条目**

@@ -345,7 +345,7 @@ def main() -> int:
                 "val_start": val_start, "val_end": val_end,
                 "panel": PANEL.name,
                 # 把**生效中的整份 engine_gate 策略**原样落盘。
-                # 起因（2026-12-12）：原先只记 9 个标量，`min_daily_overlap` /
+                # 起因（2026-12-05）：原先只记 9 个标量，`min_daily_overlap` /
                 # `max_drawdown` / `min_excess_annual` / `min_excess_sharpe` /
                 # `min_invested_ratio` / `enforce_turnover_gate` 全都不在 params 里。
                 # 后果是 `e29a81a`（2026-12-05 05:30）把 `min_daily_overlap` 0.5→0 之后，

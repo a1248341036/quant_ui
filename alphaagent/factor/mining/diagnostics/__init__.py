@@ -269,7 +269,7 @@ class TurnoverDiagnostic(BaseDiagnostic):
             else DeliveryCriteria.defaults().turnover_gate_limit
         )
         if ctx.turnover is not None and ctx.turnover > self._REDLINE:
-            # 2026-12-12 修缺陷 DJ（inf 泄漏进模型可见文案）：2026-10-26 起
+            # 2026-12-05 修缺陷 DJ（inf 泄漏进模型可见文案）：2026-10-26 起
             # `turnover_gate_limit` 默认 = inf（换手门禁用），但下面两处文字都用
             # `{gate_limit:.2f}` 直接格式化 ⇒ 渲染出「尚在交付硬门（inf）内」
             # 「交付硬门 inf」这种把魔法值塞给模型的句子。禁用该门时不再提「硬门」。
@@ -346,7 +346,7 @@ class TurnoverDiagnostic(BaseDiagnostic):
                 "CS_ZSCORE 或 RANK 截面变换（压制尾部不塌分布）",
                 "缩短信号窗口或 TS_QUANTILE 降翻转频率",
             ]
-            # 2026-12-12：门禁用时不得再发 block_submit —— 那正是「回撤/换手降到记录层
+            # 2026-12-05：门禁用时不得再发 block_submit —— 那正是「回撤/换手降到记录层
             # 却又在措辞里留一道幻影硬门」的同一类错误（缺陷 DJ）。降级为 warning：
             # 照常给降换手建议与归因，但不压制 submit 提示、不置 submit_suppressed。
             _opinion_type = "warning" if gate_disabled else "block_submit"
