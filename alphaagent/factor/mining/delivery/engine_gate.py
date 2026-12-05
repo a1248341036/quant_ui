@@ -122,6 +122,9 @@ def _build_ruler(
         "freq": str(policy.get("freq", trading_config.GATE_FREQ)),
         "amount_q": float(_aq),
         "min_daily_overlap": policy.get("min_daily_overlap"),
+        # 绝对回撤门槛（缺陷 DM 处置，docs §70.15）：2026-12-12 起默认 None =
+        # 只记录不裁决。必须入档，否则产物无法分辨「回撤没量」与「量了没超」。
+        "max_drawdown": policy.get("max_drawdown"),
         # 超额回撤门槛（docs §70.12）：None = 未启用，与「启用且恰好通过」
         # 必须可在产物里区分（缺陷 BQ 的教训：没检查 ≠ 检查通过）。
         "max_excess_drawdown": policy.get("max_excess_drawdown"),
