@@ -252,7 +252,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（13.4k 行，§1–§70.32）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（13.4k 行，§1–§70.33）。
   **读之前先看索引**，别从第一行读。
 - **判读任何净值差异之前，先做组合层随机零分布（§70.32，缺陷 DZ；2026-12-06）**：
   `scripts/probe_random_null.py --mode fixed`（固定随机排序，保留 NaN 掩码，
@@ -268,6 +268,11 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   费用 **4,282 元 = 资本 4.28%/0.512 年 ⇒ 8.36%/年**，毛超额 −6.85% → 净 −10.29%
   （**成本拖累 −3.44pp**）。`--grid` 里 `max_swaps=1` 把年化成本压到 **0.81%**（10 倍）、
   毛超额无可测损失，但**改默认 = 改口径，须先跑正式 A/B**；现默认仍是「换手上限 = 无」。
+  **开关已接进正式链路（§70.33，2026-12-06）**：`trading_config.GATE_MAX_SWAPS`（默认 0）
+  + `research_spec` 范围校验（0~50）+ `engine_gate` 透传 + `train_ml_composite --gate-max-swaps`
+  （落 `ruler.gate_max_swaps_arg`）；探针口径 A/B 两臂 = 成本 8.36%→0.81%（**确定量**）、
+  净超额 −10.29%→−0.71%（**z=−0.21 vs −0.02，仍判不动**）⇒ **默认不动**，
+  要改默认需 T≥2 年窗口上差值 |z|≥2 或三次不同窗口同向。
   **换手不是整手噪声**（93.2% 笔数金额 ≥ 单只目标一半、持仓日间重合 81.5%、同日自冲 0 组、
   最小下单额最多省 4%）⇒ 想降成本只能动换手上限/带宽/频率或信号衰减，别去修取整。
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /

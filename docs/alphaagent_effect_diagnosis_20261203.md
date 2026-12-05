@@ -13267,3 +13267,122 @@ $s='artifacts\alphaagent\stacking\ab_freq_A_daily\scores.parquet'
   IC 量「分数与未来收益的秩相关」，本节量「把钱按分数排开之后净值有没有差别」。
   **组合层是唯一能裁决的层级（DQ/DT/DS），所以本节的方法学优先级高于 IC。**
 - 表 4 的 `band0.30` 的 +14.35% 毛超额**不得引用为结论**（噪声，且不单调）。
+
+---
+
+## §70.33 把「换手上限」接进正式链路：开关落地 + 探针口径 A/B（缺陷 DZ 的处置第二步，2026-12-06）
+
+§70.32 的结论是「成本是唯一符号已知的量」，但当时 `max_swaps`（每次调仓最多换入 N 只
+新标的）**在 ML 门禁链路上根本没有入口**：`core/selection.py` 与 `core/engine/config.py`
+早就支持它、`tests/test_max_swaps.py` 也有 8 个测试，可 `engine_gate.py` 的 `bt_kwargs`
+只透传 `buffer_ratio` / `no_trade_band`，`train_ml_composite.py` 也没有对应参数
+⇒ 想要的 A/B 只能在探针里做，正式链路做不到。本节把这条链路接通，并给出**在探针口径下
+已经能做的 A/B 读数**与「默认仍不动」的理由。
+
+### 一 落地内容（配置中心三件套 + 测试）
+
+| 位置 | 改动 | 语义 |
+|---|---|---|
+| `core/trading_config.py` | 新增 `GATE_MAX_SWAPS: int = 0`（含注释），并加入 `defaults()["gate_max_swaps"]` / `gate_policy()["max_swaps"]` 两个出口 | 唯一真源，默认 0 = 不设上限（历史口径） |
+| `research_spec.build_run_research_spec` | `engine_gate.max_swaps` 走 `_bounded_number(..., 0, 50)` 并转 `int` | 0 合法（= 不限）、负数/超上限被拒；50 是「一次换掉整个大票池」的荒谬边界 |
+| `engine_gate.run_engine_gate` | `bt_kwargs["max_swaps"]` 显式透传，缺键回落 `trading_config.GATE_MAX_SWAPS` | 见下方「0 不能被 `or` 吃掉」 |
+| `scripts/train_ml_composite.py` | 新增 `--gate-max-swaps`（默认 `None` = 不覆盖），并把 `gate_max_swaps_arg` 落进 `ruler_extra` | 与 `--gate-freq` / `--gate-amount-q` 同一形态，可回溯 |
+| `tests/test_engine_gate_max_swaps.py` | 5 个测试 | 配置中心默认、spec 范围校验、真实透传（monkeypatch `core.engine.run_backtest` 抓 kwargs）、`max_swaps=0` 与不传同结果、policy 不被就地改写 |
+
+**实现上的一个真陷阱**（与本仓库 AT / DY 同型）：不能写
+`int(policy.get("max_swaps", 默认) or 默认)` —— `0` 在这里是**有意义的取值**（不设限），
+`or` 会把它当缺省。正确写法是先取原值、仅 `is None` 时回落：
+
+```python
+_ms = policy.get("max_swaps")
+_max_swaps = int(trading_config.GATE_MAX_SWAPS if _ms is None else _ms)
+```
+
+回归：`tests/test_engine_gate_buffer_band.py`、`tests/test_max_swaps.py`、
+`tests/test_ml_gate_freq_source.py`、`tests/test_engine_gate_ruler.py`、
+`tests/test_engine_gate_amount_q.py` 共 86 项全绿；新文件 5 项全绿。
+**默认 0 时链路行为逐位不变**（透传的是引擎本来就用的默认值）。
+
+### 二 探针口径 A/B（同 scores / 同窗口 / 同资本，只改 `max_swaps`）
+
+口径：arm `default`、2024-07-01~2024-12-31（T=0.504 年）、资本 10 万、`top_n=10`、
+`amount_q=0`、零滑点、日频、`weight_band=0.15`。数据来自 `probe_trade_cost.py --grid`
+的其中两臂（该探针与 `engine_gate.bt_kwargs` 逐项对齐，导航最大偏差 0.00e+00，见 §70.30）：
+
+| 项 | A：`max_swaps=0`（现默认） | B：`max_swaps=1` | B−A |
+|---|---|---|---|
+| 单边换手 / 窗 | 23.71 | **2.28** | −21.43 |
+| 年化费用 | **8.36%** | **0.81%** | **−7.55pp** |
+| 毛年化（零成本） | +58.27% | +69.22% | +10.95pp |
+| 净年化 | +52.42% | +68.69% | +16.27pp |
+| 毛超额年化 | −6.85% | −0.40% | +6.45pp |
+| 净超额年化 | −10.29% | −0.71% | +9.58pp |
+| 净超额夏普 | −0.058 | +0.187 | +0.245 |
+| 分辨率 z | −0.21 | −0.02 | — |
+
+**读法（这一节的全部价值就在这三行）**：
+
+1. **成本那一列是恒等式，不是观测**。费用 = 成交额 × 费率，换手降 10.4 倍、成本降 10.3 倍，
+   没有抽样误差；B 臂省下的 **7.55pp/年** 是确定量。
+2. **收益那一列仍全是噪声**。7 臂网格里毛超额在 −11.56% ~ +14.35% 之间摆（26pp 幅度、
+   |z| ≤ 0.27、且**不随换手上限单调**：`swap2` −11.56% 反而比 `swap1` −0.40% 更差），
+   所以 +6.45pp 的毛超额差**不能**读成「限额换来了 alpha」。
+3. 两臂的 z 都远小于 2 ⇒ 按 §70.25 纪律，**超额侧只能记录、不能裁决**。
+
+### 三 决策：默认仍保持 0，开关留作受控入口
+
+「成本确定降、收益不可判」在期望意义上偏向 B 臂，但这里**不**改默认，理由是两条硬约束：
+
+- **改默认 = 改口径**（AGENTS.md）：一旦默认改 1，2026-12-06 之后所有净值读数与前序
+  86 个 run 不可同表比较，而这个改动的收益侧恰好**没有可判读数**支撑 —— 用「不可判」
+  去支付「口径断层」的代价不划算。
+- **机制风险未被排除**：`max_swaps=1` 每天只准换入 1 只新票，等于对替换速度加了
+  「名数分之一/天」的滞后（`top_n=10` ⇒ 换满一圈 10 天）。本项目 IC 的衰减速度没量过，
+  在有 5d 标签、日频调仓的前提下，10 天滞后完全可能吃掉这部分成本节省；
+  单窗口 A/B 的 SE 大到足以同时容纳「省 7.55pp」和「亏 7.55pp」。
+
+**下一步的判据（写死，避免又变成「挑最好的 run」）**：需要 T ≥ 2 年的窗口上，
+A/B 的 `净超额年化` 差值的 |z| 达到 2（按 §70.25 的 `resolution_stats` 算），
+或者至少三次**不同窗口**同向为正，才允许把 `GATE_MAX_SWAPS` 从 0 改成 1。
+在那之前：`--gate-max-swaps` 只作为记录型口径实验入口，报告里必须带
+`ruler.gate_max_swaps_arg`。
+
+### 四 为什么不是「引擎内重构成本层」
+
+§70.32 遗留的第①条真问题是「本项目无独立成本核算层」（成本塞在成交价里 ⇒ 扫滑点会改
+成交路径）。本次**没有**动引擎，原因是：独立成本层要改 `core/execution.py` 的成交价语义
+（`px×(1±slippage)` → 毛价 + 独立 fee 科目），影响 `nav`/`trades`/`positions_history` 三套
+产物的定义，属于跨模块口径重构，必须单独一轮 + 全量回归；而它解决的是**读数的可分解性**，
+不是**成本本身**。成本本身的量已经由 `probe_trade_cost.py` 事后分账补上（§70.32），
+降成本的手段是换手预算（本节）而不是账本重构 —— 顺序不能反。
+
+### 五 复现
+
+```powershell
+$env:PYTHONPATH='D:\Quant\quant_ui'
+# 新开关的单测（5 项）+ 门禁链路回归
+.venv\Scripts\python.exe -m pytest tests\test_engine_gate_max_swaps.py -q
+.venv\Scripts\python.exe -m pytest tests\test_engine_gate_buffer_band.py tests\test_max_swaps.py `
+  tests\test_ml_gate_freq_source.py tests\test_engine_gate_ruler.py tests\test_engine_gate_amount_q.py -q
+
+# 表二两臂（探针口径，约 2 分钟/臂；--grid 会一次跑完 7 臂）
+$s='artifacts\alphaagent\stacking\ab_freq_A_daily\scores.parquet'
+.venv\Scripts\python.exe scripts\probe_trade_cost.py --scores $s --grid
+
+# 正式链路（要花钱的那种）：同一条标准命令只加这一个开关
+.venv\Scripts\python.exe scripts\train_ml_composite.py --eval-mode tuning --isolation strict `
+  --modes technical fundamental --scheme ml --model both --label-days 5 `
+  --train-months 18 --step-months 6 --purge-days 5 --warmup-days 250 `
+  --max-corr 0.6 --split-models --blend-weight icir --include-ml-increment `
+  --no-write-pred --gate-top-n 10 --gate-amount-q 0 --gate-max-swaps 1
+```
+
+### 六 边界
+
+- 表二只有**一个窗口、一条打分序列**，且是 `ab_freq_A_daily` 那份 scores（2024H2）；
+  它证明的是「这个开关确实改变换手与成本、且收益侧判不动」，不是「限额换手是好事」。
+- 「成本是恒等式」这句话的前提是**费率不变**：`GATE_SLIPPAGE_BPS=0.0`，费率为引擎常量
+  （`BUY_COST`/`SELL_COST`）。它成立的范围是「同一费率表下的换手差异」，不能推广成
+  「任何口径的成本都可精确比较」—— 比如 §70.32 七里，滑点一旦非零就会改成交路径。
+- 本节没有触碰 `weight_band` 收窄（§70.31 的残留②）：它是另一个口径变量，
+  同样需要独立 A/B，不可与 `max_swaps` 一起改（否则又是一次两变量同改）。
