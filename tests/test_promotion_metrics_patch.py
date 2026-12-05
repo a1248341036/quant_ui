@@ -113,13 +113,24 @@ def test_patch_and_reasons_coexist(registry_path):
 # ── _eg_metrics_patch（submit.py 内的纯函数）──────────────────────────────
 
 def test_eg_patch_none_and_empty():
-    """没有 engine_gate 结果时返回 None，避免写出空壳键。"""
+    """没有 engine_gate 结果时**不再返回 None**，而是写显式状态标记。
+
+    本条原先断言 `... is None`，那是缺陷 AA（docs §31.3）修复前的行为：返回 None
+    会让 `metrics.engine_gate` 缺失同时表示三种不同状态（从未执行 / 执行了没产出 /
+    执行了判失败），审计无法分辨。现在无论哪条路径都写 `engine_gate_present` +
+    `engine_gate_status`，所以断言改为「无真值、但有明确状态」。
+    """
     from alphaagent.factor.mining.delivery.submit import _eg_metrics_patch
 
-    assert _eg_metrics_patch(None) is None
-    assert _eg_metrics_patch({}) is None
-    assert _eg_metrics_patch({"metrics": {}}) is None
-    assert _eg_metrics_patch({"metrics": None}) is None
+    for empty in (None, {}, {"metrics": {}}, {"metrics": None}):
+        patch = _eg_metrics_patch(empty)
+        assert patch is not None, f"{empty!r} 应写出状态标记而不是 None"
+        assert patch["engine_gate_present"] is False
+        assert patch["engine_gate_status"] in {"missing", "no_metrics"}
+        assert "engine_gate" not in patch  # 不制造空壳真值键
+
+    assert _eg_metrics_patch(None)["engine_gate_status"] == "missing"
+    assert _eg_metrics_patch({"metrics": {}})["engine_gate_status"] == "no_metrics"
 
 
 def test_eg_patch_full_payload():
@@ -147,3 +158,56 @@ def test_eg_patch_full_payload():
     assert patch["engine_gate_window"]["start"] == "2023-01-01"
     assert patch["engine_gate_freq"] == "monthly"
     assert patch["engine_gate_selection"] == {"mode": "top_pct", "pct": 0.001, "top_n": 5}
+
+
+# ── 口径三件套落库（缺陷 DL，docs §68.9 / §70）──────────────────────────────
+
+def test_caliber_patch_carries_ruler_thresholds_diagnostics():
+    """`_gate_caliber_patch` 把 ruler / thresholds / diagnostics 全打包成平级键。"""
+    from alphaagent.factor.mining.delivery.submit import _gate_caliber_patch
+
+    gate = {
+        "metrics": {"excess_annual": 0.16},
+        "ruler": {"source": "submit", "st_mask": True, "materialize": "full"},
+        "thresholds": {"min_excess_annual": 0.03, "max_drawdown": 0.30},
+        "diagnostics": {"nav_days": 483},
+    }
+    out = _gate_caliber_patch(gate)
+    assert out["engine_gate_ruler"]["materialize"] == "full"
+    assert out["engine_gate_thresholds"]["max_drawdown"] == 0.30
+    assert out["engine_gate_diagnostics"]["nav_days"] == 483
+    # 不复制真值：真值由调用方单独搬运，避免同一条链路写两遍
+    assert "engine_gate" not in out
+
+
+def test_caliber_patch_prefix_and_empty_guard():
+    """test 段用前缀；空/缺字段不制造空壳键。"""
+    from alphaagent.factor.mining.delivery.submit import _gate_caliber_patch
+
+    gate = {"ruler": {"segment": "test"}}
+    out = _gate_caliber_patch(gate, prefix="engine_gate_test_")
+    assert out == {"engine_gate_test_ruler": {"segment": "test"}}
+    assert _gate_caliber_patch(None) == {}
+    assert _gate_caliber_patch({"ruler": {}}) == {}
+
+
+def test_eg_patch_includes_caliber_keys():
+    """三条退出路径的 patch 必须带口径——133 条记录正是走这条路落库的。
+
+    修复前实测：candidate_main 152 条里 `engine_gate` 覆盖 133、
+    `engine_gate_ruler` 覆盖 **0**，这些数字事后无法判断出自哪把尺子。
+    """
+    from alphaagent.factor.mining.delivery.submit import _eg_metrics_patch
+
+    res = {
+        "passed": False,
+        "fail_reasons": ["max_drawdown"],
+        "metrics": {"excess_annual": -0.164},
+        "ruler": {"source": "submit", "st_mask": True, "materialize": "full"},
+        "thresholds": {"max_drawdown": 0.30},
+        "diagnostics": {"nav_days": 124},
+    }
+    patch = _eg_metrics_patch(res)
+    assert patch["engine_gate_ruler"]["materialize"] == "full"
+    assert patch["engine_gate_thresholds"]["max_drawdown"] == 0.30
+    assert patch["engine_gate_diagnostics"]["nav_days"] == 124

@@ -317,6 +317,41 @@ def _cached_ingest_metrics(
     return metrics
 
 
+def _gate_caliber_patch(
+    gate: dict[str, Any] | None, *, prefix: str = "engine_gate_"
+) -> dict[str, Any]:
+    """把一次门禁裁决的**口径**（ruler / thresholds / diagnostics）打包成平级键。
+
+    缺陷 DL（docs §68.9，2026-12-12 修）：``gate.metrics`` 里那 9 个裸数字
+    （``excess_annual`` / ``max_drawdown`` / …）**不足以复现**——同一因子在不同
+    口径下 ``excess_annual`` 能移动 3.25 倍（§33.6 五源台账），而 ``materialize``
+    一维单独就能在 val 上差 −23.8pp、OOS 上差 +22.9pp 且**符号跟窗口翻**（§68.8）。
+    不带 ``ruler`` 的数字，事后无法判断出自哪把尺子。
+
+    实测缺口（本函数加入前）：``candidate_main`` 152 条里 ``engine_gate`` 覆盖 133，
+    而 ``engine_gate_ruler`` 覆盖 **0**、``engine_gate_test`` 覆盖 **0**——因为
+    133 条走的是 ``set_candidate_promotion(metrics_patch=_eg_metrics_patch(...))``
+    这条退出路径，过去它只打包真值。``production_main`` 那 1 条更彻底：
+    ``ingest_metrics`` 里 ``engine_gate`` / ``engine_gate_test`` 都有，
+    ``engine_gate_ruler`` / ``engine_gate_test_ruler`` 都没有。
+
+    ``prefix`` 用于 test 段（``"engine_gate_test_"`` ⇒ ``engine_gate_test_ruler``），
+    与 val 段的键名保持一致的命名法。
+    """
+    out: dict[str, Any] = {}
+    if not isinstance(gate, dict):
+        return out
+    for suffix, src in (
+        ("ruler", "ruler"),
+        ("thresholds", "thresholds"),
+        ("diagnostics", "diagnostics"),
+    ):
+        val = gate.get(src)
+        if isinstance(val, dict) and val:
+            out[f"{prefix}{suffix}"] = dict(val)
+    return out
+
+
 def _eg_metrics_patch(engine_gate_result: dict[str, Any] | None) -> dict[str, Any] | None:
     """把 engine_gate 的回测真值打包成 ``set_candidate_promotion`` 的 metrics 补丁。
 
@@ -359,6 +394,9 @@ def _eg_metrics_patch(engine_gate_result: dict[str, Any] | None) -> dict[str, An
         "engine_gate_fail_reasons": list(engine_gate_result.get("fail_reasons") or []),
         "engine_gate_window": engine_gate_result.get("window"),
         "engine_gate_freq": engine_gate_result.get("freq"),
+        # 口径三件套（缺陷 DL）：与成功入库路径 `metrics[engine_gate_ruler]` 同名同义，
+        # 让「引擎判了失败」的 133 条记录也带上尺子标签，否则这些数字永远不可复核。
+        **_gate_caliber_patch(engine_gate_result),
         "engine_gate_selection": {
             "mode": engine_gate_result.get("selection_mode"),
             "pct": engine_gate_result.get("selection_pct"),
@@ -1163,13 +1201,9 @@ class FactorSubmitService:
             # amount_q、无窗口长度、无 ST mask 标记。§37 说「同一因子五个口径源让
             # excess_annual 移动 3.25 倍」，而这些数字恰恰不带任何口径标注，等于
             # 每条都不可追溯。这里保持 engine_gate 原样（UI/下游读它，不改结构），
-            # 另加两个平级键承载标签与诊断。
-            _ruler = engine_gate_result.get("ruler")
-            if isinstance(_ruler, dict) and _ruler:
-                metrics["engine_gate_ruler"] = dict(_ruler)
-            _eg_diag = engine_gate_result.get("diagnostics")
-            if isinstance(_eg_diag, dict) and _eg_diag:
-                metrics["engine_gate_diagnostics"] = dict(_eg_diag)
+            # 另加三个平级键承载标签、门槛与诊断（缺陷 DL：三条退出路径与入库路径
+            # 共用 `_gate_caliber_patch`，键名一致）。
+            metrics.update(_gate_caliber_patch(engine_gate_result))
 
         # 统计达标 → 先入候选池（registry_only）；Reviewer 意见只影响是否继续冲正式库。
         # 组合层收益指标（多头年化/夏普/回撤等）随候选记录落库（2026-09-11）：
@@ -1329,8 +1363,11 @@ class FactorSubmitService:
                         "passed": test_gate.get("passed"),
                         "fail_reasons": test_gate.get("fail_reasons"),
                         "metrics": test_gate.get("metrics"),
-                        # 口径标签一并落盘：test 段与 val 段数字不得裸比较
+                        # 口径三件套一并落盘：test 段与 val 段数字不得裸比较，
+                        # 且同一段跨日期也不得裸比较（缺陷 DL，§70 修复后口径变了）
                         "ruler": test_gate.get("ruler"),
+                        "thresholds": test_gate.get("thresholds"),
+                        "diagnostics": test_gate.get("diagnostics"),
                     }
             except Exception:
                 pass
@@ -1354,6 +1391,13 @@ class FactorSubmitService:
         teg = ((test_report or {}).get("engine_gate") or {}).get("metrics")
         if isinstance(teg, dict):
             enriched_metrics["engine_gate_test"] = teg
+            # test 段口径三件套（缺陷 DL）：过去只搬 metrics，`ruler` 落进
+            # test_report 却在入库时被丢掉 ⇒ 正式库里的 test 段数字事后无法复核。
+            enriched_metrics.update(
+                _gate_caliber_patch(
+                    (test_report or {}).get("engine_gate"), prefix="engine_gate_test_"
+                )
+            )
         canonical_values = align_values_to_rows(values_by_key, zoo.index.rows)
         result = ingest_factor(
             zoo,
