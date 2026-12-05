@@ -8799,6 +8799,13 @@ max_drawdown = -annual_return / calmar
 `gate.window` + `annual_return` + `total_return` **精确回算**（63.1、63.2），
 所以历史产物的窗口类诊断信息**不需要重跑就能恢复**。
 
+> **处置（2026-12-12，§70.16）**：`ruler` 现在覆盖 `min_window_days` / `min_folds` /
+> `n_folds` / `freq` / `amount_q` / `slippage_bps` / `max_drawdown`（含 `None`）/
+> `enforce_*` 两类开关；执行口径（`top_n` / `capital` / `selection_pct` /
+> `selection_mode` / `max_participation` / `buffer_ratio` / `no_trade_band`）
+> 由 `_gate_caliber_patch` 打包成 `engine_gate_eval_params` 与 `engine_gate_test_eval_params`
+> 一并入库。存量记录不回填（`ruler` 不可反推），**新记录起 CY 结案**。
+
 ### 63.7 这一节的方法论价值
 
 本节做了三件事，全部是「用另一条路算同一个数」：
@@ -11256,8 +11263,8 @@ C 只在用户自带风险偏好时才有意义——那正是 `max_excess_drawd
 | 两窗交集 | 3 个（60% 重叠） | |
 | 改后交集 | **21 个，21/21 两窗同号为正** | |
 
-存量 registry 不会回填（`ruler` 不可反推、`artifacts/` 不进 git）；下一次 submit / 重筛
-（`scripts/rescreen_candidate_pool.py`）才会按新口径改写 `engine_gate_failed` 那 22 条的状态。
+存量 registry 不会回填（`ruler` 不可反推、`artifacts/` 不进 git）；下一次 submit 或
+`scripts/promote_candidates.py --all` 才会按新口径改写 `engine_gate_failed` 那 22 条的状态。**注意 `scripts/rescreen_candidate_pool.py` 做不到这件事**——它只重放候选池判据（读存档指标），一次 `run_engine_gate` 都不调（纠正见 §70.16，真实库那 22 条的实测重放也在那一节）。
 
 ### 四、prompt 侧证据（不许出现幻影门槛）
 
@@ -11277,3 +11284,100 @@ C 只在用户自带风险偏好时才有意义——那正是 `max_excess_drawd
 | 改默认值就是改一个数 | 改默认值 = 改口径：默认值、注释、校验、判定回落、单测、prompt 基线六件套必须同步 |
 
 缺陷 **DM 结案**（定量见 §70.11/§70.13/§70.14，处置见本节）。
+
+---
+
+## §70.16 处置落到真实库：22 条 `engine_gate_failed` 的重放 + 缺陷 CY 结案（2026-12-12）
+
+§70.15 把 `max_drawdown` 降级为记录量，但**全池 n=151 的读数来自批量脚本**（`pool_screen`
+粗筛口径）。真实库里那 22 条 `engine_gate_failed` 究竟会怎样，只能重放。本节同时纠正
+§70.15 一处说法错误，并把缺陷 CY 结案。
+
+### 一、先纠错：`rescreen_candidate_pool.py` 不会重跑引擎
+
+§70.15 写的是「下一次 submit / `rescreen_candidate_pool.py` 才会改写状态」。**后半句错**：
+`rescreen_candidate_pool.py` 只重放**候选池**判据（盲测终审 / stage_one 统计 / val 保留比 /
+相关性），全部读 registry 里的存档指标，**一次 `run_engine_gate` 都不调**。能把
+`engine_gate_failed` 改写的只有两条路：
+
+1. 重新 `submit_factor`（真跑一条新候选）；
+2. `scripts/promote_candidates.py --all`（把 `stage_two_failed` / `engine_gate_failed`
+   也重放一遍两阶段链路 + 引擎回测）。
+
+两条都要真跑回测：22 条 ≈ 4 分钟（单因子 9~14 秒），152 条 ≈ 30 分钟。
+
+### 二、22 条重放：同一把尺子、两个窗口
+
+`scripts/engine_gate_full_pool.py --factors <22 条名单> --amount-q 0 --slippage-bps 0`，
+`materialize=full` / `st_mask=False`（与 §70.13/§70.14 同口径），跑两窗：
+
+- val 2023-01-01~2024-12-31（全池 31.2 分钟 → 本节只跑 22 条，4.1 分钟）
+- OOS 2025-01-01~2026-11-30（3.4 分钟）
+
+21/22 成功，`funda_oqual_x_lhbuy_gate_t90` 直接报
+`GATED_SIGNAL threshold 须在 [0.5, 0.85]`（存量死结，与本次改动无关）。
+
+**新口径 vs 旧口径（旧口径 = 新口径 AND `abs(DD) <= 0.30`，同一份回测结果反推）：**
+
+| 口径 | val 通过 | OOS 通过 | 两窗同时通过 |
+|---|---|---|---|
+| 旧（`max_drawdown=0.30`） | **0/21** | **2/21** | 0 |
+| 新（`None`） | **3/21** | **8/21** | **2** |
+
+两窗同时通过的两个：`conclvl_unstarted_diverge`（val +16.36% / OOS +22.37%）、
+`sml_fsirev_atc3`（val +13.15% / OOS +34.96%，OOS 旧口径也已通过）。
+`conclvl_unstarted_diverge` 正是 §70.14 跨窗 21 名单里的成员 —— 两条独立链路互相对齐。
+
+**读法（不要读成「降级救活 22 个」）：**
+
+1. 旧口径下这 22 条**本来就几乎全灭**（0 val / 2 OOS）——它们被存成 `engine_gate_failed`
+   是对的，回撤闸不是唯一死因。
+2. 新口径多放出 3（val）/ 6（OOS）个，其中**跨窗稳的只有 2 个**。这就是这次降级在
+   **真实库**上的净收益：2 条候选有资格重新进入晋升链路。
+3. 更关键的是 §70.14 的全池读数：val 通过率 5/151 → 40/151、跨窗交集 3 → 21。
+   真实库这 22 条是**已经被别的门筛过一轮**的子集（`dropped_reason` 多数是
+   `prescreen_gate:blind:...` / `stage_one:...`），所以才这么低——这正是「存量状态
+   不会自愈」的意思：它们的死因是多重叠加，回撤只是其中之一。
+4. 两窗符号仍不一致（如 `conc_ent_piecewise` val −14.53% / OOS +21.27%）：单窗口排序
+   没有样本外依据（§69.1），这条结论不受回撤降级影响。
+
+### 三、缺陷 CY 结案：口径从「6 个键」补到「判定阈值 + 执行参数」
+
+§63.6 记的是 `gate.thresholds` 只落 6 个门槛，`min_window_days` / `min_folds` /
+`top_n` / `freq` / `amount_q` / `selection_pct` 全缺。现在：
+
+| 落点 | 覆盖 |
+|---|---|
+| `ruler`（`engine_gate.py:_build_ruler`） | `freq` / `amount_q` / `min_daily_overlap` / **`max_drawdown`（含 `None`）** / `max_excess_drawdown` / `min_window_days` / `min_folds` / `n_folds` / `slippage_bps` / `enforce_nav_gates` / `enforce_turnover_gate` / `st_mask` / `materialize` / `segment` / `window` |
+| `thresholds`（`_evaluate`） | 参与**裁决**的阈值，且**恒写**（无阈值写 `None`，缺陷 BQ + DM） |
+| **`eval_params` → `engine_gate_eval_params`**（本节新增） | `top_n` / `capital` / `selection_pct` / `selection_mode` / `max_participation` / `buffer_ratio` / `no_trade_band` / `min_am20_yuan` / `slippage_bps` / `freq` / `amount_q` / `min_positions` / `max_positions` / `window_start` / `window_end` |
+
+`eval_params` 早在 §25.4 就算好了、也随 `run_engine_gate` 返回，**但没有任何入库路径
+带着它**——`_gate_caliber_patch` 只打包 `ruler`/`thresholds`/`diagnostics`。本节把它
+一并打包（`engine_gate_eval_params` / `engine_gate_test_eval_params`，test 段靠 `prefix`
+自动继承）。于是「这个 +23% 是在 10 万本金 / `top_n=5` / 日频 / 0 滑点下算的」终于能
+从 registry 直接读出来，不需要再去猜调用参数。
+
+存量 152 条不回填（同 DL 的纪律：`artifacts/` 不进 git、`ruler` 不可反推）。
+
+### 四、本节改动清单
+
+| 文件 | 改动 |
+|---|---|
+| `alphaagent/factor/mining/delivery/engine_gate.py` | `ruler` 增 `max_drawdown`（恒写，`None` 合法） |
+| `alphaagent/factor/mining/delivery/submit.py` | `_gate_caliber_patch` 增加 `eval_params` → `engine_gate[_test]_eval_params` |
+| `tests/test_promotion_metrics_patch.py` | 断言 `thresholds.max_drawdown is None` 与 `eval_params` 落键 |
+| 本节 | 22 条重放证据 + CY 结案 + §70.15 说法纠正 |
+
+### 五、方法论
+
+1. **口径改了就必须在真实库上重放一次**，否则「通过率 5 → 40」只是脚本里的数字，
+   而不是库里会发生的事。
+2. **旧口径要用同一份回测结果反推**（`passed_new AND abs(DD) <= 0.30`），不要重跑一遍
+   旧代码——同一线程里比两个口径，唯一的变量才是口径本身。
+3. **低收益不是失败证据**：真实库子集只多放出 2 条跨窗稳的，恰恰说明**死因是叠加的**，
+   任何单点修复都不该期待大翻身；判断一次改动值不值得，要看它是否把**一个变量**的
+   语义纠正了，而不是看它当天救回几条。
+4. **文档里写「哪条命令会改写状态」必须打开脚本确认**——`rescreen` 这个名字太像
+   「重跑引擎」了，实际它一次回测都不跑。名字不是行为。
+
