@@ -83,7 +83,14 @@ def t_stat(sharpe: float, t_years: float) -> float | None:
 
 
 def collect(reports: list[dict]) -> list[dict]:
-    """把 report.json 列表提炼成审计用的一行行记录。"""
+    """把 report.json 列表提炼成审计用的一行行记录。
+
+    `nav_days` 优先取 `gate.metrics.nav_days`（`a4d8725` 起落盘），缺失时用
+    `annual_return` + `total_return` 反解。历史 86 个 report 全部属于「缺失」
+    那一类（最新 report 是 2026-12-04，修复提交于 2026-12-05），所以反解是
+    当前唯一可用路径；保留优先读取是为了让修复生效后自动切到精确值，
+    不用改代码。两者的差异只在 ±1 交易日量级。
+    """
     out: list[dict] = []
     for d in reports:
         gate = d.get("gate") or {}
@@ -91,8 +98,15 @@ def collect(reports: list[dict]) -> list[dict]:
         window = gate.get("window") or {}
         if not {"annual_return", "total_return", "excess_sharpe"} <= set(metrics):
             continue
-        n = reverse_n_days(metrics["annual_return"], metrics["total_return"])
+        n_source = "nav_days"
+        n = metrics.get("nav_days")
         if n is None:
+            n_source = "reverse"
+            n = reverse_n_days(metrics["annual_return"], metrics["total_return"])
+        if n is None:
+            continue
+        n = float(n)
+        if n <= 0:
             continue
         t_years = n / PERIODS_PER_YEAR
         sr = metrics["excess_sharpe"]
@@ -108,6 +122,7 @@ def collect(reports: list[dict]) -> list[dict]:
                 "excess_sharpe": sr,
                 "excess_annual": metrics.get("excess_annual"),
                 "nav_days": round(n, 1),
+                "n_source": n_source,
                 "t_years": t_years,
                 "t_stat": t,
                 "t_max": math.sqrt(2.0 * t_years),
@@ -229,6 +244,11 @@ def render(a: dict, rows: list[dict]) -> str:
     lines.append("=" * 78)
     lines.append("")
     lines.append(f"可算记录 {a['n_rows']} 条（需 gate.metrics 含 annual_return/total_return/excess_sharpe）")
+    src = Counter(r["n_source"] for r in rows)
+    detail = "、".join(f"{k} {v}" for k, v in sorted(src.items()))
+    lines.append(f"  nav_days 来源：{detail}"
+                 + ("  <- reverse = gate.metrics 未落 nav_days，用 ann/tot 反解（±1 交易日）"
+                    if src.get("reverse") else "  <- 全部读自落盘值"))
     lines.append("")
     lines.append("--- t 值分布 ---")
     lines.append(
