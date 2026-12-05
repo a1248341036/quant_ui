@@ -253,7 +253,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（14.75k 行，§1–§70.45）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（14.93k 行，§1–§70.46）。
   **读之前先看索引**，别从第一行读。
 - **判读任何净值差异之前，先做组合层随机零分布（§70.32，缺陷 DZ；2026-12-06）**：
   `scripts/probe_random_null.py --mode fixed`（固定随机排序，保留 NaN 掩码，
@@ -338,6 +338,21 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   费用**不在 `trades`**（只有 num_hold/turnover/bought/sold），必须从 `trades_detail[*]["fee"]` 分账。
   **换手不是整手噪声**（93.2% 笔数金额 ≥ 单只目标一半、持仓日间重合 81.5%、同日自冲 0 组、
   最小下单额最多省 4%）⇒ 想降成本只能动换手上限/带宽/频率或信号衰减，别去修取整。
+- **免调带 `no_trade_band` 0.15 → 0.25（已改默认，§70.46，2026-12-06）**：语义是
+  `|新成员−老成员|/top_n ≤ band` 就**整天不调**（`core/engine/simulate.py:199-208`）；
+  top_n=10 时 0.15 ⇒ 换名 ≤1 只免调、0.25 ⇒ ≤2 只（0.20~0.29 行为相同，不是刀口）。
+  四窗（含 3.1 年）实测：**12/12 个 band>0.15 的格子全部优于 0.15**，最长窗
+  0.15→0.25 是 **超额 +8.53%→+14.43%、年成本 7.24%→6.78%**（**成本降、毛超额不降**），
+  0.40 才开始用 alpha 换成本（+9.52% / 5.47%）；差值序列 HAC t 只有 +1.13~+1.75
+  （`|t|≥2` 0/4 窗，SE 太大判不动）⇒ 走的是纪律⑨「**四个不同窗口同向**」那条通路。
+  **与 `max_swaps` 不是同一个旋钮**（后者 `=1` 是冻结组合，§70.39）；本表 `swap1`
+  毛超额 −16.16% 是同一件事的第三次复现。回退：显式传 `no_trade_band=0.15`（或 0.0）。
+  **两条单模型限缩（补 §70.45 欠账）**：①**成本也是模型特定的**——主力模型
+  `20260914_123346` 单边换手 **62.8 倍/年、年化成本 11.42%**，旧头条 46 倍/8.36% 属
+  `ab_freq_A_daily`；②`--mode day`（成本零分布）在主力模型上也是 p=0.0000，且真实臂
+  换手 **0.213/日 vs 零 0.907/日**（背 4 倍换手仍全指标胜出）。复现
+  `scripts/probe_trade_cost.py --grid`、`probe_random_null.py --mode day`、
+  `artifacts\_tmp\probe_band_window.py`；回归 `tests\test_engine_gate_no_trade_band.py`。
 - **负侧产品的「缩池解锁容量」已实测否掉（§70.40，2026-12-06）**：想当然的路子是
   「先把池缩到流动性前 500 名，再剔最差 10% 等权持有其余」——容量从 449 万降到 45 万。
   第一轮（`artifacts\_tmp\probe_neg_liquid.py`，q=10%，两个 2 年窗口）**8/8 格同号为正、
