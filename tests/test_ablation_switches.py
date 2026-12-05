@@ -302,29 +302,41 @@ class TestPromptOperatorCatalogBlacklist:
         # 目录签名行不含被禁算子
         catalog_section = text[text.find("### 可用算子"):]
         assert "- `GATED_SIGNAL" not in catalog_section
-        # 出现禁用提醒
-        assert "已禁用" in text
+        # 禁用提醒不在 system prompt 里（那是 research_policy_prompt 的活），
+        # 由 operator_policy_summary 单独渲染 —— 断言锚在那一句上，
+        # 别用泛词「已禁用」（prompt 里「单因子换手门已禁用」会让它恒真）。
+        from alphaagent.factor.mining.research_spec import operator_policy_summary
+        warn = operator_policy_summary(
+            {"operator_policy": {"blacklist": ["GATED_SIGNAL"]}}
+        )
+        assert "算子约束：本次运行禁用以下算子" in warn
+        assert "GATED_SIGNAL" in warn
+        assert "算子约束：本次运行禁用以下算子" not in text
 
     def test_no_blacklist_no_warning(self):
         from alphaagent.factor.mining.prompt.prompts import build_system_prompt
+        from alphaagent.factor.mining.research_spec import operator_policy_summary
         text = build_system_prompt(
             research_spec=None,
             include_operator_catalog=True,
             panel_columns=["adj_close"],
         )
         assert "GATED_SIGNAL(" in text   # 算子可见
-        assert "已禁用" not in text       # 无提醒
+        assert "算子约束：本次运行禁用以下算子" not in text       # 无提醒
+        assert operator_policy_summary({}) == ""                  # 空名单不注入
 
     def test_default_spec_no_warning(self):
         """传入 DEFAULT_RESEARCH_SPEC（空黑名单）也不出提醒。"""
         from alphaagent.factor.mining.prompt.prompts import build_system_prompt
+        from alphaagent.factor.mining.research_spec import operator_policy_summary
         spec = normalize_research_spec({})
         text = build_system_prompt(
             research_spec=spec,
             include_operator_catalog=True,
             panel_columns=["adj_close"],
         )
-        assert "已禁用" not in text
+        assert "算子约束：本次运行禁用以下算子" not in text
+        assert operator_policy_summary(spec) == ""
 
 
 # ═════════════════════════════════════════════════════════════════

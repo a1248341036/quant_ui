@@ -73,14 +73,20 @@ def _clean_mask_cache():
 
 @pytest.fixture
 def st_dataset(tmp_path, monkeypatch) -> Path:
-    """合成 ST 数据集：3 只票各覆盖若干交易日（跨 train/val 窗口）+ 一个周末行。"""
+    """合成 ST 数据集：3 只票各覆盖若干交易日（跨 train/val 窗口）+ 一个周末行。
+
+    ``ALPHA_ST_MASK_PATH`` 有仓库内 ``CNEquity`` 白名单（防环境变量注入任意路径），
+    所以夹具把数据集写到 ``tmp_path/CNEquity/stock_st`` 并把 ``_repo_root`` 指到
+    ``tmp_path`` —— 这样走的是生产同一段白名单判定，而不是绕过它。
+    """
     dates = _dates()
     pairs: list[tuple[str, str]] = []
     for sym, (lo, hi) in ST_SPANS.items():
         for d in dates[lo:hi]:
             pairs.append((sym, str(pd.Timestamp(d).date())))
     pairs.append(("000004.SZ", "2024-01-06"))  # 周六（源端会出周末行；对面板无害）
-    root = _write_st_dataset(tmp_path / "stock_st", pairs)
+    root = _write_st_dataset(tmp_path / "CNEquity" / "stock_st", pairs)
+    monkeypatch.setattr(st_mask, "_repo_root", lambda: tmp_path)
     monkeypatch.setenv("ALPHA_ST_MASK_PATH", str(root))
     monkeypatch.delenv("ALPHA_ST_MASK", raising=False)
     return root
