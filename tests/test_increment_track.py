@@ -132,3 +132,28 @@ class TestIncrementTrack:
         }})
         assert res.passed is True
         assert res.extra.get("increment_track") is True
+
+    def test_sign_flip_blocked(self):
+        """缺陷 DP（2026-12-12）：resid 与 raw 反号 ⇒ 不得放行。
+
+        反号意味着因子信号被现有组合吃光、残差变成**反向噪声**；因子方向由
+        `sign(raw_ic)` 定，所以这笔"增量"在交易方向上是负的。原实现全程 abs()，
+        会把这类记录当产能（实测 43 条达标里 20 条反号、13 条还是救援条目）。
+        """
+        crit = DeliveryCriteria.from_spec({})
+        res = StageOneStats(crit).run({"metrics": {
+            "ic": 0.050, "icir": 0.20, "coverage": 0.93,   # raw 门 icir 不过
+            "resid_ic": -0.028, "increment": 0.56,         # 残差反号且数值够大
+        }})
+        assert res.passed is False
+        assert any("increment:resid_ic_sign_flip" in r for r in res.fail_reasons)
+
+    def test_sign_flip_blocked_for_negative_raw(self):
+        """反号判定对称：raw 为负、resid 为正同样拦。"""
+        crit = DeliveryCriteria.from_spec({})
+        res = StageOneStats(crit).run({"metrics": {
+            "ic": -0.050, "icir": -0.20, "coverage": 0.93,
+            "resid_ic": 0.028, "increment": 0.56,
+        }})
+        assert res.passed is False
+        assert any("increment:resid_ic_sign_flip" in r for r in res.fail_reasons)

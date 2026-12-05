@@ -105,6 +105,10 @@ def _increment_flags(mode: str, row: dict) -> list[str]:
 
     返回空列表 = 增量轨通过。三条同时满足（缺一不可）：
     |raw_ic| >= floor（地板，防 increment 分母趋零爆表）/ |resid_ic| >= 门 / increment >= 门。
+    另加**同号条件**（缺陷 DP，2026-12-12）：`raw_ic` 与 `resid_ic` 反号即判失败
+    —— 因子方向由 `sign(raw_ic)` 定，残差反号说明信号被组合吃光、残差是反向噪声，
+    按 `abs()` 放过等于把噪声当产能（实测 43 条达标里 20 条反号，13 条还是救援条目）。
+    与 `delivery_checker.StageOneStats._increment_track` 保持同一口径。
     """
     from alphaagent.factor.mining.delivery.delivery_criteria import DeliveryCriteria
 
@@ -115,6 +119,8 @@ def _increment_flags(mode: str, row: dict) -> list[str]:
     if raw is None or resid is None or inc is None:
         return ["no_increment_metrics"]
     fails: list[str] = []
+    if float(raw) * float(resid) < 0:
+        fails.append("resid_sign_flip")
     if abs(raw) < cand.min_raw_ic_floor:
         fails.append(f"raw<{cand.min_raw_ic_floor}")
     if abs(resid) < cand.min_resid_ic:

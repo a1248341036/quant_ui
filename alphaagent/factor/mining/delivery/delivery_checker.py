@@ -111,16 +111,33 @@ class StageOneStats:
         return StageResult(passed=len(reasons) == 0, fail_reasons=reasons)
 
     def _increment_track(self, metrics: dict[str, Any]) -> tuple[bool, list[str], dict[str, Any]]:
-        """增量轨判定：返回 (是否通过, 失败原因, 附带证据)。"""
+        """增量轨判定：返回 (是否通过, 失败原因, 附带证据)。
+
+        **符号一致性是硬条件（缺陷 DP，2026-12-12）**：`raw_ic` 与 `resid_ic` 必须同号。
+        原实现全程 `abs()`，于是「raw +0.053 / resid −0.028」这种**因子信号被组合吃光、
+        残差变成反向噪声**的记录也能通过增量轨 —— 实测 150 条可算记录里 43 条达标的
+        有 **20 条反号**，其中 **13 条还是「raw 门本来要挂、靠增量轨捞回」的救援条目**
+        （见 docs §70.19 七）。因子方向由 `sign(raw_ic)` 决定，残差反号意味着这笔增量
+        在交易方向上是负的 ⇒ 不是增量 alpha，是噪声。允许反号等于把噪声当产能。
+        """
         raw = _abs_ic(metrics.get("ic"))
         resid = _abs_ic(metrics.get("resid_ic"))
         try:
             inc_v = abs(float(metrics.get("increment")))
         except (TypeError, ValueError):
             inc_v = None
+        try:
+            raw_signed = float(metrics.get("ic"))
+            resid_signed = float(metrics.get("resid_ic"))
+        except (TypeError, ValueError):
+            raw_signed = resid_signed = None
         extra = {"raw_ic": raw, "resid_ic": resid, "increment": inc_v}
         if raw is None or resid is None or inc_v is None:
             return False, ["missing_metrics"], extra
+        if (raw_signed is not None and resid_signed is not None
+                and raw_signed * resid_signed < 0):
+            # 反号：残差方向与因子方向相反 ⇒ 无可用增量（不做翻转交易，翻转是另一个因子）
+            return False, ["resid_ic_sign_flip"], extra
         floor = float(getattr(self.c, "min_raw_ic_floor", 0.020))
         if raw < floor:
             return False, ["raw_below_floor"], extra
