@@ -41,7 +41,10 @@ PANEL_END = "2024-12-31"
 VAL_START = "2024-07-01"
 VAL_END = "2024-12-31"
 
-COLS = ["datetime", "instrument", "open", "high", "low", "close", "amount", "turnover_rate"]
+# is_st 必须一起读：缺陷 ED（§70.44）之前本探针不带它，引擎只能退回 CNE
+# trading_status（当前环境恒失败）⇒ ST 按板块 10% 判涨跌停，与生产口径不一致。
+COLS = ["datetime", "instrument", "open", "high", "low", "close", "amount",
+        "turnover_rate", "is_st"]
 
 # 臂定义：只写与默认口径不同的键
 BASE = dict(
@@ -99,6 +102,7 @@ def load_engine_frame() -> pd.DataFrame:
     g = out.groupby("code", sort=False)
     out["am20"] = g["amount"].transform(lambda s: s.rolling(20, min_periods=5).mean())
     out["turn20"] = g["turnover"].transform(lambda s: s.rolling(20, min_periods=5).mean())
+    out["is_st"] = pd.to_numeric(df["is_st"], errors="coerce").to_numpy()
     out = out.sort_values(["date", "code"], kind="stable").reset_index(drop=True)
     return out
 
