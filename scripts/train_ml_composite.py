@@ -56,6 +56,7 @@ from alphaagent.factor.stacking.serve import (  # noqa: E402
     wma_smooth_scores,
 )
 from alphaagent.factor.stacking import resolution as _resolution  # noqa: E402
+from alphaagent.factor.stacking import significance as _significance  # noqa: E402
 from alphaagent.factor.mining.research_spec import default_research_spec  # noqa: E402
 from alphaagent.factor.stacking.dataset import _to_utc_naive, forward_return_label  # noqa: E402
 from core import trading_config  # noqa: E402
@@ -183,7 +184,23 @@ def _parse_args() -> argparse.Namespace:
              "——注意 `default_research_spec(modes[0])` 里 technical 的 engine_gate.freq 是 daily，"
              "会静默覆盖 trading_config.GATE_FREQ（weekly），所以不给这个参数时跑的其实是日频。"
              "日频实测：年成本中位 10.2%%、超额中位 −17.4%%；周频 4.9%% / +12.3%%。"
-             "同 run 内 5d 标签的多空日均价差是 1d 的 2.65 倍 ⇒ 日频是「用 2 倍成本摘最短命那一阶」。")
+             "同 run 内 5d 标签的多空日均价差是 1d 的 2.65 倍 ⇒ 日频是「用 2 倍成本摘最短命那一阶」。"
+             "**注意频率效应在存量语料里与窗口长度共线，改它前先跑受控 A/B。**")
+    ap.add_argument(
+        "--dsr-trials", type=int, default=None,
+        help="多重比较校正（缺陷 DW，docs §70.26）：这批实验一共跑过多少个 run。"
+             "给了它才算 Deflated Sharpe（E[max SR] / PSR / DSR / MinTRL）并落 "
+             "report['judgement_significance']，缺省不算、也不参与 passed。"
+             "为什么需要：86 个历史 run 的 σ_SR=0.825 时 E[max SR]=2.120，"
+             "而实测最好只有 2.264 ⇒ 校正后 DSR=0.529（86 个里 0 个过 0.95）。")
+    ap.add_argument(
+        "--dsr-sr-std", type=float, default=None,
+        help="上述试验年化夏普的标准差（Bailey 框架的 σ_SR，年化口径）。"
+             "86 个历史 run 的实测值：超额夏普 0.8251、绝对夏普 1.0339。缺省按 0 处理（不退化为无校正）。")
+    ap.add_argument(
+        "--dsr-mean-sharpe", type=float, default=None,
+        help="上述试验年化夏普的均值（vectorbt 的 approx_exp_max_sharpe 会把均值加进 E[max]）。"
+             "86 个历史 run：超额 0.0757、绝对 0.6706。缺省 0（Bailey 原始写法）。")
     ap.add_argument(
         "--gate-amount-q", type=float, default=None,
         help="engine_gate 的 am20 流动性分位下限（0~1）。缺省不改引擎默认（不做覆盖）。"
@@ -1204,6 +1221,10 @@ def main() -> None:
 
     # ⑦ engine_gate 裁决（OOS 段，周调仓口径）
     gate_result = None
+    # 门禁未跑（--no-gate / production）时报告段仍会引用这两个键：原实现只在 if 分支里赋值
+    # ⇒ `--no-gate` 走到报告构造会 NameError。这里兜底成 None（= 没量），不是 0。
+    gate_resolution = None
+    gate_significance = None
     first_oos = pd.Timestamp(folds[0].oos_dates.min())  # 已在折生成后赋值，此处保持原位兜底（同一值）
     if not args.no_gate and args.eval_mode != "production":
         from alphaagent.factor.mining.engine_gate import run_engine_gate
@@ -1309,6 +1330,19 @@ def main() -> None:
             excess_annual=gm.get("excess_annual"),
         )
         print("  " + _resolution.format_line(gate_resolution, label="组合超额分辨率"))
+        # 多重比较校正（缺陷 DW，docs §70.26）：DU 只判「这一条能不能读」，DW 判
+        # 「看了 N 个挑最好的还能不能读」。`--dsr-trials N` = 这批实验一共跑过多少个，
+        # `--dsr-sr-std` = 这些试验年化夏普的标准差（Bailey 框架里的 σ_SR）。
+        # 不给 `--dsr-trials` 就不算（同 DU 纪律：新判据先当记录量，不进 passed）。
+        if args.dsr_trials:
+            gate_significance = _significance.deflated_sharpe(
+                sr_annual=gm.get("excess_sharpe") or 0.0,
+                t_years=gate_resolution.get("t_years") or 0.0,
+                n_trials=float(args.dsr_trials),
+                sr_std_annual=float(args.dsr_sr_std or 0.0),
+                mean_sharpe_annual=float(args.dsr_mean_sharpe or 0.0),
+            )
+            print("  " + _significance.format_line(gate_significance, label="超额夏普显著性"))
         _emit_event(
             out_dir,
             "ml_gate_evaluated",
@@ -1499,6 +1533,9 @@ def main() -> None:
             # 组合层读数有没有分辨力（§70.25）：T / σ_ann / SE / z。|z|<2 的 run
             # 只能记录、不得用来下「好/差」结论。
             "judgement_resolution": gate_resolution,
+            # 多重比较校正（§70.26）：E[max SR] / PSR / DSR / MinTRL。只在传
+            # `--dsr-trials` 时有值，同样不参与 passed。
+            "judgement_significance": gate_significance,
             "oos_ic_blended": _blended_oos_ic(stacked, blended_label, dts, first_oos),
             "scheme_compare": None,
             "multi_path": None,
@@ -1529,6 +1566,7 @@ def main() -> None:
             "decay_table": decay,
             "gate": gate_result,
             "judgement_resolution": gate_resolution,
+            "judgement_significance": gate_significance,
             "oos_ic_blended": _blended_oos_ic(stacked, dataset.label, dts, first_oos),
             "scheme_compare": scheme_compare,
             "multi_path": multi_path,

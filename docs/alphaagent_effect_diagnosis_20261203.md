@@ -12619,11 +12619,15 @@ E[max]≈2.6σ 也会把它吃掉**」。两者合起来的结论只有一个：
   `SR=0 ⇒ PSR=0.5`、窗口单调、`E[max]` 对试验数单调且 N=86/σ=0.5 落在 1.2~1.3、
   多重比较使 DSR 下降、**本项目实测参数（SR=0.0757 / 7.16 年）必须判「不显著」且 MinTRL>71 年**、
   退化输入不抛异常。`MinTRL` 与 `PSR` 两处都做了闭式核对，防止「年化↔每期」换算写反。
+- **已接入训练脚本**（`--dsr-trials / --dsr-sr-std / --dsr-mean-sharpe`）：给了 `--dsr-trials`
+  才计算，并打印「超额夏普显著性」一行、落 `report["judgement_significance"]`；
+  缺省不算（`None` 与 `0` 语义不同：前者=没做校正，后者=只算 1 个试验的退化写法）。
+  顺带修掉一处潜在 `NameError`：`gate_resolution` / `gate_significance` 原先只在
+  `if not args.no_gate` 分支里赋值，`--no-gate` 走到报告构造必崩，现在在 ⑦ 段起点兜底成 `None`。
 - **刻意没做**：不接入 `train_ml_composite.py` 的 `passed`（与 DU 同一条纪律——
   新判据先当记录量，不做交付硬门）；不动 `DEFAULT_RESEARCH_SPEC` 以免四份 prompt 金样抖动。
-  下一步要做的是把它打印进报告并落 `report["judgement_significance"]`，
-  以及**PBO（CSCV，`pypbo` 那种组合对称交叉验证）**——DSR 管「最大值」，PBO 管「整个排名的稳定性」，
-  两者覆盖的方向不同。
+  下一步要做的是**PBO（CSCV，`pypbo` 那种组合对称交叉验证）**——DSR 管「最大值」，
+  PBO 管「整个排名的稳定性」，两者覆盖的方向不同。
 
 ### 六 结论：这不是「再调一个参数」能救的
 

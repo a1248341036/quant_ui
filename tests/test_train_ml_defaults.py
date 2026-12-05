@@ -86,6 +86,28 @@ def test_train_months_is_not_less_than_step_months():
     assert d["--train-months"] >= d["--step-months"]
 
 
+def test_dsr_args_default_to_off():
+    """多重比较校正（缺陷 DW）默认必须是「不算」：不传 `--dsr-trials` 就不出 DSR。
+
+    这三个默认值是 None 而不是 0/1 —— `--dsr-trials 0` 与「没传」必须语义不同
+    （前者是「这批只算 1 个试验」的退化写法，后者是「不做多重比较校正」）。
+    """
+    d = _int_defaults()
+    assert d["--dsr-trials"] is None
+    assert d["--dsr-sr-std"] is None
+    assert d["--dsr-mean-sharpe"] is None
+
+
+def test_dsr_is_guarded_and_recorded_not_passed():
+    """DSR 只在传了 `--dsr-trials` 时算，且只落 report、不进 passed（与 DU 同纪律）。"""
+    src = _SCRIPT.read_text(encoding="utf-8")
+    assert "if args.dsr_trials:" in src
+    # 两条 report 分支（split / 合并）都要落这个键，否则口径随分支漂移
+    assert src.count('"judgement_significance": gate_significance') == 2
+    # 兜底初始化：--no-gate 时报告段仍引用这两个键（原实现会 NameError）
+    assert "gate_resolution = None" in src and "gate_significance = None" in src
+
+
 def test_no_bare_percent_in_argparse_help():
     """argparse help 里的裸 % 会让整个 --help 变成 traceback（缺陷 BA）。
 
