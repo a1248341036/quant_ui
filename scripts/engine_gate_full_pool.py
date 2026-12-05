@@ -114,7 +114,15 @@ def main() -> int:
     ap.add_argument("--val-end", default=None,
                     help="回测区间终点；缺省用 DEFAULT_VAL_END（2024-12-31）。")
     ap.add_argument("--limit", type=int, default=0, help="只跑前 N 个（冒烟用）")
+    ap.add_argument("--factors", default=None,
+                    help="只跑指定因子：逗号分隔的 factor uid，或一行一个的文件路径。"
+                         "用于做定向实验（如持仓重叠门槛的滑点敏感性），避免跑满 152 个。")
     ap.add_argument("--amount-q", type=float, default=0.0)
+    ap.add_argument("--slippage-bps", type=float, default=None,
+                    help="固定滑点（基点）。缺省沿用 delivery_policy 里的值（0.0）。"
+                         "本参数存在的原因：`slippage_bps` 是 execution 成交价里的真实乘数"
+                         "（买 1+s / 卖 1-s），改它直接改净值——换手类门槛的阈值是否合理"
+                         "只能靠这张敏感性表定，不能靠拍结构阈值（docs §70.11）。")
     ap.add_argument("--enforce-nav", type=int, default=1, choices=(0, 1))
     ap.add_argument("--no-resume", action="store_true", help="忽略已有输出，全部重跑")
     args = ap.parse_args()
@@ -162,6 +170,19 @@ def main() -> int:
             "promotion_status": c.get("promotion_status"),
         })
     cands.sort(key=lambda r: r["factor"])
+    if args.factors:
+        raw_f = args.factors
+        fp = Path(raw_f)
+        if fp.exists() and fp.is_file():
+            wanted = {ln.strip() for ln in fp.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        else:
+            wanted = {x.strip() for x in raw_f.split(",") if x.strip()}
+        n_before = len(cands)
+        cands = [c for c in cands if c["factor"] in wanted]
+        missing = sorted(wanted - {c["factor"] for c in cands})
+        print("      --factors 过滤：%d -> %d" % (n_before, len(cands)), flush=True)
+        if missing:
+            print("      ⚠ registry 里找不到 %d 个：%s" % (len(missing), ", ".join(missing[:6])), flush=True)
     if args.limit > 0:
         cands = cands[: args.limit]
     print("      候选 %d（跳过 %d）" % (len(cands), len(skipped)), flush=True)
@@ -222,6 +243,8 @@ def main() -> int:
                    "amount_q": args.amount_q,
                    "enforce_nav_gates": bool(args.enforce_nav),
                    "freq": c["freq"]}
+            if args.slippage_bps is not None:
+                pol["slippage_bps"] = float(args.slippage_bps)
             r = run_engine_gate(
                 panel, arr,
                 val_start=val_start, val_end=val_end,
@@ -233,7 +256,15 @@ def main() -> int:
                 # （0.1622 ~ 0.5276），所以落盘必须带标签，否则数字无法归属。
                 # ⚠ 本脚本结果**不得**与 registry 里的 submit 值直接比较排序。
                 ruler_source="pool_screen",
-                ruler_extra={"st_mask": False, "materialize": "full", "segment": "val"},
+                # `segment` 原先**硬编码为 "val"**，用 --val-start 2025-01-01 跑 OOS 时
+                # 产物会被标成 val —— 与缺陷 DL 同一类病（标签说谎比没有标签更坏）。
+                # 现按窗口实际起点判定，并额外记完整窗口串，跨年份改动也不会错。
+                ruler_extra={"st_mask": False, "materialize": "full",
+                             "segment": ("val" if val_start <= DEFAULT_VAL_END else "oos"),
+                             "window": "%s~%s" % (val_start, val_end),
+                             "slippage_bps": (float(args.slippage_bps)
+                                              if args.slippage_bps is not None
+                                              else eg_spec.get("slippage_bps"))},
             )
             m = r.get("metrics") or {}
             d = r.get("diagnostics") or {}
@@ -282,12 +313,25 @@ def main() -> int:
                 "selection_mode": eg_spec.get("selection_mode"),
                 "selection_pct": eg_spec.get("selection_pct"),
                 "top_n": eg_spec.get("top_n"),
-                "slippage_bps": eg_spec.get("slippage_bps"),
+                # 记**实际生效**的滑点，不是 spec 里的默认值（否则 --slippage-bps 的
+                # 实验产物又会变成不可归属的数字，缺陷 DL 的同一类问题）。
+                "slippage_bps": (float(args.slippage_bps) if args.slippage_bps is not None
+                                 else eg_spec.get("slippage_bps")),
+                "factors_filter": args.factors,
                 "min_am20_yuan": eg_spec.get("min_am20_yuan"),
                 "buffer_ratio": eg_spec.get("buffer_ratio"),
                 "no_trade_band": eg_spec.get("no_trade_band"),
                 "val_start": val_start, "val_end": val_end,
                 "panel": PANEL.name,
+                # 把**生效中的整份 engine_gate 策略**原样落盘。
+                # 起因（2026-12-12）：原先只记 9 个标量，`min_daily_overlap` /
+                # `max_drawdown` / `min_excess_annual` / `min_excess_sharpe` /
+                # `min_invested_ratio` / `enforce_turnover_gate` 全都不在 params 里。
+                # 后果是 `e29a81a`（2026-12-05 05:30）把 `min_daily_overlap` 0.5→0 之后，
+                # 三小时前产出的两份 JSON 仍然被当作「现在的门槛」重算了一遍结论，
+                # 而产物里没有任何字段能说明它们用的是旧门槛。**门槛也是口径**，
+                # 与 `ruler` 同级，必须随行落盘（缺陷 CY 的同类）。
+                "engine_gate_spec": eg_spec,
             },
             "skipped": skipped,
             "rows": rows,
