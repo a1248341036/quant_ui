@@ -262,7 +262,11 @@ def render(recs: dict[str, list[dict]], questions: list[tuple[str, str]]) -> str
             r for r in rows if r["cols_n"] >= 2
         ]
         first = (defined or rows)[0]
-        last = rows[-1]
+        # 状态取**最后一条非空**：后文「缺陷 XX」式的行内提及没有状态列，
+        # 若简单地取 rows[-1]，一句顺带的引用就会把已修状态覆盖成「—」。
+        status = next(
+            (r["status"] for r in reversed(rows) if r["status"]), ""
+        )
         if defined:
             desc = first["desc"]
         else:
@@ -275,7 +279,7 @@ def render(recs: dict[str, list[dict]], questions: list[tuple[str, str]]) -> str
                     if len(desc) >= 12:
                         break
         desc = (desc or "—").replace("|", "／")
-        status = (last["status"] or "—").replace("|", "／")
+        status = (status or "—").replace("|", "／")
         link = f"[:L{first['line']}](alphaagent_effect_diagnosis_20261203.md#L{first['line']})"
         ap(f"| **{code}** | {desc} | {status} | {link} |")
     ap("")

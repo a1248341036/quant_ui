@@ -99,13 +99,13 @@
 | **CZ** | 把 92 子集的极值当成了总体水平 —— min4>0 组 V0 中位高估 10.2pp（+0.2248 → +0.1229），且「min4>0 等价于 spread 小」方向说反。具体三处： | — | [:L8945](alphaagent_effect_diagnosis_20261203.md#L8945) |
 | **DA** | gate 的判定在固定窗口下由参数噪声决定（窗内 es std 0.5053 ≈ 门槛 0.5） | — | [:L9148](alphaagent_effect_diagnosis_20261203.md#L9148) |
 | **DB** | 把「多做实验」当成增加统计功效的手段 | — | [:L9391](alphaagent_effect_diagnosis_20261203.md#L9391) |
-| **DC** | 池里存着当前代码无法求值的表达式 | — | [:L9783](alphaagent_effect_diagnosis_20261203.md#L9783) |
-| **DE** | 「每一次合法调用都必然塌缩」被仓库自己的候选池否证 | — | [:L9576](alphaagent_effect_diagnosis_20261203.md#L9576) |
-| **DF** | collapse_ratio 声明 30%，实际生效 50% | — | [:L9611](alphaagent_effect_diagnosis_20261203.md#L9611) |
-| **DG** | 59.3% 的多头组年化超额是伪造的 | — | [:L9641](alphaagent_effect_diagnosis_20261203.md#L9641) |
-| **DH** | 一个叫「年化超额」的前端列，实际是毛值十分组多头超额 | — | [:L9701](alphaagent_effect_diagnosis_20261203.md#L9701) |
-| **DI** | collapse_ratio 的「10 组」与 stage_one 的「8 组」是两个口径 | — | [:L9725](alphaagent_effect_diagnosis_20261203.md#L9725) |
-| **DJ** | 主分支上挂着 3 个红测试 | — | [:L9857](alphaagent_effect_diagnosis_20261203.md#L9857) |
+| **DC** | 池里存着当前代码无法求值的表达式（threshold=0.9 越界） | 未修（记录在案）：待决策「静默跳过 or 报错」 | [:L9538](alphaagent_effect_diagnosis_20261203.md#L9538) |
+| **DE** | GATED_SIGNAL「每一次合法调用都必然塌缩」被候选池否证（4 塌缩 / 2 不塌缩），静态预检两个方向都错 | 已修：_precheck 改为只拦「门控输出上一个跨时间平滑都没有」的结构必然情形，带平滑的降级为告警交 collapse_ratio 实测（§67.3.1）；同时更正 operators.py 两处算子文档、behavior_rules.py 第 14 条 prompt 红线、test_mining_skills.py 一处 docstring 里的同一句全称断言。机制仍未确认，§67.3 里我原先编的 2^W 解释已就地更正为「未解释」 | [:L9533](alphaagent_effect_diagnosis_20261203.md#L9533) |
+| **DF** | collapse_ratio 只在「已判不可用」分支返回 ⇒ 两处写着 30% 的门槛实际生效于 50% | 已修（c1e6c99）：成功分支也返回 collapse_ratio；tests/test_decile_collapse_ratio_contract.py 5 个契约测试 | [:L9534](alphaagent_effect_diagnosis_20261203.md#L9534) |
+| **DG** | annualized_long_group_excess_return 用 duplicates="drop" + rank(method="first") 把常数簇伪造成十分位，报出 59.3% | 已修（c1e6c99）：加塌缩检测，collapse_ratio>0.5 或 k < n_deciles 即返回 nan；6 个测试 | [:L9535](alphaagent_effect_diagnosis_20261203.md#L9535) |
+| **DH** | 前端「年化超额」列 COALESCE 恒回退到毛值十分组多头超额（0/152 有主键） | 未修（记录在案）：需前端排序列改用 engine_gate.excess_annual，属独立改动 | [:L9537](alphaagent_effect_diagnosis_20261203.md#L9537) |
+| **DI** | collapse_ratio 的「10 组」与 stage_one 的「8 组」是两个口径，文案混用 | 已部分修（20b95ae）：_collapse_hint 同时点名两个口径，不再把逐日组数推成「stage_one 必然失败」；两个阈值的统一属口径决策，未动 | [:L9536](alphaagent_effect_diagnosis_20261203.md#L9536) |
+| **DJ** | 主分支上挂着 3 个红测试 | — | [:L9921](alphaagent_effect_diagnosis_20261203.md#L9921) |
 
 ## 复核清单（§36.7）
 
