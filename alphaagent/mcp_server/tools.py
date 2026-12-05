@@ -285,7 +285,9 @@ def get_thresholds(ctx: ServerContext, mode: str = "technical") -> dict:
         },
         "note": "turnover_gate 是当前 freq 档的换手硬门（与 delivery_checker 同源）；"
                 "换手指标按交付调仓频率重算，勿跨档比较。2026-10-26 起 "
-                "turnover_gate=None 表示换手门已禁用（ML 终局口径，组合层消化）。",
+                "turnover_gate=None 表示换手门已禁用（ML 终局口径，组合层消化）。"
+                "engine_gate.max_drawdown=None 表示回撤只记录不裁决（2026-12-12 降级，"
+                "docs §70.14：该阈值没有跨窗稳定的分位含义），要恢复硬门需显式配置数字。",
     }
 
 

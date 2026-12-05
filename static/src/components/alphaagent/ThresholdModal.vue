@@ -141,7 +141,7 @@
               <label>超额夏普 ≥
                 <input type="number" step="0.05" class="threshold-input" v-model.number="thresholdDraft.delivery_policy.production.engine_gate.min_excess_sharpe">
               </label>
-              <label>最大回撤 ≤
+              <label>最大回撤 ≤（留空 = 仅记录）
                 <input type="number" step="0.01" class="threshold-input" v-model.number="thresholdDraft.delivery_policy.production.engine_gate.max_drawdown">
               </label>
               <label>持仓日重叠 ≥

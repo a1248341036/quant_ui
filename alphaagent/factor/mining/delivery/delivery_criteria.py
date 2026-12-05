@@ -229,7 +229,30 @@ class EngineGateCriteria:
     amount_q: float | None = None
     min_excess_annual: float = trading_config.GATE_MIN_EXCESS_ANNUAL
     min_excess_sharpe: float = trading_config.GATE_MIN_EXCESS_SHARPE
-    max_drawdown: float = trading_config.GATE_MAX_DRAWDOWN
+    # ── 绝对回撤门槛：**降级为记录量**（2026-12-12 用户定调，docs §70.14，缺陷 DM）
+    # None = 不启用（默认）：`max_drawdown` 照常由引擎算出并落进
+    # `ruler`/`metrics`/`diagnostics`，但**不产生 `max_drawdown` fail_reason**。
+    # 显式写数字才恢复硬门（老口径 0.30 = `trading_config.GATE_MAX_DRAWDOWN`，
+    # 该常量保留为「要恢复时的参照值」，**不再是默认**）。
+    #
+    # 【为什么降级】双窗全池同口径实测（n=151/窗）——
+    #   ① 阈值 0.30 没有跨窗稳定的分位含义：val 上 `abs(DD)` 的 p5 = 0.3138 > 0.30
+    #      ⇒ 落在分布左尾之外，val 只通过 5/151（回撤先卡掉 96%）；OOS 上 0.30 ≈ p25
+    #      （通过 26/151）。同一个数字在 val 是「前 4%」、在 OOS 是「前 25%」。
+    #   ② 判别力为零：被它**单独**挡下的 val 35 个 / OOS 37 个**全部正超额**，
+    #      中位 +22.55% / +22.00%，与放行组（+23.97% / +29.74%）几乎同质，
+    #      月度超额胜率中位与放行组完全相同（0.609 / 0.591）。
+    #   ③ 换相对量更糟：`abs(超额最大回撤)` 与超额年化 Spearman val −0.7264 /
+    #      OOS −0.7121，比绝对回撤（−0.6700 / −0.5762）**更反向**；两量互相关
+    #      val +0.8716 / OOS +0.7523 ⇒ 换标签不换内容。
+    #   ④ 降级后跨窗**同时**通过的因子从 3 个变成 21 个，且 21/21 两窗同号为正
+    #      （val 中位 +21.28% / OOS +29.98%）。这才是「效果太差」在单因子交付层
+    #      的直接解释：不是没有合格因子，是闸门按一条不稳定的分位线把它们切掉了。
+    # 回撤的正确归属是**下游仓位管理**（`core/paper/allocation.suggest_equity_weight`
+    # 就是干这个的：按目标回撤反推仓位，实测回撤与仓位近似线性），不是选股层的准入判据。
+    # 恢复方式：显式传 `max_drawdown=0.30`（或任意数字），判定逻辑仍在
+    # `engine_gate._evaluate` 里，未删除。
+    max_drawdown: float | None = None
     # ── 超额回撤门槛（2026-12-12，docs §70.12，缺陷 DM 的替换方案）────────────
     # None = **不启用**（默认）。默认值故意不是数字：阈值必须先测分布再定。
     #
@@ -254,7 +277,9 @@ class EngineGateCriteria:
     # **更反向**；两者之间 +0.7523（几乎同一件事，只是刻度不同）。所以「回撤 ≤ 阈值」
     # 在这批因子上就是「收益 ≥ 某值」，换成相对量只会筛得更狠。
     # 本字段的正确定位：**用户自带风险偏好时的可选项**，不是修回撤闸的方案。
-    # 真处置见 §70.13 五：`max_drawdown` 降级为记录，风险交给下游仓位管理。
+    # 真处置已实施（2026-12-12）：`max_drawdown` 默认降级为记录量、风险交给下游
+    # 仓位管理（见上文字段）；本字段继续默认 None，只在用户明确要一道相对回撤
+    # 约束时才显式配置。
     #
     # 【与 enforce_nav_gates 的关系】同属收益类判据，开关一并受其控制：
     # False 时只记录 `thresholds` 里的值，不产生 fail_reasons。
@@ -629,9 +654,16 @@ class DeliveryCriteria:
         else:
             turnover_txt = "单因子换手不设门（ML 终局口径，组合层消化）"
         if eg.enforce_nav_gates:
+            # 回撤项按「是否有阈值」三分支（2026-12-12 降级为记录）：None 时
+            # 必须明说「只记录不裁决」，否则模型会以为有一道看不见的回撤门。
+            dd_txt = (
+                f"回撤 <= {_pct(eg.max_drawdown)}、"
+                if eg.max_drawdown is not None
+                else "回撤仅记录、不裁决（2026-12-12 降级为诊断量）、"
+            )
             nav_txt = (
                 f"净超额年化 >= {_pct(eg.min_excess_annual)}、超额夏普 >= {eg.min_excess_sharpe}、"
-                f"回撤 <= {_pct(eg.max_drawdown)}、"
+                f"{dd_txt}"
             )
         else:
             nav_txt = "收益/回撤类净值门不裁决（ML 终局口径）、"

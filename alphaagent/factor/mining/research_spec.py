@@ -941,7 +941,13 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
             raise ValueError("research_spec.engine_gate.freq_not_in_allowed")
     for key in ("min_excess_annual",):
         eg[key] = _bounded_number(eg.get(key), f"engine_gate.{key}", -1, 5)
+    # 回撤/夏普/重叠四个阈值（2026-12-12）：`max_drawdown` 默认已降级为记录量
+    # （None，见 EngineGateCriteria 注释与 docs §70.14），前端表单留空时传回的是
+    # 空串 —— 必须归一成 None（不设门），否则 `_bounded_number("")` 直接报错或
+    # 更糟：把空串当 0 解释成「回撤必须为 0」，等于全拒。
     for key in ("min_excess_sharpe", "max_drawdown", "max_excess_drawdown", "min_daily_overlap"):
+        if isinstance(eg.get(key), str) and eg.get(key).strip() == "":
+            eg[key] = None
         if eg.get(key) is not None:
             eg[key] = _bounded_number(eg.get(key), f"engine_gate.{key}", 0, 10)
     if eg.get("min_invested_ratio") is not None:

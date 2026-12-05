@@ -118,7 +118,9 @@ class TestTurnoverPreflightHint:
         hint = r["submit_decision_required"]
         assert "请勿提交" not in hint
         assert "建议红线" in hint
-        assert "提交前应先降换手" in hint
+        # 2026-12-12（缺陷 DJ）：换手门已禁用时该分支措辞从「提交前应先降换手」
+        # 改为「建议先降换手」——门不拦人，就不能用命令式口吻逼模型自我审查。
+        assert "建议先降换手" in hint
         assert "必被 stage_one" not in hint
 
     def test_at_hard_gate_explicit_block(self):

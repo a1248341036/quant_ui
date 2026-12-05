@@ -463,9 +463,12 @@ def run_engine_gate(
             reasons.append("sharpe")
 
     drawdown = m.get("最大回撤")
-    if policy.get("max_drawdown") is not None:
-        max_dd = float(policy["max_drawdown"])
-        thresholds["max_drawdown"] = max_dd
+    # 绝对回撤 2026-12-12 起**默认降级为记录量**（缺陷 DM，docs §70.14）：policy 里
+    # 没有该键（或为 None）时不裁决，但 thresholds 必须显式写 None——让「没检查」
+    # 和「检查通过」在产物里可区分（缺陷 BQ 的教训）。显式写数字才恢复硬门。
+    thresholds["max_drawdown"] = policy.get("max_drawdown")
+    if thresholds["max_drawdown"] is not None:
+        max_dd = float(thresholds["max_drawdown"])
         if enforce_nav and (drawdown is None or not np.isfinite(float(drawdown)) or abs(float(drawdown)) > max_dd):
             reasons.append("max_drawdown")
 

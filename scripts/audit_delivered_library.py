@@ -143,7 +143,11 @@ def main() -> int:
     thr = {name: float(getattr(prod, name)) for name, _, _ in _SPEC}
     gate = _load_gate_policy()
     g_ea = float(gate.get("min_excess_annual", 0.03))
-    g_dd = float(gate.get("max_drawdown", 0.30))
+    # 2026-12-12（docs §70.14）：max_drawdown 默认已降级为记录量（None = 不设门）。
+    # 这里不能沿用 `0.30` 兜底——那会把审计脚本自己的默认值伪装成生效口径，
+    # 报出一堆「回撤超标」而门禁其实根本没判。None 时按不裁决处理。
+    g_dd_raw = gate.get("max_drawdown")
+    g_dd = float(g_dd_raw) if g_dd_raw is not None and g_dd_raw != "" else None
     g_sh = float(gate.get("min_excess_sharpe", 0.5))
     enforce_nav = bool(gate.get("enforce_nav_gates", True))
 
@@ -152,7 +156,8 @@ def main() -> int:
 
     print(f"正式库: {deliv_path}")
     print(f"成员: {len(deliv)}")
-    print(f"engine_gate 生效口径: excess_annual>={g_ea:.4f}  max_drawdown>={-g_dd:.4f}  "
+    _dd_txt = f">={-g_dd:.4f}" if g_dd is not None else "不设门（仅记录）"
+    print(f"engine_gate 生效口径: excess_annual>={g_ea:.4f}  max_drawdown{_dd_txt}  "
           f"excess_sharpe>={g_sh:.2f}  enforce_nav_gates={enforce_nav}")
     print()
 
@@ -190,7 +195,9 @@ def main() -> int:
             if enforce_nav:
                 if ea is None or ea < g_ea:
                     fails.append(f"engine_gate.excess_annual={ea} < {g_ea:.4f}")
-                if dd is None or dd < -g_dd:
+                # 回撤默认已降级为记录量（§70.14）：g_dd is None 时不判，只保留
+                # 「量到了没有」的缺失检查——记录层没数才是真缺陷。
+                if g_dd is not None and (dd is None or dd < -g_dd):
                     fails.append(f"engine_gate.max_drawdown={dd} < {-g_dd:.4f}")
                 if sh is None or sh < g_sh:
                     fails.append(f"engine_gate.excess_sharpe={sh} < {g_sh:.2f}")

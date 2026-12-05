@@ -39,8 +39,10 @@ def test_default_is_none_and_absent_from_spec():
     assert EngineGateCriteria().max_excess_drawdown is None
     eg = DeliveryCriteria.defaults().engine_gate_dict()
     assert "max_excess_drawdown" not in eg, eg.get("max_excess_drawdown")
-    # 对照：已有门槛仍在（证明过滤只作用于 None，不是整字段丢失）
-    assert eg["max_drawdown"] == EngineGateCriteria().max_drawdown
+    # 对照：已有门槛仍在（证明过滤只作用于 None，不是整字段丢失）。
+    # 注：`max_drawdown` 自 2026-12-12 起也是 None（降级为记录量，docs §70.14），
+    # 所以这里不能再拿它当「对照」——换 `min_excess_sharpe`。
+    assert eg["min_excess_sharpe"] == EngineGateCriteria().min_excess_sharpe
 
 
 def test_spec_roundtrip_carries_value():

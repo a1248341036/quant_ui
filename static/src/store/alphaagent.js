@@ -1092,7 +1092,7 @@ export const agentStore = reactive({
       ['正式最大相关', d.delivery_policy.production.max_abs_corr, 0, 1],
       ['超额年化', d.delivery_policy.production.engine_gate.min_excess_annual, -1, 5],
       ['超额夏普', d.delivery_policy.production.engine_gate.min_excess_sharpe, 0, 10],
-      ['最大回撤', d.delivery_policy.production.engine_gate.max_drawdown, 0, 10],
+      ['最大回撤（空=仅记录）', d.delivery_policy.production.engine_gate.max_drawdown, 0, 10],
       ['选股百分比', d.delivery_policy.production.engine_gate.selection_pct, 0.0001, 0.1],
       ['选股数量', d.delivery_policy.production.engine_gate.top_n, 1, 500],
       ['门禁资金', d.delivery_policy.production.engine_gate.capital, 10000, 1e9],
