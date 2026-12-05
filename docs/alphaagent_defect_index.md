@@ -111,7 +111,7 @@
 | **DN** | 增量轨免死通道在数据层不可用：resid_ic / increment 全池 152 条 152 条皆为 None ⇒ StageOneStats._increment_track 永远返回 missing_metrics，该分支从未生效；只有 harness_mine.py --increment / harness_submit.py 会算，submit 与 promote_candidates.py 都不传 increment_metrics | 已定（不接入 submit，保持 research-only）：§70.19 七定量——剔除反号后真实产能只有 2 条（liq20_w097_tsm50、vp_corr_x_roe_grouprank，增量比 0.338/0.383 刚过 0.30 线），而接入要多做一次 leave-one-out 组合残差化，抓住主链路 8~12 分钟/因子的重放成本。符号判据（DP）已先修好并留在研究侧；救回率若显著上升再按「先修 DP、再通电」顺序接 | [:L11553](alphaagent_effect_diagnosis_20261203.md#L11553) |
 | **DO** | min_eval_days 默认 None ⇒ delivery_checker 的 n_days 下界从不生效 | √n 的论证；本轮补 151 条配对实测——n_days 与跨窗同号性 Spearman −0.0258（无分辨力），且 ≥120 门槛保留组两窗同号为正率 0.246 低于剔除组 0.456 ⇒ 开门只会更差。字段保留供显式开启 | [:L11769](alphaagent_effect_diagnosis_20261203.md#L11769) |
 | **DP** | 增量轨用 abs() 抹掉符号一致性：raw_ic 与 resid_ic 反号（组合吃光信号、残差变反向噪声）时仍判通过 ⇒ 实测 43 条达标里 20 条反号、13 条是救援条目，DN 一旦通电等于导入噪声 | 已修（2026-12-12：_increment_track 增 raw*resid<0 ⇒ increment:resid_ic_sign_flip，harness_mine._increment_flags 同口径，阈值未动；存量 152 条无 resid_ic 故零影响） | [:L11735](alphaagent_effect_diagnosis_20261203.md#L11735) |
-| **DQ** | 交付门两个净值阈值（min_excess_annual=3% / min_excess_sharpe=0.5）各自只有该量在 2 年裁决窗口内标准误的 0.08 倍 / 0.33 倍；151 个因子四角实测 excess_sharpe 最大 1.358，无一触及自身 2SE 噪声底（1.5~1.85） ⇒ 通过与不通过是噪声分区，不是质量分区 | 待决策（建议：两门降级为记录，裁决权交统计量与组合层；若保留则必须同时落 nav_days/2SE 到 gate 台账并在 UI 标出「落在噪声带内」） | [:L11897](alphaagent_effect_diagnosis_20261203.md#L11897) |
+| **DQ** | 交付门两个净值阈值（min_excess_annual=3% / min_excess_sharpe=0.5）各自只有该量在 2 年裁决窗口内标准误的 0.08 倍 / 0.33 倍；151 个因子四角实测 excess_sharpe 最大 1.358，无一触及自身 2SE 噪声底（1.5~1.85） ⇒ 通过与不通过是噪声分区，不是质量分区 | 已修（处置落地）：三门降级为记录量，1e0677f；降级后四角 151/151，裁决移交 stage_two + 跨窗同号性 | [:L11897](alphaagent_effect_diagnosis_20261203.md#L11897) |
 
 ## 复核清单（§36.7）
 
