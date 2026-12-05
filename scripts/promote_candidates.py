@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -69,17 +70,24 @@ def _mode_config(mode: str, include_fundamentals: bool | None = None) -> MiningC
 def _resolve_funda(mode: str, include_fundamentals: bool | None) -> bool:
     """决定 panel 是否带基本面列。
 
-    默认按数据面语义（fundamental* 模式 True，其余 False）。**但 technical 模式
-    默认 False 会命中不了任何缓存** —— 2026-12-05 实测：`funda=False` 的缓存只有
-    3 个，最早从 2024-12-13 起；而候选 ingest_config 普遍要求 2020-01-01 起，
-    于是必然触发 `B-01 全量重建`（峰值 ≥14.2GB，整机卡死）。
-    现有 `panel_v11_d0ce05c81aad...all`（2019-10-01~2026-11-30）是 funda=True。
-    因此提供 `--include-fundamentals` 强制走 funda=True 以命中该缓存；
-    多出来的 funda_* 列对 technical 表达式无害（不引用即不参与计算）。
+    2026-12-05 实测：`funda=False` 的缓存只有 3 个，最早从 2024-12-13 起；而候选
+    ingest_config 普遍要求 2020-01-01 起，于是**必然**触发 `B-01 全量重建`
+    （峰值 ≥14.2GB，整机卡死）。现役大缓存 `panel_v11_d0ce05c81aeb1493_all`
+    （2019-10-01~2026-11-30）是 funda=True。
+
+    2026-12-12（docs §70.18）改为**默认 True**，两个理由：
+    ① 只有 funda=True 能命中现役大缓存，funda=False 等于必然重建；
+    ② `_resolve_funda` 原先按模式猜面板成分（fundamental* → True，technical* → False），
+       但**表达式可以跨数据面**——实测 `sml_fsirev_atc3`（research_mode=technical_monthly）
+       的表达式里就有 `$fsi_revenue`/`$float_cap`/`$amount`，`conclvl_unstarted_diverge`
+       用 `$holder_count`。按模式猜 ⇒ 要么缓存未命中，要么缺列。
+       panel 是**超集**：表达式不引用的列不参与计算，多带无副作用。
+
+    `--no-include-fundamentals` 强制 False（仅在确认要付重建代价时用）。
     """
     if include_fundamentals is not None:
         return bool(include_fundamentals)
-    return mode.startswith("fundamental")  # 数据面语义（含 fundamental_daily/weekly）
+    return True
 
 
 def _candidate_dates(entry: dict) -> dict[str, str]:
@@ -105,6 +113,43 @@ def _entry_rebalance_freq(entry: dict) -> str | None:
     return raw if raw in ("daily", "weekly", "monthly") else None
 
 
+_FUNDA_FALSE_FLOOR: str | None = None
+
+
+def _funda_cache_floor() -> str | None:
+    """盘上现有 ``include_fundamentals=False`` 面板缓存的最早 start。
+
+    docs §70.18：现有 funda=False 缓存最早只到 2024-12-13（实测 8 个 meta：True 五份
+    覆盖 2019-10/2021-04/2023-04/2025-05/2025-10 起，False 三份都是 2024-12 之后）。
+    候选 `ingest_config.train_start` 普遍是 2020-01-01 ⇒ 一旦真按 funda=False 重放
+    **必然**触发 `B-01: CNE panel 缓存未命中 → 全量重建`（峰值 ≥14GB，整机卡死）。
+    `_resolve_funda` 现在默认 True，此闸是**显式** `--no-include-fundamentals` 时的兜底。
+
+    返回 `None` 表示读不到 meta（调用方按"未知"处理，不拦）。
+    """
+    global _FUNDA_FALSE_FLOOR
+    if _FUNDA_FALSE_FLOOR is not None:
+        return _FUNDA_FALSE_FLOOR
+    import json as _json
+
+    floor: str | None = None
+    cache_dir = ROOT / "artifacts" / "panel" / "cache"
+    if not cache_dir.is_dir():
+        return None
+    for meta in cache_dir.glob("*_all.meta.json"):
+        try:
+            m = _json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if m.get("include_fundamentals"):
+            continue
+        start = str(m.get("start") or "")
+        if start and (floor is None or start < floor):
+            floor = start
+    _FUNDA_FALSE_FLOOR = floor
+    return floor
+
+
 def _promote_one(
     service: StockEvalService,
     cfg: MiningConfig,
@@ -114,6 +159,7 @@ def _promote_one(
     *,
     dry_run: bool,
     include_fundamentals: bool | None = None,
+    allow_rebuild: bool = False,
 ) -> dict:
     # 模式一致性硬保护（2026-12-05）：重放**必须**用因子自己记录的 research_mode。
     # --mode 只用于挑候选池，不能拿来改写因子的运行口径。
@@ -152,6 +198,29 @@ def _promote_one(
     )
     cfg.eval = ctx
     root = ROOT
+
+    # 全量重建阀门（2026-12-12，docs §70.18）。见 `_funda_cache_floor`：
+    # technical* 模式解析成 funda=False，而盘上 funda=False 缓存最早 2024-12-13；
+    # 候选 ingest_start 普遍 2020-01-01 ⇒ 不加此闸就会静默触发 14GB 重建。
+    if not ctx.include_fundamentals and not allow_rebuild and not dry_run:
+        floor = _funda_cache_floor()
+        if floor is not None and str(ctx.train_start) < floor:
+            return {
+                "factor_id": factor_id,
+                "action": "skipped_panel_rebuild",
+                "ok": False,
+                "stored": False,
+                "candidate_stored": False,
+                "promotion_status": entry.get("promotion_status"),
+                "skipped_reason": (
+                    f"panel 缓存会未命中：include_fundamentals=False 且 "
+                    f"train_start={ctx.train_start} < 现有 funda=False 缓存起点 {floor}"
+                    "；加 --include-fundamentals 命中 2019-10-01 起的 funda=True 大缓存，"
+                    "或确认要付重建代价时加 --allow-rebuild"
+                ),
+                "expr_head": str(entry.get("expr") or "")[:120],
+            }
+
     submit_service = FactorSubmitService(
         service,
         factorlib_path=factor_categories.production_dir(mode),
@@ -228,29 +297,131 @@ def _promote_one(
     }
 
 
+def _load_factor_filter(raw: str | None) -> set[str] | None:
+    """把 ``--factors`` 解析成因子名集合（支持逗号分隔或文件路径）。
+
+    2026-12-12 新增（docs §70.18）：本脚本此前只能"全量重放 152 条"或"不跑"，
+    单条验证一条口径改动平均 30 分钟且会顺带改写他人不相干记录。定向重放是
+    验证口径变更的最低成本路径（22 条 ≈ 4 分钟）。
+    文件格式：每行一个因子名，``#`` 开头为注释，空行忽略。
+    """
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    p = Path(text)
+    if p.exists() and p.is_file():
+        names = set()
+        for line in p.read_text(encoding="utf-8").splitlines():
+            s = line.split("#", 1)[0].strip()
+            if s:
+                names.add(s)
+        return names or None
+    return {s.strip() for s in text.split(",") if s.strip()} or None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Replay candidate factors through promotion")
     ap.add_argument("--mode", choices=list(factor_categories.all_categories()), default=None)
     ap.add_argument("--dry-run", action="store_true", help="只列出待晋升候选，不执行")
     ap.add_argument("--all", action="store_true", help="也重放已 stage_two_failed/engine_gate_failed 的候选")
     ap.add_argument(
+        "--factors", default=None,
+        help=(
+            "只重放指定因子（逗号分隔的 factor_id，或每行一个 id 的文件路径）。"
+            "用于定向验证口径改动，避免全量重放改写无关记录。"
+        ),
+    )
+    ap.add_argument("--limit", type=int, default=None, help="最多重放 N 条（按 factor_id 排序后取前 N）")
+    ap.add_argument(
+        "--allow-rebuild", action="store_true",
+        help=(
+            "允许触发 CNE panel 全量重建（峰值 ≥14GB）。缺省情况下若 funda=False 缓存"
+            "覆盖不到该候选的 train_start 就直接跳过并提示（见 docs §70.18）"
+        ),
+    )
+    ap.add_argument(
+        "--out", default=None,
+        help="把逐条结果写成 JSON（定向重放若不落盘，事后无法复核）",
+    )
+    ap.add_argument(
         "--include-fundamentals", action="store_true", default=None,
         help=(
-            "强制 panel 带基本面列（走 funda=True）。technical 模式默认 funda=False，"
-            "但现有 funda=False 缓存最早只到 2024-12-13，候选要 2020-01-01 起时"
-            "必然触发 B-01 全量重建（峰值 ≥14GB）。加此开关可命中 "
-            "panel_v11_d0ce05c81aeb1493_all（2019-10-01~2026-11-30）。"
+            "（兼容旧命令行，现在已是缺省行为）强制 panel 带基本面列。"
+            "panel 是超集，表达式不引用的列不参与计算。"
+        ),
+    )
+    ap.add_argument(
+        "--no-include-fundamentals", dest="exclude_fundamentals", action="store_true",
+        help=(
+            "强制 funda=False。注意盘上 funda=False 缓存最早只到 2024-12-13，"
+            "候选要 2020-01-01 起时会触发 B-01 全量重建（配合 --allow-rebuild）"
         ),
     )
     args = ap.parse_args()
 
+    if args.include_fundamentals and args.exclude_fundamentals:
+        print("--include-fundamentals 与 --no-include-fundamentals 互斥")
+        return 2
+    funda_opt: bool | None = None
+    if args.exclude_fundamentals:
+        funda_opt = False
+    elif args.include_fundamentals:
+        funda_opt = True  # 与缺省一致，保留开关只为兼容旧命令行
+
+    want = _load_factor_filter(args.factors)
+    if want is not None:
+        print(f"定向重放：--factors 指定 {len(want)} 个因子")
+    if args.limit is not None and args.limit <= 0:
+        print("--limit 必须为正整数")
+        return 2
+    results: list[dict] = []
+
+    # 定向重放时按**因子自己的 research_mode** 分组（2026-12-12，docs §70.18）。
+    #
+    # 为什么必须这样：`_promote_one` 里有一道硬保护——`--mode` 与因子记录的
+    # `research_mode` 不一致就拒绝重放（改了会污染 n_days/ic/max_abs_corr/facets）。
+    # 而候选池里 152 条分布在 7 个模式（technical_monthly 80 / technical 25 /
+    # fundamental_weekly 17 / technical_weekly 12 / fundamental 10 / report 6 /
+    # 无记录 2）。因此「--factors 一批混合模式的因子」如果只给一个 --mode，
+    # 60% 以上会被跳过——**看起来跑了，实际一条没动**。这里先按各自的模式分组，
+    # 每组用本组模式的 spec 重放，既不改口径，也不静默跳过。
+    want_by_mode: dict[str, set[str]] = {}
+    modes = [args.mode] if args.mode else ["technical", "fundamental"]
+    if args.mode is None and want is not None:
+        _cats = list(factor_categories.all_categories())
+        seen_files: set[str] = set()
+        for m in _cats:
+            rp = factor_categories.candidate_registry_path(m)
+            if str(rp) in seen_files:
+                continue
+            seen_files.add(str(rp))
+            _reg = load_mining_registry(rp) or {}
+            for fid, entry in _reg.items():
+                if fid not in want:
+                    continue
+                rm = str((entry or {}).get("research_mode") or "").strip()
+                if rm not in _cats:
+                    print(f"⚠ {fid} 的 research_mode={rm or '缺失'} 不在合法模式内，跳过（需人工确认口径）")
+                    continue
+                want_by_mode.setdefault(rm, set()).add(fid)
+        modes = sorted(want_by_mode) or modes
+        for m in modes:
+            print(f"[{m}] 本组 {len(want_by_mode.get(m, ()))} 个：{sorted(want_by_mode.get(m, ()))[:6]}…"
+                  if len(want_by_mode.get(m, ())) > 6 else
+                  f"[{m}] 本组 {len(want_by_mode.get(m, ()))} 个：{sorted(want_by_mode.get(m, ()))}")
+
     # 2026-09-03 统一大库：两模式指向同一 candidate_main registry，
     # 按 (registry路径) 去重，避免同一候选池被两个模式重复重放。
-    modes = [args.mode] if args.mode else ["technical", "fundamental"]
+    # 例外（2026-12-12）：按因子自身 research_mode 分组时，**每个分组都必须跑**
+    # ——同一个 registry 文件里混着 7 个模式的因子，去重会把后续分组整组跳过
+    # （实测：--factors 3 个跨模式因子只跑了第 1 个，另 2 个被"共享候选池"吞掉）。
+    dedupe_registries = not want_by_mode
     seen_registries: set[str] = set()
     for mode in modes:
         cand_path = factor_categories.candidate_registry_path(mode)
-        if str(cand_path) in seen_registries:
+        if dedupe_registries and str(cand_path) in seen_registries:
             print(f"[{mode}] 与前一模式共享统一候选池，跳过（{cand_path}）")
             continue
         seen_registries.add(str(cand_path))
@@ -265,21 +436,38 @@ def main() -> int:
             and str(entry.get("promotion_status") or "pending") not in PROMOTED
             and (args.all or str(entry.get("promotion_status") or "pending") != "stage_two_failed")
         }
+        if want is not None:
+            allowed = want_by_mode.get(mode, want) if want_by_mode else want
+            missing = sorted(allowed - set(registry))
+            if missing:
+                print(f"[{mode}] ⚠ 本组里 {len(missing)} 个不在候选池（拼写错？）：{missing[:8]}")
+            pending = {fid: e for fid, e in pending.items() if fid in allowed}
+            dropped = sorted(set(allowed) - set(pending) - set(missing))
+            if dropped:
+                print(f"[{mode}] 本组 {len(dropped)} 个不在本轮范围（已 promoted 或被 --all 过滤）：{dropped[:8]}")
         if not pending:
             print(f"[{mode}] 无待晋升候选")
             continue
+        ordered = sorted(pending)
+        if args.limit is not None:
+            ordered = ordered[: int(args.limit)]
 
-        cfg = _mode_config(mode, args.include_fundamentals)
+        cfg = _mode_config(mode, funda_opt)
         service = StockEvalService(max_parallel_eval=1)
-        print(f"[{mode}] 待晋升候选 {len(pending)} 个（include_fundamentals={cfg.eval.include_fundamentals}）")
-        for fid in sorted(pending):
+        print(
+            f"[{mode}] 待晋升候选 {len(pending)} 个，本轮执行 {len(ordered)} 个"
+            f"（include_fundamentals={cfg.eval.include_fundamentals}）"
+        )
+        for fid in ordered:
             entry = pending[fid]
             prev = str(entry.get("promotion_status") or "pending")
             print(f"  - {fid} (prev={prev})")
             result = _promote_one(
                 service, cfg, mode, fid, entry,
-                dry_run=args.dry_run, include_fundamentals=args.include_fundamentals,
+                dry_run=args.dry_run, include_fundamentals=funda_opt,
+                allow_rebuild=args.allow_rebuild,
             )
+            results.append({"mode": mode, **result})
             if args.dry_run:
                 if result.get("action") == "skipped_mode_mismatch":
                     print(f"      ⚠ 跳过（口径不一致）：{result['skipped_reason']}")
@@ -298,6 +486,15 @@ def main() -> int:
             if result.get("error_type"):
                 print(f"      ! error={result.get('error_type')}: {result.get('error')}")
         service = None
+
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(
+            json.dumps({"results": results}, ensure_ascii=False, indent=2, default=str) + "\n",
+            encoding="utf-8", newline="\n",
+        )
+        print(f"结果已写入 {out_p}（{len(results)} 条）")
     return 0
 
 
