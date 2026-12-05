@@ -242,12 +242,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **97 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **98 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.7k 行，§1–§70.27）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.8k 行，§1–§70.28）。
   **读之前先看索引**，别从第一行读。
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
@@ -359,6 +359,22 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   旁证（不是缺陷）：20d 那 54 条 fold 有 15 条多空价差为负、9 条「IC 正价差负」，
   全在 `blind_*`/`holdout` 这种**窗口极短 + 20 日重叠标签**的 run 上；1d/5d 的 112 条 fold 零冲突
   —— 看到「IC 正价差负」先看 fold 的 `n_days`，别先怀疑指标实现。
+- **`max_abs_corr` 有两把尺子、一条死门（§70.28，缺陷 DX；2026-12-05）**：三门降级后重放 3 条
+  旧 `engine_gate_failed` 记录 ⇒ **1 条 promoted（正式库 1→2）**、2 条死在 `max_cs_corr`
+  （0.4115 / 0.6071）。露出来的墙是相关性门，而它有两处口径问题：
+  ①**stage_one（0.5）与 stage_two（0.4）量的是同一个数**——`submit.py:974`
+  `similarity_report = production_similarity`，两层读同一 dict 同一键 ⇒
+  `max_abs_corr ∈ [0.40,0.50)` 的因子 stage_one 必过、stage_two 必死（实测 **43/152 = 28.3%**
+  落在该区间）。看到「stage_one 过、stage_two 死在 `max_cs_corr`」不是 bug。
+  ②**参照集随库单调膨胀 ⇒ 交付资格含入库顺序**：Spearman(入库序位, `max_abs_corr`)=**+0.2142**，
+  第一批 38 个中位 **0.2755** vs 后续三段 0.3720/0.3414/0.3776（+10pp）；候选池实测
+  p25/中位/p75/p95 = 0.2937/0.3480/0.4039/0.4646、max 0.4985（复现：`artifacts/_tmp/probe_dx_corr.py`）。
+  **防呆**：`≥0.50` 的 0/152 是**定义性**的（进库即说明当时 <0.5），不是「候选线宽松」的证据。
+  **处置：阈值 0.40/0.50 不动**——与 DQ/DM 不同，这个数值有固定含义（0.40 ⇒ 共享截面方差 16%），
+  冗余本身就该拦，不是分位刻度问题。只做三件：订正 `StageOneCorrelation` docstring（它量的是
+  **正式库**口径，原文写「候选池」与实现不符）、`_detect_replacement` 的裸 `0.4` 收口成
+  `REPLACEMENT_CORR_TRIGGER`、把死门写进纪律。**待用户定调的两个口径选项**：stage_one 改量候选池
+  冗余（`candidate_similarity` 已算好但只作诊断），或两档合并成单档 0.40。
 - **口径分叉的第一手读数（§70.19，2026-12-05）**：同一批 151 个因子、同一 val 窗口，
   「研究脚本 aq0/st_mask=False」非回撤门通过 **40/151**、超额中位 **+1.59%**；
   「生产交付 aq0.2/st_mask=True」只有 **19/151**、超额中位 **−11.48%**，名单交集 **11**。

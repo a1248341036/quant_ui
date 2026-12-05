@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**97 个缺陷编号**、**24 条复核问**。
+当前收录：**98 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -118,6 +118,7 @@
 | **DU** | 组合层裁决窗口中位只有 0.50 年，年化超额的 SE 中位 50.7pp ⇒ 86 个 run 里 84 个（98%）的 \ | 已定位并落地判据（resolution.py，只标分辨率不改通过） | [:L12388](alphaagent_effect_diagnosis_20261203.md#L12388) |
 | **DV** | ML 门禁固定按 freq=daily 调仓（来自 default_research_spec("technical")，静默覆盖 trading_config.GATE_FREQ="weekly"），而 5 日标签的多空日均价差是 1 日的 2.65 倍、日频年成本中位 10.2% ⇒ 日频 run 超额中位 −17.4% vs 周频 +11.9%，但两者与窗口长度共线（短窗层内差 3.7pp / 长窗 11.2pp）⇒ 不可辨识 | 已定位；--gate-freq 入口就绪，A/B 待跑（需面板） | [:L12389](alphaagent_effect_diagnosis_20261203.md#L12389) |
 | **DW** | 「跑 N 个 run 挑最好的」没有多重比较校正：PSR/DSR/MinTRL 全缺，最好读数 2.264 与零假设下 E[max SR]=2.120（N=86）同量级，校正后 DSR 只有 0.529，86 个 run 里 DSR≥0.95 的 0 个 | 两个判据都已实现（significance.py 10 tests + pbo.py 6 tests），只当记录量、不入 passed；DSR 已接入 train_ml_composite（--dsr-trials）；PBO 缺数据（零个 nav.parquet），下一批 A/B run 落盘后即可跑 | [:L12611](alphaagent_effect_diagnosis_20261203.md#L12611) |
+| **DX** | max_abs_corr 的 stage_one（0.5）与 stage_two（0.4）量的是同一份 similarity.max_abs_corr ⇒ [0.40,0.50) 必死（实测 43/152 = 28.3% 落在该区间）；参照集随库单调膨胀 ⇒ 交付资格含入库顺序（Spearman +0.2142，第一批中位 0.2755 vs 后续 0.34~0.38）；StageOneCorrelation docstring 写的「候选池」与实现不符；_detect_replacement 有裸 0.4 | 阈值不动（这是真冗余控制，不是噪声分区）；已订正 docstring、常量收口、死门写进纪律；两档合并或 stage_one 改量候选池冗余留待用户定调 | [:L12783](alphaagent_effect_diagnosis_20261203.md#L12783) |
 
 ## 复核清单（§36.7）
 

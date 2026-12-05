@@ -12690,3 +12690,94 @@ DW 给出的行为改变只有一条，但它最贵：**停止用「最好的那
 | 编号 | 缺陷 | 最终状态 |
 |---|---|---|
 | **DW** | 「跑 N 个 run 挑最好的」没有多重比较校正：PSR/DSR/MinTRL 与 PBO/CSCV 全缺；最好读数 2.264 与零假设下 E[max SR]=2.120（N=86）同量级，校正后 DSR 只有 0.529，86 个 run 里 DSR≥0.95 的 **0 个** | 两个判据都已实现（`significance.py` 10 tests + `pbo.py` 6 tests），只当记录量、不入 `passed`；DSR 已接入 `train_ml_composite`（`--dsr-trials`）；**PBO 缺数据（零个 `nav.parquet`）**，下一批 A/B run 落盘后即可跑 |
+
+---
+
+## §70.28 缺陷 DX：`max_abs_corr` 的两把尺子、膨胀的参照集、以及一条死门
+
+### 一 怎么发现的：三门降级后的第一次真实重放
+
+`replay_post_dq_3.json`（2026-12-05 19:29→19:51，3 条先前 `engine_gate_failed:excess_annual,excess_sharpe`
+的候选按当前代码重放）：
+
+| 因子 | 前的死因 | 重放结果 | `max_abs_corr` |
+|---|---|---|---|
+| `m_thtop1_capind_v20_ret5` | engine_gate_failed | **promoted**（stage_one/stage_two 全过） | 0.3803 |
+| `ov_mom120_t1_atc3_wk` | engine_gate_failed | `stage_two_failed:max_cs_corr` | **0.4115** |
+| `w5_all_ds10` | engine_gate_failed | `stage_one_failed:max_cs_corr` | **0.6071** |
+
+⇒ 三门降级（DQ）**确实生效了**：三条记录里再也没有 `engine_gate_failed`，正式库从 1 个变成 2 个。
+露出来的是下一堵墙：`max_abs_corr`。而第二条只超了 **1.15pp**（0.4115 vs 0.40）。
+
+### 二 两把尺子量同一个数：`[0.40, 0.50)` 是死门
+
+`submit.py:974` 写着 `similarity_report = production_similarity`——stage_one 与 stage_two
+读的是**同一个 dict 的同一个键**，产自同一个 `IngestPolicy.from_context(...)` 调用。
+两层的差别只有门槛：
+
+| 层 | 位置 | 门槛 | 数据类字段 |
+|---|---|---|---|
+| stage_one 预检 | `delivery_checker.py:236` | `< 0.50` | `CandidateCriteria.max_abs_corr` |
+| stage_two 精筛 | `delivery_checker.py:310` | `< 0.40` | `ProductionCriteria.max_abs_corr` |
+
+于是 `max_abs_corr ∈ [0.40, 0.50)` 的因子**必然**在 stage_one 拿到 PASS、在 stage_two 被拒。
+这不是"两层把关"，是同一道门写了一宽一窄两次，宽的那次只产生日志噪声
+（`ov_mom120_t1_atc3_wk` 就是活例）。
+原来 `StageOneCorrelation` 的 docstring 写的是「**候选池**相似度门槛」，与实现不符
+（候选池口径的 `candidate_similarity` 确实在算，但注释明写"仅作诊断/报告，不参与拦截"）——docstring 已订正。
+
+### 三 参照集单调膨胀：交付资格取决于入库顺序
+
+`max_abs_corr` 是「与**当前库里全部因子**的最大截面相关」。库随入库增长 ⇒ 同一质量的因子，
+来得越晚面对越多邻居、读数越高。152 个候选实测（`artifacts/_tmp/probe_dx_corr.py`，只读 registry）：
+
+| 统计 | 值 |
+|---|---|
+| p05 / p25 / 中位 / p75 / p95 | 0.0000 / 0.2937 / **0.3480** / 0.4039 / 0.4646 |
+| max | 0.4985 |
+| 均值 ± sd | 0.3217 ± 0.1287 |
+| `≥ 0.40`（生产线） | **43 / 152（28.3%）** |
+| `≥ 0.45` | 13 / 152（8.6%） |
+| `≥ 0.50`（候选线） | **0 / 152** |
+| Spearman(入库序位, `max_abs_corr`) | **+0.2142** |
+
+按入库时间切 4 段（各 38 个）：
+
+| 段 | 时间 | 中位 | `≥0.40` |
+|---|---|---|---|
+| 1 | 2026-09-01~10-02 | **0.2755** | 9/38 |
+| 2 | 2026-10-02~10-26 | 0.3720 | 15/38 |
+| 3 | 2026-10-27~11-07 | 0.3414 | 4/38 |
+| 4 | 2026-11-07~12-05 | 0.3776 | 15/38 |
+
+第一批比后续低约 **10pp**（+0.8σ），机制就是库从空开始长——**这是测量口径的路径依赖，不是因子质量的差异**。
+
+**必须点明的一条防呆**：`≥0.50` 的 0/152 **是定义性的**（进得了库就说明当时 <0.5），
+不是「候选线很宽松」的证据。能当证据的是 28.3% 落在必死区间，以及 +0.2142 这个序位相关。
+
+### 四 和 DQ / DM 的区别：这个阈值**不**该降级
+
+DQ（`min_excess_annual` / `min_excess_sharpe` / `max_drawdown`）降级的理由是**阈值没有跨窗稳定的
+分位含义**（0.30 在 val 是前 4%、在 OOS 是前 25%），而且挡下的那批反而更高收益。
+`max_abs_corr` 不是这种情况：它的数值含义固定（0.40 ⇒ 共享截面方差 16%），
+「与已有因子高度冗余」本身就是不该入库的理由，与窗口无关。
+⇒ **阈值保持 0.40 / 0.50 不动**（改它 = 改口径，须用户定调）。
+本条要修的是另外三件与阈值无关的事，已落地：
+
+1. **docstring 口径订正**（`StageOneCorrelation`）：写明它量的是正式库口径、0.5 比 0.4 宽、
+   `[0.40, 0.50)` 必死；
+2. **硬编码收口**：`submit.py` 的 `_detect_replacement` 里裸 `0.4` → 命名常量
+   `REPLACEMENT_CORR_TRIGGER`（这是「标记替换候选」的灵敏度，不是准入判定；
+   与生产门槛同数不同义，刻意不复用字段）；
+3. **把死门写进纪律**：看到「stage_one 过、stage_two 死在 `max_cs_corr`」不要当 bug 追。
+
+**留给下一轮的两个真选项**（都需要用户定调，因为都动口径）：
+①stage_one 改量**候选池冗余**（`candidate_similarity` 已经算好了，只是没接线）——
+   这样两层的口径才真正不同，宽窄才有意义；
+②两档合并成单档 `0.40`，删掉 stage_one 的相关性检查——承认它从来不独立生效。
+
+### 五 结论
+
+| 编号 | 缺陷 | 最终状态 |
+|---|---|---|
+| **DX** | `max_abs_corr` 的 stage_one（0.5）与 stage_two（0.4）量的是同一份 `similarity.max_abs_corr` ⇒ `[0.40,0.50)` 必死（实测 43/152 = 28.3% 落在该区间）；参照集随库单调膨胀 ⇒ 交付资格含入库顺序（Spearman **+0.2142**，第一批中位 0.2755 vs 后续 0.34~0.38）；`StageOneCorrelation` docstring 写的「候选池」与实现不符；`_detect_replacement` 有裸 0.4 | 阈值**不动**（这是真冗余控制，不是噪声分区）；已订正 docstring、常量收口、死门写进纪律；两档合并或 stage_one 改量候选池冗余留待用户定调 |

@@ -230,6 +230,13 @@ def slug_factor_id(name: str) -> str:
     return re.sub(r"_+", "_", s).strip("_") or "factor"
 
 
+#: 触发「替换候选」提示的相关性门槛（缺陷 DX 收口：原先是 `_detect_replacement` 里的
+#: 裸 0.4，与 `ProductionCriteria.max_abs_corr` 默认值同数但语义不同——这里是**标记**
+#: 不是拦截，所以刻意不复用那个字段，只把数字收口成命名常量）。改它 = 改提示灵敏度，
+#: 不影响任何准入判定。
+REPLACEMENT_CORR_TRIGGER = 0.4
+
+
 def _detect_replacement(
     similarity_report: dict[str, Any],
     new_metrics: dict[str, Any],
@@ -241,7 +248,7 @@ def _detect_replacement(
     仅标记不执行——返回 replacement_candidate dict 供人工确认。
     """
     max_corr = float(similarity_report.get("max_abs_corr", 0))
-    if max_corr < 0.4:
+    if max_corr < REPLACEMENT_CORR_TRIGGER:
         return None
 
     top_neighbors = similarity_report.get("top_neighbors") or []

@@ -216,9 +216,17 @@ class StageOneValRetention:
 
 
 class StageOneCorrelation:
-    """候选池相似度门槛：与已有因子的最大截面相关低于阈值。
+    """入库预检的相关性门槛：与**正式库**已有因子的最大截面相关低于阈值。
 
-    相似度在 stage_one 统一检查（统计门槛通过后、写候选池前）。
+    口径事实（缺陷 DX，docs §70.28；2026-12-05 订正）：
+    - 这里量的**不是候选池内部冗余**。`submit.py` 在算完后执行
+      `similarity_report = production_similarity`（正式库抽样口径），stage_one 与
+      stage_two 读的是**同一个 dict 的同一个键**——同一个 measurement，两把尺子。
+    - 候选池内部冗余由 `dedup_candidate_factors.py` 主动管理；会话域上的
+      `candidate_similarity` 只进报告、不参与拦截。
+    - 门槛 0.5 比 `ProductionCriteria.max_abs_corr`（0.4）**宽**，所以这一层只是预检：
+      `[0.40, 0.50)` 的因子会在这里 PASS、在 stage_two 必 FAIL（实测 43/152 落在该区间）。
+      看到「stage_one 过了、stage_two 死在 max_cs_corr」不是矛盾，是这层设计如此。
     """
 
     name = "stage_one_correlation"
