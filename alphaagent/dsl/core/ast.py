@@ -216,6 +216,31 @@ def _strip_outer_parens(text: str) -> str:
     return text
 
 
+# 中缀运算符优先级档（低 → 高）。值是对应档的**运算符字面量集合**。
+#
+# 为什么不用正则（§70.48，缺陷 EE）：`_split_binop` 是「从右向左按字符扫」的热循环，
+# 原实现对每个字符位置调两次 `re.match(f'^{op_pattern}$', candidate)`，把开销堆成
+# O(L²)·正则常数 —— 实测 10 项加法 1.6ms、40 项 17.9ms、120 项 159ms（≈100 倍 /
+# 12 倍长度），1219 字符的组合式 ML 因子 26.7ms/次。长表达式直接把
+# `tests/test_alphaagent_mcp_server.py` 拖到 75s 以上（faulthandler 抓到的栈就停在
+# 本函数），整套 `pytest tests` 卡在 2% 无法完成。字面量集合与原 6 条正则**逐字等价**
+# （`||`、`&&`、`==|!=`、`>=|<=|>|<`、`[+\-]`、`[*/]`），纯字符串比较零正则开销。
+_BINOP_LEVELS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("||", frozenset({"||"})),
+    ("&&", frozenset({"&&"})),
+    ("==|!=", frozenset({"==", "!="})),
+    (">=|<=|>|<", frozenset({">=", "<=", ">", "<"})),
+    ("[+-]", frozenset({"+", "-"})),
+    ("[*/]", frozenset({"*", "/"})),
+)
+_BINOP_LEVEL_BY_KEY: dict[str, frozenset[str]] = dict(_BINOP_LEVELS)
+# 每档最少需要出现的字符：`_parse_expr` 先用 `set(text)` 过滤，整档跳过。
+# 一个 `a+b+...` 这样的长串因此只扫 2 档而不是 6 档（§70.48 第二段优化）。
+_BINOP_LEVEL_CHARS: dict[str, frozenset[str]] = {
+    key: frozenset("".join(ops)) for key, ops in _BINOP_LEVELS
+}
+
+
 def _is_number(s: str) -> bool:
     try:
         float(s)
@@ -230,9 +255,12 @@ def _parse_expr(text: str) -> ASTNode:
     if not text:
         raise ValueError("empty expression")
 
-    # 中缀运算符（按优先级从低到高）
-    for op_pattern in (r'\|\|', r'&&', r'==|!=', r'>=|<=|>|<', r'[+\-]', r'[*/]'):
-        result = _split_binop(text, op_pattern)
+    # 中缀运算符（按优先级从低到高）；整档不在文本里就先跳过，省掉一次全长扫描
+    present = set(text) if len(text) <= 4096 else None
+    for op_key, _ops in _BINOP_LEVELS:
+        if present is not None and not (_BINOP_LEVEL_CHARS[op_key] & present):
+            continue
+        result = _split_binop(text, op_key)
         if result is not None:
             left, op, right = result
             return ASTNode(type="binop", op=op, args=(_parse_expr(left), _parse_expr(right)))
@@ -319,11 +347,18 @@ def _split_binop(text: str, op_pattern: str) -> tuple[str, str, str] | None:
 
     从右向左找（左结合），跳过括号内和字符串内的运算符。
     跳过一元运算符（前面是运算符或左括号或开头的 +/-）。
+
+    `op_pattern` 是 `_BINOP_LEVELS` 的档键（保留旧的正则写法形如 `[+-]` 以兼容调用方），
+    但这里**用字面量集合比较**，不再每个字符位置调 `re.match`（§70.48）。
     """
+    ops = _BINOP_LEVEL_BY_KEY.get(op_pattern)
+    if ops is None:  # 兼容：允许直接传正则写法
+        ops = frozenset({op_pattern})
     depth = 0
     in_string = False
     string_char = ""
-    i = len(text) - 1
+    n = len(text)
+    i = n - 1
 
     while i >= 0:
         c = text[i]
@@ -347,9 +382,9 @@ def _split_binop(text: str, op_pattern: str) -> tuple[str, str, str] | None:
             continue
         if depth == 0:
             for op_len in (2, 1):
-                if i + op_len <= len(text):
+                if i + op_len <= n:
                     candidate = text[i:i + op_len]
-                    if re.match(f'^{op_pattern}$', candidate):
+                    if candidate in ops:
                         left = text[:i].strip()
                         # 跳过一元运算符：前面是空/运算符/左括号
                         if not left or left[-1] in "(+-*/&|<>=":
@@ -388,30 +423,42 @@ def terminal_smoothing(expression: str) -> dict[str, Any]:
 
     var_table = _parse_var_table(expression)
 
-    def _resolve_var(node: ASTNode) -> ASTNode | None:
-        """遇到变量节点时，回溯到变量赋值的 AST。"""
-        seen: set[str] = set()
+    # 缺陷 EF（2026-12-06）：`seen` 必须由「一条回溯链」共享。原先它建在 `_resolve_var`
+    # 内部、每次调用都新建，而外层 `while` 没有守卫 ⇒ 遇到**自引用赋值**就死循环：
+    #   rot = CS_ZSCORE(...)
+    #   rot = EMA(rot, 15)          # 后赋值覆盖前者 ⇒ rot → EMA(rot, 15)
+    # 剥掉 EMA 层又回到 var rot，再调 `_resolve_var` 又拿到全新的空 `seen` ⇒ 永不退出。
+    # 这不是假想：research_memory.db（68,584 条）里 **193 条（0.281%）** 是这种写法
+    # （LLM 写「增量平滑」的常见句式），而 `context_for` / `memory_search` 每次都要跑
+    # `compute_saturation` → `classify_family` → 本函数，诊断链路又直接调本函数
+    # ⇒ 整个挖掘循环 / MCP 工具直接挂死（实测线程烧 CPU 20 分钟不返回）。
+    # 修复后全库 `classify_family` **2.12s** 跑完（0.031ms/行）。
+    # 注意 visited 必须**每条回溯链一份**（两次 walk 各一份），否则第二次 walk 会把
+    # 第一次已解析的变量当成环、静默丢掉 signal_root。
+    def _resolve_var(node: ASTNode, visited: set[str]) -> ASTNode | None:
+        """遇到变量节点时，回溯到变量赋值的 AST（visited 保证链内不死循环）。"""
         while node is not None and node.type == "var" and node.value in var_table:
-            if node.value in seen:
+            if node.value in visited:
                 return None  # 循环引用保护
-            seen.add(node.value)
+            visited.add(node.value)
             node = parse_ast(var_table[node.value])
         return node
 
     smoothing_ops_found: list[str] = []
     smoothing_layers = 0
+    visited_layers: set[str] = set()
 
     node: ASTNode | None = ast
     while node is not None:
         if node.is_call() and node.op.upper() in NORMALIZE_OPS:
             node = node.args[0] if node.args else None
-            node = _resolve_var(node)
+            node = _resolve_var(node, visited_layers)
             continue
         if node.is_call() and node.op.upper() in SMOOTHING_OPS:
             smoothing_ops_found.append(node.op.upper())
             smoothing_layers += 1
             node = node.args[0] if node.args else None
-            node = _resolve_var(node)
+            node = _resolve_var(node, visited_layers)
             continue
         break
 
@@ -419,11 +466,12 @@ def terminal_smoothing(expression: str) -> dict[str, Any]:
     has_terminal = smoothing_layers > 0
 
     # 信号根 = 剥掉归一化和平滑后的第一个算子
+    visited_signal: set[str] = set()
     signal_node: ASTNode | None = ast
     while signal_node is not None:
         if signal_node.is_call() and signal_node.op.upper() in (NORMALIZE_OPS | SMOOTHING_OPS):
             signal_node = signal_node.args[0] if signal_node.args else None
-            signal_node = _resolve_var(signal_node)
+            signal_node = _resolve_var(signal_node, visited_signal)
             continue
         break
     signal_root = signal_node.root_op() if signal_node else root_op
@@ -484,12 +532,15 @@ def classify_family_ast(expression: str) -> str:
 
     var_table = _parse_var_table(expression)
 
+    # 同 `terminal_smoothing`：`seen` 必须跨 `_resolve_var` 调用共享，否则自引用赋值
+    # （`rot = EMA(rot, 15)`）会让外层 `while` 无限循环（缺陷 EF）。
+    visited_vars: set[str] = set()
+
     def _resolve_var(node: ASTNode) -> ASTNode | None:
-        seen: set[str] = set()
         while node is not None and node.type == "var" and node.value in var_table:
-            if node.value in seen:
+            if node.value in visited_vars:
                 return None
-            seen.add(node.value)
+            visited_vars.add(node.value)
             node = parse_ast(var_table[node.value])
         return node
 
