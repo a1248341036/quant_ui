@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""factorzoo 周维护：候选去重干跑审计 + 旧 run 归档 + 监控日志归档 + 通知。
+r"""factorzoo 周维护：候选去重干跑审计 + 旧 run 归档 + 监控日志归档 + 通知。
 
 三项都偏只读/可逆，删除类操作保持显式：
   1. dedup 审计：dedup_candidate_factors.py --dry-run（只列出冗余对，不删；

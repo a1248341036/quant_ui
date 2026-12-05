@@ -1,4 +1,4 @@
-"""一次性诊断：复算 run2 的 5 个慢/超时因子 vs 快的 div_yield_ttm。
+r"""一次性诊断：复算 run2 的 5 个慢/超时因子 vs 快的 div_yield_ttm。
 
 在 run2 同一 panel（train 2020-01-01~2022-12-31, cne:// 源）上单线程逐表达式
 调用 eval_factor 计时，判断 dsl_ms 是真实计算成本还是并发排队/资源争抢所致。
