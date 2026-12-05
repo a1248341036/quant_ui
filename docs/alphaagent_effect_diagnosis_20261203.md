@@ -11987,3 +11987,43 @@ stage_two 在净值门之前就返回（这也是 §70.20 里 `engine_gate_passe
 | 编号 | 缺陷 | 状态 |
 |---|---|---|
 | DQ | 交付净值门在做噪声分区：两个超额阈值只有该量在 2 年窗口内标准误的 0.08 倍（年化，/1SE）/ 0.33 倍（夏普，/2SE），151 个因子四角实测 `excess_sharpe` 最大 1.358，无一触及自身 2SE 噪声底 ⇒ 「19 通过 / 132 不通过」是噪声抽签 | **已修（处置落地）**：三门降级为记录量，`1e0677f`；降级后四角 151/151，裁决移交 stage_two + 跨窗同号性 |
+| **DR** | 持久化覆盖与「唯一真源」静默分叉：`artifacts/alphaagent/research_specs/technical_monthly.json`（2026-10-26 存）把 `min_coverage` / `min_cs_autocorr` / `min_val_ic_retention` 全设 0.0 并关掉 `blind_test`，而 `fundamental` 档无此覆盖 ⇒ 同 label 20d 的两档实际口径不同，该档 2026-10-26 之后的 run 没有盲测读数；拿 `effective_research_spec` 与文档「唯一真源」对账时表现为测试长期红 | **已定位（可见化）**：两条测试改断言 `default_research_spec`，新增分叉守卫；是否清覆盖 / 是否强制显式确认 `blind_test=false` 待用户定调（§70.22 七） |
+
+### 七 附带发现：本机磁盘覆盖把 `technical_monthly` 的三个门静默关掉了（缺陷 DR）
+
+`test_slow_tier_thresholds.py` 长期两条红的真正原因，不是代码分叉，而是**本机存了一份磁盘覆盖**：
+
+```
+artifacts/alphaagent/research_specs/technical_monthly.json   (2026-10-26 21:47)
+  evaluation_policy.min_train_coverage         = 0.0
+  evaluation_policy.min_val_ic_retention_ratio = 0.0
+  evaluation_policy.min_cs_autocorr            = 0.0
+  delivery_policy.candidate.min_coverage       = 0.0
+  delivery_policy.candidate.min_cs_autocorr    = 0.0
+  delivery_policy.candidate.min_val_ic_retention = 0.0
+  delivery_policy.blind_test.enabled           = false
+```
+
+`effective_research_spec(mode)` = `default_research_spec(mode)` **+** `load_saved_overrides(mode)`，
+所以从 2026-10-26 起，凡是不显式传 spec 的 `technical_monthly` run：
+
+- 覆盖率门、截面自相关门、val/train IC 保留比门**全部等于 0**（等于不判）；
+- **盲测段整段关闭** ⇒ 该档跑出来的因子没有诚实样本外读数；
+- 而 `fundamental` 档（同 label 20d、代码默认同值）没有这份覆盖 ⇒ **两档实际口径不同**，
+  尽管文档写着「同 label ⇒ 同门槛」。
+
+这就是缺陷 DR：**持久化覆盖与「唯一真源」静默分叉**。它不报错、不告警，只在拿
+`effective_research_spec` 的数字去和文档对账时表现为「测试莫名其妙红」。对 §70.19/§70.20
+的四角读数还有一个附带含义：那批产物来自 `scripts/engine_gate_full_pool.py`，它走
+`default_research_spec`（不吃磁盘覆盖），所以**四角读数对应的是「代码默认口径」，不是
+「Web run 实际口径」**；两者在 `technical_monthly` 档上不一致。
+
+处置（本轮只做到「让分叉可见」，不动用户数据）：
+
+1. 两条长期红的测试改为断言 `default_research_spec`（代码默认），不再拿 `effective` 比——
+   磁盘覆盖是用户数据、不是代码回归，用改默认值来「修绿」是错的；
+2. 新增 `test_saved_override_divergence_is_reported`：只要 `effective != default`，该键必须
+   是「显式关成 0.0」这一种已知形态，否则测试失败——防将来出现「被覆盖成一个奇怪的中间值」
+   而无人发现；
+3. 要不要清掉这份覆盖、要不要让 `blind_test.enabled=false` 变成必须显式确认的选项，
+   留给用户定调（`artifacts/` 不进 git，删了不可恢复）。

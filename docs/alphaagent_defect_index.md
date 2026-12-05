@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**91 个缺陷编号**、**24 条复核问**。
+当前收录：**92 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -112,6 +112,7 @@
 | **DO** | min_eval_days 默认 None ⇒ delivery_checker 的 n_days 下界从不生效 | √n 的论证；本轮补 151 条配对实测——n_days 与跨窗同号性 Spearman −0.0258（无分辨力），且 ≥120 门槛保留组两窗同号为正率 0.246 低于剔除组 0.456 ⇒ 开门只会更差。字段保留供显式开启 | [:L11769](alphaagent_effect_diagnosis_20261203.md#L11769) |
 | **DP** | 增量轨用 abs() 抹掉符号一致性：raw_ic 与 resid_ic 反号（组合吃光信号、残差变反向噪声）时仍判通过 ⇒ 实测 43 条达标里 20 条反号、13 条是救援条目，DN 一旦通电等于导入噪声 | 已修（2026-12-05：_increment_track 增 raw*resid<0 ⇒ increment:resid_ic_sign_flip，harness_mine._increment_flags 同口径，阈值未动；存量 152 条无 resid_ic 故零影响） | [:L11735](alphaagent_effect_diagnosis_20261203.md#L11735) |
 | **DQ** | 交付门两个净值阈值（min_excess_annual=3% / min_excess_sharpe=0.5）各自只有该量在 2 年裁决窗口内标准误的 0.08 倍 / 0.33 倍；151 个因子四角实测 excess_sharpe 最大 1.358，无一触及自身 2SE 噪声底（1.5~1.85） ⇒ 通过与不通过是噪声分区，不是质量分区 | 已修（处置落地）：三门降级为记录量，1e0677f；降级后四角 151/151，裁决移交 stage_two + 跨窗同号性 | [:L11897](alphaagent_effect_diagnosis_20261203.md#L11897) |
+| **DR** | 持久化覆盖与「唯一真源」静默分叉：artifacts/alphaagent/research_specs/technical_monthly.json（2026-10-26 存）把 min_coverage / min_cs_autocorr / min_val_ic_retention 全设 0.0 并关掉 blind_test，而 fundamental 档无此覆盖 ⇒ 同 label 20d 的两档实际口径不同，该档 2026-10-26 之后的 run 没有盲测读数；拿 effective_research_spec 与文档「唯一真源」对账时表现为测试长期红 | 已定位（可见化）：两条测试改断言 default_research_spec，新增分叉守卫；是否清覆盖 / 是否强制显式确认 blind_test=false 待用户定调（§70.22 七） | [:L11990](alphaagent_effect_diagnosis_20261203.md#L11990) |
 
 ## 复核清单（§36.7）
 
