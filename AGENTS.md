@@ -242,12 +242,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **96 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **97 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.5k 行，§1–§70.25）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（12.6k 行，§1–§70.26）。
   **读之前先看索引**，别从第一行读。
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
@@ -323,6 +323,27 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `excess_annual` + `excess_sharpe` + 分辨率 z 三项（对比脚本 `artifacts/_tmp/probe_ab_freq.py`）。
   存量 86 个 run 做不到这件事——它们是不同时段、不同 universe、不同超参。
   另：这些 run 的 `excess_annual` 全是**零滑点毛值**（`SLIPPAGE_BPS=0.0`，表里的年成本是另算的估算）。
+- **「挑最好的那个 run」没有校正层（§70.26，缺陷 DW；2026-12-05）**：DU 只管「单条读数够不够
+  分辨力」，而本项目实际是「跑一堆组合挑最好的」——**这个动作需要另一把尺子，全仓没有**。
+  对标：`mlfinlab` 有 `deflated_sharpe_ratio` + `minimum_track_record_length`；`vectorbt` 有
+  `returns.metrics.deflated_sharpe_ratio` + `approx_exp_max_sharpe`；`metriq`(2026) 有
+  `expected_max_sharpe_ratio` + HAC 置信区间；`pyfolio` 只有贝叶斯画图；**`qlib` 同样没有**
+  （所以「对标 qlib」是「不比它差」，不是「够用」）。
+  公式（vectorbt 写法）：`E[max SR] ≈ mean_SR + σ_SR·[(1−γ)Φ⁻¹(1−1/N) + γΦ⁻¹(1−1/(N·e))]`，
+  γ=0.5772；PSR 的正态分量在正态/零基准下**恒等于** `SR_ann·√T/√(1+SR_ann²/2)`，
+  代 DB 的 `SR=0.0757`/`D=7.16` 得 `z=0.2025` 与 DB 记的 `t_agg=0.2023` 到小数点后三位一致
+  ⇒ DSR 不是新判据，是把 DB 那根骨头接上了多重比较。
+  86 个 run 实测（σ_SR 用实测离散度）：超额夏普 `σ_SR=0.8251`、`E[max SR]=2.1196`（2.57σ），
+  最好的 `20261028_122353_icir_push` 是 **2.2643**（T=0.25y）⇒ PSR 0.869、**DSR 0.529**；
+  绝对夏普更糟：`E[max]=3.2316` 而实测最大值只有 2.9511。**86 个 run 里 DSR≥0.95 的 0 个。**
+  MinTRL（α=5%，对 SR*=0）：夏普 0.50→**10.83 年**、0.75→4.82 年、1.50→1.21 年、
+  1.88→0.78 年；现有裁决窗口中位 0.50 年 ⇒ 连最乐观情形都差 0.28 年。
+  已实现 `alphaagent/factor/stacking/significance.py`（零依赖，正态 CDF 用 `math.erf`、
+  分位数用二分法；`DSR_CONFIDENCE=0.95` 为模块常量）+ 10 个测试。
+  **刻意不接入 `passed`**（与 DU 同纪律：新判据先当记录量），下一步是打印进报告、
+  落 `report["judgement_significance"]`，以及 **PBO（CSCV）**——DSR 管最大值，
+  PBO 管排名稳定性，方向不同。**行为改变只有一条**：停止用「最好的那个 run」做决策；
+  能动的三件事是减少试验次数（先定假设）、提高名数降 σ、把裁决窗口拉到年为单位并固定口径。
   旁证（不是缺陷）：20d 那 54 条 fold 有 15 条多空价差为负、9 条「IC 正价差负」，
   全在 `blind_*`/`holdout` 这种**窗口极短 + 20 日重叠标签**的 run 上；1d/5d 的 112 条 fold 零冲突
   —— 看到「IC 正价差负」先看 fold 的 `n_days`，别先怀疑指标实现。
