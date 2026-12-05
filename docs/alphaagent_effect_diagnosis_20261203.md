@@ -7754,3 +7754,247 @@ V0 是「因子自身 freq + ST 开 + amount_q 0.2」，即**当前探针口径*
 > 落地动作：任何「指标 A 高/低 ⇒ 应该选/弃」的结论，**先算 `corr(A, 目标)` 和 `corr(A, 各分量)`**。一分钱的相关系数胜过一页机制推理。
 >
 > **与第 ⑳ 问互补**：第 ⑳ 问管「这是不是噪声」（性质判定），这一问管「它的方向对不对」（符号验证）。**机制推导只能给出「可能有关系」，符号必须实测。**
+
+---
+
+## §59 可追溯不止要「落盘」，还要「落全」——12 处调用有 9 处没传口径标签
+
+> 本节回答目标的第 (a) 问「和成熟项目比还有什么可提升」的**第三个具体答案**，
+> 并记录缺陷 **CQ / CR**。前两个答案分别是 §53（算法能力，实测本项目领先）
+> 与 §55（QP 优化器，已封死）。
+
+### 59.1 三条量化事实
+
+本轮用 `ast` 逐调用点核对全仓 `run_engine_gate(...)`，不靠关键字 grep（§36.7 ⑯
+的教训：关键词扫描会冒充能力核实）。结果：
+
+**事实一：12 处调用，9 处没传 `ruler_source`。**
+
+| 调用点 | `ruler_source` | 是否生产代码 |
+|---|---|---|
+| `alphaagent/factor/mining/delivery/submit.py:1170` | `"submit"` | **是**（交付权威） |
+| `alphaagent/factor/mining/delivery/submit.py:1352` | `"submit"` | **是** |
+| `scripts/train_ml_composite.py:1205` | `"ml_gate"` | 脚本（ML 门禁） |
+| `scripts/engine_gate_full_pool.py:225` | `"pool_screen"` | 脚本 |
+| `alphaagent/factor/evaluation/plugins.py:397` | ~~未传~~ → `"eval_plugin"` | **是** |
+| `alphaagent/factor/mining/eval/service.py:412` | ~~未传~~ → `"engine_preview"` | **是** |
+| `scripts/alpha158_baseline.py:413` | ~~未传~~ → `"baseline"` | 脚本 |
+| `scripts/probe_amount_q_gate.py:154` | ~~未传~~ → `"probe_rescan"` | 脚本 |
+| `scripts/recheck_engine_gate.py:118` | ~~未传~~ → `"recheck"` | 脚本 |
+| `scripts/scan_factor_combos.py:410` | ~~未传~~ → `"combo_scan"` | 脚本 |
+| `scripts/scan_factor_subsets.py:380` | ~~未传~~ → `"subset_scan"` | 脚本 |
+| `scripts/select_ml_exec_params.py:153` | ~~未传~~ → `"ml_exec_select"` | 脚本 |
+
+**9/12 = 75% 未传**，其中 **2 处是生产代码**（`evaluation/plugins.py`、
+`eval/service.py`）——生产代码算出的 `engine_gate` 数字，在生产链路上标为
+`"unknown"`（不可追溯）。
+
+**事实二：12 处调用，8 处没传 `ruler_extra`。**
+
+`ruler_extra` 是调用方补「物化方式 / ST mask」的唯一入口。这两项恰好是 §36
+五个口径源里最大的两个放大器：
+
+| 口径源 | 幅度 | 落在哪 |
+|---|---|---|
+| 物化方式（split_aware vs full） | **23.79pp** | **只有 `ruler_extra`** |
+| freq（monthly vs weekly） | 15.18pp | `ruler["freq"]`（`_build_ruler` 自己落） |
+| ST mask（开 vs 关） | **12.78pp** | **只有 `ruler_extra`** |
+| `amount_q`（中位） | 5.86pp | `ruler["amount_q"]`（自己落） |
+| `min_daily_overlap` | 0（只改判定） | `ruler["min_daily_overlap"]`（自己落） |
+
+即：**`_build_ruler` 自己落了三项，两项最大的必须靠调用方补，而 2/3 的调用方没补。**
+
+**事实三：注释与实现已经漂移。**
+
+`run_engine_gate` 的 docstring 原只列 4 个 `ruler_source` 值，实际代码已有 6 个
+（漏 `"ml_gate"` / `"probe_rescan"`，`"ab_4variants"` 未登记）。更严重的是：
+
+> `"promote_replay"`：`scripts/promote_candidates.py` 的重放链路。
+
+**这个描述的行为不存在。** `promote_candidates.py` 只跑 stage_two 统计门槛
+（`:17` 自己写了「stage_two 统计门槛 + engine_gate 完整回测才是正式库准入的最终
+裁决」），全文件**没有任何 `run_engine_gate` 调用**（AST 复核：0 次）。该值从未
+被任何调用点产出，是**悬空值**。后来者会去找这个值、找不到、以为丢数据。
+
+### 59.2 这是「对比成熟项目」的第 3 个具体差距
+
+§53 用 18 项精确核实比过算法能力，结论是**本项目领先 6 项、落后 2 项、共缺 3 项**，
+「效果太差」跟算法能力基本无关。但那 18 项比的是**算法**。这里的差距在**工程纪律**：
+
+| 维度 | qlib / MLflow | 本项目 |
+|---|---|---|
+| 回测产物落盘 | 净值/持仓/成交/参数一次全落 | ✅ `nav_out_path`（§42.4 已修） |
+| 口径参数随数字落盘 | run 的 config 整体存档 | ⚠️ **`_build_ruler` 有 17 个字段，一半调用方不填** |
+| 来源标签 | 每条记录带 experiment/run id | ⚠️ **12 处调用 9 处未传** |
+| 元数据纯附加、不改判定 | 是 | ✅ 已设计成纯诊断（`test_ruler_source` 守卫） |
+
+**关键区别**：qlib 的落盘是「框架强制」——你用它的 `backtest()` 就自动记
+experiment/recorder，**没有「传不传」的选择**。本项目的 `ruler_source` /
+`ruler_extra` 是**可选参数**，默认不传 ⇒ 默认不可追溯。
+
+这与 §36.7 ⑦「这个改动有没有默认关闭的开关？」是**同一病根的新变体**：
+
+> ⑦ 问的是「这个**行为**有没有默认关闭的开关」（缺陷 AT：`enforce_nav_gates`
+> 默认 False 持续 44 天，47 个 passed 里 30 个是假的）。
+>
+> 本节问的是「这个**记录**有没有默认关闭的开关」——默认不记，于是不记成为常态。
+
+差别在于**后果可见性**：行为开关默认关闭会让**数字错**（`passed=True` 但本该
+`False`，能通过对比发现）；记录开关默认关闭只让**数字无法解释**（数字对，但
+说不出为什么是这个数），**不报错、不告警、任何测试都不会失败**。这比缺陷 AT
+更隐蔽。
+
+### 59.3 影响链：§54/§57 那 19.66pp 为什么必须能归因
+
+§54 量出同因子同窗口四档 spread 中位 **19.66pp**、p90 35.77pp、max 63.49pp，
+是门槛 3pp 的 **6.55 倍**。
+§57 把它拆成两件事：**40.2% 频率错配**（monthly 0.2319 vs weekly 0.1310）+
+**59.8% ST mask + amount_q**（0.1176，仍是门槛的 3.92 倍）。
+§58 又反转了方向：真正有信号的不是 spread 小，而是 `min4 > 0`（四档全为正）
+—— 7 个通过者的 V0 中位 **+0.2248**，是 `V0>0` 组（+0.0982）的 **2.29 倍**。
+
+这三节都建立在「四档读数能被区分」之上。而四档能被区分的前提是**每档的读数
+带了自己的口径标签**：
+
+- 若 `evaluation/plugins.py` 不标 `eval_plugin` + `st_mask=False` + `materialize=inherited`，
+  它跑出的四条 freq 读数会与 `submit` 的四条混在一起，全部 `unknown`；
+- 若 `train_ml_composite.py` 只标 `ml_gate` 不标 `st_mask`/`materialize`，
+  出问题时无法判断差异来自 ML 专属参数（`gate_amount_q` / `isolation`）还是
+  来自物化方式；
+- 若 `probe_amount_q_gate.py` 不标 `probe=amount_q` 与 `amount_q=aq`，
+  「5.86pp 的 amount_q 效应」在落盘产物里无法复核。
+
+**换句话说：§54/§55/§57/§58 四节的全部数字，都依赖这次补上的标签才能被独立复核。**
+在此之前，任何人都无法从落盘产物判断一个 `excess_annual=-0.1217` 是
+「这个因子在这个口径下真差」还是「这个读数来自一条没人知道口径的链路」。
+这正是 §36.7 ⑰ 问的事：「我把这个数字当成『这个因子的性质』还是『这个因子在
+这个口径下的读数』？」
+
+### 59.4 修法与守卫
+
+**修法（不给任何链路留「默认不记」的口子）：**
+
+1. **补齐 9 处 `ruler_source`**，值全部按各链路的**代码事实**定（不按名字推断，
+   见 59.5 的踩坑）。新增 7 个值：`eval_plugin` / `engine_preview` / `baseline` /
+   `recheck` / `combo_scan` / `subset_scan` / `ml_exec_select`；`probe_rescan` 复用。
+2. **删除悬空值** `promote_replay`。
+3. **docstring 值表改成 12 行完整表**（值 / 调用点 / 口径特征三列）+ 2026-12 补记。
+4. **补齐 8 处 `ruler_extra`**，每处都含 `st_mask` + `materialize`。
+   `materialize` 细分 4 种而不是二分——把 `inherited`（继承上游 panel）和
+   `precomputed`（只扫已算好的分数）硬报成 `full` 是另一种「名字骗人」：
+
+   | 值 | 含义 | 用在 |
+   |---|---|---|
+   | `split_aware` | 分段物化 | `submit`（交付权威） |
+   | `full` | 对整段 panel 求值 | `materialize_entries` / `materialize_factor` 链路 |
+   | `inherited` | 不自己物化，继承上游 panel | `evaluation/plugins.py`、`eval/service.py` |
+   | `precomputed` | 只对已算好的分数做扫描 | `select_ml_exec_params.py` |
+
+5. **新增 23 项 AST 守卫**（`tests/test_ruler_source_coverage.py`）：
+   - 扫描必须真的找到 ≥10 个调用点（防 R42 那类「glob 匹配不到文件、exit 0、假绿」）
+   - 每个调用点必须传 `ruler_source`，值必须在已知集合内、必须是字面量
+   - `"submit"` 只允许出现在 `delivery/submit.py`（唯一写 registry 的权威口径）
+   - 已知集合不许有悬空值
+   - 调用点不许显式传 `"unknown"`（默认值是给旧脚本的兜底，不是让新代码用的）
+   - `KNOWN_VALUES` 必须与 docstring 值表同步（防再次漂移）
+   - 每个调用点必须传 `ruler_extra` 且含 `st_mask` + `materialize`
+   - `st_mask` 必须是 bool 字面量、`materialize` 必须在 4 值集合内
+
+**为什么必须是静态守卫而不是运行时测试**：漏传是**静默失败**——编译过、
+结果不变、任何断言都不会红，只有 `result["ruler"]["source"]` 变成 `"unknown"`。
+运行时测试抓不到，只能 AST 静态检查。
+
+### 59.5 两个新缺陷
+
+#### 缺陷 CQ：可追溯元数据「有基建、有设计、没人用」
+
+- **现象**：`_build_ruler` 17 个字段设计完整（含 `excess_sharpe_se` /
+  `noise_floor` / `short_window` / `enforce_nav_gates` 等 §41/§46 的结论沉淀），
+  但 12 处调用里 9 处不传 `ruler_source`、8 处不传 `ruler_extra`。
+- **性质**：不是设计缺陷，是**采纳缺陷**。基建做对了，但「用」是可选的。
+- **危害等级**：比缺陷 AT 隐蔽。AT 让数字**错**（可发现），CQ 让数字
+  **无法解释**（不可发现）。
+- **根因**：`ruler_source` 是有默认值的可选参数（`"unknown"`）。
+  默认值在语义上是「诚实」的（确实不谎报来源），但在流程上是「纵容」的
+  （不传也不报错）。
+- **已修**：`01b5a09`（9 处 `ruler_source`）+ `7388996`（8 处 `ruler_extra`）+
+  `b4a5577`/`211f4c8`（23 项守卫）。
+
+#### 缺陷 CR：`materialize` 硬报成 `full` 也是「名字骗人」
+
+- **现象**：补 `ruler_extra` 时，`evaluation/plugins.py` 与 `eval/service.py`
+  根本不物化因子（只做 `panel_to_engine_frame` / 继承 session panel），
+  `select_ml_exec_params.py` 只对已算好的 `stacked` 做网格。若一律填 `full`，
+  落盘会声称「全量物化」，而实际是「上游给什么用什么」。
+- **性质**：与 §36.7 ⑧「这个指标的名字和它的算法一致吗？」同源。
+  修一次缺陷（CQ）时**差点引入下一个**（CR）。
+- **已修**：`materialize` 细分 4 值（见 59.4），并加守卫锁死取值集合。
+
+### 59.6 本轮的两个自我纠正
+
+**纠正一：待办清单里的一条是「对假设正确、对事实错误」。**
+
+原待办写：
+
+> `promote_candidates.py` 缺 `ruler_source="promote_replay"`
+
+实际：该脚本**根本不调用 `run_engine_gate`**。它只跑 stage_two 门槛，然后
+把候选标记为待重放——真正跑 engine_gate 的是 `submit.py`（也是 `submit` 标签）。
+所以「给它补 `promote_replay`」这个动作无处可施加。
+
+这条待办是怎么来的？来自**读 docstring** 而不是**读调用点**。docstring 说有，
+我就记了待办，没去验证那个脚本里有没有这个函数调用。这是 §36.7 ⑯
+「是搜过对方代码，还是搜过自己的记忆？」的又一次翻版——只不过这次「对方」
+是本项目的注释。
+
+**纠正二：`winning_method` 差点写成成员数。**
+
+给 `scan_factor_combos.py` 补 `ruler_extra` 时，第一版写了：
+
+```python
+"n_members": len(winner.get("members") or []) if isinstance(winner, dict) else None
+```
+
+但 `:408` 是 `method_results[winner]["weights"]` —— **`winner` 是组合方法的字符串
+key，不是成员 dict**。`isinstance` 检查会让它静默返回 `None`（不报错），
+于是 `ruler` 里多一个永远为 `None` 的字段，看起来「记了」实际「没记」。
+
+而 `scan_factor_subsets.py` 的 `winner` **确实是** dict（`:379` 用
+`winner['members']`）。两个同名变量、两种类型、相邻两个脚本。照抄就错。
+
+改成 `"winning_method": str(winner)`，并在两处注释里写明一个是什么、另一个是什么。
+这是 §36.7 ①「是全池还是过滤子集」的同类问题：**同一个名字在两个上下文里
+是两种东西**。
+
+### 59.7 §36.7 新增第 ㉒ 问
+
+> **㉒「我加的这套元数据 / 基建，N 个调用点里几个真的传了？」**
+
+配套问法：**「它是有默认值的可选参数吗？如果是，不传会不会报错、会不会有任何
+测试变红？」** 如果两个答案都是「不会」，那这个基建在流程上等于不存在——
+它只能靠人记得传，而人不会记得。
+
+这条与 ⑦ 的区别：
+- ⑦ = 行为开关默认关闭 ⇒ **结果错**
+- ㉒ = 记录开关默认不记 ⇒ **结果无法解释**
+
+两者都属「默认值把正确性变成可选项」，但 ㉒ 完全不可观测，必须靠静态检查。
+
+### 59.8 本轮改动清单
+
+| 提交 | 内容 |
+|---|---|
+| `01b5a09` | 补齐 9 处 `ruler_source` + 值表注释改 12 行完整表 + 删悬空值 |
+| `b4a5577` | 新增 `tests/test_ruler_source_coverage.py`（20 项） |
+| `a24e28a` | 3 个模块 docstring 加 `r` 前缀，消除 3 条 `SyntaxWarning` |
+| `7388996` | 补齐 8 处 `ruler_extra`（含 `st_mask` + `materialize` 四值细分） |
+| `211f4c8` | 追加 3 条 `ruler_extra` 契约守卫（合计 23 项） |
+
+**验证**：AST 复核 12/12 调用点 `ruler_source` 与 `ruler_extra` 全部传值、0 处遗漏；
+`py_compile` 9 个文件全通过；全仓 `SyntaxWarning` 从 3 降到 0；
+8 文件回归 **174 passed / 0 failed**；`git status` 干净。
+
+**顺带修复**：3 个脚本 docstring 里的 `\.venv\Scripts`（`\S`）与
+`Desktop\quant\logs`（`\q`）触发 `SyntaxWarning`——Python 3.12 起此类会逐步
+升级为 `SyntaxError`，届时这 3 个文件直接不可 import。加 `r` 前缀修掉，
+文本逐字符不变。
