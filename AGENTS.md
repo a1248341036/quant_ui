@@ -238,14 +238,14 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **71 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
-  ＋ **22 条复核问**。**生成物，不要手改**：正文改了跑
+- `docs/alphaagent_defect_index.md` — **74 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+  ＋ **23 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（8.4k 行，§1–§61）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（8.6k 行，§1–§62）。
   **读之前先看索引**，别从第一行读。
 
-**改动下列任一处之前，先过一遍索引里的 22 条复核问**（变更后极易再次踩坑）：
+**改动下列任一处之前，先过一遍索引里的 23 条复核问**（变更后极易再次踩坑）：
 
 | 改动对象 | 高风险点（对应缺陷编号） |
 |---|---|
@@ -256,6 +256,8 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 | 任何 `run_engine_gate` 调用 | 必传 `ruler_source` + `ruler_extra{st_mask, materialize}`，否则口径不可追溯（CQ / CR / CE） |
 | 换手 / 成本估算 | `avg_daily_turnover` 是**每次调仓单边换手**，非日均（BN）；成本第一驱动是年调仓次数（CD） |
 | 回撤类门槛 | 选股层判别力弱，且 `max_drawdown=0.30` 可能落在支撑集之外（AM / AN） |
+| **任何新写的判据 / 检测器** | 必须测**反方向**失效（㉕）：GBK 字节有 9.2% 是合法 UTF-8（CV）；我自造的字符打分把 2 个正常文件判成 GBK，准备写坏（CW） |
+
 
 ## 依赖
 
