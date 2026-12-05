@@ -146,11 +146,8 @@ cd static && npm run dev
 > `--batch-days`（批越小峰值越低：20 天≈11GB，90 天≈14~19GB）、
 > `--parts-dir`（保留分片，断了可续跑）、`--merge-only`（只重做合并）、
 > `--low-priority`（BelowNormal，内存不变但前台不卡）。
-> 合并阶段是 Polars 流式的，442 万行只用 4 秒 / 1.5GB。
 > 缓存建好后同口径请求直接命中（3~4.5 秒），**建缓存时 start 取早于实际请求**
 > （如训练要 2023-04-25 就建 2023-04-01），这样以后任何更晚的 start 都能命中。
-> 注意 400 天回溯是刚性成本，分批切不掉它——想进一步降峰值需插件级流式落盘（未做）。
-
 > **原型 / 诊断脚本的内存红线**（2026-11-29 定调，用户当场反馈"太卡了"）。
 > 一次性分析脚本（`artifacts/**/xxx.py`、临时 `-c` 片段）是**最容易把整机卡死**的地方：
 > 它们不像正式脚本那样盯着缓存命中，随手 `load_panel_from_cne(start=..., end=...)`
@@ -231,8 +228,8 @@ cd static && npm run dev
 `C:\Users\zhoubw\Desktop\quant\logs\backend_console_<YYYYMMDD>.log`。
 
 - 显式开关：`--backend-hidden`（缺省，等价于不传）；需要可见窗口时用 `--backend-console`。
-- **为什么**（2026-10-04 实测两次）：独立控制台窗口被误关 = 后端被杀，monitor 空等约
-  5 分钟；**重启会把已 stop 的 run 复活成 `running`**。无窗口启动消除这一整类事故。
+- **为什么**：独立控制台窗口被误关 = 后端被杀，monitor 空等 5 分钟；**重启会把已 stop 的
+  run 复活成 `running`**。
 - 标准调用：
 
 ```powershell
@@ -253,7 +250,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（15.4k 行，§1–§70.54）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（15.5k 行，§1–§70.55）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -512,44 +509,42 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `artifacts/alphaagent/stacking/ab_freq_{A_daily,B_weekly}` 与 `ab_name_C_cap1m`（含 `nav.parquet`）。
 - **「挑最好的那个 run」没有校正层（§70.26–§70.27，缺陷 DW；2026-12-05）**：DU 管「单条读数够不够
   分辨力」，而本项目实际在做「跑一堆组合挑最好的」——**这个动作需要另一把尺子，全仓没有**。
-  对标：`mlfinlab` 有 `deflated_sharpe_ratio` + `minimum_track_record_length`；`vectorbt` 有
-  `returns.metrics.deflated_sharpe_ratio` + `approx_exp_max_sharpe`；`metriq`(2026) 有
-  `expected_max_sharpe_ratio` + HAC 区间；`pyfolio` 只有贝叶斯画图；**`qlib` 同样没有**
-  （「对标 qlib」= 不比它差，不是「够用」）。公式（vectorbt 写法）：
+  对标：`mlfinlab`/`vectorbt` 都有 `deflated_sharpe_ratio` + MinTRL，**`qlib` 没有**。公式：
   `E[max SR] ≈ mean_SR + σ_SR·[(1−γ)Φ⁻¹(1−1/N) + γΦ⁻¹(1−1/(N·e))]`，γ=0.5772；PSR 的正态分量
   在正态/零基准下**恒等于** `SR_ann·√T/√(1+SR_ann²/2)`，代 DB 的 `SR=0.0757`/`D=7.16` 得
   `z=0.2025` 与 DB 记的 `t_agg=0.2023` 到三位小数一致 ⇒ DSR 是把 DB 那根骨头接上多重比较。
-  86 个 run 实测（σ_SR 用实测离散度）：超额夏普 `σ_SR=0.8251`、`E[max SR]=2.1196`（2.57σ），
-  最好的 `20261028_122353_icir_push` = **2.2643**（T=0.25y）⇒ PSR 0.869、**DSR 0.529**；
-  绝对夏普更糟：`E[max]=3.2316` 而实测最大值只有 2.9511。**86 个 run 里 DSR≥0.95 的 0 个。**
-  MinTRL（α=5%，对 SR*=0）：夏普 0.50→**10.83 年**、0.75→4.82、1.50→1.21、1.88→0.78 年，
-  而现有裁决窗口中位 0.50 年 ⇒ 连最乐观情形都差 0.28 年。
-  已实现 `alphaagent/factor/stacking/significance.py`（零依赖，正态 CDF 用 `math.erf`、
-  `DSR_CONFIDENCE=0.95` 为模块常量）+ `pbo.py`（`cscv(perf, blocks=16)` 返回
-  `{pbo, n_splits, oos_rank_median, logits}`，`PBO_MAX_ACCEPTABLE=0.2`），已接入
-  `train_ml_composite`（`--dsr-trials / --dsr-sr-std / --dsr-mean-sharpe`，落
-  `report["judgement_significance"]`，仍不入 `passed`）。
-  两条实测纪律：①**OOS 名次必须按升序**（1 = 最差）才与 `λ≤0 ⇒ 中位以下` 自洽，写成「1 = 最好」
-  会让真有优势的矩阵报 PBO=1.000（已写成方向测试）；②**PBO 的采样误差与它要检测的效应同量级**
-  （纯噪声 T=256/M=8/S=8，40 种子：均值 0.418、极值 0.029~0.957、**20% 的种子给出 <0.2**）
-  ⇒ 报 PBO 必须同时报 `n_splits` 与 T，单次 `PBO<0.2` 不是证据。
+  86 个 run 实测：超额夏普 `σ_SR=0.8251`、`E[max SR]=2.1196`，最好的
+  `20261028_122353_icir_push`=**2.2643**（T=0.25y）⇒ PSR 0.869、**DSR 0.529**；绝对侧更糟
+  （`E[max]=3.2316` > 实测最大 2.9511）。**86 个 run 里 DSR≥0.95 的 0 个。** MinTRL 夏普 0.50→**10.83 年**，裁决窗口中位 0.50 年。
+  已实现 `pbo.py`（`cscv(perf, blocks=16)`→`{pbo,n_splits,oos_rank_median,logits}`，
+  `PBO_MAX_ACCEPTABLE=0.2`）+ `significance.py`（`deflated_sharpe`，`DSR_CONFIDENCE=0.95`），
+  已接入 `train_ml_composite`（`--dsr-trials/--dsr-sr-std/--dsr-mean-sharpe`）落
+  `report["judgement_significance"]`，仍不入 `passed`。两条纪律：①**OOS 名次按升序**（1=最差），
+  写反会让真有优势的矩阵报 PBO=1.000（已写成方向测试）；②**PBO 采样误差与待测效应同量级**
+  （纯噪声 T=256/M=8/S=8、40 种子：均值 0.418、极值 0.029~0.957、**20% 给出 <0.2**）⇒ 报 PBO
+  必须同时带 `n_splits` 与 T，单次 `PBO<0.2` 不是证据。
   **PBO 已跑上真实数据（§70.54，2026-12-06）**：不用重训，直接用「同窗口 × 同分数 × 一套超参网格」
   产出 `(T,M)` 日收益矩阵（2023-05~2026-06 / 747 期 / **14 臂** = `top_n{5,10,20} × band` / S=16 /
   12870 种分法）⇒ **绝对侧 PBO=0.482、OOS 名次中位 7（M=14 的随机中线就是 7.5）＝彻底抛硬币；
   超额侧 PBO=0.318、名次中位 5＝略优于随机但仍 1.6 倍于 0.20 线**。最好臂 `n5_b0.20`
   （+45.51%/超额 +34.18%/夏普 1.237）的 PSR=**0.985** 而 DSR=**0.555** ⇒ **判不动**；
   关键是 `mean_SR=+0.950`——14 臂夏普均值就有 0.95，绝对夏普的高位主要来自行情不是挑参数。
-  尺子两向都验过：阳性（一臂日 +0.40%）PBO=**0.000**、阴性（纯噪声）**0.594**、纯噪声 20 种子
-  均值 0.454 极值 0.078~0.767、**10% 给出 <0.2** ⇒ 0.318/0.482 是可信的坏消息不是采样抖动。
-  口径守卫：`n10_b0.20` 逐项复现 §70.53 的 748 天格（+31.48%/+21.24%/1.033/−37.94%）。
-  **仍挂账**：这是**超参层** PBO（同一假设下换参数），**假设层**（不同因子池/特征/标签）会更悲观，
-  但那批 `nav.parquet` 仍不存在。**先跑 A/B，再算 PBO；不要用 PBO 替代 A/B**（PBO 判「择优流程
-  稳不稳」，A/B 判「这一项改动的方向」）。**行为改变只有一条**：停止用「最好的那个 run」做决策；
-  能动的三件事是减少试验次数（先定假设）、提高名数降 σ、把裁决窗口拉到年为单位并固定口径。
-  复现 `artifacts\_tmp\probe_pbo_real.py`（~70 分钟单核，瓶颈是每臂重算 am20 透视表）。
-  旁证（不是缺陷）：20d 那 54 条 fold 有 15 条多空价差为负、9 条「IC 正价差负」，全在
-  `blind_*`/`holdout` 这种**窗口极短 + 20 日重叠标签**的 run 上；1d/5d 的 112 条 fold 零冲突
-  ⇒ 看到「IC 正价差负」先看 fold 的 `n_days`，别先怀疑指标实现。
+  尺子两向都验过：阳性 PBO=**0.000**、阴性 **0.594**、20 种子均值 0.454 ⇒ 不上当。口径守卫：
+  `n10_b0.20` 复现 §70.53 的 748 天格。
+  **先跑 A/B，再算 PBO；不要用 PBO 替代 A/B**（PBO 判「择优流程稳不稳」，A/B 判「这一项改动的方向」）。
+  行为改变只有一条：停止用「最好的那个 run」做决策；能动的三件事是减少试验次数、提高名数降 σ、
+  把裁决窗口拉到年为单位。复现 `probe_pbo_real.py`（~70 分钟单核）。
+
+  **假设层 PBO 也已测（§70.55，2026-12-06）**：不重训，拿 45 份 `*/scores.parquet` 当**假设矩阵**，
+  固定引擎口径两簇：A `2024-07~12`（T=118/M=32）绝对 **0.018**、超额 **0.023**；
+  B `2025-01~2026-09`（T=371/M=10）绝对 **0.273**、超额 **0.423**；四组 DSR 全在 **0.585~0.633**。
+  短窗「排名稳」是过拟合在窗内的持久性（A 最好臂 +319.61%/夏普 4.169 即 in-sample 铁证），
+  且两簇都是各自 run 的 **val 窗** ⇒ 既不证明择优有效也不证明无效。**三条硬料**：①「86 run」不是
+  独立试验——逐位相同者去重后 A **32→26**、B **10→7** ⇒ 报 PBO 必须同时报 **`N_eff`**，DSR 的
+  `n_trials` 填 `N_eff`；②跨 run 超额**必须用固定基准**（各臂池不同）；③`open`/`close` 的 0 值出
+  `inf` ⇒ 超额整列 `NaN`，等权基准先 `where(>0)` + `isfinite`。复现 `probe_pbo_hypo.py`（~12 分钟）。
+  **下一件该做的是「真样本外池」**（滚动训练 + 只在盲测/未来段打分），不是再挑一个 run。
+
 - **`max_abs_corr` 有两把尺子、一条死门（§70.28，缺陷 DX；2026-12-05）**：三门降级后重放 3 条旧
   `engine_gate_failed` 记录 ⇒ **1 条 promoted**、2 条死在 `max_cs_corr`（0.4115 / 0.6071）。
   ①**stage_one（0.5）与 stage_two（0.4）量的是同一个数**——`submit.py:974`
