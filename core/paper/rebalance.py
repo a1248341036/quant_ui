@@ -209,7 +209,13 @@ def _execute_rebalance(
                            "reason": "无成交量"})
             continue
         px = float(open_row[code])
-        budget = pv * pct
+        # 预算按「目标市值 − 当前市值」补足（2026-12-06，§70.31）：targets 是目标
+        # 权重而非「每天按 pv·pct 再买一次」。旧版不扣已持市值，名单内的老持仓被
+        # 逐日重复加仓、新入选被现金挤掉（引擎侧实测单票权重达目标的 6.2 倍）。
+        held_sh = float(positions[code]["shares"]) if code in positions else 0.0
+        budget = pv * pct - held_sh * px
+        if budget <= 0:
+            continue
         gross = px * (1.0 + buy_cost)
         want_lots = int(budget // gross // lot)
         cash_lots = int(cash // gross // lot)

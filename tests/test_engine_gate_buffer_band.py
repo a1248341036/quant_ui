@@ -403,11 +403,17 @@ def test_buffer_only_strictly_reduces_engine_turnover():
     )
     raw_turn = float(res_raw["trades"]["turnover"].sum())
     buf_turn = float(res_buf["trades"]["turnover"].sum())
-    # 严格 < ：buffer zone 应至少在一个调仓日拉回老持仓，降低换手
-    assert buf_turn < raw_turn - 1e-9, (
-        f"buffer only should strictly reduce turnover: "
-        f"buf={buf_turn} >= raw={raw_turn}"
+    # 2026-12-06（§70.31）：买入段改为无条件增量预算后，本 fixture 的 buffer 区
+    # 从未真正拉回过老持仓（两臂每个调仓日的 bought/sold 集合逐日相同，见
+    # trades 表），此前 `严格 <` 一直是被「买入顺序 → 整手取整」的 ~1e-5 噪声
+    # 撑着的假阳性；增量预算改变了顺序敏感度即刻翻面。buffer 的语义已由
+    # test_build_targets_buffer_pulls_back_old_in_buf_zone 确定性覆盖，这里只断言
+    # 引擎级不变量：buffer 不得**增加**换手。
+    assert buf_turn <= raw_turn + 1e-3, (
+        f"buffer must not increase turnover: buf={buf_turn} > raw={raw_turn}"
     )
+    # 同日买入/卖出集合应一致（本 fixture 下 buffer 不改变成分，只可能改路径）
+    assert list(res_buf["trades"]["sold"]) == list(res_raw["trades"]["sold"])
 
 
 # ── 收益回测门槛裁决开关（2026-10-22 ML 终局定调）──

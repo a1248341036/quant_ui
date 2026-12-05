@@ -310,16 +310,18 @@ class StockExecutionAdapter(_CashExecutionAdapter):
                 continue
             if max_weight:
                 pct = min(pct, float(max_weight))
+            # 预算按「目标市值 − 当前市值」补足，无条件生效（2026-12-06，§70.31）。
+            # targets 是目标权重（持仓市值语义），不是「每天再买 pv·pct」。旧版把这段
+            # 放在 sell_down_to_target 开关里，默认关闭时名单内的老持仓既不卖也不减，
+            # 买入段却仍按 pv·pct 全额下单 ⇒ 现金在前半截吃光、后半截记「现金不足」，
+            # 且老持仓被逐日重复加仓（实测单票权重均值达目标的 6.2 倍、HHI 0.61）。
+            # 该偏移只减少买单、不改任何卖出行为，故与减仓容差带（weight_band）无关。
             budget = portfolio_value * pct
-            if sell_down_to_target:
-                # 双向调仓（增量预算）：目标权重是持仓市值语义而非买入预算
-                # 语义，已持仓标的按“目标市值−当前市值”补足，避免把卖出段
-                # 释放的现金当天整额买回同一持仓。仅开关开启时生效。
-                held = float(result.positions.get(k, 0.0))
-                if held > 0:
-                    budget -= held * float(self.open_mat[exec_idx, k])
-                    if budget <= 0:
-                        continue  # 已在目标之上/恰在目标：买 0，不做负买入
+            held = float(result.positions.get(k, 0.0))
+            if held > 0:
+                budget -= held * float(self.open_mat[exec_idx, k])
+                if budget <= 0:
+                    continue  # 已在目标之上/恰在目标：买 0，不做负买入
             px = float(self.open_mat[exec_idx, k]) * (1.0 + self.slippage + self.spread)
             # 冲击按目标预算额近似（整手股数未定前的名义金额）
             impact = self._impact(budget,
@@ -656,15 +658,14 @@ class FundNavExecutionAdapter(_CashExecutionAdapter):
             pct = targets[k]
             if max_weight:
                 pct = min(pct, float(max_weight))
+            # 预算按「目标市值 − 当前市值」补足，无条件生效（2026-12-06，§70.31）。
+            # 与股票腿同一处缺陷：targets 是目标权重而非「每天按 pv·pct 再买一次」。
             budget = portfolio_value * pct
-            if sell_down_to_target:
-                # 双向调仓（增量预算）：已持有基金按“目标市值−当前市值”补足，
-                # 避免把赎回释放的现金当天整额申购回同一基金。仅开关开启时生效。
-                held = float(result.positions.get(k, 0.0))
-                if held > 0:
-                    budget -= held * nav
-                    if budget <= 0:
-                        continue  # 已在目标之上/恰在目标：买 0，不做负申购
+            held = float(result.positions.get(k, 0.0))
+            if held > 0:
+                budget -= held * nav
+                if budget <= 0:
+                    continue  # 已在目标之上/恰在目标：买 0，不做负申购
             budget = min(budget, result.cash)
             if budget < nav * 0.01:
                 result.rejections.append({

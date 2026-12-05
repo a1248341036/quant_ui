@@ -193,12 +193,18 @@ def test_limit_down_position_rejects_partial_sell():
 # ── 开关关 = 恒等 ─────────────────────────────────────────────────────
 
 
-def test_flag_off_identity_and_legacy_full_budget_buy():
-    # 开关关：名单内持仓不减仓；买入段维持旧口径（整额目标预算、受现金
-    # 限制）——用精确数值锚定旧行为，保证默认路径逐位一致。
+def test_flag_off_identity_and_incremental_buy():
+    # 开关只管「减仓」。买入段自 2026-12-06（§70.31）起无条件按
+    # 「目标市值 − 当前市值」补足：持仓已 50_000、目标 0.25×1e6=250_000 时
+    # 补 200_000，但现金只有 100_000 → 受现金限制只买 10_000 股（100_000 元），
+    # 结果持有 60_000 元 ≠ 旧口径的「整额 250_000 再买一次」。
     ad = _stock_adapter(["000001"], [[10.0], [10.0]])
-    res_default = _exec(ad, 100_000.0, {0: 50_000}, {0: 0.25}, [0], 1_000_000.0)
-    res_explicit = _exec(ad, 100_000.0, {0: 50_000}, {0: 0.25}, [0], 1_000_000.0,
+    # 持仓 5_000 股 = 50_000 元；目标 0.25×1_000_000 = 250_000 元
+    # ⇒ 增量预算 200_000，现金只有 100_000 → 买 10_000 股（100_000 元），
+    #   合计 15_000 股 = 150_000 元（旧口径是再买整额 250_000，被现金截到 100_000
+    #   后同样是 10_000 股，但口径已改为增量语义）。
+    res_default = _exec(ad, 100_000.0, {0: 5_000}, {0: 0.25}, [0], 1_000_000.0)
+    res_explicit = _exec(ad, 100_000.0, {0: 5_000}, {0: 0.25}, [0], 1_000_000.0,
                          sell_down_to_target=False)
     for res in (res_default, res_explicit):
         assert res.trades_detail == [{
@@ -206,10 +212,23 @@ def test_flag_off_identity_and_legacy_full_budget_buy():
             "code": "000001", "side": "buy", "shares": 10_000.0,
             "price": 10.0, "fee": 0.0, "amount": 100_000.0, "status": "filled",
         }]
-        assert res.positions == {0: 60_000}   # 旧口径：现金整额买回同一持仓
+        assert res.positions == {0: 15_000}
         assert res.cash == 0.0
         assert res.sell_amount == 0.0
         assert not any(t.get("status") == "rebalanced" for t in res.trades_detail)
+
+
+def test_held_at_or_above_target_buys_nothing():
+    # 回归锚（缺陷 DY）：持仓已超目标的票不再被追加买入，也不记拒单。
+    # 旧口径在此处会整额买回同一持仓（单票权重一路漂到目标的数倍）。
+    ad = _stock_adapter(["000001", "000002"], [[10.0, 10.0], [10.0, 10.0]])
+    # 代码 0 持 60_000 股 = 600_000 元（60% 权重）> 目标 250_000
+    res = _exec(ad, 700_000.0, {0: 60_000}, {0: 0.25, 1: 0.25}, [0, 1], 1_000_000.0)
+    assert res.positions[0] == 60_000               # 超目标：不动
+    assert res.positions[1] == 25_000               # 新入选：按目标买入
+    assert res.cash == pytest.approx(450_000.0)
+    assert res.bought_codes == ["000002"]
+    assert res.rejections == []
 
 
 def test_exit_list_liquidation_unchanged_when_flag_on():
@@ -273,8 +292,8 @@ def test_fund_flag_off_identity():
     assert res.positions == {0: 500_000.0}     # 名单内不减仓
     assert res.cash == 0.0
     assert res.trades_detail == []
-    # 旧口径：整额预算受现金限制 → 现金不足拒单
-    assert any(r["reason"] == "现金不足/预算过小" for r in res.rejections)
+    # 买入段无条件增量预算（§70.31）：已超目标 → 买 0，不再记「现金不足」
+    assert res.rejections == []
     assert not any(t.get("status") == "rebalanced" for t in res.trades_detail)
 
 
