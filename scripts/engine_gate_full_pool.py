@@ -26,7 +26,8 @@
 | `buffer_ratio` / `no_trade_band` | 0.5 / 0.15 | 同上 |
 | `direction` | `sign(metrics.ic)` | `submit.py:1117` |
 | `freq` | 候选自己的 `rebalance_freq`（缺省 weekly） | `submit.py:1126` |
-| **`amount_q`** | **0.0** | 本轮要测的口径（历史生效值 0.3） |
+| **`amount_q`** | **0.0** | 本轮要测的口径（历史生效值 0.3）；`--amount-q 0.2` 可对齐 submit |
+| **`st_mask`** | **0** | 缺省不掩码；`--st-mask 1` 与 submit 同源（ST 置 NaN ⇒ 不选入组合） |
 | **`enforce_nav_gates`** | **True** | 与历史（False）不同：这样能同时拿到 |
 | | | ① `excess_annual` 真值 ② 开关打开后会拦掉多少人 |
 
@@ -118,6 +119,11 @@ def main() -> int:
                     help="只跑指定因子：逗号分隔的 factor uid，或一行一个的文件路径。"
                          "用于做定向实验（如持仓重叠门槛的滑点敏感性），避免跑满 152 个。")
     ap.add_argument("--amount-q", type=float, default=0.0)
+    ap.add_argument("--st-mask", type=int, default=0, choices=(0, 1),
+                    help="是否按 ST 掩码后再跑引擎（缺省 0 = 老口径，与历史全池产物可比）。"
+                         "submit 交付链路是 1（`metric_values = _st_mask_values(...)`，ST 置 NaN ⇒ "
+                         "引擎不选入组合）。要与 registry 的 submit 值对账必须 `--amount-q 0.2 "
+                         "--st-mask 1`，否则两处差两维口径（docs §70.18）。")
     ap.add_argument("--slippage-bps", type=float, default=None,
                     help="固定滑点（基点）。缺省沿用 delivery_policy 里的值（0.0）。"
                          "本参数存在的原因：`slippage_bps` 是 execution 成交价里的真实乘数"
@@ -245,21 +251,30 @@ def main() -> int:
                    "freq": c["freq"]}
             if args.slippage_bps is not None:
                 pol["slippage_bps"] = float(args.slippage_bps)
+            if args.st_mask:
+                # ST 掩码（与 submit 同源）：ST 置 NaN ⇒ 引擎不选入组合。
+                # 这是 submit 与全池脚本长期两套口径中的一维（docs §70.18 实测：
+                # 同一因子 val 上 aq0/st_mask=False +13.15% vs submit aq0.2/True +5.34%）。
+                from alphaagent.factor.metrics.st_mask import mask_values as _st_mask_values
+
+                arr = np.asarray(_st_mask_values(arr, panel), dtype=np.float64)
+                rec["n_finite_masked"] = int(np.isfinite(arr).sum())
             r = run_engine_gate(
                 panel, arr,
                 val_start=val_start, val_end=val_end,
                 direction=c["direction"], policy=pol,
                 engine_frame=eframe,
-                # 口径来源标签（docs §33.7 待办 1 / §36 缺陷 AF+AP）：本脚本是**粗筛**，
-                # 与 submit 交付链路有两处口径差异——不置 ST mask、用全量物化
-                # （submit 是 split_aware 分段物化）。实测同一因子两条链路能差 3.25 倍
-                # （0.1622 ~ 0.5276），所以落盘必须带标签，否则数字无法归属。
-                # ⚠ 本脚本结果**不得**与 registry 里的 submit 值直接比较排序。
+                # 口径来源标签（docs §33.7 待办 1 / §36 缺陷 AF+AP）：与 submit 交付链路
+                # 的差曾经有两维（ST mask、物化方式）；物化自 938bbf8 起两侧都是**全量**
+                # （`_materialize_for_submit`），只剩 ST mask 与 amount_q 两项，
+                # 而这两项都可由 CLI 对齐（`--amount-q 0.2 --st-mask 1`）。
+                # ⚠ 默认参数（aq0 / st_mask=False）的结果**不得**与 registry 的 submit
+                # 值直接比较排序 —— 标签不同就是不同尺子（docs §70.18）。
                 ruler_source="pool_screen",
                 # `segment` 原先**硬编码为 "val"**，用 --val-start 2025-01-01 跑 OOS 时
                 # 产物会被标成 val —— 与缺陷 DL 同一类病（标签说谎比没有标签更坏）。
                 # 现按窗口实际起点判定，并额外记完整窗口串，跨年份改动也不会错。
-                ruler_extra={"st_mask": False, "materialize": "full",
+                ruler_extra={"st_mask": bool(args.st_mask), "materialize": "full",
                              "segment": ("val" if val_start <= DEFAULT_VAL_END else "oos"),
                              "window": "%s~%s" % (val_start, val_end),
                              "slippage_bps": (float(args.slippage_bps)
@@ -313,6 +328,7 @@ def main() -> int:
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "params": {
                 "amount_q": args.amount_q,
+                "st_mask": bool(args.st_mask),
                 "enforce_nav_gates": bool(args.enforce_nav),
                 "capital": eg_spec.get("capital"),
                 "selection_mode": eg_spec.get("selection_mode"),
