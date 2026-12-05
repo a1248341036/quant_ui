@@ -236,6 +236,27 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 - `docs/specs/` — 各功能 spec（如 `alphaagent_mine_precheck_spec.md`、`alphaagent_prompt_contradictions_repair_spec_v2.md` 等）。
 - 门槛数值唯一真源在代码：`delivery_criteria.DeliveryCriteria`（由 research_spec 注入），prompt 渲染（`to_prompt_text()`）同源，杜绝口径漂移。
 
+### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
+
+- `docs/alphaagent_defect_index.md` — **71 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+  ＋ **22 条复核问**。**生成物，不要手改**：正文改了跑
+  `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
+  `--check` 校验一致性。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（8.4k 行，§1–§61）。
+  **读之前先看索引**，别从第一行读。
+
+**改动下列任一处之前，先过一遍索引里的 22 条复核问**（变更后极易再次踩坑）：
+
+| 改动对象 | 高风险点（对应缺陷编号） |
+|---|---|
+| `excess_annual` / 年化口径 | 窗口长度是第一号放大器（AX / BD）；分母是 244 交易日不是日历天（BB） |
+| `benchmark` 定义 | 等权池非指数，小票行情下基准被拉到年化 72%（BT）；`bench_metrics` 未落盘（BU） |
+| `excess_sharpe` / 显著性判据 | 有解析上界 `t_max=√(2T)`，短窗口下数学上不可能显著（CS / BC）；对偏度不敏感（BO） |
+| 准入门槛 | 必须同时检查 `folds`（CA）与基准公允性（BW）；新判据先验增量（CT） |
+| 任何 `run_engine_gate` 调用 | 必传 `ruler_source` + `ruler_extra{st_mask, materialize}`，否则口径不可追溯（CQ / CR / CE） |
+| 换手 / 成本估算 | `avg_daily_turnover` 是**每次调仓单边换手**，非日均（BN）；成本第一驱动是年调仓次数（CD） |
+| 回撤类门槛 | 选股层判别力弱，且 `max_drawdown=0.30` 可能落在支撑集之外（AM / AN） |
+
 ## 依赖
 
 见 `requirements-alphaagent.txt`：agentscope, openai, numba, jieba。
