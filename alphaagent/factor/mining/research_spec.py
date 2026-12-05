@@ -971,6 +971,13 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
     # 「以为对方在管」，缺陷 AT 的教训）。默认 365 = 一年，低于一年不足以谈年化。
     if eg.get("min_window_days") is not None:
         eg["min_window_days"] = _bounded_number(eg.get("min_window_days"), "engine_gate.min_window_days", 30, 3650)
+    # 硬换手上限（2026-12-06，docs §70.32 / 缺陷 DZ）：每次调仓最多换入 N 只新标的，
+    # 0 = 不限（历史默认）。成本是目前唯一符号已知的损失项（默认口径费用 8.36%/年、
+    # 拖累超额 −3.44pp；max_swaps=1 实测把年化成本压到 0.81% 且毛超额无可测损失），
+    # 但**改默认 = 改口径**，所以这里只提供受控入口、默认值仍是 0。
+    # 上限 50 是「一次调仓换掉整个 A 股大票池」的荒谬边界，正常配置（1~5）远低于它。
+    if eg.get("max_swaps") is not None:
+        eg["max_swaps"] = int(_bounded_number(eg.get("max_swaps"), "engine_gate.max_swaps", 0, 50))
 
     # ── label 与调仓频率强制一致（2026-10-04 用户定调，fail-closed）──────────────
     # 规则：engine_gate.freq 的持有期 == label 的持有期（daily↔1d、weekly↔5d、monthly↔20d）。

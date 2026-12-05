@@ -208,6 +208,15 @@ def _parse_args() -> argparse.Namespace:
              "而全市场 20%% 分位阈值约 0.5 亿，默认 amount_q=0.2 会把整条 alpha 尾部过滤掉，"
              "导致回测只能买到名次 12~98 的次优票。传 0 放开下限（容量受日成交额约束）。")
     ap.add_argument(
+        "--gate-max-swaps", type=int, default=None,
+        help="engine_gate 的硬换手上限：每次调仓最多换入 N 只新标的（0=不限）。"
+             "缺省保持配置中心默认 trading_config.GATE_MAX_SWAPS（=0，与历史 run 一致）。"
+             "为什么需要（docs §70.32 / 缺陷 DZ）：成本是目前唯一**符号已知**的损失项——"
+             "默认口径单边换手 46 倍/年、费用 8.36%%/年、拖累超额 −3.44pp；同窗口网格里 "
+             "max_swaps=1 把年化成本压到 0.81%%（10 倍）而毛超额没有可测损失。"
+             "**改默认 = 改口径**：先用这个开关跑受控 A/B（只动这一个变量），"
+             "看 excess_annual / excess_sharpe / 分辨率 z 三项，再谈是否改默认。")
+    ap.add_argument(
         "--exec-params", default=None,
         help="执行参数锁定文件（select_ml_exec_params.py 在 train/val 段产出 exec_params.json）。"
              "指定后盲测终局 gate 用它锁定的 selection_pct/freq，盲测结果不回调参数。")
@@ -1263,6 +1272,9 @@ def main() -> None:
         # 显式传才改；不改时 policy 与历史 run 完全一致（可回溯比对）。
         if args.gate_freq is not None:
             policy = {**policy, "freq": str(args.gate_freq)}
+        # 硬换手上限（docs §70.32 / 缺陷 DZ）：显式传才覆盖，不改时与历史 run 逐位一致。
+        if args.gate_max_swaps is not None:
+            policy = {**policy, "max_swaps": int(args.gate_max_swaps)}
         sel_desc = (
             f"Top-N={policy['top_n']}" if policy["selection_mode"] == "top_n"
             else f"top {policy['selection_pct'] * 100:.2f}%"
@@ -1279,6 +1291,7 @@ def main() -> None:
                 "gate_amount_q_arg": args.gate_amount_q,
                 "gate_top_n_arg": args.gate_top_n,
                 "gate_freq_arg": args.gate_freq,
+                "gate_max_swaps_arg": args.gate_max_swaps,
                 "gate_capital": capital,
                 "isolation": str(args.isolation),
                 "eval_mode": str(args.eval_mode),

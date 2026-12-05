@@ -370,6 +370,13 @@ def run_engine_gate(
     selection_mode = str(policy.get("selection_mode", trading_config.SELECTION_MODE))
     selection_pct = float(policy.get("selection_pct", trading_config.GATE_SELECTION_PCT))
     top_n_fixed = int(policy.get("top_n", trading_config.GATE_TOP_N))
+    # 硬换手上限（docs §70.32 / 缺陷 DZ）。缺键 ⇒ 回落配置中心默认（当前 0=不限）。
+    # 注意不能用 `policy.get(...) or 默认`：`0` 在这里是**有意义的取值**（不设限），
+    # `or` 会把它当成缺省，缺陷 AT/DY 都是同一类「把 0 当 None」的自伤。
+    _max_swaps_raw = policy.get("max_swaps")
+    _max_swaps = int(
+        trading_config.GATE_MAX_SWAPS if _max_swaps_raw is None else _max_swaps_raw
+    )
 
     try:
         bt_kwargs: dict[str, Any] = dict(
@@ -390,6 +397,8 @@ def run_engine_gate(
             # P1-3 buffer zone + no-trade band（spec §4.3，默认 0.5/0.15）
             buffer_ratio=float(policy.get("buffer_ratio", 0.0) or 0.0),
             no_trade_band=float(policy.get("no_trade_band", 0.0) or 0.0),
+            # 硬换手上限（docs §70.32 / 缺陷 DZ）：0 = 不限，与历史口径逐位一致。
+            max_swaps=_max_swaps,
         )
         # 流动性分位下限可显式覆盖：alpha 集中在低流动性尾部（实测 top10 的 am20
         # 中位 0.12~0.45 亿，而全市场 20% 分位阈值约 0.5 亿）。

@@ -121,6 +121,16 @@ GATE_MIN_DAILY_OVERLAP: float = 0.0     # 相邻调仓日 TopN 选股名单重�
 # 详见 docs/alphaagent_effect_diagnosis_20261203.md §27。
 GATE_MIN_INVESTED_RATIO: float = 0.8    # 仓位利用率下限
 GATE_FREQ: str = "weekly"               # 门禁默认调仓频率
+# 硬换手上限：每次调仓最多换入 N 只**新**标的（老持仓在 buffer 带内可留）。
+# 0 = 不设上限（历史默认，保持向后兼容）。语义见 core/selection.py:269-286 与
+# core/engine/config.py:94-100：它数的是「换入只数」，不看名次、不改选股宽度。
+# 为什么收口到配置中心（2026-12-06，docs §70.32 / 缺陷 DZ）：成本是当前唯一
+# **符号已知**的损失项——默认口径实测单边换手 46 倍/年、费用 8.36%/年、
+# 拖累超额 −3.44pp；同窗口网格里 max_swaps=1 把年化成本压到 0.81%（10 倍），
+# 毛超额没有可测损失。但**改默认 = 改口径**，必须先跑正式 A/B（同命令同面板
+# 同窗口只改这一个变量，看 excess_annual / excess_sharpe / 分辨率 z 三项），
+# 所以此处默认仍是 0；把它接进 gate 只是让 A/B 能在正式链路上做。
+GATE_MAX_SWAPS: int = 0                 # 每次调仓最多换入新标的数（0=不限）
 
 # ── ML 组合引擎门禁（train_ml_composite）──
 # 盲测隔离纪律（2026-09-12 修正）：盲测段（mining_end 之后）只做一次最终引擎裁决，
@@ -172,6 +182,7 @@ def defaults() -> dict:
         "gate_min_daily_overlap": GATE_MIN_DAILY_OVERLAP,
         "gate_min_invested_ratio": GATE_MIN_INVESTED_RATIO,
         "gate_freq": GATE_FREQ,
+        "gate_max_swaps": GATE_MAX_SWAPS,
     }
 
 
@@ -192,4 +203,5 @@ def gate_policy() -> dict:
         "min_daily_overlap": GATE_MIN_DAILY_OVERLAP,
         "min_invested_ratio": GATE_MIN_INVESTED_RATIO,
         "freq": GATE_FREQ,
+        "max_swaps": GATE_MAX_SWAPS,
     }
