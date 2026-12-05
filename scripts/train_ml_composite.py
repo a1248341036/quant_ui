@@ -55,6 +55,7 @@ from alphaagent.factor.stacking.serve import (  # noqa: E402
     save_served_model,
     wma_smooth_scores,
 )
+from alphaagent.factor.stacking import resolution as _resolution  # noqa: E402
 from alphaagent.factor.mining.research_spec import default_research_spec  # noqa: E402
 from alphaagent.factor.stacking.dataset import _to_utc_naive, forward_return_label  # noqa: E402
 from core import trading_config  # noqa: E402
@@ -1277,6 +1278,24 @@ def main() -> None:
             f"  excess_annual={gm.get('excess_annual')} excess_sharpe={gm.get('excess_sharpe')} "
             f"daily_overlap={gm.get('daily_overlap')} turnover={gate_result.get('diagnostics', {}).get('avg_daily_turnover')}"
         )
+        # 组合层读数有没有分辨力（缺陷 DQ 的同型件，docs §70.25）。历史 86 个 run 实测
+        # 84/86 的 |z|<2 —— 换句话说「效果太差」这句话在过去一直是从噪声里读出来的。
+        # 这里只打印 + 落盘，不参与 passed（passed 语义已够乱，不再加一票）。
+        _res_days = gm.get("nav_days")
+        if not _res_days:
+            _w = gate_result.get("window") or {}
+            try:
+                from datetime import date as _date
+                _res_days = max((_date.fromisoformat(str(_w["end"])) - _date.fromisoformat(str(_w["start"]))).days * 244.0 / 365.25, 0.0)
+            except (KeyError, ValueError):
+                _res_days = 0
+        gate_resolution = _resolution.resolution_stats(
+            annual_return=gm.get("annual_return") or 0.0,
+            sharpe=gm.get("sharpe") or 0.0,
+            n_days=float(_res_days or 0),
+            excess_annual=gm.get("excess_annual"),
+        )
+        print("  " + _resolution.format_line(gate_resolution, label="组合超额分辨率"))
         _emit_event(
             out_dir,
             "ml_gate_evaluated",
@@ -1464,6 +1483,9 @@ def main() -> None:
             "subset_curve": None,
             "decay_table": decay,
             "gate": gate_result,
+            # 组合层读数有没有分辨力（§70.25）：T / σ_ann / SE / z。|z|<2 的 run
+            # 只能记录、不得用来下「好/差」结论。
+            "judgement_resolution": gate_resolution,
             "oos_ic_blended": _blended_oos_ic(stacked, blended_label, dts, first_oos),
             "scheme_compare": None,
             "multi_path": None,
@@ -1493,6 +1515,7 @@ def main() -> None:
             "subset_curve": subset_curve,
             "decay_table": decay,
             "gate": gate_result,
+            "judgement_resolution": gate_resolution,
             "oos_ic_blended": _blended_oos_ic(stacked, dataset.label, dts, first_oos),
             "scheme_compare": scheme_compare,
             "multi_path": multi_path,
