@@ -113,6 +113,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\start_backend_with_s
 # 候选池重放晋升（把候选池已有因子重新走一遍修复后的两阶段链路）
 .venv\Scripts\python.exe scripts\promote_candidates.py
 
+# 定向重放（只重跑指定因子，不碰别家记录；这是验证口径改动的最低成本路径，见 docs §70.18）
+.venv\Scripts\python.exe scripts\promote_candidates.py `
+  --factors a,b,c --all --out artifacts\_tmp\replay.json
+
 # 存量候选池按当前门槛重筛（缺省 dry-run，--apply 执行；门槛复用 DeliveryChecker，与提交路径零口径漂移）
 .venv\Scripts\python.exe scripts\rescreen_candidate_pool.py --data-root . --apply
 
@@ -238,7 +242,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **87 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **89 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。

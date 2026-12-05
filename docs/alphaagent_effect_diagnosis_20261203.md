@@ -11448,3 +11448,109 @@ C 只在用户自带风险偏好时才有意义——那正是 `max_excess_drawd
 ① 下游那个旋钮叫什么；② 它的默认值是多少；③ 默认值是否等于「关」；④ 打开它的
 一条命令。四件缺一件，这句话就是空的——本节补的就是这四件。
 
+---
+
+## §70.18 定向重放：工具补齐 + 真实库两条实测 + 两处「装了但没通电」的判据（2026-12-12）
+
+§70.16 是**旁路脚本**（`engine_gate_full_pool.py`，aq0 / `st_mask=False`）的重放；本节是
+**生产链路**（`promote_candidates.py` → `submit`，aq0.2 / `st_mask=True`）的重放。两条链
+路给出的数字不同，差额可解释，这本身是本节最重要的结论之一。
+
+### 一、为什么必须做定向重放
+
+`promote_candidates.py` 原本只有「全量重放 152 条」和「不跑」两个档：
+- 全量 ≈ 30 min 起（152 × 9~14s engine_gate + 每条的 session/评估），
+- 而且会把**所有**记录的 `metrics`/`max_abs_corr`/`promotion_status` 全部按当前口径重写，
+  包括与本次改动无关的记录 —— 想验证一条口径改动要付改全库的代价。
+
+这不是风格问题：**改了口径却无法低成本地复验，等于口径改动不可验证**（缺陷 AH 的同族）。
+
+### 二、工具改动（`scripts/promote_candidates.py`）
+
+| 改动 | 内容 | 途中踩的坑 |
+|---|---|---|
+| `--factors` | 逗号分隔 id 或文件路径（每行一个，`#` 注释） | — |
+| `--limit` | 按 `factor_id` 排序取前 N | — |
+| `--out` | 逐条结果落 JSON（定向重放不留档 = 事后不可复核） | — |
+| 按**因子自身** `research_mode` 分组 | `--factors` 未给 `--mode` 时，先读 registry 把因子按各自模式分组，各组用本组 spec 重放 | 不给分组时 `_promote_one` 的 `research_mode_mismatch` 硬保护会把 **60% 以上**的因子静默跳过（152 条分布在 7 个模式：technical_monthly 80 / technical 25 / fundamental_weekly 17 / technical_weekly 12 / fundamental 10 / report 6 / 无记录 2）。看着跑了，实际一条没动 |
+| 分组时关闭 registry 去重 | 统一大库下 7 个模式指向同一个 registry 文件，原去重会把后续分组整组跳过 | **实测**：`--factors` 3 条跨模式因子只跑了第 1 条，另 2 条被「共享候选池」吞掉 |
+| `_funda_cache_floor()` 重建闸 + `--allow-rebuild` | `include_fundamentals=False` 且 `train_start < 盘上 funda=False 缓存最早 start` 时**直接跳过并说明**，不再静默触发 `B-01 全量重建`（≥14GB） | 盘上 8 份 meta 实测：funda=True 覆盖 2019-10-01/2021-04-01/2023-04-01/2025-05-01 起；**funda=False 最早只到 2024-12-13**。候选 `ingest_config.train_start` 普遍 2020-01-01 ⇒ 除非命中大缓存，否则必重建 |
+| `_resolve_funda` 默认改 **True** | 原实现按模式猜（`fundamental*`→True，`technical*`→False） | **猜错了**：实测 `sml_fsirev_atc3`（technical_monthly）表达式里有 `$fsi_revenue`/`$float_cap`/`$amount`，`conclvl_unstarted_diverge`（fundamental）用 `$holder_count`。panel 是**超集**，表达式不引用的列不参与计算 ⇒ 一律带 funda 列既安全又必然命中缓存。`--no-include-fundamentals` 保留强制 False |
+
+### 三、真实库两条实测（val 2023-01-01~2024-12-31）
+
+命令（registry 已先备份 `.bak-gateCaliber-20261205-160858`）：
+
+```powershell
+.venv\Scripts\python.exe scripts\promote_candidates.py `
+  --factors conclvl_unstarted_diverge,sml_fsirev_atc3 --all --out artifacts\_tmp\_pc_cross2.json
+```
+
+| 因子 | 结果 | 关键读数 |
+|---|---|---|
+| `conclvl_unstarted_diverge` | **stage_one 失败** `ic,icir,increment:missing_metrics`；`candidate_stored=false` | 状态**没被改写**（仍是 `engine_gate_failed`）——它连「按新口径重判」的机会都没有 |
+| `sml_fsirev_atc3` | stage_one 过 → engine_gate 跑 → **stage_two 失败**（`train_icir`, `max_cs_corr`=0.4224 vs 库内 `m_comb_skew_std_kurt120_volg`） | `excess_annual` **+5.34%**、`excess_sharpe` **0.3278**、DD −0.4567、`t_stat` 0.4493、`nav_days` 483；状态 `engine_gate_failed` → `stage_two_failed` |
+
+**同一因子三个口径**（这是 AH 的量化版）：
+
+| 口径 | 窗口 | 超额年化 | 超额夏普 | DD | 换手 | 平均持仓 | 结论 |
+|---|---|---|---|---|---|---|---|
+| harness `aq0` + `st_mask=False` | val | **+13.15%** | 0.5080 | −0.4039 | 0.6985 | 4.5 | 只被回撤挡下 |
+| harness `aq0` + `st_mask=False` | OOS | **+34.96%** | 0.9912 | −0.2175 | 0.5455 | 4.6 | 通过 |
+| submit `aq0.2` + `st_mask=True` | val | **+5.34%** | 0.3278 | −0.4567 | 0.6532 | 3.3 | 超额夏普不达 0.5 |
+
+⇒ **同一因子、同一窗口，光「amount_q 0→0.2 + st_mask False→True」就差 −7.8pp 超额、
+−0.18 夏普、持仓 4.5→3.3 只**。§70.16 的 8/21、3/21 是 aq0 口径下的通过数；
+**生产链路实际用的是 aq0.2**，两条链路的通过名单不可互换。这也解释了为什么
+「脚本里通过率 41.7%、体感仍然没货」——交付端的尺子更严，而 `engine_gate_eval_params`
+落库（CY）现在让这件事第一次可核对。
+
+**CY 修复在生产链生效的实证**（`sml_fsirev_atc3` 落库记录）：
+`engine_gate_ruler` 里 `max_drawdown=None` / `materialize='full'` / `st_mask=True` /
+`amount_q=0.2`，`engine_gate_eval_params` = `{top_n 5.0, capital 100000, slippage_bps 0.0,
+selection_pct 0.001, selection_mode top_pct, freq monthly, enforce_nav_gates True,
+window_start/end}`，`engine_gate_thresholds.max_drawdown=None`。
+即：**从此每条记录自带「在什么尺子上量出来的」**，`max_drawdown=None` 也写明「没设门」而非「没量」。
+
+**重放会改写邻居比对**（必须知道的副作用）：`max_abs_corr` 0.3526 → 0.4224、`top_neighbors`
+从 `funda_ocfps_x_price_blend3p_cd5_ema3` 变成 `m_comb_skew_std_kurt120_volg`。原因是相似度
+是**对当前正式库**重算的，正式库变了（或掩码/口径变了），邻居就变。⇒ 跨时间读
+`max_abs_corr` 必须同时看它是什么时候、对哪个库算的。
+
+### 四、两处「装了但没通电」的判据
+
+**(DN) 增量轨在数据层不可用**。`StageOneStats._increment_track` 是「raw IC/ICIR 没过时的免死
+通道」，但它要求 `metrics.resid_ic` / `metrics.increment` 同时存在；实测**全池 152 条这两个键
+152/152 都是 `None`** ⇒ 该分支**从未生效过一次**，每次都在第一行 `missing_metrics` 返回。
+根因：这两个键只在 `scripts/harness_mine.py --increment`、`scripts/harness_submit.py`、
+`scripts/promote_ml_increment.py` 里算，`submit` 侧只在调用方主动传 `increment_metrics` 时
+（`submit.py:681-689`）才并入；Web 挖掘链路与 `promote_candidates.py` 都不传。
+`conclvl_unstarted_diverge` 正是被这条死通道卡住：它的 `ic=0.0498` / `icir=0.4963` 对
+`min_abs_ic=0.02` / `min_icir=0.28` 是**过**的（旧记录口径），而新评估给出的 ic/icir 缺失，
+唯一能救它的增量轨又必然返回 `missing_metrics`。
+**处置建议（未实施，需先决策）**：要么在 submit 链路补算（贵：要对正式库做逐日残差回归），
+要么显式关掉 `enable_increment_track` 并在 prompt 里删掉「增量轨」承诺——现状是承诺了但永远
+不兑现，等于给挖掘链路一个不可达的逃生门。
+
+**(DO) `min_eval_days` 默认 `None` = n_days 下界从不生效**。`delivery_checker.py:328-347` 特意
+加了「60 个交易日 IC 标准误约 240 天的 2 倍」的防线，注释里点名「实测正式库里 1 个成员
+n_days=60 却晋升成功」，但 `DEFAULT_RESEARCH_SPEC['delivery_policy']['production']
+['min_eval_days'] = None`，`ProductionCriteria.min_eval_days` 也是 `None` ⇒ 代码路径
+`if min_days is not None` 永不进入。**AC 类配置缺失静默跳过又出现一次**。
+`conclvl_unstarted_diverge` 的旧记录 `n_days=60`，正落在这条防线本该拦住的地方。
+
+### 五、方法论
+
+**「加一个判据」和「让这个判据有数据可用」是两件事。** 本节两条缺陷（DN/DO）都不是算法错，
+而是**判据与数据/默认值的接口没接上**：一条永远返回 missing，一条永远不进入判断。它们的表征
+完全相同——**看起来有门，实际门是画在墙上的**。检查办法只有一个：拿真实数据问「这个分支
+上次生效是什么时候」，而不是读代码问「它写得对不对」。
+上次生效是什么时候」，而不是读代码问「它写得对不对」。
+
+### 六、本轮新增缺陷编号（登记入索引）
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **DN** | 增量轨免死通道在数据层不可用：`resid_ic` / `increment` 全池 152 条 152 条皆为 `None` ⇒ `StageOneStats._increment_track` 永远返回 `missing_metrics`，该分支从未生效；只有 `harness_mine.py --increment` / `harness_submit.py` 会算，`submit` 与 `promote_candidates.py` 都不传 `increment_metrics` | 待决策（补算 or 显式关闭并删 prompt 承诺；详见 §70.18 四） |
+| **DO** | `min_eval_days` 默认 `None` ⇒ `delivery_checker` 的 n_days 下界从不生效（注释点名「正式库 1 个成员 n_days=60 却晋升成功」，防线装了没通电）；`DEFAULT_RESEARCH_SPEC['delivery_policy']['production']['min_eval_days']` 与 `ProductionCriteria.min_eval_days` 双 `None` | 待决策（给默认值需先定「多少天算够」；详见 §70.18 四） |
+
