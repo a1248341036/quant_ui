@@ -178,6 +178,13 @@ def _parse_args() -> argparse.Namespace:
         help="engine_gate 改用固定 Top-N 选股（selection_mode=top_n）；缺省保持动态百分比"
              "（top_pct，用 --gate-selection-pct）。传此参数后 --gate-selection-pct 失效。")
     ap.add_argument(
+        "--gate-freq", default=None, choices=("daily", "weekly", "monthly"),
+        help="engine_gate 的调仓频率覆盖（缺陷 DV，docs §70.25）。**缺省保持 research spec 的口径**"
+             "——注意 `default_research_spec(modes[0])` 里 technical 的 engine_gate.freq 是 daily，"
+             "会静默覆盖 trading_config.GATE_FREQ（weekly），所以不给这个参数时跑的其实是日频。"
+             "日频实测：年成本中位 10.2%%、超额中位 −17.4%%；周频 4.9%% / +12.3%%。"
+             "同 run 内 5d 标签的多空日均价差是 1d 的 2.65 倍 ⇒ 日频是「用 2 倍成本摘最短命那一阶」。")
+    ap.add_argument(
         "--gate-amount-q", type=float, default=None,
         help="engine_gate 的 am20 流动性分位下限（0~1）。缺省不改引擎默认（不做覆盖）。"
              "实测：ML 组合 alpha 集中在低流动性尾部（top10 的 am20 中位约 0.12~0.45 亿），"
@@ -1230,6 +1237,11 @@ def main() -> None:
         # 流动性分位下限：显式传参才覆盖（缺省保持引擎默认，不改变既有门禁口径）
         if args.gate_amount_q is not None:
             policy = {**policy, "amount_q": float(args.gate_amount_q)}
+        # 调仓频率覆盖（缺陷 DV，docs §70.25）：research spec 里 technical 的 freq=daily 会
+        # 静默盖掉 trading_config.GATE_FREQ="weekly"，所以「不给参数」= 日频，不是周频。
+        # 显式传才改；不改时 policy 与历史 run 完全一致（可回溯比对）。
+        if args.gate_freq is not None:
+            policy = {**policy, "freq": str(args.gate_freq)}
         sel_desc = (
             f"Top-N={policy['top_n']}" if policy["selection_mode"] == "top_n"
             else f"top {policy['selection_pct'] * 100:.2f}%"
@@ -1245,6 +1257,7 @@ def main() -> None:
             ruler_extra={
                 "gate_amount_q_arg": args.gate_amount_q,
                 "gate_top_n_arg": args.gate_top_n,
+                "gate_freq_arg": args.gate_freq,
                 "gate_capital": capital,
                 "isolation": str(args.isolation),
                 "eval_mode": str(args.eval_mode),
