@@ -123,6 +123,10 @@ def main() -> int:
             direction=ic_sign,
             policy=policy,
             ruler_source="recheck",
+            # 缺陷 CR：本脚本在 :109-111 显式调用 _st_mask_values ⇒ st_mask=True
+            # （与 submit 交付链路一致）；物化方式为全量（读 registry 里已存的
+            # 表达式直接对整段 panel 求值，无分段）。
+            ruler_extra={"st_mask": True, "materialize": "full"},
         )
         gate["direction"] = ic_sign
         report[factor_id] = {"ok": True, **gate}

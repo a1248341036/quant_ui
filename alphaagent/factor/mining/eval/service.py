@@ -421,6 +421,10 @@ class StockEvalService:
                 # （此处 ST mask 已在上面手工施加、物化方式随 session 走），
                 # 必须自报来源，避免预览数字被误当成交付数字。
                 ruler_source="engine_preview",
+                # 缺陷 CR：口径特征必须能被下游重建。本链路在 :402-406 显式
+                # 调用了 _st_mask_values ⇒ st_mask=True；物化方式继承
+                # session 传入的 panel（本函数不自己 materialize）。
+                ruler_extra={"st_mask": True, "materialize": "inherited"},
             )
             m = gate.get("metrics") or {}
             result["engine_preview"] = {

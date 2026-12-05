@@ -400,6 +400,10 @@ def topn_portfolio(context: EvaluationContext, params: dict[str, Any]) -> dict[s
             # 缺陷 CQ：本插件对同一因子跑多 freq，正是 docs §54/§57 四口径
             # 消融里 V3 变体的来源，必须自报来源，否则并存的多条读数全是 unknown。
             ruler_source="eval_plugin",
+            # 缺陷 CR：口径特征必须能被下游重建。本插件不置 ST mask
+            # （代码里无 _st_mask_values 调用）、物化方式继承上游 panel
+            # （不自己 materialize，只做 panel_to_engine_frame）。
+            ruler_extra={"st_mask": False, "materialize": "inherited"},
         )
         m = gate.get("metrics") or {}
         return {

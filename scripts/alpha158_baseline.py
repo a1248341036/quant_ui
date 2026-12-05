@@ -412,7 +412,12 @@ def main() -> int:
                    "freq": args.freq}
             r = run_engine_gate(panel, arr, val_start=val_start, val_end=val_end,
                                 direction=direction, policy=pol, engine_frame=eframe,
-                                ruler_source="baseline")
+                                ruler_source="baseline",
+                                # 缺陷 CR：外部因子集对照，本脚本不置 ST mask
+                                # （全文件无 _st_mask_values 调用）、物化方式为
+                                # 全量（直接对整段 panel 求值，无分段）。
+                                ruler_extra={"st_mask": False, "materialize": "full",
+                                             "external_set": "alpha158"})
             m = r.get("metrics") or {}
             d = r.get("diagnostics") or {}
             rec.update({

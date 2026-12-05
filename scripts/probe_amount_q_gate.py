@@ -156,6 +156,10 @@ def main() -> int:
                     val_start=val_start, val_end=val_end,
                     direction=1, policy=pol, engine_frame=None,
                     ruler_source="probe_rescan",
+                    # 缺陷 CR：本探针只改 amount_q，其余口径保持与全池一致
+                    # ——不置 ST mask（无 _st_mask_values 调用）、全量物化。
+                    ruler_extra={"st_mask": False, "materialize": "full",
+                                 "probe": "amount_q", "amount_q": aq},
                 )
             except Exception as exc:  # noqa: BLE001
                 rec["aq_%.1f" % aq] = {"error": "%s: %s" % (type(exc).__name__, exc)}

@@ -411,6 +411,13 @@ def main() -> None:
                 panel, blended_winner, val_start=str(first_clean.date()), val_end=str(end.date()),
                 policy=spec_policy,
                 ruler_source="combo_scan",
+                # 缺陷 CR：组合扫描，不置 ST mask（无 _st_mask_values 调用）、
+                # 走 materialize_entries 全量物化（stacking/dataset.py:218，
+                # 对整段 panel 求值，与 submit 的 split_aware 分段不同）。
+                # `winner` 是组合方法的 key（:408 method_results[winner]），
+                # 不是成员列表，别当 dict 用。
+                ruler_extra={"st_mask": False, "materialize": "full",
+                             "winning_method": str(winner)},
             )
             print(f"gate passed={gate_result.get('passed')} fail_reasons={gate_result.get('fail_reasons')}")
         except Exception as exc:  # 门禁异常不吞扫描结果

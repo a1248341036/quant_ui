@@ -153,6 +153,11 @@ def main() -> None:
             res = run_engine_gate(
                 panel, stacked, val_start=tv_start, val_end=tv_end, policy=policy,
                 ruler_source="ml_exec_select",
+                # 缺陷 CR：本脚本只对已算好的 stacked 分数做参数网格扫描，
+                # 不物化因子（`stacked` 由上游产出）、不置 ST mask
+                # （无 _st_mask_values 调用）。st_mask=False 表示"本链路不施加"，
+                # 不代表上游 panel 一定干净——上游口径见 data/prep 段。
+                ruler_extra={"st_mask": False, "materialize": "precomputed"},
             )
             gm = res.get("metrics") or {}
             gd = res.get("diagnostics") or {}

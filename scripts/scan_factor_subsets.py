@@ -381,6 +381,13 @@ def main() -> None:
                 panel, score, val_start=str(first_clean.date()), val_end=str(end.date()),
                 policy=spec_policy,
                 ruler_source="subset_scan",
+                # 缺陷 CR：子集扫描，不置 ST mask（无 _st_mask_values 调用）、
+                # 走 materialize_entries 全量物化（stacking/dataset.py:218）。
+                # `winner["members"]` 在这里确实是 dict（:379 用赢家成员列表），
+                # 与 scan_factor_combos 的字符串 key 不同，不能照抄。
+                ruler_extra={"st_mask": False, "materialize": "full",
+                             "n_members": len(winner.get("members") or [])
+                             if isinstance(winner, dict) else None},
             )
             print(f"gate passed={gate_result.get('passed')} fail_reasons={gate_result.get('fail_reasons')}")
         except Exception as exc:  # 门禁异常不吞扫描结果

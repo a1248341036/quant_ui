@@ -1214,6 +1214,14 @@ def main() -> None:
                 "gate_capital": capital,
                 "isolation": str(args.isolation),
                 "eval_mode": str(args.eval_mode),
+                # 缺陷 CR：口径的两大放大器（§36 实测物化 23.79pp / ST mask
+                # 12.78pp）必须落盘，否则 ruler_source 只说"来自 ML 链路"，
+                # 说不出差在哪一项、也就无法与其他链路对比。
+                # 本链路用 materialize_factor(:1133/:1152) 对整段 panel 求值
+                # ⇒ full；全文件无 _st_mask_values 调用 ⇒ st_mask=False
+                # （底层因子表达式取原始值，不在此处施加 ST 掩码）。
+                "st_mask": False,
+                "materialize": "full",
             },
             # 净值序列落盘（docs §42.4，缺陷 BE）：历史 88 个 report.json 零个
             # 存 nav，导致换判据必须全量重跑、且无法做「同一批 run 在不同判据下
