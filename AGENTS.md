@@ -242,12 +242,19 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **90 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **91 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（11.7k 行，§1–§70.19）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（11.9k 行，§1–§70.21）。
   **读之前先看索引**，别从第一行读。
+- **交付门在做噪声分区（§70.21，2026-12-12，缺陷 DQ）**：`min_excess_annual=3%` /
+  `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 / 0.33 倍**；
+  151 个因子四角实测 `excess_sharpe` 最大 **1.358**（生产口径 1.174），
+  **没有一个触及自身 2SE 噪声底**（1.5~1.85）⇒ 「19 个通过 / 132 个不通过」
+  是噪声分区，不是质量分区。**改净值门的阈值之前先算 2SE**：
+  `2·√((1+SR²/2)/T)`，T = `nav_days/244`。变精密的只有两条路——拉长裁决窗口
+  （T 1.98→7.16 年把 2SE 从 1.51 降到 0.79）或提高持仓名数（降厚尾，不是加腿）。
 - **口径分叉的第一手读数（§70.19，2026-12-12）**：同一批 151 个因子、同一 val 窗口，
   「研究脚本 aq0/st_mask=False」非回撤门通过 **40/151**、超额中位 **+1.59%**；
   「生产交付 aq0.2/st_mask=True」只有 **19/151**、超额中位 **−11.48%**，名单交集 **11**。
