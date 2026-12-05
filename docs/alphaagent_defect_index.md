@@ -99,13 +99,13 @@
 | **CZ** | 把 92 子集的极值当成了总体水平 —— min4>0 组 V0 中位高估 10.2pp（+0.2248 → +0.1229），且「min4>0 等价于 spread 小」方向说反。具体三处： | — | [:L8945](alphaagent_effect_diagnosis_20261203.md#L8945) |
 | **DA** | gate 的判定在固定窗口下由参数噪声决定（窗内 es std 0.5053 ≈ 门槛 0.5） | — | [:L9148](alphaagent_effect_diagnosis_20261203.md#L9148) |
 | **DB** | 把「多做实验」当成增加统计功效的手段 | — | [:L9391](alphaagent_effect_diagnosis_20261203.md#L9391) |
-| **DC** | 池里存着当前代码无法求值的表达式 | — | [:L9759](alphaagent_effect_diagnosis_20261203.md#L9759) |
-| **DE** | 「每一次合法调用都必然塌缩」被仓库自己的候选池否证 | — | [:L9552](alphaagent_effect_diagnosis_20261203.md#L9552) |
-| **DF** | collapse_ratio 声明 30%，实际生效 50% | — | [:L9587](alphaagent_effect_diagnosis_20261203.md#L9587) |
-| **DG** | 59.3% 的多头组年化超额是伪造的 | — | [:L9617](alphaagent_effect_diagnosis_20261203.md#L9617) |
-| **DH** | 一个叫「年化超额」的前端列，实际是毛值十分组多头超额 | — | [:L9677](alphaagent_effect_diagnosis_20261203.md#L9677) |
-| **DI** | collapse_ratio 的「10 组」与 stage_one 的「8 组」是两个口径 | — | [:L9701](alphaagent_effect_diagnosis_20261203.md#L9701) |
-| **DJ** | 主分支上挂着 3 个红测试 | — | [:L9833](alphaagent_effect_diagnosis_20261203.md#L9833) |
+| **DC** | 池里存着当前代码无法求值的表达式 | — | [:L9783](alphaagent_effect_diagnosis_20261203.md#L9783) |
+| **DE** | 「每一次合法调用都必然塌缩」被仓库自己的候选池否证 | — | [:L9576](alphaagent_effect_diagnosis_20261203.md#L9576) |
+| **DF** | collapse_ratio 声明 30%，实际生效 50% | — | [:L9611](alphaagent_effect_diagnosis_20261203.md#L9611) |
+| **DG** | 59.3% 的多头组年化超额是伪造的 | — | [:L9641](alphaagent_effect_diagnosis_20261203.md#L9641) |
+| **DH** | 一个叫「年化超额」的前端列，实际是毛值十分组多头超额 | — | [:L9701](alphaagent_effect_diagnosis_20261203.md#L9701) |
+| **DI** | collapse_ratio 的「10 组」与 stage_one 的「8 组」是两个口径 | — | [:L9725](alphaagent_effect_diagnosis_20261203.md#L9725) |
+| **DJ** | 主分支上挂着 3 个红测试 | — | [:L9857](alphaagent_effect_diagnosis_20261203.md#L9857) |
 
 ## 复核清单（§36.7）
 
