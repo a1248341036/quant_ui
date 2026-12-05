@@ -15,8 +15,9 @@
 ## 本测试守的边界
 
 - 逗号串 / 文件 / 空输入三种解析路径，且不把 `#` 注释当因子名；
-- `_funda_cache_floor` 只认 `include_fundamentals=False` 的 meta，没有则返回 `None`
-  （= 无从判断 ⇒ 不开闸，不能凭空拦住不放行）；
+- `_funda_cache_floor` 只认 `include_fundamentals=False` 的 meta，且返回
+  `(floor, has_any)` 二元组：**盘上一份都没有时必须当"必拦"**（失败关闭），
+  不能当"未知放行"——那正是任何 funda=False 重放都会付 14GB 重建的场合；
 - `_resolve_funda` 的默认值就是 `True`，显式 `False` 才关；
 - 重建闸的判定是**纯函数级**的（早于 floor 才拦，等于 floor 放行）。
 """
@@ -86,12 +87,11 @@ def _write_meta(dirpath: Path, *, start: str, funda: bool) -> None:
     )
 
 
-@pytest.fixture(autouse=True)
-def _reset_floor_cache(monkeypatch):
-    """`_funda_cache_floor` 有模块级缓存，测试之间必须清掉（否则串味）。"""
-    yield
-    mod = _load_module()
-    mod._FUNDA_FALSE_FLOOR = None
+def _reset(mod, monkeypatch) -> None:
+    """`_funda_cache_floor` 有模块级缓存（含 loaded 哨兵），测试之间必须清掉。"""
+    monkeypatch.setattr(mod, "_FUNDA_FALSE_FLOOR", None, raising=False)
+    monkeypatch.setattr(mod, "_FUNDA_FALSE_SEEN", False, raising=False)
+    monkeypatch.setattr(mod, "_FUNDA_FALSE_LOADED", False, raising=False)
 
 
 def test_funda_floor_ignores_funda_true_metas(mod, tmp_path, monkeypatch):
@@ -99,24 +99,34 @@ def test_funda_floor_ignores_funda_true_metas(mod, tmp_path, monkeypatch):
     _write_meta(tmp_path, start="2019-10-01", funda=True)
     _write_meta(tmp_path, start="2024-12-13", funda=False)
     monkeypatch.setattr(mod, "ROOT", tmp_path)
-    monkeypatch.setattr(mod, "_FUNDA_FALSE_FLOOR", None, raising=False)
-    assert mod._funda_cache_floor() == "2024-12-13"
+    _reset(mod, monkeypatch)
+    assert mod._funda_cache_floor() == ("2024-12-13", True)
 
 
 def test_funda_floor_takes_earliest(mod, tmp_path, monkeypatch):
     _write_meta(tmp_path, start="2024-12-13", funda=False)
     _write_meta(tmp_path, start="2026-06-01", funda=False)
     monkeypatch.setattr(mod, "ROOT", tmp_path)
-    monkeypatch.setattr(mod, "_FUNDA_FALSE_FLOOR", None, raising=False)
-    assert mod._funda_cache_floor() == "2024-12-13"
+    _reset(mod, monkeypatch)
+    assert mod._funda_cache_floor() == ("2024-12-13", True)
 
 
-def test_funda_floor_none_without_metas(mod, tmp_path, monkeypatch):
-    """没有 funda=False 缓存 ⇒ 无从判断 ⇒ 返回 None（不开闸）。"""
+def test_funda_floor_absent_is_fail_closed(mod, tmp_path, monkeypatch):
+    """没有任何 funda=False 缓存 ⇒ `has_any=False`（调用方据此**拦截**，不是放行）。
+
+    这是 OCR 复审的 medium（2026-12-12）：`None` 同时表示「读不到」和「盘上没有」，
+    而后者恰恰是任何 funda=False 重放都会付 14GB 重建的**最危险**情形，不能当"未知"放过。
+    """
     _write_meta(tmp_path, start="2019-10-01", funda=True)
     monkeypatch.setattr(mod, "ROOT", tmp_path)
-    monkeypatch.setattr(mod, "_FUNDA_FALSE_FLOOR", None, raising=False)
-    assert mod._funda_cache_floor() is None
+    _reset(mod, monkeypatch)
+    assert mod._funda_cache_floor() == (None, False)
+
+
+def test_funda_floor_missing_dir_is_fail_closed(mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(mod, "ROOT", tmp_path)  # 连 artifacts/panel/cache 都没建
+    _reset(mod, monkeypatch)
+    assert mod._funda_cache_floor() == (None, False)
 
 
 # ── `_resolve_funda` ────────────────────────────────────────────────────

@@ -114,10 +114,12 @@ def _entry_rebalance_freq(entry: dict) -> str | None:
 
 
 _FUNDA_FALSE_FLOOR: str | None = None
+_FUNDA_FALSE_SEEN: bool = False
+_FUNDA_FALSE_LOADED: bool = False
 
 
-def _funda_cache_floor() -> str | None:
-    """盘上现有 ``include_fundamentals=False`` 面板缓存的最早 start。
+def _funda_cache_floor() -> tuple[str | None, bool]:
+    """盘上现有 ``include_fundamentals=False`` 面板缓存的最早 start + 是否存在。
 
     docs §70.18：现有 funda=False 缓存最早只到 2024-12-13（实测 8 个 meta：True 五份
     覆盖 2019-10/2021-04/2023-04/2025-05/2025-10 起，False 三份都是 2024-12 之后）。
@@ -125,20 +127,25 @@ def _funda_cache_floor() -> str | None:
     **必然**触发 `B-01: CNE panel 缓存未命中 → 全量重建`（峰值 ≥14GB，整机卡死）。
     `_resolve_funda` 现在默认 True，此闸是**显式** `--no-include-fundamentals` 时的兜底。
 
-    返回 `None` 表示读不到 meta（调用方按"未知"处理，不拦）。
+    返回值 ``(floor, has_any)``：
+
+    - ``floor`` 最早 start；``has_any=False`` 时为 ``None``；
+    - **`has_any=False`（盘上一份 funda=False 缓存都没有）必须当成"必拦"**，不能当成
+      "未知放行"——没有任何 funda=False 缓存时，任何 funda=False 重放都会付费重建，
+      这正是本闸要防的场景（OCR 复审 medium，2026-12-12）。安全阀失败要关闭。
     """
-    global _FUNDA_FALSE_FLOOR
-    if _FUNDA_FALSE_FLOOR is not None:
-        return _FUNDA_FALSE_FLOOR
-    import json as _json
+    global _FUNDA_FALSE_FLOOR, _FUNDA_FALSE_SEEN, _FUNDA_FALSE_LOADED
+    if _FUNDA_FALSE_LOADED:
+        return _FUNDA_FALSE_FLOOR, _FUNDA_FALSE_SEEN
 
     floor: str | None = None
     cache_dir = ROOT / "artifacts" / "panel" / "cache"
     if not cache_dir.is_dir():
-        return None
+        _FUNDA_FALSE_LOADED = True
+        return None, False
     for meta in cache_dir.glob("*_all.meta.json"):
         try:
-            m = _json.loads(meta.read_text(encoding="utf-8"))
+            m = json.loads(meta.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if m.get("include_fundamentals"):
@@ -147,7 +154,9 @@ def _funda_cache_floor() -> str | None:
         if start and (floor is None or start < floor):
             floor = start
     _FUNDA_FALSE_FLOOR = floor
-    return floor
+    _FUNDA_FALSE_SEEN = floor is not None
+    _FUNDA_FALSE_LOADED = True
+    return _FUNDA_FALSE_FLOOR, _FUNDA_FALSE_SEEN
 
 
 def _promote_one(
@@ -203,8 +212,15 @@ def _promote_one(
     # technical* 模式解析成 funda=False，而盘上 funda=False 缓存最早 2024-12-13；
     # 候选 ingest_start 普遍 2020-01-01 ⇒ 不加此闸就会静默触发 14GB 重建。
     if not ctx.include_fundamentals and not allow_rebuild and not dry_run:
-        floor = _funda_cache_floor()
-        if floor is not None and str(ctx.train_start) < floor:
+        floor, has_funda_false = _funda_cache_floor()
+        # 失败关闭：盘上一份 funda=False 缓存都没有 ⇒ 任何 funda=False 重放都会重建。
+        blocked = (not has_funda_false) or (floor is not None and str(ctx.train_start) < floor)
+        if blocked:
+            why = (
+                f"盘上没有任何 funda=False 面板缓存（需重建 ≥14GB）"
+                if not has_funda_false
+                else f"train_start={ctx.train_start} < 现有 funda=False 缓存起点 {floor}"
+            )
             return {
                 "factor_id": factor_id,
                 "action": "skipped_panel_rebuild",
@@ -213,8 +229,7 @@ def _promote_one(
                 "candidate_stored": False,
                 "promotion_status": entry.get("promotion_status"),
                 "skipped_reason": (
-                    f"panel 缓存会未命中：include_fundamentals=False 且 "
-                    f"train_start={ctx.train_start} < 现有 funda=False 缓存起点 {floor}"
+                    f"panel 缓存会未命中：include_fundamentals=False 且 {why}"
                     "；加 --include-fundamentals 命中 2019-10-01 起的 funda=True 大缓存，"
                     "或确认要付重建代价时加 --allow-rebuild"
                 ),
@@ -419,6 +434,7 @@ def main() -> int:
     # （实测：--factors 3 个跨模式因子只跑了第 1 个，另 2 个被"共享候选池"吞掉）。
     dedupe_registries = not want_by_mode
     seen_registries: set[str] = set()
+    executed = 0  # `--limit` 的跨模式全局计数（见下方 ordered 截断处）
     for mode in modes:
         cand_path = factor_categories.candidate_registry_path(mode)
         if dedupe_registries and str(cand_path) in seen_registries:
@@ -450,7 +466,14 @@ def main() -> int:
             continue
         ordered = sorted(pending)
         if args.limit is not None:
-            ordered = ordered[: int(args.limit)]
+            # `--limit` 是**跨模式全局**上限（OCR 复审 low，2026-12-12）：它是按
+            # research_mode 分组重放的多轮循环，写在循环内会变成「每组各取 N 条」，
+            # 与 `--limit 3` 的字面意思差一个模式数。
+            remaining = int(args.limit) - executed
+            if remaining <= 0:
+                print(f"[{mode}] 已达 --limit {args.limit}，跳过本组")
+                continue
+            ordered = ordered[:remaining]
 
         cfg = _mode_config(mode, funda_opt)
         service = StockEvalService(max_parallel_eval=1)
@@ -462,6 +485,7 @@ def main() -> int:
             entry = pending[fid]
             prev = str(entry.get("promotion_status") or "pending")
             print(f"  - {fid} (prev={prev})")
+            executed += 1
             result = _promote_one(
                 service, cfg, mode, fid, entry,
                 dry_run=args.dry_run, include_fundamentals=funda_opt,

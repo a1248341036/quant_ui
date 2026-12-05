@@ -11470,11 +11470,11 @@ C 只在用户自带风险偏好时才有意义——那正是 `max_excess_drawd
 | 改动 | 内容 | 途中踩的坑 |
 |---|---|---|
 | `--factors` | 逗号分隔 id 或文件路径（每行一个，`#` 注释） | — |
-| `--limit` | 按 `factor_id` 排序取前 N | — |
+| `--limit` | 按 `factor_id` 排序取前 N，**跨模式全局计数**（不是每组各取 N） | 写在分组循环内会变成「每个模式各 N 条」，与 `--limit 3` 的字面意思差一个模式数（OCR 复审 low，已改） |
 | `--out` | 逐条结果落 JSON（定向重放不留档 = 事后不可复核） | — |
 | 按**因子自身** `research_mode` 分组 | `--factors` 未给 `--mode` 时，先读 registry 把因子按各自模式分组，各组用本组 spec 重放 | 不给分组时 `_promote_one` 的 `research_mode_mismatch` 硬保护会把 **60% 以上**的因子静默跳过（152 条分布在 7 个模式：technical_monthly 80 / technical 25 / fundamental_weekly 17 / technical_weekly 12 / fundamental 10 / report 6 / 无记录 2）。看着跑了，实际一条没动 |
 | 分组时关闭 registry 去重 | 统一大库下 7 个模式指向同一个 registry 文件，原去重会把后续分组整组跳过 | **实测**：`--factors` 3 条跨模式因子只跑了第 1 条，另 2 条被「共享候选池」吞掉 |
-| `_funda_cache_floor()` 重建闸 + `--allow-rebuild` | `include_fundamentals=False` 且 `train_start < 盘上 funda=False 缓存最早 start` 时**直接跳过并说明**，不再静默触发 `B-01 全量重建`（≥14GB） | 盘上 8 份 meta 实测：funda=True 覆盖 2019-10-01/2021-04-01/2023-04-01/2025-05-01 起；**funda=False 最早只到 2024-12-13**。候选 `ingest_config.train_start` 普遍 2020-01-01 ⇒ 除非命中大缓存，否则必重建 |
+| `_funda_cache_floor()` 重建闸 + `--allow-rebuild` | 返回 `(floor, has_any)`：`include_fundamentals=False` 且（`train_start < 盘上 funda=False 缓存最早 start` **或盘上一份 funda=False 缓存都没有**）时**直接跳过并说明**，不再静默触发 `B-01 全量重建`（≥14GB） | 盘上 8 份 meta 实测：funda=True 覆盖 2019-10-01/2021-04-01/2023-04-01/2025-05-01 起；**funda=False 最早只到 2024-12-13**。候选 `ingest_config.train_start` 普遍 2020-01-01 ⇒ 除非命中大缓存，否则必重建。**语义是失败关闭**：安全阀的 `None` 若同时表示「读不到」与「盘上没有」，就把最危险的情形（一份 funda=False 缓存都没有 ⇒ 任何重放必重建）静默放过了（OCR 复审 medium，已改；`_FUNDA_FALSE_LOADED` 哨兵同时治了"无缓存时每次调用重扫目录"） |
 | `_resolve_funda` 默认改 **True** | 原实现按模式猜（`fundamental*`→True，`technical*`→False） | **猜错了**：实测 `sml_fsirev_atc3`（technical_monthly）表达式里有 `$fsi_revenue`/`$float_cap`/`$amount`，`conclvl_unstarted_diverge`（fundamental）用 `$holder_count`。panel 是**超集**，表达式不引用的列不参与计算 ⇒ 一律带 funda 列既安全又必然命中缓存。`--no-include-fundamentals` 保留强制 False |
 
 ### 三、真实库两条实测（val 2023-01-01~2024-12-31）
