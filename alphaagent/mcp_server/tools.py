@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -147,8 +148,25 @@ def _runs_dir(ctx: "ServerContext") -> Path:
 
 
 def _panel_parquet(ctx: "ServerContext") -> Path | None:
-    files = sorted((ctx.root / "artifacts" / "panel" / "cache").glob("panel_v9_*_all.parquet"))
-    return files[-1] if files else None
+    """当前面板缓存 parquet（取「版本号最高 + 体积最大」的那份）。
+
+    缺陷 EG（2026-12-06）：这里原先写死 `panel_v9_*_all.parquet`，而缓存在 2026-10 已
+    升级到 `panel_v11_*`（`artifacts/panel/cache/` 里 v9 一个都不剩）⇒ `list_fields`
+    恒抛 `panel cache not found`，工具永久失效，挖掘只能退回 prompt 里的静态字段表。
+    改成按 `panel_v<数字>_*_all.parquet` 发现：版本号最高 = 列最全，同版本取体积最大 =
+    时间跨度最长（`d0ce05c81aeb1493` 那种全历史缓存优先于短窗口缓存）。
+    """
+    cache = ctx.root / "artifacts" / "panel" / "cache"
+    best: tuple[int, int] | None = None
+    picked: Path | None = None
+    for path in cache.glob("panel_v*_all.parquet"):
+        m = re.match(r"panel_v(\d+)_", path.name)
+        if not m:
+            continue
+        key = (int(m.group(1)), path.stat().st_size)
+        if best is None or key > best:
+            best, picked = key, path
+    return picked
 
 
 # ── 会话管理 ──────────────────────────────────────────────────────────
@@ -300,7 +318,7 @@ def list_fields(ctx: ServerContext, prefixes: str = "", limit: int = 0) -> dict:
 
     path = _panel_parquet(ctx)
     if path is None:
-        raise ToolError("panel cache not found: artifacts/panel/cache/panel_v9_*_all.parquet")
+        raise ToolError("panel cache not found: artifacts/panel/cache/panel_v*_all.parquet")
     cols = [c.name for c in pq.ParquetFile(path).schema_arrow]
     want = tuple(p.strip() for p in prefixes.split(",") if p.strip())
     picked = [c for c in cols if not want or c.startswith(want)]
