@@ -278,6 +278,15 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `scripts/factor_selector_power.py`（`--val/--oos`，带口径守卫，退出码 2 拒绝跨口径出判读）。
   **自伤记录**：第一版把「理论最优 top-k」当观测值喂置换检验，48 个组合全部报 `0.0005`
   ——「全表同一个 p」就是判据没有分辨力的指纹，已写成回归测试。
+  **已落地**（`449cb1f`）：`alphaagent/factor/stacking/veto.py` + `train_ml_composite.py`
+  的 `--veto-val-pool / --veto-quantile / --veto-freq`（不传池子 = 完全不生效）。
+  阈值唯一真源是模块常量 `VETO_KEEP_QUANTILE=0.20` / `VETO_FREQ="weekly"` /
+  `VETO_FIELD="excess_annual"`；缺字段一律保留（缺失 ≠ 差）。
+  **验收看 ML 组合层净值，不看单因子通过数**；消融实验尚未跑，现状是「可执行 + 方向有据」，
+  不是「已验证有效」。生产口径 OOS 池仍未跑（现有读数全是研究口径）。
+  **另一个已否掉的猜想**：`promotion_status` 不卡 ML——`collect_factor_entries` 只跳过
+  `dropped_from_ml`，38 条 `pending_recheck` 早就在训练池里（所以不要为「只有 1 条 promoted」
+  去批量重放，那是 5~8 小时的无效功）。
 - **口径分叉的第一手读数（§70.19，2026-12-05）**：同一批 151 个因子、同一 val 窗口，
   「研究脚本 aq0/st_mask=False」非回撤门通过 **40/151**、超额中位 **+1.59%**；
   「生产交付 aq0.2/st_mask=True」只有 **19/151**、超额中位 **−11.48%**，名单交集 **11**。
