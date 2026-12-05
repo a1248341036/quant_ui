@@ -33,6 +33,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     dates = prep["dates"]
     close_mat = prep["close_mat"]
     close_fill_mat = prep["close_fill_mat"]
+    corp_ratio_mat = prep.get("corp_ratio_mat")
     open_mat = prep["open_mat"]
     turn_mat = prep["turn_mat"]
     am20_mat = prep["am20_mat"]
@@ -138,6 +139,16 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
 
         for t in range(1, T):
             prev = t - 1
+            if corp_ratio_mat is not None and positions:
+                # 除权除息（缺陷 EC）：开盘前按 adjfactor 比值缩放持有股数。
+                # r 已在 prepare 归一到 1.0（非除权日/异常值），这里只处理真事件。
+                # 与下面「窗口起点清仓」不冲突：清仓发生在 start_idx，之后才建仓。
+                row = corp_ratio_mat[t]
+                adjusted: dict[int, float] = {}
+                for k, sh in positions.items():
+                    r = float(row[k])
+                    adjusted[k] = sh * r if r > 0.0 and abs(r - 1.0) > 1e-9 else sh
+                positions = adjusted
             if use_cash and stop_mat is not None:
                 # Chandelier/ATR 追踪止损：收盘跌破止损线，次日开盘卖出
                 stopped = execution_adapter.execute_stop_losses(

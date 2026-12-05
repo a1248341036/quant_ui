@@ -110,6 +110,8 @@ def _prepare_backtest(cfg) -> dict:
     vol_target_window = cfg.vol_target_window
     sell_down_to_target = cfg.sell_down_to_target
     weight_band = cfg.weight_band
+    adjust_corporate_actions = bool(
+        getattr(cfg, "adjust_corporate_actions", False))
     selection_mode = cfg.selection_mode
     selection_pct = cfg.selection_pct
     min_positions = cfg.min_positions
@@ -177,6 +179,38 @@ def _prepare_backtest(cfg) -> dict:
         low = low.reindex(columns=close.columns)
     codes_used = close.columns.tolist()
 
+    # ── 除权除息比值矩阵（缺陷 EC 正解）──
+    # 面板 close 是**未复权**原始价，adjfactor 是后复权因子（adj_close = close×adjfactor），
+    # 于是 r[t] = adjfactor[t] / adjfactor[t−1] 恰好等于「企业行为带来的总回报倍数」
+    # （现金分红全额再投资 + 送转扩股合一）。除权日把持有股数乘以 r，价值路径
+    # 就等于总回报路径，而成交/估值仍走原始价，全程只有一条记账链。
+    # 停牌会让该票某些交易日没有行：先沿时间 ffill 再相邻相除，累积比值不丢。
+    # 越界值（r≤0 或 >10，数据异常）与 NaN 一律归 1.0 = 不做调整。
+    # 同一开关还负责两处配套口径（否则只修一半会引入新偏差）：
+    #   * 基准 o2o 也乘 r ⇒ 组合与基准同为总回报口径，超额不被除权读数污染；
+    #   * 涨跌停判定改用复权价 ⇒ 除权日不再被误判跌停（§70.44 记录 1478 次误判，
+    #     占全部跌停标记 24.4%）。
+    corp_ratio_mat = None
+    adjf_mat = None
+    if adjust_corporate_actions:
+        if "adjfactor" not in sub.columns:
+            print("警告: 面板无 adjfactor，除权除息记账被跳过（净值仍是未复权口径）",
+                  file=sys.stderr)
+        else:
+            adjf = pivot("adjfactor").reindex(columns=close.columns)
+            if adjf.notna().any().any():
+                adjf = adjf.ffill()
+                prev_adjf = adjf.shift(1)
+                ratio = adjf / prev_adjf
+                arr = ratio.to_numpy(dtype=float, copy=True)
+                bad = (~np.isfinite(arr)) | (arr <= 0.0) | (arr > 10.0)
+                arr[bad] = 1.0
+                corp_ratio_mat = arr
+                # NaN（上市首日之前）按 1.0 处理：该日没有持仓也就没有调整
+                adjf_mat = adjf.fillna(1.0).to_numpy(dtype=float, copy=True)
+            else:
+                print("警告: adjfactor 列全为 NaN，除权除息记账被跳过", file=sys.stderr)
+
     adx_mat = None
     if adx_filter is not None and adx_filter > 0:
         if high is None or low is None:
@@ -211,6 +245,10 @@ def _prepare_backtest(cfg) -> dict:
     o2o = open_ff.pct_change().values  # t>=1
     # 停牌/缺失日 open 为 0 时 pct_change 会产生 inf，与 NaN 一起归零，避免污染等权基准
     o2o = np.nan_to_num(o2o, nan=0.0, posinf=0.0, neginf=0.0)
+    if corp_ratio_mat is not None:
+        # 基准同口径（总回报）：原始 o2o × 当日调整倍数。停牌跨越的比值在
+        # prepare 里已按 ffill 累计，与 o2o 跨越停牌的区间一致，不会错位。
+        o2o = o2o * corp_ratio_mat
 
     start_idx = int(np.argmax(dates >= start_ts)) if (dates >= start_ts).any() else 0
     if freq == "daily":
@@ -245,7 +283,16 @@ def _prepare_backtest(cfg) -> dict:
         if st_mask is None:
             print("警告: 无 ST 标记来源（面板无 is_st 且 CNE trading_status 不可用），"
                   "ST 涨跌停按板块比例近似 → 可成交性偏乐观", file=sys.stderr)
-        limit_up, limit_down, _, _ = build_limit_flags(close, open_, st_mask=st_mask)
+        # 涨跌停判定用复权价：未复权的除权跳空会被读成「跌停」⇒ 卖不出（§70.44
+        # 记录 1478 次误判、占全部跌停标记 24.4%）。开关关闭时退回原始价（旧口径）。
+        if adjf_mat is not None:
+            px_close = pd.DataFrame(close.to_numpy(dtype=float) * adjf_mat,
+                                    index=close.index, columns=close.columns)
+            px_open = pd.DataFrame(open_.to_numpy(dtype=float) * adjf_mat,
+                                   index=open_.index, columns=open_.columns)
+        else:
+            px_close, px_open = close, open_
+        limit_up, limit_down, _, _ = build_limit_flags(px_close, px_open, st_mask=st_mask)
     # 预热模式：窗口起点不继承预热段持仓，也不在窗口起点当天调仓，
     # 与"全量算因子、窗口起点从零开始"的旧脚本语义一致。
     exec_set = ({i for i in exec_dates if i != start_idx}
@@ -286,6 +333,7 @@ def _prepare_backtest(cfg) -> dict:
         "volume_w": volume_w, "codes_used": codes_used,
         "adx_mat": adx_mat, "stop_mat": stop_mat,
         "close_mat": close_mat, "close_fill_mat": close_fill_mat,
+        "corp_ratio_mat": corp_ratio_mat,
         "open_mat": open_mat, "turn_mat": turn_mat, "am20_mat": am20_mat,
         "valid_close": valid_close, "valid_open": valid_open,
         "dates": dates, "T": T, "K": K, "o2o": o2o, "start_idx": start_idx,

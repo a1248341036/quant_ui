@@ -151,6 +151,23 @@ class BacktestConfig:
     #   本参数在现役口径下**从未被触及**，减仓段开关与否逐位相同。
     sell_down_to_target: bool = False
     weight_band: float = 0.15
+    # ── 除权除息记账（缺陷 EC 正解，2026-12-06 新增，默认 False=旧口径）──
+    # adjust_corporate_actions：True 时在除权日按 adjfactor 比值缩放持有股数，
+    #   等价于「现金分红全额再投资 + 送转按比例扩股」，净值口径从此是**总回报**。
+    #   旧口径把 ex-date 跳空当成真实亏损且永不回补：全样本 28441 个调整事件
+    #   （占 (票,日) 0.644%），等权全池年化被低估 +2.92%/年（HAC t=+5.15），
+    #   top10 两窗低估 +2.29pp / +9.01pp（§70.43）。
+    #   为什么缩放股数而不是换成 adj_close：引擎的现金/整手模型全程用原始价
+    #   成交与估值，换成复权价会让「买入价」与「持仓估值」不同口径（整手取整
+    #   在复权空间失真）。缩放股数保持「原始价 × 股数」这一条记账链不变，
+    #   只把企业行为注入股数，价值路径即等于总回报路径。
+    #   面板缺 adjfactor 时自动降级为旧口径并打印一次可见警告（纪律⑭）。
+    #   2026-12-06 定调：**默认 True**（正确记账才是默认，旧口径要显式关）。
+    #   四窗 A/B（§70.52）：绝对年化 +1.02 / +2.82 / +8.98 / +6.02 pp，
+    #   组合层超额 +0.75 / +3.39 / +6.13 / +5.76 pp，**4/4 窗同向为正**，
+    #   最长 3.1 年窗日差 HAC t=+2.17（绝对）/ +2.59（超额）⇒ 走纪律⑨
+    #   「三个以上窗口同向」+ 纪律⑪（记账错误的机制确定，不靠 t 检验）。
+    adjust_corporate_actions: bool = True
 
 
 def run_backtest_config(cfg: BacktestConfig) -> dict:
@@ -233,6 +250,7 @@ def run_backtest(
     vol_target_window: int = 60,
     sell_down_to_target: bool = False,
     weight_band: float = 0.15,
+    adjust_corporate_actions: bool = True,
 ) -> dict:
     """事件驱动回测：T+1、一手 100 股、费用、可承载性过滤。
 
@@ -274,6 +292,9 @@ def run_backtest(
     slippage_bps: 固定滑点（基点），买入价=开盘×(1+bps/1e4)，卖出反向。
     max_participation: 流动性约束，单笔买入金额 <= 20日均成交额 × 该比例。
     max_weight: 单票权重上限（占组合市值比例），None 表示不限制。
+
+    adjust_corporate_actions: 除权除息记账（默认 False=旧口径）。True 时除权日
+    按面板 adjfactor 比值缩放持有股数，净值变为总回报口径（缺陷 EC 正解）。
     """
 
     cfg = BacktestConfig(
@@ -315,5 +336,6 @@ def run_backtest(
         vol_target_window=vol_target_window,
         sell_down_to_target=sell_down_to_target,
         weight_band=weight_band,
+        adjust_corporate_actions=bool(adjust_corporate_actions),
     )
     return run_backtest_config(cfg)
