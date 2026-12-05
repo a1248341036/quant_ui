@@ -9536,7 +9536,7 @@ materialize:"full"})`。耗时约 9 秒（面板 1.6s + 求值 + 回测 9.4s）�
 | **DI** | `collapse_ratio` 的「10 组」与 stage_one 的「8 组」是两个口径，文案混用 | 已部分修（`20b95ae`）：`_collapse_hint` 同时点名两个口径，不再把逐日组数推成「stage_one 必然失败」；两个阈值的统一属口径决策，未动 |
 | **DH** | 前端「年化超额」列 COALESCE 恒回退到毛值十分组多头超额（0/152 有主键） | 未修（记录在案）：需前端排序列改用 `engine_gate.excess_annual`，属独立改动 |
 | **DC** | 池里存着当前代码无法求值的表达式（`threshold=0.9` 越界） | 未修（记录在案）：待决策「静默跳过 or 报错」 |
-| **DL** | 交付落盘丢掉口径标签：`submit.py:1373-1379` 把 `ruler` 写进 `test_report`，但 `:1396-1401` 只取 `.get("metrics")` 入库 ⇒ registry 的 `engine_gate` / `engine_gate_test` 各只有 9 个指标，没有窗口/频率/`top_n`/`amount_q`/`st_mask`/`materialize` | 未修（记录在案，§68.9）：数字不可复现、不可跨记录比较；这次要靠读 `submit.py` 才知道 test 段是 `test_start~test_end` + `split_aware`，才发现同一因子 `split_aware` +0.1622 / `full` +0.4000 的 ~23pp 物化差。修法是补 `engine_gate_ruler` / `engine_gate_test_ruler` 两个键 + 回填需重跑 |
+| **DL** | 交付落盘丢掉口径标签：`submit.py:1373-1379` 把 `ruler` 写进 `test_report`，但 `:1396-1401` 只取 `.get("metrics")` 入库 ⇒ registry 的 `engine_gate` / `engine_gate_test` 各只有 9 个指标，没有窗口/频率/`top_n`/`amount_q`/`st_mask`/`materialize` | **已修（§70.10，2026-12-12）**：根因比原记录更窄也更严重——不是单纯「忘了写」，而是**三条退出路径与入库路径不是同一段代码**。实测 `candidate_main` 152 条里 `engine_gate` 覆盖 **133**、`engine_gate_ruler` 覆盖 **0**、`engine_gate_test` 覆盖 **0**；`production_main` 那 1 条 `ingest_metrics.engine_gate` / `_test` 都有、两个 `ruler` 都没有。133 条走的是 `set_candidate_promotion(metrics_patch=_eg_metrics_patch(...))`，而该函数只打包真值；入库路径的 test 段也只搬 `.get("metrics")`，把已写好 `ruler` 丢掉。修法：新增纯函数 `_gate_caliber_patch(gate, prefix=...)` 统一打包 `ruler`/`thresholds`/`diagnostics`，退出路径、val 入库段、test 入库段三处调用 ⇒ 从此每条记录都带尺子。**存量 133+1 条不回填**（`ruler` 不可从 9 个数字反推、按时间戳推得到的是混合口径、`artifacts/` 不进 git 无法 revert），处置是让「不知道」可查询：`engine_gate_ruler` 缺失 = 口径未知。顺带发现并修正一条**过期测试**（`test_eg_patch_none_and_empty` 仍断言 AA 修复前的 `is None`），新增 3 条锁 |
 | **DM** | `GATE_MAX_DRAWDOWN = 0.30` 是绝对阈值，量的不是因子而是窗口：同一批 151 个因子，val（含 2024 初小市值崩塌）中位回撤 −0.4983、通过 3/151（2.0%）；OOS 中位 −0.2277、通过 127/151（84.1%），**差 42 倍** | 未修（记录在案，§69.4）：这条门槛在熊市窗口否决几乎所有因子、牛市窗口放行几乎所有因子，准入结果由"选了哪个窗口"决定。改法：摘出准入，或换成相对量（相对基准回撤 / 相对同期截面回撤分布）。同类的 `excess_annual` 通过率 27.2% vs 27.8% 但通过者零重叠 ⇒ 纯噪声签名 |
 
 ### 67.1 一个算子在自己的文档里否定自己
@@ -10551,3 +10551,107 @@ OOS +0.1003 对 −0.1285）**全部由 AJ 的截断造成**，不含任何别�
 
 这也是为什么 §68.7 的顺序必须倒过来执行：**先修口径（AJ → C），再谈产能**；
 在 A 口径下讨论产能，讨论的是被随机损坏 9%~100% 的输入。
+
+
+## §70.10 `DL` 收口：口径三件套落库（2026-12-12）
+
+§70 的修复让「同一个表达式全仓一个值」成立。但它同时把 §68.9 末尾那条待办变得
+更尖锐：**数字修对了，记录里却没有一个字段能说明它是按哪把尺子量的。**
+
+### 一、先量缺口，不猜缺口
+
+修复前实测两张 registry（只读，未改动任何记录）：
+
+| registry | 条目 | `engine_gate` | `engine_gate_ruler` | `engine_gate_test` | `engine_gate_test_ruler` |
+|---|---:|---:|---:|---:|---:|
+| `candidate_main` | 152 | **133** | **0** | 0 | 0 |
+| `production_main` | 1 | 0（在 `ingest_metrics` 里 1） | **0** | 1 | **0** |
+
+`engine_gate` 落着的那 133 条，`metrics.engine_gate` 的键恰好是 9 个：
+
+```
+annual_return, calmar, daily_overlap, excess_annual, excess_sharpe,
+max_drawdown, sharpe, total_return, win_rate
+```
+
+——没有 `freq`、没有 `amount_q`、没有窗口、没有 ST 标记。而这 9 个数字在 §33.6
+的五源台账里**同一个因子能横跨 3.25 倍**（0.5276 → 0.4001 → 0.1622），在 §68.8 里
+`materialize` 一维单独就能 flip 符号（val +23.8pp / OOS −22.9pp）。
+
+于是「登记数字不可复现」不是文体问题，是**这 133 条记录里的任何一个数字都无法被
+判定属于哪个口径**。
+
+### 二、根因不是「忘了写」，是「三条退出路径与入库路径不是同一段代码」
+
+`submit.py` 里写指标有两条独立的路：
+
+- **入库路径**（`ingest_factor` 成功，实测 152 条里只有 2 条走到）：
+  `enriched_metrics = dict(metrics)`，而 `metrics` 带着 BG 修复加进去的
+  `engine_gate_ruler` / `engine_gate_diagnostics`。
+- **退出路径**（`set_candidate_promotion(metrics_patch=_eg_metrics_patch(...))`，
+  三条 `return` 前调用，**133 条走这条路**）：`_eg_metrics_patch` 只打包了
+  `engine_gate` 真值 + `passed` / `fail_reasons` / `window` / `freq` / `selection`。
+
+也就是说：BG 当年修了入库路径，退出路径**从来没被修过**，而大多数记录走的正是退出
+路径。这正是 `AA` 那条的注脚——「审计时无法分辨」的三种状态，在补了
+`engine_gate_status` 之后仍需口径才能解读，因为同一个 `excess_annual = −0.164`
+在 `full` 口径下可能根本不该被判失败。
+
+### 三、修法：一个纯函数，两处调用，键名一致
+
+```python
+def _gate_caliber_patch(gate, *, prefix="engine_gate_"):
+    """把一次门禁裁决的口径（ruler / thresholds / diagnostics）打包成平级键。"""
+    for suffix, src in (("ruler","ruler"),("thresholds","thresholds"),
+                        ("diagnostics","diagnostics")):
+        ...
+```
+
+- `_eg_metrics_patch` 末尾 `**_gate_caliber_patch(engine_gate_result)` ⇒ 退出路径
+  的 133 条从此带尺子；
+- 入库路径的 val 段 `metrics.update(_gate_caliber_patch(engine_gate_result))`
+  ⇒ 顺手补上原先漏掉的 `thresholds`；
+- **test 段原来只搬 metrics**（`enriched_metrics["engine_gate_test"] = teg`），
+  `ruler` 明明已经写进 `test_report["engine_gate"]` 却在入库时被丢掉；
+  现在 `_gate_caliber_patch(test_report["engine_gate"], prefix="engine_gate_test_")`
+  ⇒ `engine_gate_test_ruler` / `_thresholds` / `_diagnostics`。
+
+test 段的 `test_report["engine_gate"]` 同步扩成带 `thresholds` / `diagnostics`，
+否则 helper 拿不到东西可打包（漏洞会变成「键建了但永远空」）。
+
+**单调性检查**：这三处都是**新增键**，不改任何既有键的名字与结构 ⇒ UI、`rescreen_
+candidate_pool`、研究记忆读到的旧键完全不变。
+
+### 四、顺手抓到一条过期测试
+
+`tests/test_promotion_metrics_patch.py::test_eg_patch_none_and_empty` 断言
+`_eg_metrics_patch(None) is None`，而 `AA`（§31.3）修复时**故意**把返回值改成
+`{"engine_gate_present": False, "engine_gate_status": "missing"}`，并在 docstring
+里写了「返回 None 时……此行为已废止」。测试没跟着改，于是这条测试长期红着。
+
+它的红不是代码错，是**测试的身体落后于测试的名字**（核心论点 101 的又一次复现）。
+已改为断言新语义：四种空输入都给出明确状态、且不制造空壳 `engine_gate` 键。
+
+同轮新增三条锁：
+
+- `test_caliber_patch_carries_ruler_thresholds_diagnostics`：三件套全打包、不复制真值；
+- `test_caliber_patch_prefix_and_empty_guard`：test 段前缀命名法 + 空值守卫
+  （这条一次就抓到我自己的 bug：`prefix=""` 拼出 `engine_gate_test_engine_gate_ruler`）；
+- `test_eg_patch_includes_caliber_keys`：退出路径必须带口径。
+
+### 五、没有做的事，以及为什么
+
+**存量 133 + 1 条记录不回填。** 理由不是懒：
+
+1. `ruler` 不是能从 9 个数字反推出来的量——`st_mask` 真假、`amount_q` 取值、
+   窗口长度都是**当时那次运行**的输入，事后重建只能靠「猜 + 时间戳推断」；
+2. 按时间戳推（「早于 2026-12-12 的必是 `split_aware`」）看似成立，但 `st_mask`
+   一维同时变了三次（AI 未修），推出来的仍是个混合口径，比 `unknown` 更坏；
+3. `artifacts/` 在 `.gitignore:43` 里 ⇒ 回填不可 git revert，写坏了无法恢复。
+
+所以处置是**让「不知道」变成可查询的事实**：`engine_gate_ruler` 缺失即口径未知，
+跨记录比较前必须先按 §70.5 的三源映射表处理。这条已写进 `AGENTS.md` 的跨来源对账行。
+
+真正能让存量记录带上尺子的路径只有一条：**用当前代码重跑**
+（`scripts/engine_gate_full_pool.py --write-registry`，待办 ④ AF）。在 AJ 修好之后
+这条重跑有额外价值：一次重跑同时完成「口径统一」与「数字换成 `full` 口径」两件事。
