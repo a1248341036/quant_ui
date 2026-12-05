@@ -91,7 +91,7 @@ class TestQuantileCollapse:
         # 60 天 - 10 塌缩天 - 尾部 label NaN 的 2 天 = 48 天有效
         assert out["n_days"] == 48
         # 2026-12-05 补：本用例 docstring 一直写着「并记录 collapse_ratio」，
-        # 但断言从未检查过它 —— 成功分支此前根本不含这个键（缺陷 DE），
+        # 但断言从未检查过它 —— 成功分支此前根本不含这个键（缺陷 DF），
         # 于是「10/58=0.1724 被记录」这件事一直是未经检验的声明。
         assert out["collapse_ratio"] == pytest.approx(10 / 58, abs=1e-3)
 

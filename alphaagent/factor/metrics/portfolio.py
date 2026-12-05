@@ -571,7 +571,7 @@ def quantile_portfolio_metrics(
         # 分箱塌缩天数占比（0 = 每天都能切满 n_groups 组）。**所有分支都必须带这个键**：
         # 此前只在「已判不可用」的两个分支返回，成功分支不带 —— 于是 delivery_checker
         # 与 eval 预筛声明的 >0.30 门槛在 (0.30, 0.50] 区间永远拿到 None，
-        # 实际生效阈值退化成 0.50（2026-12-05 定位，缺陷 DE）。带上真值后 30% 门槛
+        # 实际生效阈值退化成 0.50（2026-12-05 定位，缺陷 DF）。带上真值后 30% 门槛
         # 才第一次真正可触发；现有 152 池里落在 (0.30, 0.50] 的因子为 0 个，无追溯影响。
         "collapse_ratio": (
             round(collapse_days / processed_days, 4) if processed_days > 0 else None

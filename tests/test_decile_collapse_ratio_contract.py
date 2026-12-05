@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
-"""分箱塌缩口径契约测试（2026-12-05，缺陷 DE）。
+"""分箱塌缩口径契约测试（2026-12-05，缺陷 DF + DG）。
 
 两个被这条测试锁死的错误，都在改动前**真实存在于主分支**：
 
-1. **`collapse_ratio` 只在「已判不可用」的分支返回**（`portfolio.py` 的
+1. **`collapse_ratio` 只在「已判不可用」的分支返回**（缺陷 **DF**，`portfolio.py` 的
    `n_days == 0` 与 `ratio > 0.5` 两处）。成功分支不带这个键，于是
    `delivery_checker.py` 与 `eval/service.py` 里声明的 `> 0.30` 门槛在
    `(0.30, 0.50]` 区间永远拿到 `None` —— **声明阈值 0.30，实际生效阈值 0.50**。
    现有 152 池里落在该区间的因子是 0 个，所以这条错误从未被任何产物暴露。
 
-2. **`annualized_long_group_excess_return` 完全没有塌缩检测**
-   （`ic.py`）。`pd.qcut(..., duplicates="drop")` 在塌缩时静默减少箱数，
+2. **`annualized_long_group_excess_return` 完全没有塌缩检测**（缺陷 **DG**，
+   `ic.py`）。`pd.qcut(..., duplicates="drop")` 在塌缩时静默减少箱数，
    `except ValueError` 分支回落到 `rank(method="first")` 按索引顺序打破并列，
    把常数簇伪造成十分位。实测 `clv_rev_gated_chip_wma3` 因此报出
    **59.3%** 的多头组年化超额，而同一因子的 `quantile_portfolio` 是

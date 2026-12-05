@@ -468,7 +468,7 @@ def annualized_long_group_excess_return(
     ``quantile_portfolio`` 同一判据、同一常量；塌缩天数占比超过
     ``COLLAPSE_RATIO_UNAVAILABLE`` 时返回 ``nan``。此前无塌缩检测，
     ``duplicates="drop"`` 静默减箱 + ``rank(method="first")`` 兜底会把常数簇
-    伪造成十分位，产出虚假数字（缺陷 DE）。
+    伪造成十分位，产出虚假数字（缺陷 DG）。
     """
     hold = max(1, int(holding_days))
     eff_annual = annualization_factor / hold
@@ -495,7 +495,7 @@ def annualized_long_group_excess_return(
             # 那会按索引顺序打破并列，把常数簇伪造成十分位。实测
             # clv_rev_gated_chip_wma3 因此报出 59.3% 的多头组年化超额，而同一因子的
             # quantile_portfolio 是 collapse_ratio=0.9858 / available=0
-            # （2026-12-05，缺陷 DE）。常数簇上「最高十分位」不存在，只能计入塌缩。
+            # （2026-12-05，缺陷 DG）。常数簇上「最高十分位」不存在，只能计入塌缩。
             collapse_days += 1
             continue
         valid_bins = np.asarray(bins, dtype=float)
