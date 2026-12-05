@@ -253,7 +253,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（13.7k 行，§1–§70.35）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（13.7k 行，§1–§70.36）。
   **读之前先看索引**，别从第一行读。
 - **判读任何净值差异之前，先做组合层随机零分布（§70.32，缺陷 DZ；2026-12-06）**：
   `scripts/probe_random_null.py --mode fixed`（固定随机排序，保留 NaN 掩码，
@@ -272,7 +272,15 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   ⇒ **IC 显著 ≠ 可提取的多头 alpha**；货币化通道只有做空负侧 / 不持有负侧，本仓库无券源
   ⇒ 只有一个动作可用：**把「剔除最差十分位」当低换手过滤器**，等权持有其余（数百名），
   粗算毛超额 ≈ 0.20%/日 ÷ 10 ≈ +5%/年，换手远低于 top10 日频。
-  复现：`artifacts\_tmp\probe_score_ic.py`（IC + 十分位画像 + 逐格 HAC t + 扣成本）。
+  **实测已做（§70.36）**：同一份分数、同窗口，「池减尾等权」（平均 **4437 名**）每日重排
+  = 毛超额 **+5.46%/年**、单边换手 **3.0 倍/年**（top10 是 46 倍）、成本 0.53%、
+  **净超额 +4.93%/年、HAC t=+2.34**——本项目第一个「|t|≥2 且为正」的组合层读数；
+  半样本 2/2 同号（+5.71% t=3.43 / +4.12% t=1.12）。**但容量是硬约束**：
+  4437 只 × 1 手（≈1000 元）⇒ 起步 **≈440~450 万**，10 万/5 万级做不了；
+  且「先剔尾再选 top-N」不成立（幸存池 top10 +10.26%/年但 **t=+0.66**，名数不够照样测不出）。
+  ⇒ 现役产品线的含义不变：**停止指望调好 top-10 多头赢过等权池**，成本层是唯一确定改善。
+  复现：`artifacts\_tmp\probe_score_ic.py`（IC + 十分位画像 + 逐格 HAC t + 扣成本）、
+  `artifacts\_tmp\probe_neg_side.py`（池减尾的换手/成本/半样本/幸存池 top-N）。
 - **成本是唯一符号已知的量（§70.32，缺陷 DZ）**：`scripts/probe_trade_cost.py` 做事后分账
   （`trades_detail.fee`）+ 零成本重跑毛/净分解。实测默认口径：单边换手 **46 倍/年**、
   费用 **4,282 元 = 资本 4.28%/0.512 年 ⇒ 8.36%/年**，毛超额 −6.85% → 净 −10.29%
