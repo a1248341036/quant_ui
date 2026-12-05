@@ -5,7 +5,7 @@
   （向后兼容，核心引擎回归测试）；
 - buffer_ratio=0.5 时，run_backtest 正常运行不报错，trades 换手降低或持平；
 - no_trade_band=0.15 时，run_backtest 正常运行，trades 换手降低或持平；
-- EngineGateCriteria 默认 buffer_ratio=0.5 + no_trade_band=0.15（spec §4.3）；
+- EngineGateCriteria 默认 buffer_ratio=0.5 + no_trade_band=0.25（spec §4.3 / §70.46）；
 - run_engine_gate 透传 buffer_ratio/no_trade_band 到 run_backtest。
 """
 from __future__ import annotations
@@ -121,10 +121,11 @@ def test_no_trade_band_large_zero_turnover(panel):
 
 
 def test_engine_gate_criteria_defaults():
-    """EngineGateCriteria 默认 buffer_ratio=0.5 + no_trade_band=0.15（spec §4.3）。"""
+    """EngineGateCriteria 默认 buffer_ratio=0.5 + no_trade_band=0.25（spec §4.3 / §70.46）。"""
     eg = EngineGateCriteria()
     assert eg.buffer_ratio == 0.5
-    assert eg.no_trade_band == 0.15
+    # 2026-12-06 改默认 0.15 → 0.25（§70.46：4 窗同向为正、最长 3.1 年窗峰值在 0.25）
+    assert eg.no_trade_band == 0.25
     # 执行换手硬门：裸构造为 None（由 DeliveryCriteria 派生填充）
     assert eg.max_avg_daily_turnover is None
     # 2026-12-05 翻回 True：收益回测门槛默认裁决（推翻 2026-10-22 的 False）。
@@ -186,7 +187,7 @@ def test_engine_gate_criteria_dict_includes_new_fields():
     assert "buffer_ratio" in eg_dict
     assert "no_trade_band" in eg_dict
     assert eg_dict["buffer_ratio"] == 0.5
-    assert eg_dict["no_trade_band"] == 0.15
+    assert eg_dict["no_trade_band"] == 0.25
 
 
 # ── run_engine_gate 透传 ──

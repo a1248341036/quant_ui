@@ -972,12 +972,19 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
     if eg.get("min_window_days") is not None:
         eg["min_window_days"] = _bounded_number(eg.get("min_window_days"), "engine_gate.min_window_days", 30, 3650)
     # 硬换手上限（2026-12-06，docs §70.32 / 缺陷 DZ）：每次调仓最多换入 N 只新标的，
-    # 0 = 不限（历史默认）。成本是目前唯一符号已知的损失项（默认口径费用 8.36%/年、
-    # 拖累超额 −3.44pp；max_swaps=1 实测把年化成本压到 0.81% 且毛超额无可测损失），
-    # 但**改默认 = 改口径**，所以这里只提供受控入口、默认值仍是 0。
+    # 0 = 不限（历史默认）。**订正（§70.39）**：早先「max_swaps=1 把年化成本压到 0.81%
+    # 且毛超额无可测损失」只在那一个半年窗口成立；两个 2 年窗口实测 =1 等于**冻结组合**
+    # （换手 0.001、超额 −25.52pp / −15.50pp）⇒ 默认保持 0，`=2` 是唯一温和档但仍判不动。
     # 上限 50 是「一次调仓换掉整个 A 股大票池」的荒谬边界，正常配置（1~5）远低于它。
     if eg.get("max_swaps") is not None:
         eg["max_swaps"] = int(_bounded_number(eg.get("max_swaps"), "engine_gate.max_swaps", 0, 50))
+    # 免调带（2026-12-06 补范围校验，docs §70.46）：调仓日成员变化比例 ≤ band 就整天不调。
+    # 语义是「比例」不是「个数」，但 top_n=10 时等价于 floor(band×10) 只：0.15→≤1、0.25→≤2。
+    # 上限 1.0 = 永远不调（建仓后组合冻结，与 max_swaps=1 同类的静默失效），
+    # 所以卡在 (0, 1)；下限 0 = 每天无条件调仓（引擎裸默认），保留合法。
+    # 默认值唯一真源在 `EngineGateCriteria.no_trade_band`（0.25），此处只校验不写默认。
+    if eg.get("no_trade_band") is not None:
+        eg["no_trade_band"] = _bounded_number(eg.get("no_trade_band"), "engine_gate.no_trade_band", 0.0, 1.0)
 
     # ── label 与调仓频率强制一致（2026-10-04 用户定调，fail-closed）──────────────
     # 规则：engine_gate.freq 的持有期 == label 的持有期（daily↔1d、weekly↔5d、monthly↔20d）。
