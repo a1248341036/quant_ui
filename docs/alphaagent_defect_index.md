@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**154 个缺陷编号**、**24 条复核问**。
+当前收录：**155 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -175,6 +175,7 @@
 | **GB** | 权重向量支路把「持有」写成「卖出」（缺陷 GB） | — | [:L20256](alphaagent_effect_diagnosis_20261203.md#L20256) |
 | **GC** | positions_history 一个键两种单位：权重支路把「权重」当「股数」写出去（缺陷 GC） | — | [:L20326](alphaagent_effect_diagnosis_20261203.md#L20326) |
 | **GD** | 权重支路的 cash_history 存的是权益，不是现金（缺陷 GD） | — | [:L20412](alphaagent_effect_diagnosis_20261203.md#L20412) |
+| **GE** | 权重向量支路上四族功能旋钮静默失效（chandelier_mult / regime_adx+regime_scale / vol_target_annual 等 / max_swaps）：有值、进 cfg、无告警、净值逐位不变；且 regime_adx 离开 adx_filter 时连现金支路也不生效 | 已修（_VECTOR_DEAD_KNOBS 单一来源 + 只报被显式请求的旋钮；prepare.py 补「缺 adx_filter」告警；两支路净值逐位不变为设计约束，生产默认 cash_mode=True 零变化；tests/test_engine_vector_dead_knobs.py 17 项） | [:L20585](alphaagent_effect_diagnosis_20261203.md#L20585) |
 
 ## 复核清单（§36.7）
 

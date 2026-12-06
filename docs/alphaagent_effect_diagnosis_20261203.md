@@ -20487,3 +20487,99 @@ if avg_inv is None or not np.isfinite(float(avg_inv)) or float(avg_inv) < min_in
 **回归**：`tests/test_engine_cash_history.py`（7 项，含「现金支路不是权益」、
 「权重支路 = 权益·(1−Σw)」、「gate 诊断式不再读到 0」、「两条支路的结构等式」、
 「多空净 0 / 总 2」、「gross 与 cash 对齐」、「`float(capital * nav[t])` 结构守卫」）。
+
+## §70.107 权重向量支路上四族功能旋钮「有值、进 cfg、净值逐位不变」（缺陷 GE）
+
+**定位**：`core/engine/simulate.py` 有两条撮合支路，分流条件只有一行
+（`prepare.py:367` 的 `use_cash = cash_mode and not long_short`）。**生产默认 `cash_mode=True`**，
+研究臂（`cash_mode=False` 或 `long_short=True`）走权重向量支路。两条支路的能力**不等价**，
+而修前没有任何地方说明这件事：
+
+| 旋钮 | 现金支路（`use_cash`） | 权重向量支路（修前） |
+|---|---|---|
+| `chandelier_mult` / `chandelier_period` | `simulate.py:179-185` 调 `execute_stop_losses` 真卖 | `stop_mat` 在 `prepare.py:284-290` 算好了，**权重支路没有任何一行读它** |
+| `regime_adx` / `regime_scale` | `simulate.py:222-224` 取全池 ADX 中位数 → `build_targets` 缩目标 | 该分支只调 `gate` / `rank_select`，**从不调 `build_targets`** |
+| `vol_target_annual` / `lo` / `hi` / `window` | 同上，`selection.py:357-377` 按 σ_p 缩目标 | 同上 |
+| `max_swaps` | `simulate.py:228-234` 传进 `build_targets` | `build_targets` 根本没被调用 |
+| —— 对照：`position_scale` | 生效 | **生效**（`simulate.py:535`） |
+| —— 对照：`buffer_ratio` / `no_trade_band` | 生效 | **生效**（`simulate.py:484` / `:502`） |
+
+⇒ 用户在权重支路上「加止损 / 加弱市减仓 / 加波动率目标 / 限换手」，实际跑的是**满仓等权**，
+而且**无异常、无日志、净值逐位不变**。这是纪律 63「参数有值 ≠ 生效」里最坏的一档：
+
+- 与前几次空转的区别：`industry_cap`（FD）是「被 buffer/`max_swaps` 绕过」，`no_trade_band`
+  （FB/FC）是「页面根本不传」——两种都还留着一条能生效的路径；本条是**这条支路根本没有实现**。
+- 与 FZ/FX 的关系：`min_commission` / `impact_coef`（FZ）与 `weight_mode` / `max_weight`（FX）
+  已经在同一条支路上留了可见告警，**这四族是手挑字段时漏掉的第 N+1 个**
+  ——正是纪律 104「A 旋钮有告警而 B 旋钮静默 ⇒ 先假定 B 是漏项」的实测复现。
+
+**第二处（同一族，方向不同）**：`regime_adx` 要读「当日全池 ADX 中位数」，而 ADX 矩阵只在
+`adx_filter > 0` 时才计算（`prepare.py:277-282`）⇒ **只设 `regime_adx` 不设 `adx_filter` 时，
+连现金支路也完全不生效**（`simulate.py:222` 的 `market_adx = ... if adx_mat is not None else None`
+悄悄给了 `None`）。修前同样无提示，用户以为在跑「弱市减半仓」。
+
+**取证**（`artifacts\_tmp\probe_ge_warn.py`：合成面板 8 只票、45 个交易日、先 +1%/日×25 再
+−4%/日×20、`top_n=4`、零成本零滑点；判据 = 同面板同分数只改一个旋钮，`nav` 逐位比较）：
+
+| 臂（权重支路） | `nav` 与默认臂逐位相同 | stderr |
+|---|---|---|
+| 默认（无一被请求） | — | **空**（不刷屏） |
+| `chandelier_mult=2.0` | **True** | 1 行，指名 `chandelier_mult=2` |
+| `regime_adx=5.0` | **True** | 2 行（缺 `adx_filter` 一条 + 支路不支持一条） |
+| `vol_target_annual=0.20` | **True** | 1 行，指名 `vol_target_annual=0.2` |
+| `max_swaps=1` | **True** | 1 行，指名 `max_swaps=1` |
+
+阳性对照（证明这些旋钮本身**是有效的**，只是这条支路没有实现，不是「参数本来就没用」）：
+
+| 臂（现金支路） | `nav` 与默认臂 |
+|---|---|
+| `chandelier_mult=2.0` | **不同**（跌段触发止损） |
+| `adx_filter=1.0` + `regime_adx=100.0` | **不同**（每天判弱市 ⇒ 目标 ×0.5） |
+| `regime_adx=100.0`（不给 `adx_filter`） | **逐位相同**（矩阵缺失，坐实第二条缺陷） |
+| `position_scale=0.5`（权重支路） | **不同**（`_resolve_scale` 是该支路真读的量） |
+
+**修复**：
+
+1. **单一来源清单 + 派生告警**。`simulate.py` 新增模块级
+   `_VECTOR_DEAD_KNOBS: tuple[(name, default, note), ...]`，只列**父旋钮**
+   （`chandelier_mult` / `regime_adx` / `vol_target_annual` / `max_swaps`）；
+   子参数（`chandelier_period` / `regime_scale` / `vol_target_lo/hi/window`）随父旋钮一起报，
+   不单独列（列了是刷屏，而且父旋钮关着时它们本来就没有意义）。
+   权重支路入口处 `_requested_dead_knobs(cfg)` 逐项比 `值 != 默认`，只报**被显式请求**的那些，
+   一次打印完，指名道姓 + 指条明路（要测请走现金支路）。
+   **告警正文里不许手写旋钮名**——结构守卫会抓（否则就又变成「手挑字段」）。
+2. **`regime_adx` 缺 `adx_filter` 时告警**（`prepare.py`），并说明「要启用请同时传 `adx_filter`，
+   取一个很小的正数即只提供 ADX、不筛股」——纪律 105：说清**是哪个量缺了**。
+
+**为什么不改默认行为**：
+- 不去给权重支路补实现（止损要整手撮合才谈得上「卖出股数」；`max_swaps` 要老持仓集合与全序，
+  权重支路连 `build_targets` 都不调）——那是**功能开发**，不是口径修复，且会改掉权重支路的
+  定义（它本来就是「连续权重、无整手、无拒单」的简化模型）。
+- 不动生产默认（`cash_mode=True`），交付链路一直走有实现的那条支路。
+- `nav` / `turnover` / `metrics` 全部零变化 ⇒ §70.62 四窗基线与 §70.53/§70.62 四窗表**不用重跑**。
+
+**读数边界**：
+- 只涉及 `cash_mode=False` / `long_short=True` 的 run。`engine_gate` 不传 `cash_mode`
+  （`grep` 零命中）⇒ 门禁读数不受影响。
+- `regime_adx` 缺 `adx_filter` 这条在**两条支路**上都成立，代价是「现金支路 + 只设
+  `regime_adx`」的存量研究臂读数：那些 run 的 `regime_scale` 从未生效过（`regime_adx` 有值、
+  进 cfg、`selection_policy` 里也存着，就是 `market_adx` 恒 `None`）。**不可换算，只能重跑**。
+
+**纪律**：
+- **69** 「此支路不支持」必须由**清单**驱动，不能靠逐个 `if` 补告警：手挑字段必然漏第 N+1 个
+  （104 的正式落点）。清单只有一处，新增旋钮加一行，告警自动带上。
+- **70** 一个旋钮的「默认值」也是它契约的一部分：清单里存默认值，判据是 `值 != 默认`
+  ——否则默认值也会被报成「请求了但没生效」，告警立刻变成噪声。反过来，**改默认值 = 改这条
+  告警的触发边界**，要同步清单。
+- **71** 成对判据：这族旋钮的验收必须同时要求「净值逐位不变」（确实不生效）与「必须打出告警」
+  （不再静默）。只测其一都会漏——前者单独测会把「实现好了」误判成「还是死的」，后者单独测
+  会让「告警打出来了但旋钮其实生效」混过去。旋钮哪天真的实现，前者立刻翻红，强制删清单项。
+- **72** 父/子参数：告警只报父旋钮，子参数随父走。否则 `vol_target_lo/hi/window` 三个默认值
+  一起报，用户读到的是一条噪声墙而不是「哪四个功能不生效」。
+
+**回归**：`tests/test_engine_vector_dead_knobs.py`（17 项：清单单一来源与字段名真实性、
+生效旋钮反向守门、4 个旋钮 × （净值逐位不变 + 必须告警）、默认值不刷屏、现金支路不误报、
+现金支路阳性对照 ×2、`regime_adx` 缺 `adx_filter` 失效但告警、`position_scale` 仍生效、
+告警正文不许手写旋钮名的结构守卫）。
+
+| **GE** | 权重向量支路上四族功能旋钮静默失效（`chandelier_mult` / `regime_adx`+`regime_scale` / `vol_target_annual` 等 / `max_swaps`）：有值、进 cfg、无告警、净值逐位不变；且 `regime_adx` 离开 `adx_filter` 时连现金支路也不生效 | 已修（`_VECTOR_DEAD_KNOBS` 单一来源 + 只报被显式请求的旋钮；`prepare.py` 补「缺 adx_filter」告警；两支路净值逐位不变为设计约束，生产默认 `cash_mode=True` 零变化；tests/test_engine_vector_dead_knobs.py 17 项） |
