@@ -62,7 +62,8 @@ class _CashExecutionAdapter:
         self.limit_down = limit_down
         self.dates = dates
         self.buy_cost = float(buy_cost)
-        self.sell_cost = float(sell_cost)
+        # sell_cost 可以是标量，也可以是与 dates 等长的逐日费率数组（印花税法定分段）。
+        self.sell_cost = sell_cost
         self.lot_size = int(lot_size)
         self.slippage = float(slippage_bps) / 1e4
         self.max_participation = float(max_participation)
@@ -84,6 +85,23 @@ class _CashExecutionAdapter:
 
     def _fee(self, amount: float, rate: float) -> float:
         return max(amount * rate, self.min_commission) if amount > 0 else 0.0
+
+    def sell_rate(self, exec_idx: int) -> float:
+        """取该执行日的卖出全价费率（标量费率或逐日数组）。
+
+        逐日数组来自 ``trading_config.sell_cost_series``：印花税 2023-08-28 起由万10
+        减半至万5，用一个常数收全价会在该日之后每边多扣 0.0005。数组长度与
+        ``dates`` 相等；越界（理论上不会发生）退回最后一档并打可见告警。
+        """
+        sc = self.sell_cost
+        if isinstance(sc, np.ndarray):
+            idx = int(exec_idx)
+            if idx < 0 or idx >= len(sc):
+                print(f"警告: sell_cost 逐日数组越界（exec_idx={idx}, len={len(sc)}），"
+                      f"按最后一档计费")
+                idx = min(max(idx, 0), len(sc) - 1)
+            return float(sc[idx])
+        return float(sc)
 
     def execute_stop_losses(
         self,
@@ -111,7 +129,7 @@ class _CashExecutionAdapter:
                 continue
             px = float(self.open_mat[exec_idx, k]) * (1.0 - self.slippage - self.spread)
             amount = shares * px
-            fee = self._fee(amount, self.sell_cost)
+            fee = self._fee(amount, self.sell_rate(exec_idx))
             result.cash += amount - fee
             result.positions.pop(k)
             result.sell_amount += amount
@@ -189,7 +207,7 @@ class StockExecutionAdapter(_CashExecutionAdapter):
                                   if np.isfinite(self.am20_mat[signal_idx, k]) else None)
             px *= (1.0 - impact)
             amount = shares * px
-            fee = self._fee(amount, self.sell_cost)
+            fee = self._fee(amount, self.sell_rate(exec_idx))
             result.cash += amount - fee
             result.sell_amount += amount
             result.positions.pop(k)
@@ -244,7 +262,7 @@ class StockExecutionAdapter(_CashExecutionAdapter):
                                       if np.isfinite(self.am20_mat[signal_idx, k]) else None)
                 px *= (1.0 - impact)
                 amount = shares_sell * px
-                fee = self._fee(amount, self.sell_cost)
+                fee = self._fee(amount, self.sell_rate(exec_idx))
                 result.cash += amount - fee
                 result.sell_amount += amount
                 # 差额按整手向下且目标权重 > 0，卖出股数严格小于持仓股数，

@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from .factors import _compute_adx, _compute_atr
+from .. import trading_config
 from ..assets import STOCK_PROFILE
 from ..limit import build_limit_flags
 from ..selection import PortfolioBuilder, SelectionPolicy
@@ -124,6 +125,8 @@ def _prepare_backtest(cfg) -> dict:
     weight_band = cfg.weight_band
     adjust_corporate_actions = bool(
         getattr(cfg, "adjust_corporate_actions", False))
+    statutory_stamp_duty = bool(
+        getattr(cfg, "statutory_stamp_duty", True))
     selection_mode = cfg.selection_mode
     selection_pct = cfg.selection_pct
     min_positions = cfg.min_positions
@@ -272,6 +275,12 @@ def _prepare_backtest(cfg) -> dict:
     valid_open = ~np.isnan(open_mat) & (open_mat > 0)
 
     dates = close.index
+    # 卖出费率逐日解析（缺陷 EY）：印花税是**卖出单边**征收、税率由法定调整过一次
+    # （2023-08-28 由万10 减半至万5），而 SELL_COST 一直是一个常数全价（万12.5）
+    # ⇒ 2023-08-28 之后每 1 元卖出多扣 0.0005。只在股票腿、调用方没显式钉死费率、
+    # 且开关打开时按日期解析；否则 sell_cost 保持标量，与 2026-12-06 之前逐位相同。
+    if profile.asset_type == "stock" and statutory_stamp_duty:
+        sell_cost = trading_config.sell_cost_series(dates, sell_cost)
     T, K = close.shape
     if T < 5:
         raise ValueError("数据区间太短")

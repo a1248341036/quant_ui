@@ -16,7 +16,19 @@ from __future__ import annotations
 # ── 核心交易参数 ──
 CAPITAL: float = 100_000.0          # 初始资金（10万）
 BUY_COST: float = 0.00025          # 买入佣金（万2.5）
-SELL_COST: float = 0.00125         # 卖出费率（万12.5，含印花税万10+佣金万2.5）
+SELL_COMMISSION: float = 0.00025   # 卖出佣金（万2.5，仅佣金，不含印花税）
+# 印花税：**卖出单边征收**，税率由法定调整过一次（2023-08-28 由千分之一减半至万分之五）。
+# 详情见下方 STAMP_DUTY_SCHEDULE 与 sell_cost_series()。
+STAMP_DUTY_SCHEDULE: tuple[tuple[str, float], ...] = (
+    ("2008-09-19", 0.0010),        # 单边征收，卖出千分之一（万10）
+    ("2023-08-28", 0.0005),        # 减半征收，卖出万分之五（万5）
+)
+# 旧口径常量：万12.5 = 佣金万2.5 + 印花税万10（**2023-08-28 之前**的法定全价）。
+# 保留它做两件事：①向后兼容既有调用方/前端默认值；②作「调用方没改费率」的哨兵
+# ——`sell_cost_series()` 见到它就按日期解析法定税率，被显式改成别的值则原样使用。
+# **不要再把它当成「当前卖出总费率」**：2023-08-28 起的法定全价是 0.00075
+# （佣金万2.5 + 印花税万5），见 docs/alphaagent_effect_diagnosis_20261203.md §70.76。
+SELL_COST: float = SELL_COMMISSION + STAMP_DUTY_SCHEDULE[0][1]   # = 0.00125
 SLIPPAGE_BPS: float = 0.0          # 固定滑点（基点）：散户小资金低频日频，滑点不计（与米筐镜像口径一致）
 MAX_PARTICIPATION: float = 0.10    # 单笔买入 <= 20日均成交额 × 此比例
 LOT_SIZE: int = 100                # 整手股数
@@ -138,6 +150,50 @@ GATE_MAX_SWAPS: int = 0                 # 每次调仓最多换入新标的数�
 # 在此之前默认保持全局组合口径 SELECTION_PCT=0.004（系统预设，非盲测冲线值）——
 # 0.003 曾被误用为默认（来自盲测段冲线，违反隔离纪律），已撤销。
 ML_GATE_SELECTION_PCT: float = 0.004   # ML 组合门禁选股宽度（先验组合口径，待 train/val 段正式选定）
+
+
+def _as_iso_date(value) -> str:
+    """把 date / datetime / pd.Timestamp / 字符串统一成 ``YYYY-MM-DD``。"""
+    if hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d")
+    return str(value)[:10]
+
+
+def stamp_duty_rate(date) -> float:
+    """返回该交易日**卖出单边**的法定印花税率。
+
+    分段常数：2023-08-28 之前 0.0010（万10），之后 0.0005（万5）。
+    早于第一段起点（2008-09-19）返回 0.0 —— 本项目面板最早 2015 年，不会走到。
+    """
+    iso = _as_iso_date(date)
+    rate = 0.0
+    for start, value in STAMP_DUTY_SCHEDULE:
+        if iso >= start:
+            rate = value
+    return rate
+
+
+def sell_cost_at(date) -> float:
+    """该交易日的卖出**全价费率** = 佣金（万2.5）+ 当日法定印花税。"""
+    return SELL_COMMISSION + stamp_duty_rate(date)
+
+
+def sell_cost_series(dates, base: float | None = None):
+    """把卖出费率解析成与 ``dates`` 等长的逐日数组（或调用方显式指定的标量）。
+
+    ``base`` 为调用方传入的 ``sell_cost``：
+      * ``None`` 或等于旧口径常量 ``SELL_COST``（万12.5） ⇒ 视为「没改费率」，
+        按 ``STAMP_DUTY_SCHEDULE`` 逐日解析法定全价；
+      * 任何其它值 ⇒ 原样返回该标量（调用方显式钉死的费率，逐位等于旧行为）。
+
+    逐日解析是必要的：四窗里 2023-05-01~2023-08-25 那段印花税仍是万10，
+    一律按万5 处理会高估约 80 天的收益。
+    """
+    import numpy as np
+
+    if base is not None and abs(float(base) - SELL_COST) > 1e-12:
+        return float(base)
+    return np.array([sell_cost_at(d) for d in dates], dtype=float)
 
 
 def defaults() -> dict:

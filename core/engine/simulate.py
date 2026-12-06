@@ -439,7 +439,11 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 buy = float(np.maximum(new_hold - hold, 0).sum())
                 sell = float(np.maximum(hold - new_hold, 0).sum())
                 turn = float(np.abs(new_hold - hold).sum() / 2.0)
-                raw = raw - buy * buy_cost - sell * sell_cost
+                # 卖出费率可能是逐日数组（印花税法定分段，缺陷 EY）。
+                sell_rate_here = (float(sell_cost[t])
+                                  if isinstance(sell_cost, np.ndarray)
+                                  else float(sell_cost))
+                raw = raw - buy * buy_cost - sell * sell_rate_here
                 sold_codes = [codes_used[k] for k in np.where((hold > 0) & (new_hold <= hold))[0] if hold[k] > 0]
                 bought_codes = [codes_used[k] for k in np.where(new_hold > hold)[0]]
                 trades.append({

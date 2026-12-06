@@ -182,6 +182,19 @@ class BacktestConfig:
     # 那里 o2o 基准是同口径的，不能一起改。
     # 回退：显式传 bench_basis_cash="open"（旧口径，仅供复现历史读数）。
     bench_basis_cash: str = "close"
+    # ── 印花税按法定分段（缺陷 EY 正解，2026-12-06 新增，默认 True）──
+    # statutory_stamp_duty：True 时卖出费率按 `trading_config.STAMP_DUTY_SCHEDULE`
+    #   逐日解析（卖出佣金万2.5 + 当日法定印花税），而不是用一个常数全价。
+    #   旧口径 `SELL_COST=0.00125` 是「佣金万2.5 + 印花税万10」，那是 **2023-08-28 之前**
+    #   的法定费率；2023-08-28 起印花税由千分之一减半至万分之五 ⇒ 法定全价 0.00075。
+    #   本仓库所有可信窗口都从 2023-05 起，其中 2023-05-01~2023-08-25 仍是万10，
+    #   因此必须**逐日**解析，不能整体改成 0.00075（那会高估这 80 天）。
+    #   四窗 A/B（§70.76）：年化 +2.80~+5.96pp、年费率降 1.68~3.13pp，
+    #   **4/4 窗同向为正、4/4 窗差值序列 HAC |t|≥2**（+3.46~+6.94）
+    #   ⇒ 记账口径错误，机制确定（纪律⑪），不是挑参数。
+    #   只作用于股票腿；ETF（免征印花税）与场外基金（申赎费阶梯）不受影响。
+    #   回退：显式传 statutory_stamp_duty=False，或显式钉一个 sell_cost 值。
+    statutory_stamp_duty: bool = True
 
 
 def run_backtest_config(cfg: BacktestConfig) -> dict:
@@ -266,6 +279,7 @@ def run_backtest(
     weight_band: float = 0.15,
     adjust_corporate_actions: bool = True,
     bench_basis_cash: str = "close",
+    statutory_stamp_duty: bool = True,
 ) -> dict:
     """事件驱动回测：T+1、一手 100 股、费用、可承载性过滤。
 
@@ -353,5 +367,6 @@ def run_backtest(
         weight_band=weight_band,
         adjust_corporate_actions=bool(adjust_corporate_actions),
         bench_basis_cash=str(bench_basis_cash or "close"),
+        statutory_stamp_duty=bool(statutory_stamp_duty),
     )
     return run_backtest_config(cfg)
