@@ -52,13 +52,16 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
     _asset_type = profile.asset_type
 
     def _default_builder(c: pd.DataFrame, a: pd.DataFrame, t: pd.DataFrame):
+        # 价格派生因子统一在 `close × adjfactor` 坐标上算（缺陷 EV）；
+        # adjf 为 None 时与旧口径逐位相同。
         return build_factor_frames(c, a, t, financial=financial_frames,
-                                   asset_type=_asset_type, volume=volume_w)
+                                   asset_type=_asset_type, volume=volume_w,
+                                   adjfactor=adjf)
 
     builder = factor_builder or _default_builder
     factors = builder(close, am20, turn20)
     _inject_pred_factor(factors, close, factor, factor_weights, external_scores)
-    _ensure_ma_cross_factor(factors, close, factor)
+    _ensure_ma_cross_factor(factors, close, factor, adjfactor=adjf)
     if factor_weights:
         # 多因子自由组合：权重合成后的得分矩阵
         combo = build_composite_factor(

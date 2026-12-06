@@ -160,6 +160,12 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
     high = pivot("high") if "high" in sub.columns else None
     low = pivot("low") if "low" in sub.columns else None
     volume_sig = pivot("volume") if "volume" in sub.columns else None
+    # 后复权因子（缺陷 EV）：预览路径与回测路径同一个口径，价格派生因子在
+    # `close × adjfactor` 上算；面板没有该列时退回原始价（与旧读数可比）。
+    adjf = pivot("adjfactor").reindex(index=close.index,
+                                     columns=close.columns) if "adjfactor" in sub.columns else None
+    if adjf is not None and not adjf.notna().any():
+        adjf = None
     adx_row = None
     if adx_filter is not None and high is not None and low is not None:
         high = high.reindex(columns=close.columns)
@@ -180,16 +186,17 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
     factors = build_factor_frames(close, am20, turn20,
                                   financial=financial_frames,
                                   asset_type=asset_type,
-                                  volume=volume_sig)
+                                  volume=volume_sig,
+                                  adjfactor=adjf)
     _inject_pred_factor(factors, close, factor, factor_weights)
-    _ensure_ma_cross_factor(factors, close, factor)
+    _ensure_ma_cross_factor(factors, close, factor, adjfactor=adjf)
     last_date = close.index[-1]
     if factor_weights:
         combo = build_composite_factor(
             close, am20, turn20, factor_weights, factor_directions,
             factor_builder=(lambda c, a, t: build_factor_frames(
                 c, a, t, financial=financial_frames,
-                asset_type=asset_type)),
+                asset_type=asset_type, adjfactor=adjf)),
             extra_factors={"pred": factors["pred"]} if "pred" in factors else None)
         row = combo.iloc[-1]
         factor = "composite"

@@ -35,27 +35,49 @@ def _compute_adx(high: pd.DataFrame, low: pd.DataFrame, close: pd.DataFrame,
     return dx.rolling(period).mean()
 
 
+def _price_frames(close: pd.DataFrame,
+                  adjfactor: pd.DataFrame | None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """返回（原始价, 因子计价价）。
+
+    `close` 是**未复权**原始价（缺陷 EC 定的口径：成交与估值都走原始价，一条记账链），
+    但因子定义是**收益率类**运算，拿原始价会把除权除息/送转的 ex-date 跳空读成真实涨跌
+    （一次 10 转 10 ⇒ mom20 读出 −50%，缺陷 EV）。所以因子一律在建仓价坐标
+    `close × adjfactor` 上算——与 `core.performance.total_return_close` 同一实现，
+    不复制算法；没有 adjfactor 时原样返回（qfq 面板/基金净值面板口径不变）。
+    """
+    if adjfactor is None:
+        return close, close
+    from ..performance import total_return_close
+    return close, total_return_close(close, adjfactor)
+
+
 def build_factor_frames(close: pd.DataFrame, am20: pd.DataFrame,
                         turn20: pd.DataFrame,
                         financial: dict[str, pd.DataFrame] | None = None,
                         asset_type: str = "stock",
                         volume: pd.DataFrame | None = None,
+                        adjfactor: pd.DataFrame | None = None,
                         ) -> dict[str, pd.DataFrame]:
     """构建因子矩阵。
 
     asset_type 控制因子集：
     - stock/etf：全量因子（量价 + 财务）
     - fund_nav：跳过 turn20/am20（恒 1.0 无区分度），新增净值专属因子
+
+    adjfactor: 后复权因子（水平矩阵，`prepare` 导出）。给了就按 `close × adjfactor`
+    算全部价格派生因子，避免除权跳空污染（缺陷 EV / §70.73）；不给则用原始价，
+    与 2026-12-06 之前读数可比。
     """
-    mom20 = close.pct_change(20, fill_method=None)
-    mom60 = close.pct_change(60, fill_method=None)
-    vol20 = close.pct_change(fill_method=None).rolling(20).std().reindex_like(am20)
+    close, px = _price_frames(close, adjfactor)
+    mom20 = px.pct_change(20, fill_method=None)
+    mom60 = px.pct_change(60, fill_method=None)
+    vol20 = px.pct_change(fill_method=None).rolling(20).std().reindex_like(am20)
     # 双均线交叉：短期均线相对长期均线的乖离率。
-    ma_cross5_10 = (close.rolling(5).mean() / close.rolling(10).mean() - 1.0)
-    ma_cross5_20 = (close.rolling(5).mean() / close.rolling(20).mean() - 1.0)
-    ma_cross10_30 = (close.rolling(10).mean() / close.rolling(30).mean() - 1.0)
-    ma_cross20_30 = (close.rolling(20).mean() / close.rolling(30).mean() - 1.0)
-    ma_cross20_60 = (close.rolling(20).mean() / close.rolling(60).mean() - 1.0)
+    ma_cross5_10 = (px.rolling(5).mean() / px.rolling(10).mean() - 1.0)
+    ma_cross5_20 = (px.rolling(5).mean() / px.rolling(20).mean() - 1.0)
+    ma_cross10_30 = (px.rolling(10).mean() / px.rolling(30).mean() - 1.0)
+    ma_cross20_30 = (px.rolling(20).mean() / px.rolling(30).mean() - 1.0)
+    ma_cross20_60 = (px.rolling(20).mean() / px.rolling(60).mean() - 1.0)
 
     if asset_type == "fund_nav":
         # 基金净值专属因子（纯净值计算，无需额外数据源）
@@ -63,11 +85,11 @@ def build_factor_frames(close: pd.DataFrame, am20: pd.DataFrame,
         def _rolling_mdd(s: pd.Series, w: int) -> pd.Series:
             roll_max = s.rolling(w, min_periods=1).max()
             return (s / roll_max - 1.0)
-        mdd20 = close.apply(lambda c: _rolling_mdd(c, 20)).reindex_like(am20)
-        mdd60 = close.apply(lambda c: _rolling_mdd(c, 60)).reindex_like(am20)
+        mdd20 = px.apply(lambda c: _rolling_mdd(c, 20)).reindex_like(am20)
+        mdd60 = px.apply(lambda c: _rolling_mdd(c, 60)).reindex_like(am20)
 
         # 滚动夏普：收益/波动，选最大
-        rets = close.pct_change(fill_method=None)
+        rets = px.pct_change(fill_method=None)
         sharpe20 = (rets.rolling(20).mean() / rets.rolling(20).std()
                     ).reindex_like(am20)
         sharpe60 = (rets.rolling(60).mean() / rets.rolling(60).std()
@@ -98,7 +120,7 @@ def build_factor_frames(close: pd.DataFrame, am20: pd.DataFrame,
                     return np.nan
                 return float((ss_xy ** 2) / (x_var * ss_yy))
             return s.rolling(w, min_periods=w).apply(_r2, raw=False)
-        nav_stability = close.apply(lambda c: _rolling_r2(c, 60)).reindex_like(am20)
+        nav_stability = px.apply(lambda c: _rolling_r2(c, 60)).reindex_like(am20)
 
         # composite 用低波动 + 低回撤。mdd20 为负数，排名后取反，
         # 使回撤越小（越接近 0）得分越低。
@@ -126,7 +148,7 @@ def build_factor_frames(close: pd.DataFrame, am20: pd.DataFrame,
         # 股票/ETF：全量因子
         composite = am20.rank(axis=1) + vol20.rank(axis=1)
         # 趋势突破强度：收盘相对前20日最高价的突破幅度，>0 表示创20日新高
-        brk20 = close / close.shift(1).rolling(20).max() - 1.0
+        brk20 = px / px.shift(1).rolling(20).max() - 1.0
         frames = {
             "mom20": mom20,
             "mom60": mom60,
@@ -214,16 +236,22 @@ def build_composite_factor(
 
 
 def _ensure_ma_cross_factor(factors: dict, close: pd.DataFrame,
-                            factor: str) -> dict:
-    """参数化双均线因子 ma_cross{fast}_{slow}（如 10/120）动态补齐。"""
+                            factor: str,
+                            adjfactor: pd.DataFrame | None = None) -> dict:
+    """参数化双均线因子 ma_cross{fast}_{slow}（如 10/120）动态补齐。
+
+    与 `build_factor_frames` 同口径：给了 adjfactor 就在 `close × adjfactor` 上算
+    （缺陷 EV），否则用原始价。
+    """
     if factor in factors:
         return factors
     m = re.fullmatch(r"ma_cross(\d{1,3})_(\d{1,3})", factor)
     if m is not None:
         fast, slow = int(m.group(1)), int(m.group(2))
         if 1 <= fast < slow <= 500:
-            factors[factor] = (close.rolling(fast).mean()
-                               / close.rolling(slow).mean() - 1.0)
+            _, px = _price_frames(close, adjfactor)
+            factors[factor] = (px.rolling(fast).mean()
+                               / px.rolling(slow).mean() - 1.0)
     return factors
 
 
