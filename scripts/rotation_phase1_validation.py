@@ -43,6 +43,7 @@ from alphaagent.factor.evaluation.context import EvaluationContext  # noqa: E402
 from alphaagent.factor.evaluation.plugins import state_conditional_ic  # noqa: E402
 from alphaagent.factor.evaluation.profile import EvaluationProfile  # noqa: E402
 from alphaagent.factor.mining.rotation.registry import RotationRegistry  # noqa: E402
+from core.performance import total_return_close  # noqa: E402
 from core.risk_model import build_exposures, factor_returns  # noqa: E402
 from core.rotation.compiler import (  # noqa: E402
     default_blind_start,
@@ -62,6 +63,9 @@ PANEL_CANDIDATES = [
 NEEDED = [
     "close", "amount", "turnover_rate", "ret", "pb", "exp_roe",
     "float_cap", "industry_sw_l1", "mgn_balance", "label_5d_close_to_close",
+    # 后复权因子：style carrier 的价格派生量换总回报坐标用（缺陷 EX / §70.75）。
+    # 旧面板没有这一列时 _style_beta_from_panel 打可见告警退回原始价口径。
+    "adjfactor",
 ]
 
 
@@ -124,6 +128,13 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _style_beta_from_panel(panel: pd.DataFrame, window: int) -> pd.DataFrame:
+    """市场级风格因子收益（canonical carrier 的来源）。
+
+    **价格派生量必须走总回报坐标**（缺陷 EX / §70.75）：`mom20`、`vol20` 两个风格
+    暴露与 `rets`（截面 OLS 因变量）原先都用未复权 `close`，除权除息/送转的 ex-date
+    跳空被读成真实收益；一次 10 转 10 在回归里就是一个 −50% 的杠杆点。面板缺
+    `adjfactor` 时打可见告警并退回旧口径（纪律⑭），否则静默污染 `style_state`。
+    """
     close = _pivot(panel, "close")
 
     def _align(m: pd.DataFrame) -> pd.DataFrame:
@@ -133,23 +144,31 @@ def _style_beta_from_panel(panel: pd.DataFrame, window: int) -> pd.DataFrame:
     turn = _align(_pivot(panel, "turnover_rate"))
     pb = _align(_pivot(panel, "pb"))
     roe = _align(_pivot(panel, "exp_roe"))
+    adjfactor = None
+    if "adjfactor" in panel.columns:
+        adjfactor = _align(_pivot(panel, "adjfactor"))
+    else:
+        print("[WARN] 面板缺 adjfactor 列 → style carrier 退回原始价口径，"
+              "除权除息日的状态判定会被污染（缺陷 EX）")
+    px = total_return_close(close, adjfactor)
     minp = max(5, window // 2)
     am20 = amount.rolling(window, min_periods=minp).mean()
     turn20 = turn.rolling(window, min_periods=minp).mean()
-    mom20 = close / close.shift(window) - 1.0
-    vol20 = close.pct_change(fill_method=None).rolling(window, min_periods=minp).std()
+    mom20 = px / px.shift(window) - 1.0
+    vol20 = px.pct_change(fill_method=None).rolling(window, min_periods=minp).std()
     del amount, turn
     gc.collect()
 
     X, names = build_exposures(
-        close.to_numpy(), am20.to_numpy(), turn20.to_numpy(),
-        mom20.to_numpy(), vol20.to_numpy(),
-        pb=pb.to_numpy(), growth=roe.to_numpy(),
+        px.to_numpy(dtype=float), am20.to_numpy(dtype=float),
+        turn20.to_numpy(dtype=float),
+        mom20.to_numpy(dtype=float), vol20.to_numpy(dtype=float),
+        pb=pb.to_numpy(dtype=float), growth=roe.to_numpy(dtype=float),
         industry_map=None, codes=list(close.columns),
     )
-    rets = close.pct_change(fill_method=None).to_numpy()
+    rets = px.pct_change(fill_method=None).to_numpy(dtype=float)
     beta, _ = factor_returns(rets, X)
-    del X, rets, am20, turn20, mom20, vol20, pb, roe
+    del X, rets, am20, turn20, mom20, vol20, pb, roe, px
     gc.collect()
     return pd.DataFrame(beta, index=close.index, columns=names)
 

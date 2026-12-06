@@ -37,6 +37,7 @@ import pandas as pd
 
 from alphaagent.data.adapters.cnequity import bse_excluded_prefixes
 from alphaagent.data.adapters.registry import DataSourcePlugin
+from core.performance import total_return_close
 from core.risk_model import build_exposures, factor_returns
 from core.rotation.compiler import compile_design
 from core.rotation.style_regime import canonical_design, compute_states
@@ -86,6 +87,60 @@ def _align(wide: pd.DataFrame, ref: pd.DataFrame) -> pd.DataFrame:
     return wide.reindex(index=ref.index, columns=ref.columns).astype(np.float64)
 
 
+def _style_carrier(
+    px: pd.DataFrame,
+    amount: pd.DataFrame,
+    turnover: pd.DataFrame,
+    float_cap: pd.DataFrame,
+    pb: pd.DataFrame,
+    roe: pd.DataFrame,
+    *,
+    style_window: int = STYLE_WINDOW_DAYS,
+) -> pd.DataFrame:
+    """由**已对齐**的宽表算 canonical carrier（纯函数，``px`` 须已在目标计价坐标）。
+
+    返回列 ``size_proxy`` / ``value_growth_spread``，索引 = 交易日。
+    调用方负责把 ``px`` 换到总回报坐标（``total_return_close``）——本函数只管
+    "给定价格矩阵算风格收益"，不猜坐标，便于单测直接对撞两种坐标下的 carrier。
+    """
+    minp = max(5, style_window // 2)
+    am20 = amount.rolling(style_window, min_periods=minp).mean()
+    turn20 = turnover.rolling(style_window, min_periods=minp).mean()
+    mom20 = px / px.shift(style_window) - 1.0
+    vol20 = px.pct_change(fill_method=None).rolling(style_window, min_periods=minp).std()
+
+    X, names = build_exposures(
+        px.to_numpy(dtype=float),  # close 位置只用于取 (T, K) 形状
+        am20.to_numpy(dtype=float),
+        turn20.to_numpy(dtype=float),
+        mom20.to_numpy(dtype=float),
+        vol20.to_numpy(dtype=float),
+        pb=pb.to_numpy(dtype=float),
+        growth=roe.to_numpy(dtype=float),  # exp_roe 作成长代理（同 validation）
+        industry_map=None,
+        codes=list(px.columns),
+    )
+    rets = px.pct_change(fill_method=None).to_numpy(dtype=float)
+    beta, _ = factor_returns(rets, X)
+    del X, rets, am20, turn20, mom20, vol20
+    style_beta = pd.DataFrame(beta, index=px.index, columns=names)
+    if not {"value", "growth"} <= set(style_beta.columns):
+        raise ValueError(
+            f"style_state: 风格因子收益缺 value/growth（实际: {sorted(style_beta.columns)}）"
+        )
+
+    # size 维：float_cap 截面 log 中位数日变化率（绝对口径不影响日变化率）
+    logcap = np.log(np.maximum(float_cap.to_numpy(dtype=float), 1e-9))
+    size_proxy = pd.Series(
+        np.nanmedian(logcap, axis=1), index=px.index, name="size_proxy"
+    ).pct_change()
+    return pd.DataFrame(
+        {"size_proxy": size_proxy,
+         "value_growth_spread": style_beta["value"] - style_beta["growth"]},
+        index=px.index,
+    )
+
+
 def _state_from_wide(
     close: pd.DataFrame,
     amount: pd.DataFrame,
@@ -94,6 +149,7 @@ def _state_from_wide(
     pb: pd.DataFrame,
     roe: pd.DataFrame,
     *,
+    adjfactor: pd.DataFrame | None = None,
     style_window: int = STYLE_WINDOW_DAYS,
 ) -> pd.Series:
     """从对齐的宽表计算逐日 canonical ``style_state`` 数值码（纯函数）。
@@ -101,6 +157,13 @@ def _state_from_wide(
     与 validation 的 ``_style_beta_from_panel`` 同口径：先做滚动风格暴露 +
     逐日横截面回归得到 value/growth 因子收益，再按 canonical 设计算出状态；
     输出 Series 以交易日为索引，UNKNOWN→NaN。纯函数便于用合成数据做单测。
+
+    ``adjfactor``（后复权因子宽表）非 None 时，**三处价格派生量全部换到总回报
+    坐标**（``close × adjfactor``，缺陷 EX / §70.75）：``mom20``、``vol20`` 两个
+    风格暴露，以及 ``rets``（逐日截面 OLS 的因变量）。原始价上的除权除息/送转
+    ex-date 跳空会被读成真实收益 ⇒ 一次性 10 转 10 在回归里就是一个 −50% 的
+    杠杆点，把当日的 value/growth 风格收益撬歪，而 ``style_state`` 是
+    ``state_conditional_ic`` 的分组键。不传 = 旧口径（qfq 面板无需换算）。
     """
     if close.empty or close.shape[1] == 0:
         raise ValueError("style_state: 无可用行情数据")
@@ -112,42 +175,10 @@ def _state_from_wide(
     pb = _align(pb, close)
     roe = _align(roe, close)
 
-    minp = max(5, style_window // 2)
-    am20 = amount.rolling(style_window, min_periods=minp).mean()
-    turn20 = turnover.rolling(style_window, min_periods=minp).mean()
-    mom20 = close / close.shift(style_window) - 1.0
-    vol20 = close.pct_change(fill_method=None).rolling(style_window, min_periods=minp).std()
-
-    X, names = build_exposures(
-        close.to_numpy(dtype=float),
-        am20.to_numpy(dtype=float),
-        turn20.to_numpy(dtype=float),
-        mom20.to_numpy(dtype=float),
-        vol20.to_numpy(dtype=float),
-        pb=pb.to_numpy(dtype=float),
-        growth=roe.to_numpy(dtype=float),  # exp_roe 作成长代理（同 validation）
-        industry_map=None,
-        codes=list(close.columns),
-    )
-    rets = close.pct_change(fill_method=None).to_numpy(dtype=float)
-    beta, _ = factor_returns(rets, X)
-    del X, rets, am20, turn20, mom20, vol20
-    style_beta = pd.DataFrame(beta, index=close.index, columns=names)
-
-    # size 维：float_cap 截面 log 中位数日变化率（绝对口径不影响日变化率）
-    logcap = np.log(np.maximum(float_cap.to_numpy(dtype=float), 1e-9))
-    size_proxy = pd.Series(
-        np.nanmedian(logcap, axis=1), index=close.index, name="size_proxy"
-    ).pct_change()
-    if not {"value", "growth"} <= set(style_beta.columns):
-        raise ValueError(
-            f"style_state: 风格因子收益缺 value/growth（实际: {sorted(style_beta.columns)}）"
-        )
-    value_growth_spread = style_beta["value"] - style_beta["growth"]
-    carrier = pd.DataFrame(
-        {"size_proxy": size_proxy, "value_growth_spread": value_growth_spread},
-        index=close.index,
-    )
+    # 价格派生量统一走总回报坐标（缺陷 EX）；adjfactor=None 时 px is close。
+    px = total_return_close(close, adjfactor)
+    carrier = _style_carrier(px, amount, turnover, float_cap, pb, roe,
+                             style_window=style_window)
     compiled = compile_design(canonical_design(), mode="technical")
     states = compute_states(compiled, carrier).states
     return states.map(_STATE_CODES).astype(np.float64).rename("style_state")
@@ -221,8 +252,19 @@ def load(
         pb = _pivot(swd, "pb")
         roe = _pivot(exp, "exp_roe")
 
+        # 后复权因子：给价格派生量换总回报坐标用（缺陷 EX）。缺列时按缺值处理，
+        # 由 _state_from_wide 打告警并退回原始价口径（纪律⑭ 退化必须可见）。
+        if "adjfactor" in swd.columns:
+            adjfactor = _pivot(swd, "adjfactor")
+        else:
+            adjfactor = None
+            logger.warning(
+                "style_state adapter: stock_daily_wide 缺 adjfactor 列 → "
+                "mom20/vol20/截面收益退回原始价口径，除权除息日的状态判定会被污染"
+            )
+
         market_state = _state_from_wide(
-            close, amount, turnover, float_cap, pb, roe
+            close, amount, turnover, float_cap, pb, roe, adjfactor=adjfactor
         )
         # swd 是外部原始宽表，reader 不做 PK 去重：剔重后再做广播网格，
         # 否则重复 (trade_date, ts_code) 会把下游 panel 行数成倍放大。
