@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**186 个缺陷编号**、**24 条复核问**。
+当前收录：**187 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -207,6 +207,7 @@
 | **HL** | 现金支路的成本只在 trades_detail（按日表缺列），权重支路（cash_mode=False / long_short=True）按权重向量撮合、不产逐笔成交 ⇒ 下游一切 Σ trades_detail.fee 事后分账在该支路恒为 0：净值已扣佣金/印花税/滑点/点差，读数却报年成本 0.00%（实测 B 臂 5.86% → 0.00%，净值比零成本臂低 4.4pp）。融券费另需单列，否则与成交费汇总时双算 | 已修：simulate.py 两支路统一发 trades[*]["fee"]（元；权重支路乘当期权益，另留 fee_pct 比例列）+ _fee_since() 单一取数实现（纪律 116）+ borrow_fee_total 单列；result.py 新增 result["cost"]（fee_total/fee_annual_pct/fee_annual_pct_incl_borrow/fee_days/branch/fee_basis + 口径说明，纪律 79）；nav/metrics 逐位不变（四臂末净值与修前完全相同）；回归 tests/test_engine_cost_reporting.py（6 项）；复现 artifacts\_tmp\probe_hl_cost.py | [:L23179](alphaagent_effect_diagnosis_20261203.md#L23179) |
 | **HM** | §70.137 落地的 result["cost"]（两支路成本读数）没有任何消费者：/api/backtest/backtest、/api/backtest/compare、backtest_archive.save_run(summary)、QuantStats 报告全部不带 ⇒ 页面与历史 run 都读不到年成本/融券费，只能靠「再跑一遍零成本对照相减」；对比页缺成本列 ⇒ 高换手策略被系统性高估。修前 grep -c 'res\["cost"\]' backend/routers/backtest.py = 0 | 已修：新增 _cost_payload（NaN/inf→None + 口径标签原样 + 缺列显式 available=False），单策略响应/对比 items/QuantStats 标题三处接上，归档 summary 落 fee_annual_pct/fee_basis/cost_available（历史 run 可区分「没测」与「为零」）；回归 tests/test_backtest_router_cost.py（7 项）；复现 artifacts\_tmp\probe_hm_payload.py | [:L23270](alphaagent_effect_diagnosis_20261203.md#L23270) |
 | **HN** | HM 落地的 cost 仍无前端消费者（修前 grep -c 'fee_annual_pct' static/src/ = 0）；且前端指标单位表是手抄件：超额年化/夏普/超额夏普 漏登记（头条超额印成 0.32）、卡玛 误当百分比（1.23 印成 123.00%）、历史详情用 num() 全量渲染（43.21% 印成 0.4321） | 已修：format.js 收口成 classifyKey 单一判据 + 显式登记补齐 + 后缀兜底；History 详情改 metricText、列表新增「年成本」列（缺列显示「未测」）；Backtest 新增成本卡（含支路口径与 available 说明）；回归 tests/test_frontend_metric_format.py（7 项，键集由真实函数调用生成）；复现 artifacts\_tmp\probe_hn_format.mjs / probe_hn_vue.cjs | [:L23360](alphaagent_effect_diagnosis_20261203.md#L23360) |
+| **HO** | 成本读数（HL→HM→HN 三修才到页面）从不带换手：cost 无换手键、归档 summary 无换手键、前端无换手位 ⇒ 页面把 max_swaps=1 的年成本 0.04% 印成「降本成功」（§70.39 已证那是冻结组合，超额两窗 −25.52pp / −15.50pp）。合成四臂实测冻结臂成本 −2.78pp 同时换手 −35%（40.56×→26.48×） | 已修：引擎 cost 汇总 trades.turnover（分母=净值天数，年化×244）+ turnover_available；归档 summary（主回测 + 对比页）落换手；format.js::turnoverText + 回测页成本卡「年换手」格 + 历史页「年成本」列内联换手；回归 tests/test_cost_turnover.py（5 项）；复现 artifacts\_tmp\probe_ho_turnover.py / probe_ho_fmt.mjs | [:L23451](alphaagent_effect_diagnosis_20261203.md#L23451) |
 
 ## 复核清单（§36.7）
 
