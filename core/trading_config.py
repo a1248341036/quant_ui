@@ -105,6 +105,13 @@ BACKTEST_SELL_DOWN_TO_TARGET: bool = False  # 目标权重是「目标市值」�
 # 引擎 `BacktestConfig.exclude_st` 默认仍是 False（历史逐位可比），
 # 二者不同源是**故意的**：改页面口径不等于改引擎基线。
 BACKTEST_EXCLUDE_ST: bool = True
+# 除权除息记账与基准估值边界（缺陷 GJ，§70.113）：这两项此前**只在引擎 dataclass
+# 里**有默认（`adjust_corporate_actions=True` / `bench_basis_cash="close"`），
+# `core/paper/` 一个字都没提 ⇒ 模拟盘靠「恰好等于引擎默认」与页面保持一致。
+# 那是运气不是口径：谁动一次 dataclass 默认，模拟盘就静默漂移（缺陷 GI 的形态）。
+# 这里给出配置中心常量，模拟盘与页面都从这里取，且可被账户 `risk_config` 显式覆盖。
+BACKTEST_ADJUST_CORPORATE_ACTIONS: bool = True
+BACKTEST_BENCH_BASIS_CASH: str = "close"  # "close"=收盘对收盘（与净值同边界）/"open"=旧口径
 
 # ── ETF / 基金覆盖（当用户未显式指定时）──
 ETF_BUY_COST: float = 0.0003       # ETF 买入费率（万3）

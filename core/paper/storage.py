@@ -32,16 +32,32 @@ PAPER_FILE = PAPER_DIR / "paper_store.json"
 #      写入即对齐回测页默认，从此两边可比。
 #   ③ `risk_caliber()` 把**生效口径 + 与回测页默认的差异**随读数返回（纪律 79：
 #      结构性差异只能「显式 + 随读数走」，静默回落的后果是用户以为两个页面在讲同一件事）。
-PAPER_CALIBER_KEYS: tuple[str, ...] = ("buffer_ratio", "no_trade_band")
+PAPER_CALIBER_KEYS: tuple[str, ...] = (
+    "buffer_ratio",
+    "no_trade_band",
+    # 缺陷 GJ（§70.113）：下面三项此前**一个都没接进引擎**——`core/paper/` 全目录
+    # grep `exclude_st` / `adjust_corporate_actions` / `bench_basis_cash` 命中 0，
+    # 模拟盘吃的是引擎 dataclass 默认（False / True / "close"）。
+    # `exclude_st` 恰好与页面默认（`BACKTEST_EXCLUDE_ST=True`）相反 ⇒
+    # **模拟盘在实盘买不到的名字上建仓**（GG 四窗 A/B：超额差 −29.19/−12.22/−18.13/−13.86pp，
+    # 4/4 同窗同号，最长 3.07 年窗 HAC t=−2.49）；另两项只是「碰巧一致」，
+    # 账户想复现老读数而显式写 None/False 时同样被静默丢掉（纪律 63）。
+    "exclude_st",
+    "adjust_corporate_actions",
+    "bench_basis_cash",
+)
 
 # 回测页/交付门禁的参照口径（唯一真源在 trading_config，不在这里重写字面量）。
-BACKTEST_REFERENCE_CALIBER: dict[str, float] = {
+BACKTEST_REFERENCE_CALIBER: dict[str, Any] = {
     "buffer_ratio": float(trading_config.BACKTEST_BUFFER_RATIO),
     "no_trade_band": float(trading_config.BACKTEST_NO_TRADE_BAND),
+    "exclude_st": bool(trading_config.BACKTEST_EXCLUDE_ST),
+    "adjust_corporate_actions": bool(trading_config.BACKTEST_ADJUST_CORPORATE_ACTIONS),
+    "bench_basis_cash": str(trading_config.BACKTEST_BENCH_BASIS_CASH),
 }
 
 # 新建账户默认写入的口径 = 回测页默认（存量账户不受影响，见上面 ①）。
-NEW_ACCOUNT_RISK_CALIBER: dict[str, float] = dict(BACKTEST_REFERENCE_CALIBER)
+NEW_ACCOUNT_RISK_CALIBER: dict[str, Any] = dict(BACKTEST_REFERENCE_CALIBER)
 
 DEFAULT_RISK = {
     "buy_cost": trading_config.BUY_COST,
@@ -75,23 +91,47 @@ DEFAULT_RISK = {
     # NEW_ACCOUNT_RISK_CALIBER 覆盖成量产口径（缺陷 GI，见文件顶部注释）。
     "buffer_ratio": 0.0,
     "no_trade_band": 0.0,
+    # 可买集合与记账口径（缺陷 GJ）：**默认值 = 引擎 dataclass 默认**，
+    # 即「模拟盘历史上一直在用的那套」，所以登记这两个键不改变任何存量账户的读数
+    # （登记的意义是让它可被 `risk_config` 覆盖 + 能被 `risk_caliber` 看见）。
+    #   · `exclude_st=False`：历史模拟盘不剔 ST（与页面/门禁的 True 相反 ⇒ 会告警）；
+    #   · `adjust_corporate_actions=True`：除权除息按股数缩放（EC，§70.52）；
+    #   · `bench_basis_cash="close"`：基准收盘对收盘（EJ，§70.63）。
+    "exclude_st": False,
+    "adjust_corporate_actions": True,
+    "bench_basis_cash": "close",
 }
 
 
+def _caliber_value(key: str, raw: Any) -> Any:
+    """按参照口径的类型归一账户生效值（缺陷 GJ）。
+
+    原来所有键一律 `float(...)`，只够表达两个浮点旋钮；`exclude_st` 是布尔、
+    `bench_basis_cash` 是字符串，统一 `float()` 会把 True 变成 1.0、把 "close" 崩掉。
+    归一目标类型取自 `BACKTEST_REFERENCE_CALIBER[key]`（单一真源）。
+    """
+    ref = BACKTEST_REFERENCE_CALIBER[key]
+    if isinstance(ref, bool):
+        # 显式 `False` 是值，不许 `or` 掉（AGENTS 红线 2）。
+        return bool(raw) if raw is not None else False
+    if isinstance(ref, str):
+        return str(raw) if raw is not None else ref
+    return float(raw) if raw is not None else 0.0
+
+
 def risk_caliber(risk_config: dict | None, engine: str = "paper_replay") -> dict:
-    """返回账户**生效**的调仓口径，以及与回测页默认的差异（缺陷 GI）。
+    """返回账户**生效**的调仓口径，以及与回测页默认的差异（缺陷 GI / GJ）。
 
     读的合并顺序与 `rebalance` 完全一致（`DEFAULT_RISK` 兜底 + 账户存档覆盖），
     所以这里的数字就是撮合时真正用的数字；`matches_backtest_default=False` 表示
     该账户的净值曲线与同参数回测**不是同一套规则**，不可同表。
     """
     risk = {**DEFAULT_RISK, **(risk_config or {})}
-    effective = {k: float(risk.get(k) if risk.get(k) is not None else 0.0)
-                 for k in PAPER_CALIBER_KEYS}
+    effective = {k: _caliber_value(k, risk.get(k)) for k in PAPER_CALIBER_KEYS}
     differences = {
         k: {"account": effective[k], "backtest_default": BACKTEST_REFERENCE_CALIBER[k]}
         for k in PAPER_CALIBER_KEYS
-        if abs(effective[k] - BACKTEST_REFERENCE_CALIBER[k]) > 1e-12
+        if effective[k] != BACKTEST_REFERENCE_CALIBER[k]
     }
     return {
         "engine": engine,

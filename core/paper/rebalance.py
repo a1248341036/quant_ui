@@ -257,6 +257,15 @@ def _run_one_event(
                           else float(trading_config.SLIPPAGE_BPS)),
             max_participation=float(risk.get("max_participation", 0.0) or 0.0),
             short_rate=0.0,
+            # 缺陷 GJ：这两个形参一直在 `run_event_backtest` 里，模拟盘此前一个都没传
+            # ⇒ 靠「恰好等于引擎默认」与页面一致。改成显式传（默认值仍等于引擎默认，
+            # 历史账户重放逐位不变），账户写 `risk_config` 就真能覆盖。
+            bench_basis=str(base["caliber"].get("bench_basis_cash")
+                            or DEFAULT_RISK["bench_basis_cash"]),
+            adjust_corporate_actions=bool(
+                base["caliber"].get("adjust_corporate_actions")
+                if base["caliber"].get("adjust_corporate_actions") is not None
+                else DEFAULT_RISK["adjust_corporate_actions"]),
             execution_profile=ETF_PROFILE if is_etf else STOCK_PROFILE,
         )
     except Exception as exc:
@@ -374,11 +383,12 @@ def _run_one_factor(
     # 缺陷 GI：生效调仓口径 + 与回测页默认的差异（随读数返回，见文件 `_run_one`）。
     caliber = risk_caliber(acc.get("risk_config"))
     if not caliber["matches_backtest_default"]:
-        print(f"[paper] 账户 {acc.get('id')}「{acc.get('name')}」调仓口径与回测页默认不一致"
-              f"（buffer_ratio {caliber['buffer_ratio']:.2f} vs "
-              f"{caliber['backtest_default']['buffer_ratio']:.2f}、"
-              f"no_trade_band {caliber['no_trade_band']:.2f} vs "
-              f"{caliber['backtest_default']['no_trade_band']:.2f}，缺陷 GI）"
+        # 缺陷 GJ：差异可能是布尔/字符串键，不再硬编码 `:.2f` 两个键。
+        _diff_txt = "、".join(
+            f"{k} {v['account']} vs {v['backtest_default']}"
+            for k, v in caliber["differences"].items())
+        print(f"[paper] 账户 {acc.get('id')}「{acc.get('name')}」口径与回测页默认不一致"
+              f"（{_diff_txt}，缺陷 GI/GJ）"
               f"——该账户净值与同参数回测不可同表", flush=True)
     # 缺陷 FV：`int(risk.get("warmup_days", 400) or 400)` 把显式 warmup_days=0
     # （不预热、直接按起始日取数）抹成 400 天 ⇒ 账户重放的起点被静默前移。
@@ -453,6 +463,14 @@ def _run_one_factor(
             # ——同一份合并顺序、同一份参照值，且下面把它随读数返回 + 不一致时告警。
             buffer_ratio=caliber["buffer_ratio"],
             no_trade_band=caliber["no_trade_band"],
+            # 缺陷 GJ（§70.113）：可买集合与记账口径。修前 `core/paper/` 对这三个键
+            # grep 命中 0，模拟盘吃的是引擎 dataclass 默认 —— `exclude_st` 恰好是
+            # **False**，而页面/门禁是 **True**（`BACKTEST_EXCLUDE_ST`）⇒
+            # 模拟盘在实盘买不到的名字上建仓（GG 四窗：超额差 12~29pp，4/4 同号）。
+            # 另两项只是「碰巧一致」，账户想复现老读数而显式写 False/"open" 时同样被丢掉。
+            exclude_st=bool(caliber["exclude_st"]),
+            adjust_corporate_actions=bool(caliber["adjust_corporate_actions"]),
+            bench_basis_cash=str(caliber["bench_basis_cash"]),
             weight_band=(float(risk["weight_band"])
                          if risk.get("weight_band") is not None else 0.15),
             position_scale=resolve_position_scale(risk),
@@ -573,14 +591,37 @@ def _run_one(
     aid = acc["id"]
     is_event = str(acc.get("strategy_type") or "factor") == "event"
     # 缺陷 GI：口径随读数走——每一条返回（含 error / dry-run）都带「这个账户跑的是哪套规则」。
-    # 事件腿没有 buffer_ratio / no_trade_band 这两条规则（候选域由策略决定），显式说明而不是留空。
+    # 缺陷 GJ：事件腿对 5 个参照口径键**逐个**回答「有没有落点」，不再笼统写一条 note
+    # （纪律 79：结构性不支持只能「显式不支持 + 随读数走」）。事件腿的现实是：
+    #   · buffer_ratio / no_trade_band：无对应规则（候选域由策略 `on_bar` 决定）；
+    #   · exclude_st：候选域是 `codes`（策略自己选），引擎侧没有可买集合过滤器；
+    #   · adjust_corporate_actions / bench_basis_cash：`run_event_backtest` **有**这两个形参，
+    #     所以它们是真生效的（下面 `_run_one_event` 会透传），不是 unsupported。
+    if is_event:
+        event_caliber = {
+            "engine": "event_replay",
+            "buffer_ratio": None,
+            "no_trade_band": None,
+            "exclude_st": None,
+            "adjust_corporate_actions": bool(
+                (acc.get("risk_config") or {}).get(
+                    "adjust_corporate_actions",
+                    DEFAULT_RISK["adjust_corporate_actions"])),
+            "bench_basis_cash": str(
+                (acc.get("risk_config") or {}).get(
+                    "bench_basis_cash", DEFAULT_RISK["bench_basis_cash"])),
+            "unsupported": {
+                "buffer_ratio": "事件腿无免调带/缓冲位规则：候选域由策略决定",
+                "no_trade_band": "事件腿无免调带/缓冲位规则：候选域由策略决定",
+                "exclude_st": "事件腿候选域=传入 codes（策略自选），引擎侧无选股集合过滤器",
+            },
+            "note": "事件腿：可买集合/调仓规则由策略代码决定，其余记账口径按 risk_config 生效",
+        }
+    else:
+        event_caliber = risk_caliber(acc.get("risk_config"))
     base = {
         "account_id": aid, "name": acc["name"], "status": acc["status"],
-        "caliber": (
-            {"engine": "event_replay", "buffer_ratio": None, "no_trade_band": None,
-             "note": "事件腿无免调带/缓冲位规则：候选域由策略决定"}
-            if is_event else risk_caliber(acc.get("risk_config"))
-        ),
+        "caliber": event_caliber,
     }
     if acc["status"] != "active":
         return {**base, "processed": "skipped", "message": "账户已暂停"}
