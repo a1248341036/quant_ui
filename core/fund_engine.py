@@ -18,9 +18,17 @@ from .execution import detect_fund_share_class
 #   · `adjust_corporate_actions`：股票腿靠 `adjfactor` 缩放股数（缺陷 EC）；
 #     基金腿没有 adjfactor，分红由 `repair_fund_nav_payouts` 在价格矩阵内
 #     前复权（缺陷 ES），不需要开关。
+#   · `exclude_st`：ST 是股票的除牌风险标记（缺陷 GG）。场外基金面板由
+#     `build_fund_panel` 从净值序列合成，**没有 `is_st` 列**，把开关传下去只会让
+#     `prepare._st_mask_from_panel` 走「掩码不可用」告警分支（缺陷 EQ 的退化判据），
+#     而基金本来就没有 ST 概念 ⇒ 登记为结构性不适用，而不是当漏项报（缺陷 GU）：
+#     修前它既不在本表、也不进 `run_fund_backtest` 形参，于是基金 universe 上
+#     `exclude_st=False` 会打出通用文案「基金腿入口未接这个旋钮」——把「不适用」
+#     报成「漏项」（纪律 63/79），并让 GF 的完整性守卫（
+#     `test_every_unextendable_knob_has_a_reason`）变红。
 FUND_STOCK_ONLY_CALIBERS: frozenset[str] = frozenset({
     "statutory_stamp_duty", "statutory_fee_split", "bench_basis_cash",
-    "adjust_corporate_actions",
+    "adjust_corporate_actions", "exclude_st",
 })
 
 
