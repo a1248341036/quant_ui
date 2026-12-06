@@ -62,6 +62,20 @@ def _resolve_scale(cfg) -> float:
     return min(max(float(raw), 0.0), 1.0)
 
 
+def _resolve_weight_band(cfg) -> float:
+    """读取减仓容差带 `weight_band`（缺陷 HX，docs §70.147）。
+
+    唯一读取入口，别在业务处写 `getattr(cfg, "weight_band", 0.15) or 0.0`
+    ——那句里声明的默认 **0.15 永远不会生效**：`None` 被 `or` 吃掉变成 **0.0**，
+    而 0.0 的语义是「一超目标就卖」（最严），方向与 0.15 相反且静默。
+    这也是 AGENTS 红线 2 的同一族（`or <默认>` 吃掉 0/None）。
+    """
+    raw = getattr(cfg, "weight_band", 0.15)
+    if raw is None:
+        return 0.15
+    return float(raw)
+
+
 def _liquidity_buyable(am_row: np.ndarray, turn_row: np.ndarray,
                        amount_q: float) -> tuple[np.ndarray, float]:
     """`am20` 非缺 + 成交额截面分位下限 + 当日有成交（缺陷 HK，docs §70.136）。
@@ -389,7 +403,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                     # 每次调仓按满额重复买入，仓位会一路顶回 100%。
                     _ps = _resolve_scale(cfg)
                     sell_down_on = bool(getattr(cfg, "sell_down_to_target", False)) or _ps < 1.0
-                    sell_band = float(getattr(cfg, "weight_band", 0.15) or 0.0)
+                    sell_band = _resolve_weight_band(cfg)
                     # 拒单顺延补位：候选全序由 builder 旁路提供（关闭时不读取）
                     rf_on = bool(getattr(cfg, "reject_fallback", False))
                     rf_fallback = (list(portfolio_builder.last_ordered)
