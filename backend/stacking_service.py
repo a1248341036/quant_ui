@@ -18,6 +18,22 @@ from alphaagent.factor.mining.memory.constants import LEGACY_ENGINE_TURNOVER_KEY
 
 ROOT = Path(__file__).resolve().parents[1]
 STACKING_ROOT = ROOT / "artifacts" / "alphaagent" / "stacking"
+
+
+def _num(params: dict[str, Any], key: str, default: float) -> float:
+    """取数值参数，**只有「没给」（None / 空串）才回落默认值**（AGENTS 红线 2）。
+
+    `params.get(key) or default` 会把合法的 **0.0 当成没给**，本仓库已因同一形态踩过两次
+    （`position_scale` / `equity_weight`）。这里 0.0 与 `max_corr=0.0`
+    （把「跨库冗余剔除阈值」压到最狠、只留 ~1 个因子）都是有意义的取值：
+    旧写法 `float(params.get("max_corr") or 0.6)` 让「请求 0.0」静默变成 0.6，
+    请求值与落盘 `params.json` 一致、只有子进程命令行不同 ⇒ 事后无法从产物复盘
+    （纪律 63「参数有值 ≠ 生效」的前置失败模式）。
+    """
+    raw = params.get(key)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return float(default)
+    return float(raw)
 PYTHON_EXECUTABLE = ROOT / ".venv" / "Scripts" / "python.exe"
 
 _lock = threading.Lock()
@@ -68,9 +84,9 @@ def start_training(params: dict[str, Any]) -> dict[str, Any]:
             "--label-days", str(int(params.get("label_days") or 5)),
             "--train-months", str(int(params.get("train_months") or 18)),
             "--step-months", str(int(params.get("step_months") or 6)),
-            "--purge-days", str(int(params.get("purge_days") or 5)),
-            "--warmup-days", str(int(params.get("warmup_days") or 250)),
-            "--max-corr", str(float(params.get("max_corr") or 0.6)),
+            "--purge-days", str(int(_num(params, "purge_days", 5))),
+            "--warmup-days", str(int(_num(params, "warmup_days", 250))),
+            "--max-corr", str(_num(params, "max_corr", 0.6)),
             "--out-dir", str(out_dir),
         ]
         if params.get("mining_end"):
@@ -460,7 +476,7 @@ def run_mrmr_recommendation(params: dict[str, Any]) -> dict[str, Any]:
 
     k = int(params.get("k") or 8)
     k = max(1, min(k, 30))
-    max_corr = float(params.get("max_corr") or 0.6)
+    max_corr = _num(params, "max_corr", 0.6)
     no_candidate = bool(params.get("no_candidate", False))
     include = params.get("include_factors")
 
@@ -551,7 +567,7 @@ def start_recommend(params: dict[str, Any]) -> dict[str, Any]:
             str(PYTHON_EXECUTABLE), str(ROOT / "scripts" / "train_ml_composite.py"),
             "--modes", *[str(m) for m in modes],
             "--label-days", str(int(params.get("label_days") or 5)),
-            "--max-corr", str(float(params.get("max_corr") or 0.6)),
+            "--max-corr", str(_num(params, "max_corr", 0.6)),
             "--out-dir", str(out_dir),
             "--recommend-k", str(max(1, min(int(params.get("k") or 8), 30))),
             "--no-write-pred",
