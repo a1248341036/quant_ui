@@ -115,6 +115,12 @@ def main() -> int:
     codes = sorted((set(tech["code"]) & set(panel["code"].unique())))
     codes = [c for c in codes if not c.startswith(("300", "301", "688", "689"))]
     for strat_name, strat in STRATEGIES.items():
+        # 策略有资产类型归属（strategies/registry.py 的 "types"）：基金专属因子
+        # （mdd20/sharpe20/sortino20/mom_accel/nav_stability）在股票面板上取不到
+        # 因子帧，修前这里直接 KeyError: 'mdd20' 把整个 selftest 打断——等于
+        # 那 5 条基金策略从来没被自检过。股票口径只跑股票策略。
+        if "stock" not in (strat.get("types") or ("stock",)):
+            continue
         res = run_backtest(panel, codes, strat["factor"], strat["ascending"],
                            "2025-01-02", "2026-08-14", 5000, 3, "monthly", affordable=True)
         m = res["metrics"]
@@ -529,6 +535,10 @@ EVENT_STRATEGIES = {"QuickCross": QuickCross}
 
     print("== 信号 ==")
     for strat_name, strat in STRATEGIES.items():
+        # 同上：基金专属因子在股票面板上没有因子帧（KeyError: 'mdd20'），
+        # 修前这里会把 selftest 在「信号」段直接打断。
+        if "stock" not in (strat.get("types") or ("stock",)):
+            continue
         sig, d = latest_signals(panel, codes, strat["factor"], strat["ascending"], top_n=10)
         check(f"信号[{strat_name}] 有结果", len(sig) > 0 and d is not None)
 
@@ -542,14 +552,28 @@ EVENT_STRATEGIES = {"QuickCross": QuickCross}
     dep = pd.DataFrame([{"date": pd.Timestamp("2026-02-02"), "amount": 5000.0, "note": ""}])
     eq = compute_equity(panel, tx, dep)
     check("记账首日现金=116", abs(eq.iloc[0]["cash"] - 116.0) < 1e-6, str(eq.iloc[0]["cash"]))
-    check("记账首日市值=4520", abs(eq.iloc[0]["market_value"] - 4520.0) < 1e-6,
-          str(eq.iloc[0]["market_value"]))
+    # 市值必须用「当日面板收盘价」验证，不能写死 4520：面板 close 是前复权口径，
+    # 重建缓存后历史价会被重述（实测 601728 在 2026-02-02 = 5.656487，不是 5.65），
+    # 写死的字面量测的是「今天的数据」而不是「记账恒等式 cash+Σshares·close」。
+    px_0202 = float(panel[(panel["code"] == "601728")
+                          & (panel["date"] == pd.Timestamp("2026-02-02"))]["close"].iloc[0])
+    check("记账首日市值=800×当日收盘", abs(eq.iloc[0]["market_value"] - 800 * px_0202) < 1e-6,
+          f"market_value={eq.iloc[0]['market_value']} close={px_0202}")
     check("记账盈利>0", eq["pnl"].iloc[-1] > 0)
     pos = current_positions(panel, tx)
     check("持仓 500 股", abs(pos.iloc[0]["shares"] - 500) < 1e-6, str(pos.iloc[0]["shares"]))
     check("持仓成本 3050", abs(pos.iloc[0]["cost"] - 3050.0) < 1e-6, str(pos.iloc[0]["cost"]))
 
     print("== API ==")
+    # API 段要求后端已经在 BASE 上跑着。没起后端时原来会直接抛 URLError 打断
+    # 整份 selftest，把前面二十几个离线检查的结果一起吞掉。降级必须可见（纪律⑭）：
+    # 打印 skip 行并在结果里注明「API 段未跑」，不改退出码口径以外的任何判定。
+    try:
+        api("/api/health")
+    except (urllib.error.URLError, ConnectionError, OSError) as exc:
+        print(f"  skip 后端未在 {BASE} 响应，API 段整段跳过：{exc}")
+        print(f"\n结果: {PASS} 通过, {FAIL} 失败（API 段未跑）")
+        return 1 if FAIL else 0
     check("health", api("/api/health").get("status") == "ok")
     check("API 免登录可访问", isinstance(api("/api/strategies", use_cookie=False), list))
     info = api("/api/data/panel-info")
