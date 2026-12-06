@@ -57,7 +57,8 @@ def test_catalog_markdown_contains_star_for_mutual_info():
 
 def test_hybrid_tier_keeps_frequent_and_folds_cold_names():
     """hybrid 档：高频算子有签名行，冷门算子只出现在名字清单行。"""
-    md = operator_catalog_markdown()  # 默认 hybrid
+    # 2026-09-14（14e8948）起默认档已是 full（全量注入），hybrid 必须显式指定
+    md = operator_catalog_markdown(tier="hybrid")
     lines = md.splitlines()
     # 高频：TS_MEAN 全签名
     assert any(l.startswith("- `TS_MEAN(") for l in lines)
@@ -74,7 +75,7 @@ def test_hybrid_tier_keeps_frequent_and_folds_cold_names():
 
 def test_hybrid_tier_focused_prefixes_get_signatures():
     """聚焦面联动：传 focused_prefixes 后对应族算子升级为全签名行。"""
-    md = operator_catalog_markdown(focused_prefixes=("CHIP_",))
+    md = operator_catalog_markdown(tier="hybrid", focused_prefixes=("CHIP_",))
     assert any(l.startswith("- `CHIP_PEAK_LOC(") for l in md.splitlines())
     assert any(l.startswith("- `CHIP_BIMODAL_SCORE(") for l in md.splitlines())
     # 未聚焦的族仍折叠（CROWD_ 不在 _FREQUENT_OPERATORS）
@@ -100,7 +101,7 @@ def test_catalog_markdown_grouped_by_mechanism():
     # 基础件不再逐个渲染（以列表行开头的独立条目）
     rendered_names = [l for l in lines if l.startswith("- `")]
     assert not any(l.startswith("- `ADD(") or l.startswith("- `GT(") or l.startswith("- `LOG(") for l in rendered_names)
-    assert "基础四则/比较/初等函数" in md
+    assert "基础运算/比较/初等函数" in md
 
 
 def test_catalog_markdown_summary_truncated():
@@ -122,7 +123,7 @@ def test_catalog_markdown_include_basic_restores_flat():
     md = operator_catalog_markdown(include_basic=True)
     assert "- `ADD(" in md
     assert "- `LOG(" in md
-    assert "基础四则/比较/初等函数" not in md
+    assert "基础运算/比较/初等函数" not in md
 
 
 def test_catalog_markdown_all_operators_accounted():
