@@ -10,6 +10,46 @@ from ..execution import ETFExecutionAdapter, FundNavExecutionAdapter, StockExecu
 from ..selection import PortfolioBuilder
 
 
+# 缺陷 GE（§70.107）：权重向量支路（`long_short=True` 或 `cash_mode=False`）**没有消费**
+# 的功能型旋钮。此表是「父旋钮」——子参数（`chandelier_period` / `regime_scale` /
+# `vol_target_lo/hi/window`）只在父旋钮打开时有意义，单独列它们等于刷屏。
+#
+# 为什么必须清单明写而不是靠「谁忘了读」：修前这四族在权重支路上**有值、进 cfg、
+# 无异常、无告警、净值逐位不变**（纪律 63「参数有值 ≠ 生效」）。FZ 已经给
+# `min_commission`/`impact_coef` 留了告警，FX 给 `weight_mode`/`max_weight` 留了告警，
+# 但漏了这四族——正是「手挑字段必然漏第 N+1 个」。故这里改成**单一来源的清单 + 统一告警**：
+# 新增一个权重支路吃不下的功能旋钮，只加一行进这张表；`tests/test_engine_vector_dead_knobs.py`
+# 会逐项验证「改动它净值逐位不变 + 必须打出告警」，旋钮哪天真的实现了，那条测试立刻翻红。
+_VECTOR_DEAD_KNOBS: tuple[tuple[str, object, str], ...] = (
+    ("chandelier_mult", 0.0, "Chandelier/ATR 追踪止损"),
+    ("regime_adx", None, "弱市 regime 降仓（regime_adx/regime_scale）"),
+    ("vol_target_annual", None, "波动率目标仓位（vol_target_lo/hi/window）"),
+    ("max_swaps", 0, "硬换手上限"),
+)
+
+
+def _requested_dead_knobs(cfg) -> list[tuple[str, object, str]]:
+    """返回权重支路上「被显式请求却不会生效」的旋钮清单。
+
+    判据是 `值 ≠ 默认`：只有用户真的传了才值得告警，没人碰的默认值不该刷屏。
+    """
+    out: list[tuple[str, object, str]] = []
+    for name, default, note in _VECTOR_DEAD_KNOBS:
+        value = getattr(cfg, name, default)
+        if value is None and default is None:
+            continue
+        if value is not None and default is None:
+            out.append((name, value, note))
+            continue
+        try:
+            differs = float(value) != float(default)
+        except (TypeError, ValueError):
+            differs = value != default
+        if differs:
+            out.append((name, value, note))
+    return out
+
+
 def _resolve_scale(cfg) -> float:
     """读取策略仓位 position_scale，夹到 [0, 1]。
 
@@ -334,6 +374,20 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 f"impact_coef={float(impact_coef):g} 无法表达（需要整手与成交额占比），"
                 f"本支路不计这两项；slippage_bps / spread_bps 已按每边线性费率计入"
                 f"（缺陷 FZ）", file=sys.stderr)
+        # 缺陷 GE（§70.107）：功能型旋钮在权重支路上**根本没人读**。
+        # 修前它们既不改净值也不告警——「参数有值 ≠ 生效」（纪律 63）里最坏的一种：
+        # 用户以为自己在测「加止损/加 regime 降仓/加波动率目标/限换手」，实际跑的是
+        # 满仓等权。清单只有一个来源（`_VECTOR_DEAD_KNOBS`），子参数随父旋钮一起报。
+        _dead = _requested_dead_knobs(cfg)
+        if _dead:
+            _desc = "、".join(
+                f"{name}={value if not isinstance(value, float) else f'{value:g}'}"
+                f"——{note}" for name, value, note in _dead)
+            print(
+                f"警告: 向量化支路（long_short 或 cash_mode=False）只按权重向量撮合，"
+                f"以下旋钮在此支路**没有任何实现**、本次回测完全不生效: {_desc}。"
+                f"要测这些功能请走现金支路（cash_mode=True 且 long_short=False），"
+                f"或把读数当作「无此功能」的基线（缺陷 GE）", file=sys.stderr)
         for t in range(1, T):
             prev = t - 1
             if t == start_idx and warmup_days:

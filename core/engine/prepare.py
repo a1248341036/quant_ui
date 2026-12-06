@@ -280,6 +280,18 @@ def _prepare_backtest(cfg) -> dict:
             print("警告: 面板无 high/low，ADX 过滤被跳过", file=sys.stderr)
         else:
             adx_mat = _compute_adx(high, low, close).values
+    if regime_adx is not None and adx_mat is None:
+        # 缺陷 GE（§70.107）：弱市 regime 降仓（`regime_adx`/`regime_scale`）要读
+        # 「当日全池 ADX 中位数」，而那张矩阵只在 `adx_filter > 0` 时才计算
+        # ⇒ 只设 `regime_adx` 不设 `adx_filter` 时，降仓**一声不响地彻底不生效**
+        # （`simulate.py` 里 `market_adx=None` 分支直接跳过）。修前无任何提示，
+        # 用户以为在跑「弱市减半仓」，实际是满仓。这里必须说清缺的是哪个量。
+        print(
+            f"警告: regime_adx={float(regime_adx):g} 需要 ADX 矩阵，而该矩阵只在 "
+            f"adx_filter>0 时才计算（当前 adx_filter={adx_filter}）⇒ 弱市 regime 降仓"
+            f"（regime_scale={float(regime_scale):g}）本次回测完全不生效；"
+            f"要启用请同时传 adx_filter（取一个很小的正数即只提供 ADX、不筛股）"
+            f"（缺陷 GE）", file=sys.stderr)
 
     stop_mat = None
     if chandelier_mult > 0:
