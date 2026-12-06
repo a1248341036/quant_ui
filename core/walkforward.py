@@ -8,13 +8,54 @@ from __future__ import annotations
 最差窗口等排序，输出参数热力图，避免「单点最优 = 过拟合」。
 """
 
+import dataclasses
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from .event_engine import EventStrategy, GoldenCrossStrategy, run_event_backtest
 from . import trading_config
+
+
+# ── 引擎旋钮透传通道（缺陷 FW，§70.99）────────────────────────────────
+# `run_backtest(panel, codes, factor, ascending, start, end, capital, ...)`
+# 的 7 个位置参数由本模块自己给，调用方不得经通道覆盖。
+_ENGINE_POSITIONAL = frozenset(
+    {"panel", "codes", "factor", "ascending", "start", "end", "capital"})
+# 本模块已有显式形参的旋钮也不许走通道（会与显式传参冲突 ⇒ TypeError）。
+_WALKFORWARD_EXPLICIT = frozenset({
+    "top_n", "freq", "top_n_list", "freq_list", "n_folds", "warmup_days",
+    "amount_q", "affordable", "buffer_ratio", "no_trade_band",
+})
+
+
+def engine_passthrough(overrides: dict[str, Any] | None) -> dict[str, Any]:
+    """把调用方给的引擎旋钮校验成 `run_backtest` 的额外 kwargs。
+
+    **白名单从引擎 dataclass 派生**，不在这里手写：`BacktestConfig` 加一个字段，
+    通道立刻支持，不需要改本模块、不需要改路由、不需要改前端 —— 手挑字段的写法
+    必然漏掉第 N+1 个旋钮（纪律 59 的同族，缺陷 FB/FC/FO 连踩三次）。
+
+    未知键 / 与位置参数或本模块显式形参冲突的键**一律抛错**，不静默丢弃：
+    静默丢弃会表现成「传了参数、读数不变」，正是纪律 63 要抓的空转。
+    """
+    if not overrides:
+        return {}
+    from .engine.config import BacktestConfig
+
+    allowed = {f.name for f in dataclasses.fields(BacktestConfig)}
+    unknown = sorted(set(overrides) - allowed)
+    if unknown:
+        raise ValueError(
+            f"engine_overrides 含引擎不认识的旋钮：{unknown}；"
+            f"BacktestConfig 共 {len(allowed)} 个字段")
+    clash = sorted(set(overrides) & (_ENGINE_POSITIONAL | _WALKFORWARD_EXPLICIT))
+    if clash:
+        raise ValueError(
+            f"engine_overrides 不得覆盖位置参数或本函数显式形参：{clash}")
+    return dict(overrides)
 
 
 def split_windows(start: str, end: str, n_folds: int = 4) -> list[tuple[str, str]]:
@@ -91,6 +132,7 @@ def walk_forward_factor(
     affordable: bool = True,
     buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO,
     no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND,
+    engine_overrides: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
     """对旧因子轮动策略做 walk-forward，返回逐窗口指标明细。
 
@@ -98,9 +140,16 @@ def walk_forward_factor(
     交付门禁 `EngineGateCriteria` 用的都是量产口径 0.50 / 0.25，本函数是同一个
     「回测」页面的「参数稳健性扫描」分页，必须同一套规则，否则同一策略在相邻两个
     分页给出不同净值。默认值直接取配置中心常量，调用方可覆盖。
+
+    `engine_overrides` 是**开放透传通道**（缺陷 FW，§70.99）：此前本函数只认
+    `buffer_ratio` / `no_trade_band` 两个旋钮，`position_scale`（AGENTS 红线 1 里
+    唯一实证有效的回撤控制手段）、`max_swaps`、`industry_cap`、`amount_q`、
+    `weight_mode` 等 40+ 个引擎旋钮在扫描页**一个都传不进来** ⇒ 用户能在主回测页
+    做的事，在「参数稳健性」分页做不了。通道的键白名单由 `BacktestConfig` 派生。
     """
     from .engine import run_backtest
 
+    passthrough = engine_passthrough(engine_overrides)
     rows: list[dict] = []
     for i, (ws, we) in enumerate(split_windows(start, end, n_folds), 1):
         res = run_backtest(
@@ -108,6 +157,7 @@ def walk_forward_factor(
             top_n=top_n, freq=freq, warmup_days=warmup_days,
             amount_q=amount_q, affordable=affordable,
             buffer_ratio=buffer_ratio, no_trade_band=no_trade_band,
+            **passthrough,
         )
         rows.append(_metrics_row(i, ws, we, res))
     return pd.DataFrame(rows)
@@ -153,6 +203,7 @@ def rolling_train_test_factor(
     affordable: bool = True,
     buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO,
     no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND,
+    engine_overrides: dict[str, Any] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """滚动训练-测试（因子策略）。
 
@@ -167,9 +218,12 @@ def rolling_train_test_factor(
 
     `buffer_ratio` / `no_trade_band` **必须同时传给训练段与测试段**（缺陷 FC）：
     只在测试段生效会让「用 A 规则挑参数、用 B 规则报指标」，参数选择本身就不可归因。
+    `engine_overrides`（缺陷 FW，§70.99）同理：训练网格段与测试段都透传，
+    否则「用 A 口径挑参数、用 B 口径报指标」会比不传更糟。
     """
     from .engine import run_backtest
 
+    passthrough = engine_passthrough(engine_overrides)
     folds = split_windows(start, end, n_folds)
     rows: list[dict] = []
     hist: list[dict] = []
@@ -188,6 +242,7 @@ def rolling_train_test_factor(
                         affordable=affordable,
                         buffer_ratio=buffer_ratio,
                         no_trade_band=no_trade_band,
+                        **passthrough,
                     )
                     sharpe = float(tres["metrics"].get("夏普", np.nan))
                     if not np.isfinite(sharpe):
@@ -202,6 +257,7 @@ def rolling_train_test_factor(
             top_n=params["top_n"], freq=params["freq"],
             warmup_days=warmup_days, amount_q=amount_q, affordable=affordable,
             buffer_ratio=buffer_ratio, no_trade_band=no_trade_band,
+            **passthrough,
         )
         row = _metrics_row(i + 1, tws, twe, res)
         row.update({

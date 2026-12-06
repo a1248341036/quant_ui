@@ -5,9 +5,10 @@ import json
 import pandas as pd
 from pathlib import Path
 import tempfile
+from typing import Any
 
 from fastapi import APIRouter
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from backend import services
 from backend.logging_config import error_logger
@@ -959,6 +960,12 @@ class SweepRequest(BaseModel):
     # 显式传 0.0 / 0.0 可回到「严格 top-N、每次重排」的旧口径。
     buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO
     no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND
+    # 引擎旋钮开放透传（缺陷 FW，§70.99）：本模型只有 16 个字段，而主回测页
+    # `BacktestRequest` 有 54 个、引擎 `BacktestConfig` 有 70 个 ⇒ 修前「参数稳健性」
+    # 分页连 `position_scale`（AGENTS 红线 1 里唯一实证有效的回撤控制手段）都传不进来。
+    # 键白名单由 `core.walkforward.engine_passthrough` 从 `BacktestConfig` **派生**，
+    # 引擎加字段这里自动支持；未知键与冲突键显式报错（不静默丢弃）。
+    engine_overrides: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("end")
     @classmethod
@@ -1269,6 +1276,14 @@ def alpha_signals(factor_id: str, library: str = "candidate", top_n: int = 10):
 @router.post("/sweep")
 def sweep(req: SweepRequest):
     """参数稳健性扫描（同步执行，event 模式可能耗时 1-2 分钟）。"""
+    # 透传通道先校验再动手（缺陷 FW）：非法键要在**加载面板之前**报错，
+    # 否则用户等几分钟才拿到 500，且看不出是哪个键不合法。
+    if req.engine_overrides:
+        from core.walkforward import engine_passthrough
+        try:
+            engine_passthrough(req.engine_overrides)
+        except ValueError as exc:
+            return {"error": str(exc)}
     codes = services.build_codes(req.universe, req.exclude_kechuang)
     calc_start = _calc_start(req.start, req.warmup_days)
     data = services.load_data(start=calc_start, end=req.end, codes=codes,
@@ -1357,6 +1372,7 @@ def sweep(req: SweepRequest):
             top_n_list=req.top_n_list, freq_list=req.freq_list,
             n_folds=req.folds,
             buffer_ratio=req.buffer_ratio, no_trade_band=req.no_trade_band,
+            engine_overrides=req.engine_overrides,
         )
         run_id = backtest_archive.save_run(
             kind="sweep",
@@ -1366,6 +1382,7 @@ def sweep(req: SweepRequest):
                 "top_n_list": req.top_n_list, "freq_list": req.freq_list,
                 "buffer_ratio": req.buffer_ratio,
                 "no_trade_band": req.no_trade_band,
+                "engine_overrides": req.engine_overrides,
                 "universe": req.universe, "warmup_days": req.warmup_days,
                 "exclude_kechuang": req.exclude_kechuang,
                 **_archive_params(req),
@@ -1395,6 +1412,7 @@ def sweep(req: SweepRequest):
         panel, codes, strat["factor"], strat["ascending"],
         req.start, req.end, req.capital, top_n=req.top_n, n_folds=req.folds,
         buffer_ratio=req.buffer_ratio, no_trade_band=req.no_trade_band,
+        engine_overrides=req.engine_overrides,
     )
     run_id = backtest_archive.save_run(
         kind="sweep",
@@ -1404,6 +1422,7 @@ def sweep(req: SweepRequest):
             "top_n": req.top_n,
             "buffer_ratio": req.buffer_ratio,
             "no_trade_band": req.no_trade_band,
+            "engine_overrides": req.engine_overrides,
             "universe": req.universe, "warmup_days": req.warmup_days,
             "exclude_kechuang": req.exclude_kechuang,
             **_archive_params(req),
