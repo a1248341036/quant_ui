@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**158 个缺陷编号**、**24 条复核问**。
+当前收录：**159 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -179,6 +179,7 @@
 | **GF** | 场外基金腿把 25 个引擎旋钮静默丢弃（成本四项 / chandelier_* / regime_* / adx_filter / min_score / industry_* / long_short / screener_* …）：有值、进存档、净值逐位不变、零告警；且缺陷 ET 写的「成本已忽略」告警因入口无此形参而永远不可达 | 已修（成本四项接进 run_fund_backtest 并转交 ⇒ ET 告警可达；新增 FUND_STOCK_ONLY_CALIBERS 声明股票专用口径；路由层 _fund_leg_unsupported 由结构推导披露，三处基金腿调用统一 fund_kw + 跑引擎前告警；顺手补缺失的 import sys；默认口径零变化；tests/test_fund_leg_knob_disclosure.py 21 项） | [:L20691](alphaagent_effect_diagnosis_20261203.md#L20691) |
 | **GG** | 引擎选股从不排除 ST（is_st 只喂 5% 涨跌停判定），而生产推分 predict_ml_composite._apply_st_mask 默认把 ST 分数置 NaN ⇒ 回测页/交付门禁在实盘买不到的名字上建仓；四窗超额差 −29.19/−12.22/−18.13/−13.86 pp、4/4 同号、最长窗 HAC t=−2.49；且 st_mask 的构造长在 if limit_flags: 里，「要剔 ST × 不要涨跌停」的调用方连标记都拿不到 | 已修（引擎 exclude_st 旋钮 + factor_matrix 单一落点置 NaN + st_mask 构造与消费者解耦 + trading_config.BACKTEST_EXCLUDE_ST=True 作页面/门禁默认（引擎 dataclass 仍 False，双口径故意）+ 6 条路由调用点透传 + engine_gate/spec/--gate-keep-st 链路；语义守卫 B≡C 偏差 0.000e+00、B≠A 3.384e-01；剔除后残余超额四窗 z 全 <1；tests/test_engine_exclude_st.py 12 项） | [:L20805](alphaagent_effect_diagnosis_20261203.md#L20805) |
 | **GH** | 事件腿（Brinson 归因入口）静默丢弃 4 个旋钮：max_weight 其实是策略类的类属性、不在 run_event_backtest 签名里 ⇒「输入框改了、归因表一位不变」；amount_q/affordable/cash_mode 结构性无对应物且读数不带这条信息（amount_q 的 stderr 告警不进落盘结果） | 已修（_event_strategy_with_knobs 动态子类落地 max_weight（不改原类）+ EVENT_LEG_UNSUPPORTED_KNOBS 常量表逐项原因 + EVENT_LEG_APPLIED_KNOBS 与引擎形参同源单测 + 响应新增 caliber 随读数走 + 请求要了做不到时可见告警；语义守卫 覆盖==默认 0.000e+00 / 0.10 vs 0.30 = 4.765e-02；存量归因表无法回算只能重跑；tests/test_event_leg_knobs.py 11 项） | [:L20898](alphaagent_effect_diagnosis_20261203.md#L20898) |
+| **GI** | 模拟盘 DEFAULT_RISK 里没有 buffer_ratio / no_trade_band ⇒ {默认, 存档} 恒缺键 ⇒ 每次重放回落 0.0/0.0（严格 top-N 每次重排），而回测页/交付门禁默认 0.50/0.25（缺陷 FB/FC 已对齐）；同一份参数两套规则，且请求/存档/响应三方都不带这条信息，唯一症状是两条净值曲线对不上 | 已修：DEFAULT_RISK 显式登记两键（默认仍 0.0——重放式系统改默认=改历史）+ NEW_ACCOUNT_RISK_CALIBER 只对新账户写入量产口径 + storage.risk_caliber() 把生效口径与「是否与回测页一致」挂到每条账户读数与每条重放返回（含 error/skipped/dry-run），不一致打可见告警；参照值单一真源 trading_config.BACKTEST_*；事件腿显式 None + 原因；回归 tests/test_paper_caliber.py 10 项 | [:L21114](alphaagent_effect_diagnosis_20261203.md#L21114) |
 
 ## 复核清单（§36.7）
 

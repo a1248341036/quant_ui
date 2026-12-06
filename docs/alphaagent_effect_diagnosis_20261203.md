@@ -21032,3 +21032,83 @@ METRIC_SANITY_ABS_MAX = 3.0   # 只标记不裁剪
 白名单从登记表派生、爆表只标记不裁剪、排序链覆盖每个来源且规范键排第一）。
 复现 `artifacts/_tmp/probe_dh_guard.py` / `probe_dh_units.py`（真实库只读，~2 秒）。
 
+
+### 70.112 模拟盘跑的是另一套调仓规则（缺陷 GI，2026-12-09 已修）
+
+§70.79（缺陷 FB）把回测页的默认调仓规则对齐到了量产口径 `buffer_ratio=0.50` /
+`no_trade_band=0.25`，§70.80（FC）又把参数扫描分页补齐。**模拟盘没跟上**——
+`core/paper/storage.py` 的 `DEFAULT_RISK` 里**根本没有这两个键**（修前 10 个键，
+`buffer_ratio` / `no_trade_band` 均 `False`），而三条读取路径全都写成
+`{**DEFAULT_RISK, **(acc.get("risk_config") or {})}`：
+
+```
+account.py:44   create_account   → 建档时把合并结果**存进** risk_config
+rebalance.py:226 事件腿合并
+rebalance.py:373 因子腿合并 → run_backtest(buffer_ratio=..., no_trade_band=...)
+```
+
+于是链条是这样坏掉的：**建档时存档里就没有这两个键 ⇒ 存档永远不带它 ⇒ 每次重放
+都回落 `0.0 / 0.0`**（严格 top-N、每次重排），而回测页与交付门禁（§70.62 / §70.53
+头条 A/B）默认 `0.50 / 0.25`（`core/trading_config.py::BACKTEST_BUFFER_RATIO` /
+`BACKTEST_NO_TRADE_BAND`）。**同一份参数、两套规则，读数还不带这条信息**——
+这正是纪律 63「参数有值 ≠ 生效」的静默版：旋钮不在请求里、不在存档里、不在响应里，
+三方都看不出来，唯一的证据是「模拟盘净值曲线与同参数回测曲线对不上」。
+
+量级不用重测：§70.79 三窗 A/B（只改 band）年化 **+14.41 / +3.76 / +3.21 pp**、
+年费率 −0.83 / −1.75 / −1.11 pp、拒单 697/2697/4461 → 280/475/1378，
+差值 HAC `|t|` 只有 +0.58~+1.66（0/3 过线 ⇒ 走纪律⑨「多窗同向」通路）。
+**模拟盘侧无法回算**：本机 `list_accounts()` 返回 0 个账户（`paper_store` 空），
+存量账户的口径**不可反推**，只能按下面的规则标出来。
+
+#### 处置：默认不动、新对象对齐、口径随读数走
+
+三条缺一不可，理由都不在「哪个读数更好」：
+
+1. **`DEFAULT_RISK` 的默认仍是 `0.0`，但显式登记两个键。** 模拟盘每次执行都是
+   「从账户起始日**全量重放**并整体重写状态」（`rebalance.py` 里 `_clear_account_state`
+   + 重写成交/持仓/快照）。**改默认 = 重写已经发出去的历史成交**，那是改历史不是修
+   缺陷；「显式登记」的意义是把「缺键 ⇒ 0.0」这个隐含口径变成可 grep 的事实。
+2. **新账户写入量产口径**（`NEW_ACCOUNT_RISK_CALIBER` = 参照口径的副本）：
+   新账户没有历史，写入即对齐回测页，从此两边可比。合并顺序
+   `{**DEFAULT_RISK, **NEW_ACCOUNT_RISK_CALIBER, **risk_config}`——
+   **调用方显式给了值就以显式值为准**，`0.0` 是值不是缺。
+3. **口径随读数返回**（纪律 79）：`storage.risk_caliber(risk_config)` 读的是**和撮合
+   完全相同的合并顺序**，返回 `{buffer_ratio, no_trade_band, backtest_default,
+   matches_backtest_default, differences}`；`_acc_row` 把它挂到**每一条账户读数**上
+   （列表/详情），`_run_one` 把它挂到**每一条重放返回**上（含 `error` / `skipped` /
+   dry-run）。不一致时打一行可见告警：*「该账户净值与同参数回测不可同表」*。
+   事件腿没有这两条规则（候选域由策略决定），**显式写 `None` + 一句原因**，不留空。
+
+参照值只有一份真源（`trading_config.BACKTEST_*`），paper 层不重写字面量；
+`rebalance` 侧不再就地 `.get(k, 0.0)` 猜口径，统一读 `caliber`。
+
+#### 取证
+
+- `artifacts/_tmp/probe_gi_before.py`（只读，AST 取 `DEFAULT_RISK` 键集合）：
+  `71b7035f`（修前 main 基线）**10 键 / 两键全 False**，工作区**12 键 / 两键全 True**；
+  参照口径 `0.50 / 0.25`；`risk_caliber({})` = `0.0 / 0.0`、`match=False`。
+- 新账户建档落库测试（`tests/test_paper_caliber.py::test_create_account_persists_production_caliber`）
+  ——纪律 59 的验收形态：**看调用点有没有真的带值**，不是看默认值写没写对。
+- 结构守卫：`rebalance.py` 里必须出现 `buffer_ratio=caliber["buffer_ratio"]`，
+  且**不允许**复活 `buffer_ratio=float(risk.get(...))` 那种就地猜口径写法。
+
+#### 两条纪律
+
+- **82** 用 `{**默认, **配置}` 合并出来的 dict 里，**默认值就是口径**：新增一个「决定
+  行为」的键必须同时把默认值显式登记 + 参照值指向配置中心，否则「缺键」会被读成
+  「这个功能不存在」，而且没有任何一处能 grep 到。
+- **83** **重放式系统改默认 = 改历史**。要把口径对齐到新标准，只能落在「新对象」
+  上（新账户 / 新 run），老对象只能**标口径 + 告警**；把老对象一起改成新默认，
+  得到的是「历史被悄悄改写，而报告说一切正常」。
+
+**残余**：前端建户表单仍不暴露这两个输入（本次只让默认值对齐），要改档口径得手改
+`risk_config`；`weight_band` / `max_swaps` 同样没有输入框，属同一族待办。
+
+**回归**：`tests/test_paper_caliber.py`（10 项：默认钉死 0.0、参照值来自配置中心、
+存量账户 `match=False`、新户口径 `match=True`、显式 `0.0` 不被吃掉、`_acc_row` 挂口径、
+建档真的写入量产口径、显式值优先、重放侧结构守卫、`_run_one` 各分支都带 caliber）。
+
+**状态登记**（`docs/alphaagent_defect_index.md` 的状态列取本表）：
+
+| 编号 | 描述 | 最终状态 |
+| **GI** | 模拟盘 `DEFAULT_RISK` 里没有 `buffer_ratio` / `no_trade_band` ⇒ `{**默认, **存档}` 恒缺键 ⇒ 每次重放回落 0.0/0.0（严格 top-N 每次重排），而回测页/交付门禁默认 0.50/0.25（缺陷 FB/FC 已对齐）；同一份参数两套规则，且请求/存档/响应三方都不带这条信息，唯一症状是两条净值曲线对不上 | 已修：`DEFAULT_RISK` 显式登记两键（**默认仍 0.0**——重放式系统改默认=改历史）+ `NEW_ACCOUNT_RISK_CALIBER` 只对新账户写入量产口径 + `storage.risk_caliber()` 把生效口径与「是否与回测页一致」挂到每条账户读数与每条重放返回（含 error/skipped/dry-run），不一致打可见告警；参照值单一真源 `trading_config.BACKTEST_*`；事件腿显式 `None` + 原因；回归 `tests/test_paper_caliber.py` 10 项 |

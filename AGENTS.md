@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **158 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **159 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.0k 行，§1–§70.111）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.1k 行，§1–§70.112）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -648,6 +648,36 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **两条纪律**：80 同名列有多个生产者时**先建口径登记表再写落库与排序**；81 「`setdefault` 决定胜者」
   是缺陷形态（它同时表达「第一优先」与「先到先得」，还把「没给」与「给了 None」压成同一状态）。
   回归 `tests/test_memory_metric_caliber.py`（12 项）；复现 `artifacts/_tmp/probe_dh_guard.py`。
+- **模拟盘跑的是另一套调仓规则（§70.112，缺陷 GI；2026-12-09 已修）**：FB（§70.79）把回测页
+  默认调仓规则对齐到量产口径 `buffer_ratio=0.50` / `no_trade_band=0.25`，模拟盘没跟上——
+  `core/paper/storage.py::DEFAULT_RISK` 里**根本没有这两个键**（修前 10 个键），而三条读取路径
+  都写成 `{**DEFAULT_RISK, **(acc.get("risk_config") or {})}`（`account.create_account` 建档时
+  就把合并结果**存进** risk_config，`rebalance` 两处重放）⇒ **建档时就没有 ⇒ 存档永远不带
+  ⇒ 每次重放恒回落 0.0/0.0**（严格 top-N 每次重排），而回测页/交付门禁是 0.50/0.25。
+  **同一份参数两套规则，请求/存档/响应三方都不带这条信息**，唯一症状是两条净值曲线对不上
+  （纪律 63 的静默版）。量级不用重测：FB 三窗只改 band 年化 **+14.41/+3.76/+3.21 pp**、
+  年费率 −0.83/−1.75/−1.11 pp、拒单 697/2697/4461→280/475/1378，差值 HAC `|t|` 0/3 ⇒ 走
+  纪律⑨「多窗同向」通路。**模拟盘侧无法回算**：本机 `list_accounts()` 返回 0 个账户，
+  存量账户口径不可反推。
+  **处置三条**（理由都不在「哪个读数更好」）：①`DEFAULT_RISK` 显式登记两键但**默认仍 0.0**
+  ——模拟盘每次都「从起始日全量重放并整体重写状态」，改默认 = **重写已发出的历史成交**；
+  ②**新账户**写入量产口径（`NEW_ACCOUNT_RISK_CALIBER`，合并顺序 `{**DEFAULT_RISK,
+  **NEW_ACCOUNT_RISK_CALIBER, **risk_config}` ⇒ 显式值优先、`0.0` 是值）；
+  ③`storage.risk_caliber()` 读**与撮合完全相同的合并顺序**，把
+  `{buffer_ratio, no_trade_band, backtest_default, matches_backtest_default, differences}`
+  挂到**每条账户读数**（`_acc_row`）与**每条重放返回**（`_run_one`，含 error/skipped/dry-run），
+  不一致时打可见告警「该账户净值与同参数回测不可同表」；事件腿没有这两条规则 ⇒ 显式 `None`
+  + 一句原因。参照值单一真源 `trading_config.BACKTEST_*`，`rebalance` 不再就地 `.get(k, 0.0)` 猜口径。
+  **取证**：`artifacts/_tmp/probe_gi_before.py`（只读，AST 取 `DEFAULT_RISK` 键集合）
+  `71b7035f` **10 键/两键全 False** → 工作区 **12 键/两键全 True**；新账户建档落库测试；
+  `rebalance.py` 里必须出现 `buffer_ratio=caliber["buffer_ratio"]` 且不许复活
+  `float(risk.get(...))` 写法。
+  **两条纪律**：**82** `{**默认, **配置}` 合并出来的 dict 里**默认值就是口径**——新增一个
+  「决定行为」的键必须同时显式登记默认值 + 把参照值指向配置中心，否则「缺键」会被读成
+  「这个功能不存在」，且没有任何一处能 grep 到；**83** **重放式系统改默认 = 改历史**，
+  要对齐新标准只能落在「新对象」（新账户/新 run），老对象只能**标口径 + 告警**。
+  **残余**：前端建户表单仍不暴露这两个输入（`weight_band` / `max_swaps` 同族）。
+  回归 `tests/test_paper_caliber.py`（10 项）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；
