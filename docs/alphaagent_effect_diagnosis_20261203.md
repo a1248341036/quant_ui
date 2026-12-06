@@ -18399,3 +18399,137 @@ DL（口径落库三处退出路径）是**同一族**：口径不落库 ⇒ 读
    都带 `universe` / `warmup_days` / `exclude_kechuang`。
 
 本节不改变任何净值数字（只改「记什么」，不改「算什么」）。
+
+## §70.86 缺陷 FH：代码面板 9 个参数里 5 个到不了引擎，其中 2 个是全仓不存在的概念（2026-12-06）
+
+**定位**：`backend/routers/code.py:214`（`_jq_config_kwargs`，唯一展开点）／`:239` `:284`（两处调用）／
+`core/event_engine/jq/entry.py:46`（新增四个形参）／`core/trading_config_store.py:16`（`EDITABLE_KEYS_NOTE`）／
+`core/trading_config.py:44` `:74`（两条注释订正，代码未改）／`core/event_engine/context.py:114`（`amount_q` 标注）／
+`core/event_engine/runner.py:15`（一次性告警）／`core/event_engine/jq/api/settings.py:24`（`order_volume_ratio` 告警）
+
+### 一、现象
+
+代码 tab 的「参数设置」共有 9 个输入框（成本 3 + 执行 5 + 预热 1）。改动其中 5 个
+——「单笔参与率 ≤」「整手股数」「涨跌停限制」「成交额分位过滤」「日均成交额下限(元)」——
+**保存成功、`GET /api/code/config` 回读正常、`reset` 正常、净值一位不变**。
+第 6 个「预热天数」更隐蔽：面板默认 400，实际生效 60。
+
+结构证据（修前）：
+
+- `core/trading_config_store.EDITABLE_KEYS` = 9 项；
+- `backend/routers/code.py` 两处 `run_jq_backtest(...)` 都只传 4 个键
+  （`warmup_days` / `buy_cost` / `sell_cost` / `slippage_bps`）；
+- `run_jq_backtest` 的签名里**没有** `lot_size` / `max_participation` / `limit_flags` / `amount_q`；
+- `core/event_engine/jq/entry.py` 调 `run_event_backtest` 时把这三个值**写死**成
+  `max_participation=0.0, lot_size=100, limit_flags=True`。
+
+⇒ 这不是「传了被忽略」，而是**结构性不可达**：面板值没有任何路径能到引擎。
+
+### 二、根因（五条，按层分开）
+
+1. **入口没有形参**（`jq/entry.py`）：值写死在 `run_event_backtest` 调用处，`run_jq_backtest`
+   连参数都没开。任何上游想把面板值送进去都无门。
+2. **调用点各自手写键**（`routers/code.py` 两处）：同步接口与异步 worker 各写一份 4 键 dict，
+   与缺陷 FB/FC/FF 同型（纪律 59/75）。新增一个可编辑键，必然只改一处或一处都不改。
+3. **请求模型的默认值盖掉配置中心**（第 5 个空转）：`JQRunRequest.warmup_days: int = 60`，
+   前端 `Code.vue:369` 的 JSON 里根本不含该字段 ⇒ pydantic 默认 60 恒生效，
+   面板『预热天数』(400) 永远被 60 覆盖。这类「默认非 None」的空转比第 1 条更难发现，
+   因为传参、回读、日志全都正常。
+4. **两个键是「不存在的概念」**：`amount_q`（am20 分位剔除）与 `min_am20_yuan`（绝对金额下限）
+   在事件引擎里**没有实现**——
+   `Context.amount_q` 存下来后全目录零消费（`grep -r nanquantile core/event_engine/` 命中 0），
+   真正的分位过滤只在主引擎 `core/engine/simulate.py:195`；
+   `trading_config.MIN_AM20_YUAN` 除 `defaults()` 外**全仓零引用**，
+   而 `trading_config.py:43-44` 的注释还写着「0.0 = 不分位剔除，只由 MIN_AM20_YUAN（绝对金额下限）兜底」
+   —— 那是一句**假承诺**：没有任何引擎实现这条绝对下限（真存在的只有门禁链路的
+   `GATE_MIN_AM20_YUAN`）。聚宽语义本身也没有这两个概念（选股由用户代码决定）。
+5. **`set_option('order_volume_ratio', v)` 静默 no-op**（`jq/api/settings.py`）：函数体只有
+   `avoid_future_data` 一个真分支，其余参数一律 `return None`，注释却写着
+   「order_volume_ratio 近似对应引擎 max_participation」——用户在策略里写
+   `set_option('order_volume_ratio', 0.1)` 会以为限住了参与率。
+
+### 三、修复
+
+| # | 位置 | 改动 |
+|---|---|---|
+| 1 | `core/event_engine/jq/entry.py` | `run_jq_backtest` 追加 4 个形参 `lot_size` / `max_participation` / `limit_flags` / `amount_q`（**加载 `cancel_event` 之后**，所有既有位置调用不受影响）；`None` = 保持历史值。`max_participation=None → 0.0` 是**故意**的：聚宽语义无参与率上限，只有面板路径会传 0.10 |
+| 2 | `backend/routers/code.py` | 新增 `_jq_config_kwargs(cfg)` 作为**唯一展开点**，两处调用改成 `**knobs`；`JQRunRequest.warmup_days` 改 `int \| None = None`（None ⇒ 用面板值，显式数字才覆盖） |
+| 3 | `core/trading_config_store.py` | 白名单 9 → **7**，删 `amount_q` / `min_am20_yuan`；`save_overrides` 对被丢弃的键打**可见告警**；`/api/code/config` 的 POST 回 `ignored` 列表（旧 bundle 还在提交这两个键时不再「提示成功、读数不变」） |
+| 4 | `core/trading_config.py` | 只改注释：订正 `AMOUNT_Q` 那条「只由 MIN_AM20_YUAN 兜底」的假承诺，写明分位过滤**只有主引擎实现**；`MIN_AM20_YUAN` 标注「零消费者，不要挂回面板」 |
+| 5 | `core/event_engine/context.py` + `runner.py` | `Context.amount_q` 标注为「只作记录」；`run_event_backtest` 遇到非 0 值时打**一次性**可见告警（进程级去重） |
+| 6 | `core/event_engine/jq/api/settings.py` | `order_volume_ratio` 改一次性 `log.warn`，说清「参与率由运行参数控制，策略里改不动」 |
+| 7 | `static/src/views/Code.vue` | 删掉两个输入框，hint 增补「成交额分位过滤与日均成交额下限不在本页」 |
+
+### 四、取证（六臂，只改一个旋钮）
+
+`artifacts/_tmp/probe_fh_knobs.py`：聚宽样例策略（小盘三正），窗口 `2025-01-02 ~ 2025-03-31`，
+资本 10 万，修后逐臂只改一个参数：
+
+| 臂 | 参数 | 策略收益 | 成交笔数 | 差值 |
+|---|---|---|---|---|
+| A | `lot_size=100` | +1.0458% | 10 | — |
+| B | `lot_size=200` | +1.1243% | 10 | **+0.0785pp** |
+| C | `limit_flags=True` | +1.0458% | 10 | — |
+| D | `limit_flags=False` | +2.0976% | 10 | **+1.0518pp** |
+| E | `max_participation=0.0` | +1.0458% | 10 | — |
+| F | `max_participation=0.002` | +1.0458% | 10 | +0.0000pp |
+| G | `max_participation=0.10`（面板默认） | +1.0458% | 10 | +0.0000pp |
+| H | `max_participation=1e-6`（人为绑定） | +0.0000% | **0** | **−1.0458pp** |
+
+读法（三条都要留着）：
+
+1. **`lot_size` 与 `limit_flags` 真生效**：整手股数改一倍 → 收益动 0.08pp（成交笔数不变，
+   因为变的是一笔的股数/金额）；放开涨跌停可成交性 → 收益**翻倍**（+1.05pp），
+   说明这两个约束原本就在拦单，不是装饰。
+2. **参与率在 10 万资本下不绑定**：`0.0` / `0.002` / `0.10` 三臂逐位相同（0.0000%）——
+   10 万资本单只目标约 1 万，而 `am20 × 0.002` 仍是它的几十倍 ⇒ 上限根本没碰到。
+   **这不是空转**：把上限压到 `1e-6`（约等于「一分钱都买不了」）时成交直接归零，
+   参数确实接到了执行层。⇒ 判「空转」必须同时跑一个**能绑定**的极端值，
+   否则「参数生效但不 binding」会被误判成「参数没接上」。
+3. **默认值 0.0 → 0.10 不构成存量读数断裂**：面板默认口径下这 8 个臂里唯一变化的是
+   `max_participation` 默认值，而它在本量级下逐位无差异 ⇒ §70.62/§70.53 的四窗基线
+   **不需要重跑**。若今后把资本抬到能绑定量级（估 ≥ 数百万），这批 JQ 读数要按 2026-12-06 切口重算。
+
+### 五、处置边界（有意不做）
+
+- **不实现事件引擎的 am20 分位过滤**：聚宽模式的候选域就是用户代码给出的 codes，
+  「分位剔除」在聚宽语义里不存在；真要做必须先实现逐日 `nanquantile(am20, amount_q)`，
+  再把它挂回白名单，那会改掉所有聚宽读数（属于新功能，不是修复）。
+- **不删 `MIN_AM20_YUAN` 常量**：`trading_config.defaults()` 的键集合要保持稳定，
+  且它作为「曾经存在的口径」有文档价值；只把它从旋钮降级为注释。
+- **本轮不动前端产物**：`static/src/views/Code.vue` 已删两个输入框，但 `static/dist` 按
+  AGENTS 前端纪律必须在独立 worktree 构建（本次没构建）⇒ **线上 bundle 在下次构建前仍会显示
+  那两个输入框**。为此后端做了两件事兜底：白名单拒收 + POST 回 `ignored` + stderr 告警，
+  用户点保存会看到「被忽略」而不是「保存成功、什么都不变」。
+- **不改 `run_event_backtest` 的签名默认**：`amount_q` 形参默认仍是 `trading_config.AMOUNT_Q`
+  （0.2），只在 JQ 入口透传；直接调 `run_event_backtest` 的链路（`lab_runner` / `paper` /
+  `walkforward`）行为不变，那些链路要不要分位过滤是另一个决定。
+
+### 六、纪律
+
+- **66 面板上有这一格 = 承诺它能改读数**：验收标准是「设 vs 不设」跑出差异，
+  且要附一个**能绑定**的极端值（否则区分不了「没接上」与「不绑定」）。这是纪律 63 的 UI 版。
+- **67 默认值覆盖用户配置是最隐蔽的空转形态**：请求模型的字段默认必须是 `None`（= 用配置中心），
+  任何非 None 默认都会在前端不传时永久生效，而传参、回读、日志全都看不出问题。
+- **68 「概念不存在」优先于「参数没接上」**：删旋钮之前先 `grep` 常量名的引用数、
+  再找读这个字段的 consumer；两样都没有就是概念不存在，别急着写实现。
+  反过来，注释里凡出现「由 X 兜底」，都要去 X 的 citation 处确认它真有消费者（纪律 60 的注释版）。
+
+### 七、回归
+
+`tests/test_code_tab_config_wiring.py`（10 项）：
+
+1. `test_editable_keys_all_consumed_by_jq_router`：白名单每项都在 `_jq_config_kwargs` 里被读出；
+2. `test_jq_kwargs_match_entry_signature`：展开出来的键都是 `run_jq_backtest` 的形参；
+3. `test_entry_forwards_engine_knobs_not_literals`：**AST 守卫**——三个执行旋钮必须是传参，
+   不能回退成字面量（修前的形态）；
+4. `test_inapplicable_keys_removed_from_whitelist`：`amount_q` / `min_am20_yuan` 不在白名单；
+5. `test_stale_override_file_key_is_ignored`：旧 json 里的失效键不会让 `effective()` 变脸或抛错；
+6. `test_save_overrides_surfaces_ignored_keys`：保存被丢弃的键要留可见告警 + `ignored` 回执；
+7. `test_warmup_request_field_no_longer_shadows_panel`：请求模型默认必须是 `None`；
+8. `test_router_call_sites_use_single_expansion`：两处调用必须 `**knobs` 展开（禁用逐个手写）；
+9. `test_set_option_order_volume_ratio_warns_visibly`：恰好一条告警，且 `avoid_future_data` 分支不受影响；
+10. `test_event_engine_amount_q_guard_is_visible`：runner 的「amount_q 不生效」告警必须留在源码里。
+
+本节**不改变任何既有基线**：默认口径下 `max_participation` 0.0→0.10 实测逐位无差异
+（只影响 `≥` 数百万资本的绑定区），其余旋钮的默认值与面板默认值本来就一致。
