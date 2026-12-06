@@ -252,38 +252,49 @@ class BacktestRequest(BaseModel):
     position_scale: float = 1.0
 
 
-# 归档用的「执行口径」字段（缺陷 FG）。列进来的唯一理由：它们**真的进了引擎、
-# 会改净值**，而修前 `save_run(params=...)` 只记选股输入（universe/top_n/freq…）
-# ⇒ 两条净值不同的 run 在记录表里带同一个 params，历史读数事后无法复现、
-# 更无法判断某条旧记录是「哪套交易规则」跑出来的（CQ/CY/DL 的同型问题）。
-_CALIBER_FIELDS = (
-    # 调仓规则（FB/FC）
-    "buffer_ratio", "no_trade_band", "sell_down_to_target", "weight_band",
-    "max_swaps", "reject_fallback", "position_scale",
-    # 成交与限价（EQ/ED 判定依赖它）
-    "limit_flags", "slippage_bps", "max_participation", "lot_size",
-    # 成本
-    "buy_cost", "sell_cost", "spread_bps", "min_commission",
-    # 其他会影响净值的选股/资金约束
-    "cash_mode", "max_weight", "industry_cap", "industry_neutral",
-    "risk_neutral",
-)
-
-# `None` 在多个字段上本身是合法取值（`max_weight=None` = 不设上限、
-# `spread_bps=None` = 用成本默认）⇒「端点没暴露这个字段」必须用**另一个标记**，
-# 否则归档里两件事同形（纪律 54 的同型坑）。
-_CALIBER_UNSUPPORTED = "端点不支持"
+# 归档字段**由请求模型自己的字段集派生**（缺陷 FN / §70.92，FG 的加强版）。
+#
+# 修前是一份手挑的 20 名清单 `_CALIBER_FIELDS`，而 `BacktestRequest` 有 54 个字段、
+# `CompareRequest` 有 30 个 —— 其中这 14 个**都真的进了引擎、都改净值**，却一个都
+# 不在归档里（`factor_directions=` / `adx_filter=` / `impact_coef=` / `regime_scale=`…）：
+#   impact_coef, impact_vol, composite_directions, adx_filter, min_score,
+#   chandelier_mult, chandelier_period, regime_adx, regime_scale, alpha_ascending,
+#   use_screener, screener_lookback, screener_min_ic, screener_max_corr
+# ⇒ 只改因子方向（`composite_directions`）、只开成本冲击项、只换状态门/因子筛选参数
+# 的两条 run，在记录表里带**逐字相同的 params**，事后既不能复现也不能归因。
+# 手挑清单与真实字段集之间没有任何结构联系，第 N+1 个字段必然漏（与 FM 同一病根，
+# 那里漏的是报告文件名指纹，这里漏的是归档）。
+#
+# 现在：枚举 `type(req).model_fields` ⇒ 新增字段自动进归档。原来那套
+# `_CALIBER_UNSUPPORTED = "端点不支持"` 标记一并删掉 —— 字段是模型自己声明的，
+# 「端点没暴露这个字段」= 键不存在，比塞一个哨兵字符串更直接（也不会再把
+# `None`（合法取值）与「不支持」挤成同一个形状）。
 
 
-def _archive_caliber(req) -> dict:
-    """执行口径快照，供 `save_run(params=...)` 展开（缺陷 FG）。
+def _request_field_names(req) -> tuple[str, ...]:
+    """请求模型的字段名（pydantic v2 `model_fields`，v1 回落 `__fields__`）。"""
+    fields = getattr(type(req), "model_fields", None)
+    if not fields:
+        fields = getattr(type(req), "__fields__", None) or {}
+    return tuple(fields)
 
-    四个请求模型的字段集不同（`CompareRequest` 没有 `position_scale`/
-    `max_swaps`/`reject_fallback`，`SweepRequest` 只有两个调仓旋钮），
-    所以统一走 `getattr(req, k, 标记)`，不要在调用点逐个写 `req.xxx`
-    —— 那正是 FB/FC/FF 反复出错的形态。
+
+def _archive_params(req, **derived) -> dict:
+    """执行口径快照，供 `save_run(params=...)` 展开（缺陷 FG / FN）。
+
+    两部分：①请求模型的**全部字段**；②调用点用 `**derived` 传进来的**实际生效值**
+    —— 它们不是请求字段，而是经 `_merge_strategy_params(req, strat)` 与策略表合并后
+    的结果（`adx_filter` / `min_score` / `long_short` / `short_n` / `short_cost_rate` /
+    `industry_neutral` / `ascending` / `factor` …）。归档必须记生效值：策略表改一版，
+    **同一个请求在归档里就该看起来不同**，否则「按 params 复现」复现的是另一套东西。
+
+    请求值 → 引擎值的其余变换（ETF/基金腿把 `buy_cost` 换成 `ETF_BUY_COST`、
+    ETF 关掉 `limit_flags`、基金腿 `lot_size=1`）不进 `derived`：它们是
+    （请求字段, universe）的**纯函数**，照 params 重放会得到同一个值。
     """
-    return {k: getattr(req, k, _CALIBER_UNSUPPORTED) for k in _CALIBER_FIELDS}
+    params = {name: getattr(req, name) for name in _request_field_names(req)}
+    params.update(derived)
+    return params
 
 
 # 报告文件名的「口径指纹」不许手挑字段（缺陷 FM / §70.91）：修前是一份 18 键手写
@@ -659,27 +670,23 @@ def backtest(req: BacktestRequest):
     last_signal = str(res["last_signal_date"].date()) if res["last_signal_date"] else None
     run_id = backtest_archive.save_run(
         kind="backtest",
-        params={
-            "universe": req.universe, "strategy": req.strategy, "top_n": req.top_n,
-            "capital": req.capital, "freq": req.freq, "start": req.start,
-            "end": req.end, "exclude_kechuang": req.exclude_kechuang,
-            "affordable": req.affordable, "amount_q": req.amount_q,
-            "warmup_days": req.warmup_days, "industry_cap": req.industry_cap,
-            "analyze": req.analyze,
-            "composite": is_composite,
-            "composite_name": req.composite_name,
-            "composite_weights": req.composite_weights,
-            "alpha_factor_id": req.alpha_factor_id,
-            "alpha_library": req.alpha_library if req.alpha_factor_id else None,
-            "long_short": long_short,
-            "short_n": short_n,
-            "short_cost_rate": short_cost_rate,
-            "industry_neutral": industry_neutral,
-            "use_financial": req.use_financial,
-            "risk_neutral": req.risk_neutral,
-            # 执行口径（缺陷 FG）：不记下来，这条记录事后无法复现。
-            **_archive_caliber(req),
-        },
+        # 全部请求字段由 `_archive_params` 枚举（缺陷 FN），这里只补**生效值**：
+        # 策略表合并后的方向/门/成本冲击项，以及实际跑的是哪个 factor。
+        params=_archive_params(
+            req,
+            composite=is_composite,
+            factor=("pred" if is_alpha
+                    else ("composite" if is_composite else strat["factor"])),
+            ascending=(req.alpha_ascending if is_alpha
+                       else (False if is_composite else strat["ascending"])),
+            alpha_library=(req.alpha_library if req.alpha_factor_id else None),
+            long_short=long_short,
+            short_n=short_n,
+            short_cost_rate=short_cost_rate,
+            industry_neutral=industry_neutral,
+            adx_filter=adx_filter,
+            min_score=min_score,
+        ),
         metrics=metrics,
         bench_metrics=bench_metrics,
         nav=nav_points,
@@ -841,17 +848,10 @@ def backtest_compare(req: CompareRequest):
         })
     run_id = backtest_archive.save_run(
         kind="compare",
-        params={
-            "universe": req.universe, "strategies": req.strategies,
-            "top_n": req.top_n, "capital": req.capital, "freq": req.freq,
-            "start": req.start, "end": req.end,
-            "exclude_kechuang": req.exclude_kechuang,
-            "affordable": req.affordable, "amount_q": req.amount_q,
-            "warmup_days": req.warmup_days,
-            # 执行口径（缺陷 FG）：对比页同样必须记，否则「哪个策略好」
-            # 是在一套不可追溯的交易规则上比出来的。
-            **_archive_caliber(req),
-        },
+        # 对比页同样必须记全（缺陷 FG/FN）：否则「哪个策略好」是在一套
+        # 不可追溯的交易规则上比出来的。这里没有策略表合并（每只策略各一份），
+        # 生效值就等于请求值 ⇒ 枚举模型字段即可。
+        params=_archive_params(req),
         bench_metrics=bench_metrics,
         nav=[{"name": it["name"], "points": it["nav"]} for it in items],
         drawdown=[{"name": it["name"], "points": it["drawdown"]} for it in items],
@@ -1245,7 +1245,7 @@ def sweep(req: SweepRequest):
                 # 池与预热天数（缺陷 FF 新增字段）+ 执行口径（缺陷 FG）
                 "universe": req.universe, "warmup_days": req.warmup_days,
                 "exclude_kechuang": req.exclude_kechuang,
-                **_archive_caliber(req),
+                **_archive_params(req),
             },
             summary={
                 "mode": "event", "n_combos": len(summary),
@@ -1281,7 +1281,7 @@ def sweep(req: SweepRequest):
                 "top_n": req.top_n,
                 "universe": req.universe, "warmup_days": req.warmup_days,
                 "exclude_kechuang": req.exclude_kechuang,
-                **_archive_caliber(req),
+                **_archive_params(req),
             },
             summary={
                 "mode": "rolling_event", "n_windows": len(windows),
@@ -1320,7 +1320,7 @@ def sweep(req: SweepRequest):
                 "no_trade_band": req.no_trade_band,
                 "universe": req.universe, "warmup_days": req.warmup_days,
                 "exclude_kechuang": req.exclude_kechuang,
-                **_archive_caliber(req),
+                **_archive_params(req),
             },
             summary={
                 "mode": "rolling", "strategy": req.strategy,
@@ -1358,7 +1358,7 @@ def sweep(req: SweepRequest):
             "no_trade_band": req.no_trade_band,
             "universe": req.universe, "warmup_days": req.warmup_days,
             "exclude_kechuang": req.exclude_kechuang,
-            **_archive_caliber(req),
+            **_archive_params(req),
         },
         summary={
             "mode": "factor", "strategy": req.strategy,
