@@ -313,6 +313,17 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
         # 缺陷 FX（§70.100）：向量化支路的名数硬门告警只打一次。
         _warned_thin_universe = False
         _warned_ignored_weights = False
+        # 缺陷 FZ（§70.102）：滑点与点差是「每边线性费率」，与现金支路的定价口径同构
+        # （买 (1+sl+spr)、卖 (1−sl−spr)），在权重口径下可以直接进成本；
+        # 最低佣金与冲击成本依赖整手撮合/成交额占比，权重向量表达不了 ⇒ 可见告警。
+        _side_cost = (float(slippage_bps) + float(spread_bps)) / 1e4
+        if float(min_commission) > 0.0 or float(impact_coef) > 0.0:
+            print(
+                f"警告: 向量化支路（long_short 或 cash_mode=False）按权重向量撮合，"
+                f"min_commission={float(min_commission):g} / "
+                f"impact_coef={float(impact_coef):g} 无法表达（需要整手与成交额占比），"
+                f"本支路不计这两项；slippage_bps / spread_bps 已按每边线性费率计入"
+                f"（缺陷 FZ）", file=sys.stderr)
         for t in range(1, T):
             prev = t - 1
             if t == start_idx and warmup_days:
@@ -500,8 +511,13 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 sell_rate_here = (float(sell_cost[t])
                                   if isinstance(sell_cost, np.ndarray)
                                   else float(sell_cost))
-                raw = raw - buy * (buy_cost + transfer_fee) - sell * (sell_rate_here
-                                                                       + transfer_fee)
+                # 缺陷 FZ（§70.102）：修前这里只扣 `buy_cost` / `sell_cost`，
+                # `slippage_bps` 与 `spread_bps` 静默失效（ETF 档默认就有
+                # spread=2bps、min_commission=5 元）⇒ 同分数同面板下改成本旋钮，
+                # 本支路净值逐位不变。滑点与点差是每边线性费率，直接进成本即可，
+                # 口径与现金支路一致（买 (1+sl+spr)、卖 (1−sl−spr)）。
+                raw = raw - buy * (buy_cost + transfer_fee + _side_cost) - sell * (
+                    sell_rate_here + transfer_fee + _side_cost)
                 sold_codes = [codes_used[k] for k in np.where((hold > 0) & (new_hold <= hold))[0] if hold[k] > 0]
                 bought_codes = [codes_used[k] for k in np.where(new_hold > hold)[0]]
                 trades.append({
