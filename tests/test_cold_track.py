@@ -309,6 +309,25 @@ class TestResidualize:
 
 # ── 4. dispatch 短路（gate FactorEvalTools） ──
 
+@pytest.fixture(autouse=True, scope="module")
+def _restore_dsl_globals():
+    """`_make_tools` 直接给模块属性赋值（`dsl.eval_factor = fake_eval`），必须复原。
+
+    这是跨用例污染而不是实现相关：同一个 pytest 进程里，本模块的桩会一直留到进程结束，
+    后面的用例（`tests/test_engine_preview.py` 等）走 `_maybe_engine_preview` 时拿到的
+    是只有两个位置参数的桩，而生产侧早已多传 `aux_cache=`（`dsl/eval.py:454/519`）
+    ⇒ 它们全部红成 `fake_eval() got an unexpected keyword argument 'aux_cache'`，
+    与功能无关（且只在「整份套件一起跑」时出现，单跑本模块/单跑对方模块都是绿的）。
+    module 作用域保存-还原既不改本模块内部语义，又把泄漏关在本模块里。
+    """
+    import alphaagent.dsl as dsl
+    import alphaagent.factor.align as alignmod
+
+    saved = (dsl.eval_factor, alignmod.align_series_to_panel)
+    yield
+    dsl.eval_factor, alignmod.align_series_to_panel = saved
+
+
 def _make_tools(enabled: bool, skeletons=None):
     import alphaagent.dsl as dsl
     import alphaagent.factor.align as alignmod
