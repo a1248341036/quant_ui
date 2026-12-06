@@ -10,10 +10,25 @@ from __future__ import annotations
   交互效应 = (组合行业权重 - 基准行业权重) × (组合行业收益 - 基准行业收益)
 
 输出逐月逐行业明细 + 全期行业汇总。
+
+口径约定（缺陷 EP，2026-12-06）：
+  * 收益必须是**总回报**口径。面板 close 是未复权原始价，除权除息/送转在 ex-date
+    的跳空会被算成真实亏损，于是「个股选择效应」在送转密的票上系统性偏负、
+    「行业配置效应」被那几天的假跌幅放大。正解与引擎同一套（§70.52 / 缺陷 EC）：
+    板块内区间总回报 = (1 + close 收益率) × r − 1，其中 r = adjfactor[t1] / adjfactor[t0]
+    是该月度区间的企业行为倍数（现金分红全额再投资 + 送转扩股合一）。
+    **不是** ret·r（缺陷 EM：r 是比值、ret 是收益率，量纲不同，10 转 10 会算成 −100%）。
+  * 权重与日期都是**位置**语义（weight_history[i] 对应 dates[i]），价格矩阵是**标签**
+    语义。旧实现先 `dates[dates.isin(cal)]` 剔日期、再拿剔完后的位置去索引
+    weight_history，同时又用 cal 的位置去取 close_mat[t0]/[t1] —— 任何被剔掉的
+    日期都会让权重与价格整体错位，且不报错。现在统一走「label → 位置」映射。
 """
+
+import sys
 
 import numpy as np
 import pandas as pd
+
 
 
 def _month_edges(dates: pd.DatetimeIndex) -> list[tuple[pd.Timestamp, list[int]]]:
@@ -39,32 +54,77 @@ def brinson_attribution(
     - detail：逐月逐行业明细（month/industry/权重/收益/三效应）
     - summary：全期按行业汇总（效应加总 + 平均权重）
     """
+    dates = pd.DatetimeIndex(dates)
     if len(weight_history) != len(dates):
         raise ValueError("weight_history 长度必须与 dates 一致")
+    if len(dates) == 0:
+        return pd.DataFrame(), pd.DataFrame()
     sub = panel[panel["code"].isin(codes)].copy()
     cal = pd.DatetimeIndex(sorted(sub["date"].unique()))
     close = (sub.pivot_table(index="date", columns="code", values="close",
                              aggfunc="last", observed=True)
              .reindex(cal).sort_index())
-    dates = dates[dates.isin(cal)] if hasattr(dates, "isin") else dates
-    # 只保留回测窗口内的日历，weight_history 按窗口对齐
-    start_ts, end_ts = dates.min(), dates.max()
-    close = close[(close.index >= start_ts) & (close.index <= end_ts)]
-    close_mat = close.values
+
+    # ── 除权除息倍数矩阵（缺陷 EP 正解，与引擎 §70.52 同一套换算）──
+    # adjfactor 是后复权因子（adj_close = close × adjfactor），所以两个日期之间的
+    # 比值就是该区间的「企业行为总回报倍数」。停牌会让某些交易日缺行：先 ffill
+    # 再取端点比值，跨停牌的累积倍数不会丢。
+    adjf = None
+    if "adjfactor" in sub.columns:
+        _adjf = (sub.pivot_table(index="date", columns="code", values="adjfactor",
+                                 aggfunc="last", observed=True)
+                 .reindex(index=cal, columns=close.columns))
+        if bool(_adjf.notna().any().any()):
+            adjf = _adjf
+        else:
+            print("警告: 归因面板 adjfactor 列全为 NaN，月度收益退回未复权口径"
+                  "（除权月会被低估，缺陷 EP）", file=sys.stderr)
+    else:
+        print("警告: 归因面板无 adjfactor，月度收益按面板价直接计算"
+              "（raw 口径下除权月的假跳空会污染配置/选择效应，缺陷 EP；"
+              "qfq 口径面板价格已含企业行为，无需该换算）", file=sys.stderr)
+
+    # ── 标签对齐（缺陷 EP）──
+    # dates / weight_history 是位置语义，close / adjf 是日期标签语义。旧实现先
+    # `dates[dates.isin(cal)]` 再按新位置索引 weight_history，被剔掉的日期会让权重
+    # 整体错位；close_mat[t0] 又用 cal 的位置去取，长度不等时同样错位且不报错。
+    # 现在 dates 原样保留，价格/因子直接 reindex 到 dates：缺失日整行为 NaN，
+    # 该月按「无有效票」跳过，不会静默串行。
+    close = close.reindex(dates)
+    close_mat = close.to_numpy(dtype=float)
     cols = close.columns.tolist()
     col_idx = {c: i for i, c in enumerate(cols)}
+    adjf_mat = None
+    if adjf is not None:
+        adjf_mat = adjf.reindex(index=dates, columns=cols).ffill().to_numpy(dtype=float)
 
     industries = sorted({industry_map.get(c, "其他") for c in cols})
     detail_rows: list[dict] = []
+    # 该行是否至少有一只票有有效价（数据缺失日整行 NaN）：区间的两端只取有价的日子，
+    # 否则「月初头两天全池无数据」会把整月吞掉。
+    row_has_px = np.isfinite(close_mat) & (close_mat > 0)
+    row_any = row_has_px.any(axis=1) if close_mat.size else np.zeros(len(dates), dtype=bool)
 
     for month_start, idxs in _month_edges(dates):
-        t0 = idxs[0]
-        t1 = idxs[-1]
+        idxs_ok = [i for i in idxs if row_any[i]]
+        if len(idxs_ok) < 2:
+            continue
+        t0 = idxs_ok[0]
+        t1 = idxs_ok[-1]
         w_p = weight_history[t0]
         if not w_p:
             continue  # 月初空仓，跳过该月
-        rets = close_mat[t1] / close_mat[t0] - 1.0
-        valid = np.isfinite(rets) & (close_mat[t0] > 0)
+        px0 = close_mat[t0]
+        px1 = close_mat[t1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rets = px1 / px0 - 1.0
+        valid = np.isfinite(rets) & (px0 > 0)
+        if adjf_mat is not None and t1 != t0:
+            # 总回报：区间收益 × 区间企业行为倍数，写成 (1+ret)·r − 1（缺陷 EM/EP）
+            with np.errstate(divide="ignore", invalid="ignore"):
+                cmult = adjf_mat[t1] / adjf_mat[t0]
+            cmult = np.where(np.isfinite(cmult) & (cmult > 0.0), cmult, 1.0)
+            rets = (1.0 + np.nan_to_num(rets, nan=0.0, posinf=0.0, neginf=0.0)) * cmult - 1.0
         # 基准：池内有效股票等权
         bench_weights = np.zeros(len(cols))
         n_valid = int(valid.sum())

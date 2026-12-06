@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **116 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **117 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16k 行，§1–§70.67）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16k 行，§1–§70.68）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -505,6 +505,22 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   分开清点，`n_null` 与 `sum(x>0)` 同时报；㊾ 修完口径缺陷要问「**这条链路拿的是哪份素材**」，
   引擎拿不到本地表时会去求远端源，而远端源失败是静默的。
   复现 `artifacts\_tmp\probe_eq_verify.py` / `probe_eq_spy.py`；回归 `tests/test_panel_st_backfill.py`（5 项）。
+- **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
+  ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
+  `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；
+  同时 `close_mat[t0]/[t1]` 又用 `cal` 的位置去取，两个坐标系不同长 ⇒ 同样错位。
+  **全程无异常、无告警**，输出一张看起来正常的归因表。②**未复权收益**——`rets = close[t1]/close[t0]−1`
+  用原始价，除权月跳空被当真亏（EC 的同型漏项，纪律㊷）。**修复**：单一「label → 位置」坐标系
+  （`dates` 原样保留，价格/因子 `reindex(index=dates)`，区间端点取「月内首个/末个有有效价的位置」）+
+  与引擎同一套总回报换算 **`(1+ret)×r − 1`**（`r = adjfactor[t1]/adjfactor[t0]`，**不是 `ret·r`**，
+  见缺陷 EM）；面板无 `adjfactor` 时打可见告警并按面板价算（qfq 回退路径无需换算）。
+  **取证**（α 面板缓存 2024-05~07、8 只票、同一份权重两臂）：逐月 `max|Δcombo_ret|` =
+  **+0.66% / +1.65% / +3.15%**，最大格 `600519.SH` 7 月 **raw −1.2705% vs 总回报 +1.8785%**；
+  归因是**行业格**口径（一格 1~5 只票），单个事件在格内权重 20~100%，不像宽截面探针被平均掉
+  ⇒ **存量归因读数不能换算、只能重跑**。**两条新纪律**：㊿「位置语义」与「标签语义」不许混用
+  （两个序列长度相等是必要条件不是充分条件，中间夹 `isin/dropna/unique` 就是静默错位）；
+  51 归因类派生报表必须与净值同口径，否则「三效应加总 ≈ 超额」这个唯一的可信度检查在除权月自动破掉。
+  复现 `artifacts\_tmp\probe_ep_attr.py`；回归 `tests/test_attribution_ep.py`（8 项）。
 
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
