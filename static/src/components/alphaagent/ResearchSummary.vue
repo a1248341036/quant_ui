@@ -96,7 +96,7 @@
               <th @click="agent.setSummarySort('max_drawdown')" :class="{ sortable: true, 'sort-active': agent.summarySortKey === 'max_drawdown' }">
                 最大回撤 <span class="sort-ind" v-if="agent.summarySortKey === 'max_drawdown'">{{ agent.summarySortOrder === 1 ? '▲' : '▼' }}</span>
               </th>
-              <th @click="agent.setSummarySort('annual_turnover')" :class="{ sortable: true, 'sort-active': agent.summarySortKey === 'annual_turnover' }" title="组合层年换手（仅走过提交回测的因子有值）">
+              <th @click="agent.setSummarySort('annual_turnover')" :class="{ sortable: true, 'sort-active': agent.summarySortKey === 'annual_turnover' }" title="组合层年化单边换手（= 每次调仓单边换手 × 244/持有天数）。存量旧记录这一格存的是**日频**单边换手，会标「日频旧」并按日值显示——两者差约 244/持有天数 倍，不能同年值比大小">
                 组合年换手 <span class="sort-ind" v-if="agent.summarySortKey === 'annual_turnover'">{{ agent.summarySortOrder === 1 ? '▲' : '▼' }}</span>
               </th>
               <th @click="agent.setSummarySort('daily_overlap')" :class="{ sortable: true, 'sort-active': agent.summarySortKey === 'daily_overlap' }">
@@ -142,7 +142,11 @@
               <td :class="{ neg: (entry.metrics?.excess_sharpe ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.excess_sharpe ?? '—') }}</td>
               <td :class="{ neg: (entry.metrics?.annualized_return ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.annualized_return ?? '—') }}</td>
               <td :class="{ neg: (entry.metrics?.max_drawdown ?? 0) > 0 }">{{ formatMetricValue(entry.metrics?.max_drawdown ?? '—') }}</td>
-              <td>{{ formatMetricValue(entry.metrics?.annual_turnover ?? '—') }}</td>
+              <td :title="turnoverHint(entry)">
+                {{ formatMetricValue(turnoverCaliber(entry)?.value ?? '—') }}
+                <span v-if="turnoverCaliber(entry)?.short" class="summary-caliber-tag"
+                      :class="{ suspect: turnoverCaliber(entry)?.suspect }">{{ turnoverCaliber(entry).short }}</span>
+              </td>
               <td>{{ formatMetricValue(entry.metrics?.daily_overlap ?? '—') }}</td>
               <td>{{ formatMetricValue(entry.metrics?.monotonicity ?? '—') }}</td>
               <td class="summary-attempts">{{ entry.attempts || 1 }}</td>
@@ -263,7 +267,7 @@ import MemoryDetailModal from './MemoryDetailModal.vue'
 import {
   formatTime, memoryVerdictLabel, VERDICT_SEMANTICS,
   formatMetricValue, icClass, freqShort, freqCadence, freqSourceHint,
-  metricCaliber,
+  metricCaliber, caliberShort,
 } from '../../utils/alphaagent.js'
 
 export default {
@@ -399,6 +403,36 @@ export default {
       if (c.suspect) parts.push('⚠ |超额| > 300%/年：短窗口年化把几天涨幅放大，属退化读数，不能当超额读')
       return parts.join('；')
     },
+    /** 「组合年换手」这一格的值 + 口径标签（缺陷 GQ）。
+     *
+     * 后端 `_flatten_backtest_metrics` 已经把这个键的两套单位分开了：
+     * 规范键 `annual_turnover` 现在只放「年化单边换手」（每次调仓单边换手 × 244/持有天数），
+     * 存量记录的日频旧值保留原值但带 `annual_turnover_flag = daily_caliber`。
+     * 所以这里只读规范键，不自己写 `?? daily_side_turnover` 的回落链——那会让
+     * 「日 0.19」和「年 46」在同一列长得一模一样，差着 244 倍。
+     */
+    turnoverCaliber(entry) {
+      const c = metricCaliber(entry.metrics, 'annual_turnover')
+      if (!c) return null
+      // flag 与 suspect 在这里重新定义：超额那列的 suspect 是 |值|>300% 的短窗退化读数，
+      // 换手这列的「可疑」是「名字说年、值说日」（缺陷 GQ）——两列口径不同，不能共用标记。
+      return { ...c, legacyDaily: c.flag === 'daily_caliber', suspect: c.flag === 'daily_caliber' }
+    },
+    turnoverHint(entry) {
+      const c = this.turnoverCaliber(entry)
+      if (!c) return '该条目没有组合换手读数（多数评估段不算组合净值）'
+      const parts = []
+      if (c.suspect) {
+        parts.push('⚠ 存量旧口径：这一格存的是**日频**单边换手（键名说年、值说日），'
+          + '年化约 ×244/持有天数，不能当年换手读；要真年换手需重跑落库')
+      } else {
+        parts.push('年化单边换手（每次调仓单边换手 × 244/持有天数）；口径：'
+          + (c.hint || caliberShort(c.source) || '未登记'))
+      }
+      const daily = entry.metrics?.daily_side_turnover
+      if (daily != null) parts.push(`同记录的日频单边换手 ${daily}`)
+      return parts.join('；')
+    },
     stageLabel(stage) {
       // 指标来自挖掘循环内的评估段；盲测段（真正的 OOS）刻意不回流记忆，防止多重检验污染
       // evaluate_factor=独立评估工具调用；submit_factor=提交链路；full=全窗口评估；
@@ -467,7 +501,7 @@ export default {
         }
         const num = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '' : Number(v)
         const cols = ['更新时间', '因子名称', '中台ID', '状态', '阶段', '训练IC', '验证IC', '盲测IC', 'ICIR', '覆盖率', '换手(截面自相关)',
-                      '年化超额', '年化超额口径', '夏普', '超额夏普', '年化收益', '最大回撤', '组合年换手', '日重叠', '单调性',
+                      '年化超额', '年化超额口径', '夏普', '超额夏普', '年化收益', '最大回撤', '组合年换手', '组合年换手口径', '日重叠', '单调性',
                       '评估次数', '调仓', '研究档位', '数据面', '结论/拒绝原因', 'run_id']
         const data = out.map(e => [
           formatTime(e.updated_at), e.factor_name || '', e.factor_uid || '',
@@ -479,7 +513,8 @@ export default {
           num(this.excessCaliber(e)?.value),
           this.excessCaliber(e)?.source || '',
           num(e.metrics?.sharpe), num(e.metrics?.excess_sharpe), num(e.metrics?.annualized_return),
-          num(e.metrics?.max_drawdown), num(e.metrics?.annual_turnover), num(e.metrics?.daily_overlap),
+          num(e.metrics?.max_drawdown), num(this.turnoverCaliber(e)?.value),
+          this.turnoverCaliber(e)?.source || '', num(e.metrics?.daily_overlap),
           num(e.metrics?.monotonicity), e.attempts || 1,
           e.rebalance_freq || '', e.research_mode || '',
           this.facetText(e), e.conclusion || e.error || '', e.last_run_id || '',

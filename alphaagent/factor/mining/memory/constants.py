@@ -194,6 +194,45 @@ RETURN_CALIBERS: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
+# ── 「组合年换手」口径登记表（缺陷 GQ，2026-12-09）──
+# 与 EXCESS_CALIBERS 同一个病：`annual_turnover` 这个键名说的是**年**换手，落进去的
+# 却是 `quantile_portfolio.avg_daily_side_turnover`（**日频单边换手**，stage_one 换手门
+# 的输入）。两个量差着「每年调仓次数」这一整个量级（日频 0.20 ≈ 年 48 倍/年），
+# 而研究总结的「组合年换手」列、服务端排序（`advisory._RECENT_SORT_EXPRS`）、CSV 导出
+# 全部按「年」读它 ⇒ 用户会得出「这批因子几乎不换手」的结论，与实测成本
+# 8.36%/年（单边 46 倍/年，§70.32）正好相反。
+#
+# 每项：(落库键名, 来源标签, 语义说明)。**顺序即优先级**，越靠前越接近
+# 「可交易组合的年化单边换手」。
+TURNOVER_CALIBERS: tuple[tuple[str, str, str], ...] = (
+    (
+        "annual_turnover_quantile_top_group",
+        "quantile_top_group",
+        "十分位组内年化单边换手（= 每次调仓单边换手 × 244/holding_days 折算；"
+        "宽截面、无整手/拒单，不能当可交易组合的换手读）",
+    ),
+)
+
+# 日频口径的同族登记表：排序必须**按同一单位**比较（否则「46 倍/年」与「0.19/日」
+# 混在一把尺子上）。存量记录的 `annual_turnover` 实为日频值，故登记为 legacy_daily：
+# 它只作排序兜底，不再冒充年换手（前端按 `annual_turnover_flag=daily_caliber` 标出来）。
+DAILY_TURNOVER_CALIBERS: tuple[tuple[str, str, str], ...] = (
+    (
+        "daily_side_turnover",
+        "quantile_top_group",
+        "日频单边换手（stage_one 换手门的输入；× 年调仓次数才是年换手）",
+    ),
+    (
+        "annual_turnover",
+        "legacy_daily",
+        "存量键：名字叫年换手，实际存的是日频单边换手（缺陷 GQ，不得按年读）",
+    ),
+)
+
+# 交易日/年：与 `core/metrics.py::periods_per_year` 默认值同源（不是日历天 365）。
+# 用来把「每次调仓单边换手」折算成年换手：× 244 / holding_days。
+TRADING_DAYS_PER_YEAR = 244
+
 # 年化收益/超额的「口径可疑」界限：|值| > 300%/年 即标记，**只标记不裁剪**。
 # 取证（缺陷 DH 二）：存量 1817 条带 `annualized_excess_return` 的记录里有 17 条
 # |值| > 300%（最大 2400%），同记录 `long_group` 同量级（24.00 vs 36.36）、

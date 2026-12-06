@@ -238,6 +238,7 @@ export const CALIBER_SHORT = {
   quantile_top_group: '组内',
   long_group: '毛值',
   payload: '上游',
+  legacy_daily: '日频旧',
   unknown: '未标',
 }
 
@@ -248,6 +249,7 @@ export const CALIBER_HINT = {
   quantile_top_group: '十分位组内超额（宽截面、无整手/拒单，不能当组合净值读）',
   long_group: '毛值十分组多头组超额（无成本，最乐观；只有 submit ingest 指标提供）',
   payload: '上游 payload 直接给的值，口径未登记',
+  legacy_daily: '存量记录的换手旧口径：键名说「年换手」，值其实是**日频**单边换手（缺陷 GQ），年化约 ×244/持有天数，不能当年值读',
   unknown: '存量记录：值在口径登记表之前落库，来源不可反推（要标签需重跑）',
 }
 
@@ -280,6 +282,7 @@ export function metricCaliber(metrics, canonical = 'annualized_excess_return') {
     source,
     short: caliberShort(source),
     hint: caliberHint(source),
+    flag: m[canonical + '_flag'] || '',
     suspect: m[canonical + '_flag'] === 'outlier',
   }
 }

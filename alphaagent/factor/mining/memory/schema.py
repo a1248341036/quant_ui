@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -14,6 +15,7 @@ from typing import Any
 
 from .calibration import APV_TAU_C_DEFAULT, APV_TAU_V_DEFAULT, EQ7_KAPPA_DEFAULT, _parent_bucket
 from .constants import (
+    DAILY_TURNOVER_CALIBERS,
     DATA_VERSION,
     EDIT_PRIOR_HARD_CONF_DEFAULT,
     EDIT_PRIOR_RECOMMEND_CONF_DEFAULT,
@@ -21,6 +23,8 @@ from .constants import (
     EXCESS_CALIBERS,
     METRIC_SANITY_ABS_MAX,
     RETURN_CALIBERS,
+    TRADING_DAYS_PER_YEAR,
+    TURNOVER_CALIBERS,
 )
 from .diagnostics import _failure_code, _now, _safe_float
 from .expressions import (
@@ -34,6 +38,9 @@ from .expressions import (
 logger = logging.getLogger(__name__)
 
 _LOGGED_OUTLIERS: set[str] = set()
+
+# 缺陷 GQ：旧口径 `annual_turnover`（其实是日频值）每个进程只喊一次，避免回放刷屏。
+_LOGGED_TURNOVER_LEGACY: set[str] = set()
 
 
 def _compute_motif(parent_expr: str, child_expr: str) -> str:
@@ -55,6 +62,32 @@ def _pick(*values: Any) -> Any:
         if value is not None:
             return value
     return None
+
+
+def _annual_turnover_from_rebalance(rebalance_side: Any, holding_days: Any) -> float | None:
+    """把「每次调仓的单边换手」折算成年化单边换手（缺陷 GQ）。
+
+    `quantile_portfolio` 同时给两个换手量：
+      - `avg_daily_side_turnover`：**日频**单边换手（stage_one 换手门的输入）
+      - `avg_rebalance_side_turnover`：**每次调仓**的单边换手（成本口径）
+    年化单边换手 = 后者 × (244 / holding_days)。缺 `holding_days` 或不是正数时
+    返回 None（宁可留空，也不拿日频值冒充年值——这正是缺陷 GQ 本身）。
+    负的 side 与 inf 的 holding_days 也算不可用：前者会把「换手倍数」写成负数
+    （做空成本的口径问题，不是换手），后者给出 0.0 这种「看起来有值」的假读数。
+    """
+    try:
+        side = float(rebalance_side)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(side) or side < 0:
+        return None
+    try:
+        hold = float(holding_days)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(hold) or not hold > 0:
+        return None
+    return round(side * (TRADING_DAYS_PER_YEAR / hold), 4)
 
 
 def annotate_metric_calibers(metrics: dict[str, Any] | None) -> dict[str, Any]:
@@ -815,6 +848,10 @@ class SchemaMixin:
             # 缺陷 DH：年化收益/超额的分源显式键（口径互不相同，规范键只保留优先级最高的那个）
             *(key for key, _label, _note in EXCESS_CALIBERS),
             *(key for key, _label, _note in RETURN_CALIBERS),
+            # 缺陷 GQ：换手的两套单位（年 / 日）都要留住——只留 `annual_turnover`
+            # 会让「日频旧值」与「年化新值」在同一列长得一模一样。
+            *(key for key, _label, _note in TURNOVER_CALIBERS),
+            *(key for key, _label, _note in DAILY_TURNOVER_CALIBERS),
             # 分窗口 IC（submit reported 指标）：供研究总结按阶段展示
             "train_ic", "train_icir", "train_rank_ic",
             "val_ic", "val_icir", "val_rank_ic", "val_ic_retention",
@@ -823,7 +860,7 @@ class SchemaMixin:
         out: dict[str, Any] = {key: value for key in keys if (value := _safe_float(metrics.get(key))) is not None}
         # 缺陷 DH：来源标签/可疑标记是字符串，`_safe_float` 会把它们全过滤掉 ⇒ 单独透传，
         # 否则「这一格的年化超额量的是什么」永远读不回来（与 freq 元数据同一条通路）。
-        for canonical in ("annualized_excess_return", "annualized_return"):
+        for canonical in ("annualized_excess_return", "annualized_return", "annual_turnover"):
             for suffix in ("_source", "_flag"):
                 text = metrics.get(f"{canonical}{suffix}")
                 if isinstance(text, str) and text:
@@ -843,6 +880,8 @@ class SchemaMixin:
         现在：① 每个来源各写显式键（EXCESS_CALIBERS / RETURN_CALIBERS，单一真源）；
         ② 规范键按「可交易组合净值优先」落一次，并用 `*_source` 记来源；
         ③ 其余派生指标（sharpe/回撤/换手…）保持原优先级，只修 None 占位 bug。
+        ④ 换手另有一层单位问题（缺陷 GQ）：`annual_turnover` 曾直接落日频单边换手，
+           现按 TURNOVER_CALIBERS 落年化值并标来源，旧值打 `daily_caliber` 标记。
         """
         flat = dict(metrics)
         qp = profile_metrics.get("quantile_portfolio") if isinstance(profile_metrics, dict) else None
@@ -900,12 +939,58 @@ class SchemaMixin:
             ("sharpe", _pick(qp.get("top_group_sharpe"), tp.get("sharpe"), eb_m.get("sharpe"))),
             ("excess_sharpe", _pick(qp.get("top_group_excess_sharpe"), tp.get("excess_sharpe"))),
             ("max_drawdown", _pick(qp.get("top_group_max_drawdown"), tp.get("max_drawdown"), eb_m.get("max_drawdown"))),
-            ("annual_turnover", qp.get("avg_daily_side_turnover")),
             ("monotonicity", qp.get("monotonicity")),
             ("daily_overlap", _pick(tp.get("daily_overlap"), eb_m.get("daily_overlap"))),
         ):
             if value is not None and flat.get(key) is None:
                 flat[key] = value
+
+        # ④ 换手：日频事实与年化口径分开落（缺陷 GQ，docs §70.118）。
+        #    修前这里写的是 `("annual_turnover", qp.get("avg_daily_side_turnover"))`
+        #    ——键名说「年」，值是「日」，差着「每年调仓次数」一整个量级
+        #    （日频 0.20 ≈ 年 48 倍/年），而研究总结列 / 服务端排序 / CSV 导出全按年读。
+        _daily_side = _pick(qp.get("avg_daily_side_turnover"), flat.get("daily_side_turnover"))
+        if _daily_side is not None:
+            flat["daily_side_turnover"] = _daily_side
+        annual_explicit = _annual_turnover_from_rebalance(
+            _pick(qp.get("avg_rebalance_side_turnover_buffered_banded"),
+                  qp.get("avg_rebalance_side_turnover"),
+                  flat.get("annual_turnover_topn_portfolio")),
+            _pick(qp.get("holding_days"), flat.get("annual_turnover_holding_days")),
+        )
+        if annual_explicit is not None:
+            flat["annual_turnover_quantile_top_group"] = annual_explicit
+        annual_hit = next(
+            ((flat.get(key), label) for key, label, _note in TURNOVER_CALIBERS if flat.get(key) is not None),
+            None,
+        )
+        legacy_label = next(
+            (label for key, label, _note in DAILY_TURNOVER_CALIBERS if key == "annual_turnover"),
+            "legacy_daily",
+        )
+        if annual_hit is not None:
+            flat["annual_turnover"] = annual_hit[0]
+            flat["annual_turnover_source"] = annual_hit[1]
+            flat.pop("annual_turnover_flag", None)
+        elif flat.get("annual_turnover") is not None:
+            # payload 自带的 `annual_turnover`：修前所有写入路径存的都是日频值
+            # ⇒ 保留原值（不抠数据），但标明「这是日频」，并留一条日频事实键供排序/展示用。
+            source = flat.get("annual_turnover_source")
+            if not source:
+                source = legacy_label
+                flat["annual_turnover_source"] = source
+            if source == legacy_label:
+                flat["annual_turnover_flag"] = "daily_caliber"
+                if flat.get("daily_side_turnover") is None:
+                    flat["daily_side_turnover"] = flat["annual_turnover"]
+                if "annual_turnover" not in _LOGGED_TURNOVER_LEGACY:
+                    _LOGGED_TURNOVER_LEGACY.add("annual_turnover")
+                    logger.warning(
+                        "缺陷 GQ：记录里的 annual_turnover=%s 其实是**日频单边换手**"
+                        "（键名说年、值说日，差约 %d 倍）——已标记 daily_caliber，"
+                        "研究总结的「组合年换手」按日频显示；要真年换手需重跑落库。",
+                        flat["annual_turnover"], TRADING_DAYS_PER_YEAR,
+                    )
         return flat
 
     @staticmethod

@@ -10,7 +10,13 @@ from collections import OrderedDict
 from typing import Any
 
 from .calibration import _apv_gate, _eq7_confidence
-from .constants import EXCESS_CALIBERS, POSITIVE_VERDICTS_READ, VERDICT_ORDER
+from .constants import (
+    DAILY_TURNOVER_CALIBERS,
+    EXCESS_CALIBERS,
+    POSITIVE_VERDICTS_READ,
+    TURNOVER_CALIBERS,
+    VERDICT_ORDER,
+)
 from .diagnostics import _parse_args
 from .expressions import _structure_fingerprint, classify_family, motif_from_note
 
@@ -99,7 +105,24 @@ _RECENT_SORT_EXPRS: dict[str, str] = {
     )
     + ")",
     "max_drawdown": "CAST(json_extract(metrics_json, '$.max_drawdown') AS REAL)",
-    "annual_turnover": "CAST(json_extract(metrics_json, '$.annual_turnover') AS REAL)",
+    # 缺陷 GQ：「组合年换手」列曾把**日频单边换手**当成年值（键名说年、值说日），
+    # 排序链因此把「年 46 倍」与「日 0.19」混在一把尺子上。现在：
+    #   ① 优先年化口径（TURNOVER_CALIBERS，登记表派生）；
+    #   ② 规范键 `annual_turnover` 只在**来源已登记又不是日频旧值**时参与；
+    #   ③ 旧记录（无 source / source=legacy_daily）不再冒充年换手，排序里视为缺值——
+    #      它们的真实信息在 `daily_side_turnover`，单位不同不能与年值比大小。
+    "annual_turnover": "COALESCE("
+    + ", ".join(
+        f"CAST(json_extract(metrics_json, '$.{key}') AS REAL)" for key, _label, _note in TURNOVER_CALIBERS
+    )
+    + ", CASE WHEN json_extract(metrics_json, '$.annual_turnover_source') IS NOT NULL"
+    " AND json_extract(metrics_json, '$.annual_turnover_flag') IS NULL"
+    " THEN CAST(json_extract(metrics_json, '$.annual_turnover') AS REAL) END)",
+    "daily_side_turnover": "COALESCE("
+    + ", ".join(
+        f"CAST(json_extract(metrics_json, '$.{key}') AS REAL)" for key, _label, _note in DAILY_TURNOVER_CALIBERS
+    )
+    + ")",
     "daily_overlap": "CAST(json_extract(metrics_json, '$.daily_overlap') AS REAL)",
     "monotonicity": "CAST(json_extract(metrics_json, '$.monotonicity') AS REAL)",
 }
