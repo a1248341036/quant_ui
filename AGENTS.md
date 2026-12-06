@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **124 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **125 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.1k 行，§1–§70.75）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.3k 行，§1–§70.76）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -694,6 +694,42 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   复现 `artifacts\_tmp\probe_ew_risk_std.py`（暴露/β/中性化/归因/`style_state` 五段）、
   `probe_ew_entry.py`（引擎入口，`risk_neutral=True` ⇒ 归因 9 项求和 1.000000）；
   回归 `tests/test_risk_model_standardize.py`（9 项）。
+
+- **卖出印花税按一个常数收全价，减半之后每边多扣 0.0005（§70.76，缺陷 EY；2026-12-06）**：
+  `core/trading_config.SELL_COST = 0.00125` 把两个法定项融成一个常数（佣金万2.5 + 印花税万10），
+  而印花税**卖出单边**征收、**2023-08-28 起由万10 减半至万5** ⇒ `core/execution.py::_fee(amount, rate)`
+  把 0.00125 当「卖出总费率」，**2023-08-28 之后的每一笔卖出多扣 0.0005**，而本仓库所有可信窗口
+  都在 2023-05 之后。**它是记账错误不是参数选择**（费率由法定公告决定，与窗口/模型无关）。
+  **必须逐日解析、不能整体改成 0.00075**：两个可信窗口从 2023-05-01 起，中间夹着
+  **2023-05-01~2023-08-25 共 80 个交易日**仍是万10，一律按万5 记会**凭空给这 80 天多发收益**。
+  **取证**（四窗 A/B，只改 `statutory_stamp_duty`，判据看差值序列 `excess_B − excess_A` 的 HAC t）：
+  Δ年化/Δ超额 = **+5.96%（t+6.94）/ +3.02%（t+4.58）/ +2.80%（t+4.83）/ +2.31%（t+3.50）**
+  （2024H2 / 2023-05~2025-04 / 2024-07~2026-06 / 2023-05~2026-06），年费率降 3.13/1.78/1.68/1.44pp、
+  换手 0.209/0.195/0.091/0.139 ⇒ **换手越高影响越大，与换手严格成比例**；基准腿不含费用 ⇒
+  `Δ超额 ≡ Δ年化`（表里两列逐位相同 = 对账旁证）。**4/4 同向、4/4 `|t|≥2`**，是本项目
+  **第一个通过「差值序列 |t|≥2」的纯成本口径改动**。
+  **「平铺万5」与「逐日解析」的实测差额**：两个 2024 年起的窗逐位相同，两个从 2023-05 起的窗
+  各**多报 +0.85pp / +0.55pp**——正好是那 80 天万10 的钱 ⇒ **常数替换看起来更简单但会多假收益**。
+  **修复**：`STAMP_DUTY_SCHEDULE = (("2008-09-19",0.0010),("2023-08-28",0.0005))` +
+  `SELL_COMMISSION` / `stamp_duty_rate(date)` / `sell_cost_at(date)` / `sell_cost_series(dates, base)`
+  （`base` 与 `SELL_COST` 差 >1e-12 就**原样返回标量**＝尊重显式钉死的费率，否则返回逐日 `np.array`；
+  `SELL_COST` 保留 0.00125 降级为默认值 + 哨兵）；`execution.py` 新增 `sell_rate(exec_idx)`
+  （数组按下标取、越界打可见告警并夹到最后一档），**三处卖出计费**（`execute_stop_losses` /
+  `execute_targets` / `sell_down`）统一走它；`prepare.py` 在 `dates` 建好之后、**只对股票腿**
+  （`profile.asset_type == "stock"`，ETF 免征 / 场外基金走申赎费阶梯 ⇒ 逐位不变）调
+  `sell_cost_series`；`BacktestConfig.statutory_stamp_duty` 默认 **True**（正确记账才是默认）；
+  `simulate.py` 权重连续路径（`use_cash=False`）的 `raw -= …sell·sell_cost` 原先会**广播整条数组**，
+  改按 `t` 取标量。**两条纪律**：①费率是「时点 + 单边 + 法定」三件事，写成一个常数必然有一半时间错
+  （本仓库已第 3 次：`SELL_COST`/`ETF_SELL_COST`/`min_commission` 合并下限）；②哨兵语义用
+  **同一个文件里的先例**（`prepare.py` 的 ETF profile 常量替换也是拿常量当哨兵，纪律㊾）。
+  **未做**：①§70.62 四窗基线是 EY **之前**的读数，旧表一律偏悲观 1.4~3.1pp/年，
+  **不能与新数字同表、不能代数相加**（EC 偏悲观、ED 偏乐观，三偏差方向不同），要等下一次完整重跑；
+  ②过户费（双边约 0.001%，按 62.8 倍换手 ≈0.13pp/年）未计入；③`min_commission` 下限作用在
+  「佣金+印花税」合并费率上（法定上印花税无最低额，10 万/top10 单笔约 7.5 元 > 5 元下限
+  ⇒ 当前不可达，资本降到 ~6.6 万以下会开始咬）；④`core/event_engine/context.py` 的
+  `_component_fees=False` 分支仍用旧的合并常数（事件引擎不在现役净值路径上）。
+  复现 `artifacts\_tmp\probe_ey_statutory.py`（四窗 A/B，~46 秒；**探针读数无 adjfactor，
+  属 raw frame，不可与 §70.62/§70.53 表同表**）；回归 `tests/test_engine_stamp_duty.py`（7 项）。
 
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
