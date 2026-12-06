@@ -1132,6 +1132,19 @@ def run_engine_gate(
     # `bench_annual_candidates` 是旧判据的读数，不能与新读数同表，故把口径名随读数落盘
     # （纪律 79：结构性口径差异必须显式，且随读数走）。
     _ruler["bench_candidates_scope"] = "fmat_nan+am20_nonnan+turn_gt0+amount_q"
+    # 费用口径的**生效值**（缺陷 IB，docs §70.152）：`eval_params` / `ruler` 记的
+    # `sell_cost` 是**入参**（万12.5 常数），而引擎在 `statutory_stamp_duty=True`
+    # 时把它换成按日期解析的法定日程（2023-08-28 印花税减半 ⇒ 万7.5），
+    # `statutory_fee_split=True` 时再拆成佣金/印花税/过户费三项。于是两条 run 的
+    # 参数逐位相同、实际扣的钱不同，归档层却看起来一模一样 ⇒ 会被判成同口径。
+    # 真源只能是**执行结果**（`result["fee_caliber"]` 由 `prepare()` 的返回值汇总，
+    # 纪律 151），不能在这里用 policy/bt_kwargs 重算一遍。
+    _fee_caliber = result.get("fee_caliber") if isinstance(result, dict) else None
+    _ruler["fee_caliber"] = _fee_caliber
+    if _fee_caliber is None:
+        # 旧引擎 / 事件腿不产出该键：口径未知必须显式，不能静默当作「同口径」（纪律 79）。
+        logger.warning("[engine_gate] 引擎未返回 fee_caliber，本次费用口径未知"
+                       "（缺陷 IB，report.ruler.fee_caliber=None）")
 
     # 夏普的抽样误差与可判定性（docs §60，缺陷 CS）。
     #

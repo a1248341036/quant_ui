@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**198 个缺陷编号**、**24 条复核问**。
+当前收录：**199 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -219,6 +219,7 @@
 | **HY** | run_engine_gate 的 eval_params 真源是手挑的 _RESULT_AFFECTING 十四元组，从 policy 取键 ⇒ max_swaps（§70.39 冻结组合）、exclude_st（GG 13.86~29.19pp）、price_ceiling（HS 97.8% 掩码）、warmup_days 四个真旋钮从不进归档；缺键路径 continue 让回落口径连键都没有（GK 只补了一半）。同一张清单已补过三次（GK/GN/HY） | 已修：新增 build_eval_params(bt_kwargs, …) 从实际喂给引擎的 kwargs 派生留痕（_ENGINE_NON_CALIBER_KEYS 只排除喂数据的输入），*_source 用写回前的 policy 快照判定，0/False 原样保留；回归 tests/test_engine_gate_eval_params.py（8 项，含「bt_kwargs 新键自动留痕」的 AST 结构守卫） | [:L24211](alphaagent_effect_diagnosis_20261203.md#L24211) |
 | **HZ** | HS 给股票腿加 price_ceiling 时没给基金腿披露表 _FUND_KNOB_NOTES 补行 ⇒ 结构推导型守卫 test_every_unextendable_knob_has_a_reason 在 main 上恒红（红的是数据不是守卫） | 已修：补 price_ceiling → 「单位净值语义不成立」并加回归说明；tests/test_fund_leg_knob_disclosure.py 23 项全绿 | [:L24260](alphaagent_effect_diagnosis_20261203.md#L24260) |
 | **IA** | gate["ruler"] 的引擎旋钮是七行手写（GG/HD/HS/GK/GN/EC 各补一次），新增旋钮不会自动进归档，而 rollup/统计脚本读的是 ruler | 已修：从 eval_params 派生（只补缺键、保 bench_basis_cash 别名）+ AST 结构守卫；tests/test_engine_gate_eval_params.py 9 项、门禁相关 81 项全绿 | [:L24309](alphaagent_effect_diagnosis_20261203.md#L24309) |
+| **IB** | 归档记的是费用参数，扣的钱是费用生效值（缺陷 IB） | — | [:L24375](alphaagent_effect_diagnosis_20261203.md#L24375) |
 
 ## 复核清单（§36.7）
 

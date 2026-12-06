@@ -24369,3 +24369,79 @@ A = 20261206_121740   B = 20261206_172139
   「读出来做差并判读」的入口，否则口径字段只是安慰剂——判读照样靠记忆。
 - **161**：对比工具**必须给结论而不是给表**。只说「这 14 个键不同」等于把判断推回给人；
   工具要直接说「口径不同 ⇒ 禁止同表」，退出码也要能表达这一点。
+
+---
+
+## §70.152 归档记的是费用**参数**，扣的钱是费用**生效值**（缺陷 IB）
+
+### 一、缺陷
+
+`report.json` 的费用口径一直只有一项：`ruler` / `eval_params` 里的 `sell_cost`
+（= `0.00125`，万 12.5）。它是**入参**。真正从账上扣掉的钱不是它：
+
+- `core/engine/prepare.py:316-336` 在 `statutory_stamp_duty=True`（**引擎默认**）时
+  把入参换成 `trading_config.sell_cost_series(dates, base)`——按日期解析的法定日程，
+  `SELL_COMMISSION=0.00025` + 印花税（万 10，**2023-08-28 起减半为万 5**）+ 过户费；
+- `statutory_fee_split=True` 时再拆成 `sell_commission` / `stamp_duty` / `transfer_fee`
+  三项分别入账。
+
+于是**同一个 `sell_cost=0.00125`，2023-08 前后实际扣 1.25‰ 与 0.75‰**。两条 run 的
+`ruler` / `eval_params` 逐位相同、`report.json` 逐字相同，钱却不一样。
+
+`grep statutory_stamp_duty|statutory_fee_split` 修前命中只有
+`core/engine/config.py` + `core/engine/prepare.py`：
+
+| 链路 | 有法定日程 | 有费用分解 |
+|---|---|---|
+| 主引擎 `run_backtest` | ✅ | ✅ |
+| 交付门禁 `engine_gate` | 透传（同引擎） | 透传 |
+| 事件腿 `run_event_backtest`、归因页 | ❌ | ❌ |
+| `core/paper/rebalance.py` 模拟盘重放 | ❌ | ❌ |
+
+这不只是「记漏一项」。§70.151 刚建好的口径对比器 `scripts/diff_run_caliber.py` 把
+`ruler`/`eval_params` 当口径段——**它会对这两条 run 判 `same_caliber`**，
+即「可直接同表比较」。一个记错的口径字段比没有字段更危险，因为它已经长出了消费者。
+
+### 二、修复
+
+1. `core/cost_report.py::build_fee_caliber(buy_cost, sell_cost, sell_commission,
+   stamp_duty, transfer_fee, spread_bps, min_commission, slippage_bps)` —— 把生效值
+   归一成可 JSON 落盘的形状：逐日数组只落 `{mode:"series", n_days, first, last, min, max}`
+   （不展开几千行），另给两个判定键 `sell_cost_basis ∈ {statutory_schedule, flat, unknown}`
+   与 `fee_split`。缺项落 `None` 不落 `0.0`（纪律 134）。
+2. `core/engine/result.py` 从 `prepare()` 的返回值汇总（纪律 151：入参必须从被守护对象的
+   真源派生），结果字典新增顶层 `fee_caliber`。
+3. `engine_gate.run_engine_gate` 把 `result["fee_caliber"]` 原样放进 `_ruler`；
+   拿到 `None`（旧引擎 / 事件腿）时打可见告警，**不静默当作同口径**（纪律 79）。
+4. `core/event_engine/runner.py` 也产出 `fee_caliber`，落 `flat`——事件腿结构性地没有
+   法定日程与三项分解，这个 `flat` 就是**两条链路费用口径本来就不同**的证据（纪律 144：
+   守卫要覆盖全部消费者）。`/api/backtest/attribution` 响应同键带回。
+5. `scripts/diff_run_caliber.py` 的 `CALIBER_SECTIONS` 加 `fee_caliber` ⇒ 该项有差时
+   判 `different_caliber`、退出码 2。
+
+### 三、验收（`tests/test_engine_fee_caliber.py`，7 项）
+
+- 跨 2023-08-28 的窗口：`sell_cost_basis == "statutory_schedule"`、
+  `min == 0.00075`、`max == 0.00125`、`first > last`；同时断言**入参仍是 0.00125**
+  ——这正是「参数 ≠ 生效值」的那一半，缺了它测试就退化成只测函数。
+- 显式钉死费率（`sell_cost=0.0008`）⇒ `flat` 且值等于 0.0008；
+  `statutory_stamp_duty=False` ⇒ `flat` 且等于 `SELL_COST`。
+- 逐日数组**不展开**（键集恰为 6 个），缺项为 `None` 不是 `0.0`。
+- 对比器：同参数 + 不同费用口径 ⇒ `different_caliber`；两者相同 ⇒ `same_caliber`。
+
+### 四、纪律
+
+- **162**：**记「参数」不算记口径，记「生效值」才算**。凡代码里存在
+  「入参 → 解析/换算/拆分 → 实际使用值」的链路，口径字段必须取链路末端；
+  取输入端等于给下游一个看起来很像真值的常数。
+- **163**：**给旧 run 补不上的口径字段必须可区分于「口径为零」**。`fee_caliber=None`
+  与 `flat` 是两件事（旧引擎 / 结构性不支持 vs 真的走常数费率），落盘与告警都要分开。
+
+### 五、残余
+
+- 存量 96 份 `report.json` 的 `ruler.fee_caliber` 恒缺（`None`/`—`）。`fee_caliber`
+  可由 `eval_params` + `prepare` 的语义**反推**，但反推要重放 `dates`，并且无法区分
+  「当时用的是哪个 `trading_config` 版本」⇒ **不回填、只能重跑**（同 DL/CY 的处置）。
+- `core/paper/rebalance.py` 模拟盘重放同样没有法定日程；它消费的是 `risk_caliber` 与
+  `engine_caliber_kwargs`（`PAPER_CALIBER_KEYS`），补 `fee_caliber` 属于模拟盘口径的
+  独立一节（与 LB 系列的 `PAPER_CALIBER_KEYS` 扩展一起做），不在本条内。

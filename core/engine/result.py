@@ -11,7 +11,7 @@ from .factors import (
     build_composite_factor,
     _compute_adx,
 )
-from ..cost_report import build_cost_report, label_branch
+from ..cost_report import build_cost_report, build_fee_caliber, label_branch
 from ..metrics import compute_excess_metrics, compute_metrics, drawdown_series
 
 
@@ -175,6 +175,22 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
               "现金支路：fee 只含显性费用；滑点/冲击折进成交价，不在这一列"),
     )
 
+    # 费用口径的**生效值**（缺陷 IB，§70.152）：入参全部取自 `prep`——也就是
+    # `prepare()` 真正交给撮合层的那一份，不是调用方传进来的参数。区别是实的：
+    # `statutory_stamp_duty=True` 时 `prep["sell_cost"]` 已被替换成按日期解析的
+    # 法定日程（2023-08-28 印花税减半），只记参数会把「每 1 元卖出少扣 0.0005」
+    # 的两条 run 判成同口径（§70.151 对比器的盲区，纪律 160/161）。
+    fee_caliber = build_fee_caliber(
+        buy_cost=prep.get("buy_cost"),
+        sell_cost=prep.get("sell_cost"),
+        sell_commission=prep.get("sell_commission"),
+        stamp_duty=prep.get("stamp_duty"),
+        transfer_fee=prep.get("transfer_fee"),
+        spread_bps=prep.get("spread_bps"),
+        min_commission=prep.get("min_commission"),
+        slippage_bps=prep.get("slippage_bps"),
+    )
+
     return {
         "nav": nav_s,
         "bench": bench_s,
@@ -188,6 +204,10 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         # 缺陷 HL（§70.137）：成本汇总（`fee_total` / `fee_annual_pct` /
         # `borrow_fee_total`），两条支路同键同义；成交费明细仍在 `trades[*]["fee"]`。
         "cost": cost,
+        # 缺陷 IB（§70.152）：费用口径的生效值（法定日程 / 平坦费率、三项分解开关、
+        # 点差 / 最低佣金 / 滑点）。成本读数离开它就不可归属：同一份 `sell_cost`
+        # 参数在不同区间/不同开关下扣的不是同一笔钱。
+        "fee_caliber": fee_caliber,
         "trades": trades_df,
         "holdings": holdings_df,
         "last_signal_date": last_signal_date,

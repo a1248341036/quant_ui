@@ -2206,4 +2206,8 @@ def backtest_attribution(req: AttributionRequest):
         # 事件腿现在自带 `cost` 段（`core/cost_report.build_cost_report`），
         # 与主回测页同键同义。
         "cost": _cost_payload(res.get("cost")),
+        # 缺陷 IB（§70.152）：费用**生效值**随读数走。事件腿没有法定印花税日程与
+        # 三项分解（`sell_cost_basis="flat"`），与主回测页同键不同值是有意的——
+        # 写在这里，两条链路的读数才不会被当成同一笔钱（纪律 144）。
+        "fee_caliber": res.get("fee_caliber"),
     }

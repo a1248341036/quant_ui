@@ -107,6 +107,81 @@ def build_cost_report(
     return cost
 
 
+def build_fee_caliber(
+    *,
+    buy_cost: Any = None,
+    sell_cost: Any = None,
+    sell_commission: Any = None,
+    stamp_duty: Any = None,
+    transfer_fee: Any = None,
+    spread_bps: Any = None,
+    min_commission: Any = None,
+    slippage_bps: Any = None,
+) -> dict:
+    """费用口径的**生效值**（缺陷 IB，§70.152）。
+
+    为什么不能只记入参：`run_backtest(sell_cost=0.00125)` 传进去的是**参数**，而
+    `core/engine/prepare.py` 在 `statutory_stamp_duty=True` 时用
+    `trading_config.sell_cost_series(dates, sell_cost_base)` 把它替换成按日期解析的
+    法定日程（2023-08-28 印花税减半 ⇒ 全价 万12.5 → 万7.5），并且
+    `statutory_fee_split=True` 时再拆成佣金/印花税/过户费三项。
+
+    于是两条 run 的 `sell_cost` 参数逐位相同（都写着 0.00125），**实际扣的钱不同**：
+    区间全在 2023-08-28 之后的 run 每 1 元卖出少扣 0.0005。归档只记参数 ⇒ 这两条
+    读数会被判成同口径（这正是 §70.151 口径对比器的盲区，纪律 160/161 管的就是这件事）。
+
+    本函数只做**归一化汇总**，不重算费率：入参全部来自 `prepare()` 的返回值，
+    也就是执行时真正用到的对象（纪律 151：守卫/标签的入参必须从被守护对象真源派生）。
+
+    `sell_cost` / `stamp_duty` 可能是**标量**（合并口径、调用方钉死费率、非股票腿）
+    也可能是**逐日数组**（法定日程）。数组不展开：落 `mode` + 首/末/最小/最大四个数，
+    这样既能判「同不同口径」，又不会把 report.json 撑成几千行。
+    """
+    def _summ(x: Any) -> dict | None:
+        if x is None:
+            return None
+        arr = pd.to_numeric(pd.Series(list(x) if not isinstance(x, pd.Series) else x),
+                            errors="coerce").dropna()
+        if not len(arr):
+            return None
+        return {
+            "mode": "series",
+            "n_days": int(len(arr)),
+            "first": float(arr.iloc[0]),
+            "last": float(arr.iloc[-1]),
+            "min": float(arr.min()),
+            "max": float(arr.max()),
+        }
+
+    def _scalar_or_summary(x: Any) -> Any:
+        if x is None:
+            return None
+        if isinstance(x, pd.Series) or (hasattr(x, "__len__")
+                                        and not isinstance(x, (str, bytes))):
+            return _summ(x)
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return None
+
+    caliber: dict = {
+        "buy_cost": _scalar_or_summary(buy_cost),
+        "sell_cost": _scalar_or_summary(sell_cost),
+        "sell_commission": _scalar_or_summary(sell_commission),
+        "stamp_duty": _scalar_or_summary(stamp_duty),
+        "transfer_fee": _scalar_or_summary(transfer_fee),
+        "spread_bps": None if spread_bps is None else float(spread_bps),
+        "min_commission": None if min_commission is None else float(min_commission),
+        "slippage_bps": None if slippage_bps is None else float(slippage_bps),
+    }
+    # 一句话口径名：判「能不能同表比」只需要这一格（纪律 161：给结论而不是给表）。
+    caliber["sell_cost_basis"] = (
+        "statutory_schedule" if isinstance(caliber["sell_cost"], dict)
+        else ("flat" if caliber["sell_cost"] is not None else "unknown"))
+    caliber["fee_split"] = caliber["stamp_duty"] is not None
+    return caliber
+
+
 def label_branch(cost: dict, *, branch: str, note: str) -> dict:
     """给成本读数贴「撮合支路 / 费用口径」标签并返回原 dict（原地）。
 
@@ -121,4 +196,5 @@ def label_branch(cost: dict, *, branch: str, note: str) -> dict:
     return cost
 
 
-__all__ = ["build_cost_report", "label_branch", "TRADING_DAYS_PER_YEAR"]
+__all__ = ["build_cost_report", "build_fee_caliber", "label_branch",
+           "TRADING_DAYS_PER_YEAR"]

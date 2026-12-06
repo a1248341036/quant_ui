@@ -11,9 +11,15 @@
     到底能不能比**。
 
 判读规则（唯一真源，别在别处再写一份）
-    · `ruler` 或 `eval_params` 有差 ⇒ **口径不同**：读数可记录、不可同表、不可换算。
+    · `ruler` / `eval_params` / `fee_caliber` 有差 ⇒ **口径不同**：读数可记录、
+      不可同表、不可换算。
     · 只有 `bench_metrics` / `metrics` 有差 ⇒ **口径相同**：差异是读数差异，可直接比。
     · `thresholds` 有差 ⇒ 口径相同但**判定线不同**，`passed` 不可直接比。
+
+    `fee_caliber` 为什么单列一段（缺陷 IB，§70.152）：`ruler` / `eval_params` 里的
+    `sell_cost` 是**入参**（万12.5 常数），而引擎在 `statutory_stamp_duty=True` 时
+    会把它换成按日期解析的法定日程（2023-08-28 印花税减半 ⇒ 万7.5）。两条 run 的
+    参数逐位相同、实际扣的钱不同；不做差这一格就会把它们判成「同口径可比」。
 
 用法
     .venv\\Scripts\\python.exe scripts\\diff_run_caliber.py <runA> <runB>
@@ -38,7 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROOT = ROOT / "artifacts" / "alphaagent" / "stacking"
 
 # 口径段：这些键有差 ⇒ 读数不可比（§70.62 / 纪律 116「口径唯一真源」）
-CALIBER_SECTIONS = ("ruler", "eval_params")
+CALIBER_SECTIONS = ("ruler", "eval_params", "fee_caliber")
 # 判定线段：口径相同但门槛不同 ⇒ `passed` 不可直接比
 THRESHOLD_SECTION = "thresholds"
 # 读数段：这些键有差是**正常**的，就是我们要看的差异
@@ -83,8 +89,8 @@ def _gate(rep: dict[str, Any]) -> dict[str, Any]:
 def _flat(rep: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """把两份 report 压成同一层：段名 -> {键: 值}。
 
-    `ruler` / `eval_params` / `thresholds` / `metrics` / `bench_metrics` 都在
-    `gate` 段里；run 级元数据单独成段 `meta`。缺段返回空字典，
+    `ruler` / `eval_params` / `fee_caliber` / `thresholds` / `metrics` /
+    `bench_metrics` 都在 `gate` 段里；run 级元数据单独成段 `meta`。缺段返回空字典，
     **不返回 None**（否则下游要判两种「没有」）。
     """
     gate = _gate(rep)

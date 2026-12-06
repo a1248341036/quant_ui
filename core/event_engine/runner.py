@@ -5,7 +5,7 @@ import sys
 import numpy as np
 import pandas as pd
 
-from ..cost_report import build_cost_report, label_branch
+from ..cost_report import build_cost_report, build_fee_caliber, label_branch
 from ..limit import build_limit_flags
 from ..metrics import compute_excess_metrics, compute_metrics, drawdown_series
 from ..assets import AssetExecutionProfile, STOCK_PROFILE
@@ -443,6 +443,18 @@ def run_event_backtest(
               "滑点按 `slippage_bps` 折进成交价，不在这一列"),
     )
 
+    # 缺陷 IB（§70.152）：费用口径的生效值。事件腿**没有**法定印花税日程与三项分解
+    # （`core/engine/prepare.py` 独有），`sell_cost` 就是执行时用的那个常数 ⇒ 归档
+    # 落 `flat`。这正是要落盘的原因：归因页读数与主引擎读数在费用口径上本来就不同，
+    # 「都写着万12.5」时无法从产物里看出来（纪律 144：守卫要覆盖全部消费者）。
+    fee_caliber = build_fee_caliber(
+        buy_cost=buy_cost,
+        sell_cost=sell_cost,
+        spread_bps=profile.spread_bps,
+        min_commission=min_commission,
+        slippage_bps=slippage_bps,
+    )
+
     return {
         "nav": nav_s,
         "bench": bench_s,
@@ -450,6 +462,7 @@ def run_event_backtest(
         "metrics": metrics,
         "bench_metrics": compute_metrics(bench_s),
         "cost": cost,
+        "fee_caliber": fee_caliber,
         "trades": trades_df,
         "trades_detail": trades_detail,
         "holdings": holdings_df,
