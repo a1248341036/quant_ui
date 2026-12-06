@@ -22667,3 +22667,101 @@ A 臂与 §70.109 的残余超额（+8.66/+7.17/+5.42/−0.48%）同量级，说
 
 | 编号 | 描述 | 最终状态 |
 | **HE** | 因子库/研究总结的组合层四项指标里，「换手」在 `engine_gate` 口径下**没有对应物**：`run_engine_gate` 的换手落在同级 `diagnostics`，而读侧只查 `metrics` ⇒ 131/152（86.2%）候选行出现「超额＝引擎组合净值、换手＝十分位组内宽截面」的混表（纪律 91）；存量 133 条 `engine_gate_diagnostics` 覆盖 0，无法回填 | 已修：`_PV_CALIBER_FIELDS["engine_gate"]` 登记 `turnover_alt="engine_gate_diagnostics"`（键名从 `ENGINE_TURNOVER_CALIBERS` 派生，不手写第二份）+ `_portfolio_caliber_blocks` 增加同级字典解析；写侧键名由 `_gate_caliber_patch` 产物在单测里钉死；缺 diagnostics 时回落仍带来源标签；回归 `tests/test_portfolio_view_turnover_caliber.py`（7 项，含 0.0 是值、两种嵌套形态） |
+
+---
+
+## §70.133 门禁买主板，模拟盘按全板池建仓：**可买集合**只改了一半链路（缺陷 HF，2026-12-09）
+
+### 一、事实
+
+§70.131（缺陷 HD）把交付门禁的可买集合定成 `GATE_BOARD="main"`，并在
+`core/trading_config.py:115-127` 写下一条**断言**：
+
+> ① 每周名单 `backend/stacking_ops_service.py` 用 `_is_mainboard` **只出主板**；
+> ② 实盘推分 `scripts/push_pred_scores.py --board main` 默认 **只推主板**。
+
+两句话都对，但它们说的是**旁支**：
+
+- `stacking_ops_service` 只决定**展示名单**（周报里那 20 个名字）；
+- `push_pred_scores.py` 写的是**另一个产物** `pred_demo_lowprice.parquet`，而且不带
+  `--overwrite-production` 时根本不碰生产。
+
+**真正被模拟盘执行的那条链路**是
+`scripts/predict_ml_composite.py` → `data/stock/pred_demo.parquet` →
+`core/paper/rebalance.py::_run_one_factor` → `core.engine.run_backtest`。
+修前对「板块」在这条链路上 grep：
+
+| 位置 | 修前命中 | 后果 |
+|---|---|---|
+| `scripts/predict_ml_composite.py` | **0**（只有低价池与 ST 两个 `_apply_*_mask`） | 分数通道含全板池 |
+| `scripts/ml_weekly_ops.py`（周更一条龙 [2/5] 步） | **0** | 同上，且这是生产入口 |
+| `core/paper/storage.py`（`PAPER_CALIBER_KEYS`） | **0**（5 个键无 `board`） | 账户连「想过滤」都无处表达 |
+| `core/paper/rebalance.py` | **0** | `codes` 直接来自 `codes_by_universe`（全板池） |
+| `core/data/panel.py::load_pred_scores` | **0** | 消费者也不筛 |
+
+数据取证（`data/stock/pred_demo.parquet`，1,043,479 行 / 2024-07-01~2026-11-27）：
+
+- 最后一日 2,077 只里 **435 只非主板**（创业板 381 + 科创板 54 = **20.9%**）；
+- 全区间并集 2,945 只里主板 2,206 只 ⇒ **739 只（25.1%）从来不该进候选域**；
+- 逐板块行数：主板 855,388 / 创业板 163,748 / 科创板 24,343。
+
+⇒ 「门禁里那个 +21~38pp 的超额」与「模拟盘净值」不是同一个可买集合，而且差的
+这 21% 在**交易规则上完全不同**（创业板/科创板 20% 涨跌停带、注册制新股前 5 日无限制），
+不是「多买了几个名字」那么轻。这是纪律 76 的第七次复现，形态与 GG（引擎不剔 ST，
+而生产名单恒剔 ST）同构：**同一个可买集合开关，只出现在两条链路里的一条**。
+
+### 二、修复
+
+一条判据、三处落点，全部复用 `core/boards.py`（唯一真源，缺陷 HC）：
+
+1. `scripts/predict_ml_composite.py`：新增 `--board`（`None` ⇒ `trading_config.GATE_BOARD`）
+   + `_apply_board_mask`（`in_boards`，与 `engine_gate._filter_codes_by_board` 同一函数），
+   在低价池/ST 掩码**之后**丢弃整行；打印「板块 main['main'] 剔除 N 行」；
+   summary 增 `board` / `boards` / `rows_dropped_board` / `rows_dropped_st`
+   （口径随读数走，纪律 79）；掩码后为空时 `return 4` 而不是写出空 pred。
+2. `scripts/ml_weekly_ops.py`：新增 `--pred-board`，`_BOARD_DEFAULT` 从
+   `trading_config.GATE_BOARD` 取（**不写第二份字面量**，纪律 116），透传给 predict。
+3. `core/paper/` 双层防线（pred 重生成前老 pred 仍含非主板，回放侧必须自己过滤）：
+   - `storage.PAPER_CALIBER_KEYS` 增 `"board"`；`BACKTEST_REFERENCE_CALIBER["board"] =
+     str(trading_config.GATE_BOARD)`；`DEFAULT_RISK["board"] = "all"` ——
+     **「不过滤」正是历史模拟盘一直在用的口径**，所以登记它**不改变任何存量账户的读数**，
+     而新账户经 `NEW_ACCOUNT_RISK_CALIBER` 自动拿到门禁口径；
+   - `rebalance._run_one_factor` 在 `run_backtest` **之前** `filter_codes(codes,
+     caliber["board"])`，剔除时打印可见基数变化；为空则 error；
+   - 事件腿逐项回答「有没有落点」：`"board": None` + `unsupported["board"]`
+     （候选域由策略决定，引擎侧无板块过滤器）。
+
+### 三、A/B（同分数、同面板、同引擎口径，只改候选域的板块）
+
+四窗（pred_demo 通道、band 0.25、`adjust_corporate_actions=True`、面板 `is_st`、
+`amount_q=0`、top10 日频、资本 10 万；臂 A=全板池即修前，臂 B=主板即修后）：
+
+| 窗口 | 天数 | 名数A | 名数B | 年化A | 年化B | 超额A | 超额B | Δ超额 | Δ日差/日 | HAC t |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2024H2 | 125 | 9.68 | 9.68 | +219.09% | +171.44% | +87.23% | +66.44% | −20.79pp | −0.0481% | −1.20 |
+| 2025 | 243 | 9.91 | 9.87 | +66.58% | +71.88% | +23.37% | +29.26% | +5.89pp | +0.0200% | +0.60 |
+| 2025-07~2026-06 | 225 | 9.87 | 9.84 | −9.22% | −6.93% | −15.31% | −11.60% | +3.71pp | +0.0187% | +0.75 |
+| full | 564 | 9.96 | 9.95 | +43.72% | +37.32% | +25.67% | +21.30% | −4.36pp | −0.0135% | −0.65 |
+
+⇒ **Δ超额 −20.79 ~ +5.89pp、符号随窗翻、0/4 窗 `|t|≥2` ⇒ 量级判不动**（同 FC/GJ：
+差值符号会翻，正因如此不能用「取高的那个」来选口径）。**本条修的不是收益，是
+「参数必须生效 + 两条链路同一个集合」**——与 GG/FB/FC/FD 同一判据。
+
+顺带两条稳定读数（4/4 窗同向，不参与裁决）：换手 **0.156→0.144**、
+年成本 **10.19%→8.64%**（主板 10% 涨跌停带下免调带更容易命中、非主板名字成本更高），
+名数几乎不动（9.96→9.95）⇒ 差别集中在「换了几个名字/买了哪些板块」，不在「买不买得起」。
+
+### 四、纪律
+
+- **122**：**「某开关只在两条链路的一条上」要按链路清点，而不是按文件 grep 命中数清点。**
+  `trading_config` 那句断言之所以看起来成立，是因为它点名的两个文件确实做了；
+  漏掉的是**没被点名的那条（真正执行的那条）**。凡见「XX 只在 A 侧」的注释，
+  先问：**跑实盘/模拟盘读的是 A 还是 B？**
+- **123**：**口径表（`PAPER_CALIBER_KEYS`）缺某个键 = 该口径连「想表达」都无处安放。**
+  缺键时不会报错、不会告警，只会静默地「永远不可能不一致」
+  （`risk_caliber` 的比较集合里没有它）——这是纪律 63 的登记版。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **HF** | 交付门禁自 HD 起默认 `GATE_BOARD="main"`，而模拟盘执行的生产分数通道（`predict_ml_composite` → `pred_demo.parquet` → `paper` 因子回放）**两个环节都不过滤板块**：`pred_demo` 最后一日 2,077 只里 435 只非主板（20.9%）、区间并集 739 只（25.1%）⇒ 门禁读数与模拟盘净值不是同一个可买集合，且差的这批是 20% 涨跌停带 | 已修：`predict_ml_composite --board`（默认 `trading_config.GATE_BOARD`，`_apply_board_mask` 复用 `core.boards.in_boards`）+ `ml_weekly_ops --pred-board` 透传 + `PAPER_CALIBER_KEYS` 登记 `board`（`DEFAULT_RISK="all"` 保持历史读数不变、新账户取门禁口径）+ `rebalance` 在 `run_backtest` 前 `filter_codes` + 事件腿显式 `unsupported`；四窗 A/B Δ超额 −20.79~+5.89pp、0/4 `|t|≥2`（判据是「参数生效」，不是「改完更好」）；回归 `tests/test_pred_board_caliber.py`（11 项） |

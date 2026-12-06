@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**179 个缺陷编号**、**24 条复核问**。
+当前收录：**180 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -200,6 +200,7 @@
 | **HC** | 「沪深主板/科创/创业/北交所」前缀判据在仓库里有四处手写副本，backend/services/common.py::build_codes 的 startswith(("300","301","688","689")) 漏 302（面板实测 302 段 864 行）⇒「剔除科创/创业」开关对创业板新段完全失效；scripts/push_pred_scores.py 注释写了 302 而集合没体现 | 已修：新增 core/boards.py 唯一真源（四档前缀表 + norm6/board_of/is_mainboard/resolve_boards/filter_codes/mainboard_mask，判不出返回 None），stacking_ops_service / push_pred_scores / services/common / core.data.panel / cnequity 适配器全部改为薄别名或从真源派生；build_codes 的排除分支改用 board_of ⇒ 302 段（约 864 行）从此被正确剔除；回归 tests/test_boards.py（15 项，含跨模块单源守卫与 302 判定） | [:L22503](alphaagent_effect_diagnosis_20261203.md#L22503) |
 | **HD** | run_engine_gate 的候选域是 scores.unstack() 的全部列，没有任何板块过滤，而生产侧（周名单 _is_mainboard / 推分 --board main / 回测页 exclude_kechuang）全是主板口径 ⇒ 门禁量的是「交付不出去的组合」：同分数四窗前 10 名里 40~60% 非主板，换成主板池后超额四窗同向变动 4.17~5.53pp（HAC t +0.22~+0.72，量级判不动，名数/换手几乎不变） | 已修：trading_config.GATE_BOARD="main"（三件套之一）+ EngineGateCriteria.board 由 fields() 派生 + research_spec 取值校验（合法值从 boards.BOARD_SETS 派生）+ engine_gate._filter_codes_by_board 唯一落点（空池报错）+ ruler{board,boards,n_codes_after_board} 随读数落盘 + train_ml_composite --gate-board（同时落 gate_board_arg 与生效值）；--gate-board all 逐位复现旧口径；回归 tests/test_boards.py（含「设 vs 不设必须不同」与口径进 ruler 的结构守卫） | [:L22588](alphaagent_effect_diagnosis_20261203.md#L22588) |
 | **HE** | 因子库/研究总结的组合层四项指标里，「换手」在 engine_gate 口径下没有对应物：run_engine_gate 的换手落在同级 diagnostics，而读侧只查 metrics ⇒ 131/152（86.2%）候选行出现「超额＝引擎组合净值、换手＝十分位组内宽截面」的混表（纪律 91）；存量 133 条 engine_gate_diagnostics 覆盖 0，无法回填 | 已修：_PV_CALIBER_FIELDS["engine_gate"] 登记 turnover_alt="engine_gate_diagnostics"（键名从 ENGINE_TURNOVER_CALIBERS 派生，不手写第二份）+ _portfolio_caliber_blocks 增加同级字典解析；写侧键名由 _gate_caliber_patch 产物在单测里钉死；缺 diagnostics 时回落仍带来源标签；回归 tests/test_portfolio_view_turnover_caliber.py（7 项，含 0.0 是值、两种嵌套形态） | [:L22669](alphaagent_effect_diagnosis_20261203.md#L22669) |
+| **HF** | 交付门禁自 HD 起默认 GATE_BOARD="main"，而模拟盘执行的生产分数通道（predict_ml_composite → pred_demo.parquet → paper 因子回放）两个环节都不过滤板块：pred_demo 最后一日 2,077 只里 435 只非主板（20.9%）、区间并集 739 只（25.1%）⇒ 门禁读数与模拟盘净值不是同一个可买集合，且差的这批是 20% 涨跌停带 | ≥2（判据是「参数生效」，不是「改完更好」）；回归 tests/test_pred_board_caliber.py（11 项） | [:L22767](alphaagent_effect_diagnosis_20261203.md#L22767) |
 
 ## 复核清单（§36.7）
 
