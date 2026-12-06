@@ -12,6 +12,13 @@ from .. import trading_config
 
 from .context import Context, Bar, EventStrategy
 
+# `amount_q`（am20 分位剔除）在事件引擎里**没有实现**（缺陷 FH，docs §70.86）：
+# 主引擎 `core/engine/simulate.py` 每个执行日做 `nanquantile(am20, amount_q)` 再筛候选域，
+# 事件引擎只把该值存进 `Context.amount_q` 就再没人读——聚宽模式的选股由用户代码决定，
+# 本来也没有这个概念。这里只在**第一次**遇到非 0 值时打一行可见告警（纪律⑭/㉚），
+# 不静默、不重复刷屏。
+_AMOUNT_Q_WARNED = False
+
 
 class BacktestAborted(Exception):
     """外部取消: 由进度回调抛出, 引擎循环立即终止。"""
@@ -100,6 +107,13 @@ def run_event_backtest(
         面板缺 `adjfactor` 时打印可见告警并退回旧口径（纪律⑭）。
     """
     profile = execution_profile or STOCK_PROFILE
+    global _AMOUNT_Q_WARNED
+    if amount_q and not _AMOUNT_Q_WARNED:
+        _AMOUNT_Q_WARNED = True
+        print(f"[event_engine] amount_q={amount_q!r} 在事件引擎里不生效（不做 am20 分位"
+              "剔除，候选域=传入的 codes）——该过滤只在主引擎 "
+              "`core/engine/simulate.py` 实现；聚宽模式的选股由用户代码决定"
+              "（缺陷 FH，docs §70.86）", file=sys.stderr)
     if profile.asset_type == "etf":
         if buy_cost == STOCK_PROFILE.buy_cost:
             buy_cost = profile.buy_cost

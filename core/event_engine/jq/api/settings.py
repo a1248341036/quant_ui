@@ -20,12 +20,24 @@ def install(ns: dict, rt) -> None:
     def set_option(option, value=True, **kwargs):
         # avoid_future_data: 真生效——数据 API 以 current_dt/previous_date 为界,
         # 显式请求未来数据时抛错(聚宽同语义: 检测到未来函数报错);
-        # use_real_price 本引擎恒为真实价; order_volume_ratio 近似对应
-        # 引擎 max_participation(20日均额口径), 运行参数侧控制
-        if str(option) == "avoid_future_data":
+        # use_real_price 本引擎恒为真实价。
+        # order_volume_ratio: **不生效**（缺陷 FH，docs §70.86）。聚宽的语义是
+        # 「单笔委托量 ≤ 当日成交量的 x%」，对应引擎侧 `max_participation`
+        # （20 日均额口径），但那是**运行参数**，本函数拿不到、也改不动；
+        # 修前这里静默 `return None`，用户写了 `set_option('order_volume_ratio', 0.1)`
+        # 会以为限住了参与率。改为一次性可见告警（纪律⑭/㉚）。
+        opt = str(option)
+        if opt == "avoid_future_data":
             rt.avoid_future_data = bool(value)
             rt.log.info(f"[runtime] avoid_future_data = {bool(value)} "
                         f"(数据 API 将拒绝未来日期请求)")
+        elif opt == "order_volume_ratio":
+            if not getattr(rt, "_warned_order_volume_ratio", False):
+                rt._warned_order_volume_ratio = True
+                rt.log.warning(
+                    "[runtime] set_option('order_volume_ratio') 不生效：参与率上限由"
+                    "运行参数 max_participation 控制（代码面板『单笔参与率 ≤』），"
+                    "策略里改不动（缺陷 FH）")
         return None
 
     def set_benchmark(security, **kwargs):

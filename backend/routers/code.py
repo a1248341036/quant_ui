@@ -36,7 +36,8 @@ class JQRunRequest(BaseModel):
     start: str
     end: str = ""
     capital: float = trading_config.CAPITAL
-    warmup_days: int = 60
+    warmup_days: int | None = None   # None ⇒ 用代码面板的预热天数（缺陷 FH：修前默认 60
+                                     # 会无条件盖掉面板值，前端又从不传 ⇒ 面板这一格也是空转）
 
 
 class JQPreflightRequest(BaseModel):
@@ -179,8 +180,13 @@ def get_code_config():
 def save_code_config(req: dict):
     """保存代码面板参数副本(仅影响代码 tab)。"""
     patch = (req or {}).get("config") or (req or {})
+    ignored = sorted(k for k in patch
+                     if k not in trading_config_store.EDITABLE_KEYS)
     cfg = trading_config_store.save_overrides(patch)
-    return {"ok": True, "config": cfg,
+    # 旧前端 bundle 可能还在提交已被移除的配钮 ⇒ 明确回一个 ignored 列表，
+    # 别让「点了保存、提示成功、读数不变」重演（缺陷 FH）
+    return {"ok": True, "config": cfg, "ignored": ignored,
+            "editable": list(trading_config_store.EDITABLE_KEYS),
             "customized": trading_config_store.OVERRIDE_FILE.exists()}
 
 
@@ -210,19 +216,39 @@ def preflight_jq_strategy(req: JQPreflightRequest):
                 "message": f"预检失败: {type(exc).__name__}: {exc}"}
 
 
+def _jq_config_kwargs(cfg: dict) -> dict:
+    """代码面板参数副本 → 聚宽引擎执行旋钮（**唯一展开点**，缺陷 FH，docs §70.86）。
+
+    修前本文件两处 `run_jq_backtest(...)` 都只传了 `warmup_days/buy_cost/sell_cost/
+    slippage_bps` 四个键，而 `core/trading_config_store.EDITABLE_KEYS` 里有 7 个 ⇒
+    「单笔参与率 ≤」「整手股数」「涨跌停限制」三个输入框保存成功、`/api/code/config`
+    回读正常、净值一位不变（引擎那三个值被写死成 `0.0/100/True`）。
+    任何新增的可编辑键都必须加进这里，否则就是又一次空转（纪律 63）。
+    """
+    return {
+        "warmup_days": int(cfg["warmup_days"]),
+        "buy_cost": float(cfg["buy_cost"]),
+        "sell_cost": float(cfg["sell_cost"]),
+        "slippage_bps": float(cfg["slippage_bps"]),
+        "lot_size": int(cfg["lot_size"]),
+        "max_participation": float(cfg["max_participation"]),
+        "limit_flags": bool(cfg["limit_flags"]),
+    }
+
+
 @router.post("/jq/run")
 def run_jq_strategy(req: JQRunRequest):
     """聚宽模式: 用户贴聚宽风格代码(initialize + run_daily/weekly + 数据API), 直接回测。"""
     from core.event_engine.jq import run_jq_backtest
     cfg = trading_config_store.effective()
+    knobs = _jq_config_kwargs(cfg)
+    if req.warmup_days is not None:
+        knobs["warmup_days"] = int(req.warmup_days)
     try:
         return run_jq_backtest(
             code=req.code, start=req.start,
             end=req.end or None, capital=req.capital,
-            warmup_days=req.warmup_days or int(cfg["warmup_days"]),
-            buy_cost=float(cfg["buy_cost"]),
-            sell_cost=float(cfg["sell_cost"]),
-            slippage_bps=float(cfg["slippage_bps"]),
+            **knobs,
         )
     except NotImplementedError as exc:
         return {"ok": False, "error": f"API 未支持: {exc}"}
@@ -260,13 +286,13 @@ def _jq_run_worker(state: dict, req: JQRunRequest) -> None:
 
     try:
         cfg = trading_config_store.effective()
+        knobs = _jq_config_kwargs(cfg)
+        if req.warmup_days is not None:
+            knobs["warmup_days"] = int(req.warmup_days)
         result = run_jq_backtest(
             code=req.code, start=req.start,
             end=req.end or None, capital=req.capital,
-            warmup_days=req.warmup_days or int(cfg["warmup_days"]),
-            buy_cost=float(cfg["buy_cost"]),
-            sell_cost=float(cfg["sell_cost"]),
-            slippage_bps=float(cfg["slippage_bps"]),
+            **knobs,
             progress=emit, cancel_event=state["cancel_event"])
         with _JQ_RUNS_LOCK:
             state["result"] = result

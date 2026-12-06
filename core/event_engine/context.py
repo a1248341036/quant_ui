@@ -111,6 +111,10 @@ class Context:
         self.buy_cost = buy_cost
         self.sell_cost = sell_cost
         self.lot_size = int(lot_size)
+        # amount_q 只作记录：事件引擎**不做** am20 分位剔除（缺陷 FH，docs §70.86）。
+        # 主引擎 `core/engine/simulate.py:195` 才有 `nanquantile(am20, amount_q)` 那一步；
+        # 聚宽/事件策略的候选域就是调用方传入的 codes，选谁由策略代码决定。
+        # runner 在第一次遇到非 0 值时打一次性可见告警，不要再在这里加"看起来生效"的用法。
         self.amount_q = float(amount_q)
         self.slippage = float(slippage)
         self.max_participation = float(max_participation)

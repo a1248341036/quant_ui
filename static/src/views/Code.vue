@@ -98,7 +98,7 @@
           <button class="threshold-modal-close" @click="showSettings = false">×</button>
         </div>
         <div class="threshold-modal-body">
-          <p class="threshold-hint">这里是全局统一配置中心的副本，改动只影响本页的聚宽策略回测，不影响回测对比/模拟盘/门禁。</p>
+          <p class="threshold-hint">这里是全局统一配置中心的副本，改动只影响本页的聚宽策略回测，不影响回测对比/模拟盘/门禁。成交额分位过滤与日均成交额下限不在本页：聚宽模式没有这两个概念（选股由你的策略代码决定），改它们不会改变任何读数，已从白名单移除。</p>
           <section class="threshold-group">
             <h4>交易成本</h4>
             <div class="threshold-grid">
@@ -122,9 +122,6 @@
               <label>整手股数
                 <input type="number" step="1" min="1" class="threshold-input" v-model.number="cfgDraft.lot_size">
               </label>
-              <label>成交额分位过滤
-                <input type="number" step="0.05" min="0" max="1" class="threshold-input" v-model.number="cfgDraft.amount_q">
-              </label>
               <label>涨跌停限制
                 <select class="threshold-input" v-model="cfgDraft.limit_flags">
                   <option :value="true">启用（推荐）</option>
@@ -133,9 +130,6 @@
               </label>
               <label>预热天数
                 <input type="number" step="10" min="0" class="threshold-input" v-model.number="cfgDraft.warmup_days">
-              </label>
-              <label>日均成交额下限(元)
-                <input type="number" step="100000" min="0" class="threshold-input" v-model.number="cfgDraft.min_am20_yuan">
               </label>
             </div>
           </section>

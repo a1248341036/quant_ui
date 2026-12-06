@@ -28,7 +28,11 @@ def run_jq_backtest(code: str, start: str, end: str | None = None,
                     buy_cost: float = 0.0001, sell_cost: float = 0.0011,
                     slippage_bps: float = 0.0,
                     smoke: bool = False,
-                    progress=None, cancel_event=None) -> dict:
+                    progress=None, cancel_event=None,
+                    lot_size: int | None = None,
+                    max_participation: float | None = None,
+                    limit_flags: bool | None = None,
+                    amount_q: float | None = None) -> dict:
     """聚宽风格策略回测。返回 {metrics, nav, holdings, trades, logs}。
 
     smoke=True: 冒烟模式(短窗口+跳过分钟预取), 用于快速验证策略能否跑通。
@@ -38,6 +42,18 @@ def run_jq_backtest(code: str, start: str, end: str | None = None,
          "date": "YYYY-MM-DD", "nav": float, "in_window": bool}
         (date/nav/in_window 仅 engine 阶段); 抛 BacktestAborted 即取消。
     cancel_event: threading.Event, 置位后在下一个检查点终止并抛 BacktestAborted。
+
+    lot_size / max_participation / limit_flags（缺陷 FH，docs §70.86）：
+        代码面板参数副本（`core/trading_config_store`）里这三个键此前**根本传不进来**
+        ——本函数把 `max_participation=0.0, lot_size=100, limit_flags=True`
+        写死在 `run_event_backtest` 调用处，面板改了保存成功、净值一位不变。
+        现在三键透传，`None` 保持历史值（0.0 / 100 / True），面板显式给值则覆盖。
+        `max_participation=None → 0.0` 是**有意**的：聚宽语义没有参与率上限，
+        老脚本（scripts/jq_repro/*）靠 0.0 逐位复现；面板那条路会显式传配置中心值 0.10。
+    amount_q：**事件引擎不做 am20 分位剔除**（聚宽选股由用户代码决定，没有这个概念），
+        参数留在这里只为把「面板里的分位过滤键不生效」这件事变成签名可见；
+        传非 0 值时由 `run_event_backtest` 打一次性可见告警。主引擎（`core/engine`）
+        才是真过滤（`simulate.py:195` 的 `nanquantile(am20, amount_q)`）。
     """
     global _LAST_CTX, _LAST_RT
 
@@ -151,8 +167,12 @@ def run_jq_backtest(code: str, start: str, end: str | None = None,
         buy_cost=buy_cost, sell_cost=sell_cost, slippage_bps=slippage_bps,
         min_commission=min_commission,
         buy_tax=buy_tax, sell_tax=sell_tax,
-        max_participation=0.0, lot_size=100, warmup_days=warmup_days,
-        amount_q=trading_config.AMOUNT_Q, limit_flags=True,
+        max_participation=(0.0 if max_participation is None
+                           else float(max_participation)),
+        lot_size=(100 if lot_size is None else int(lot_size)),
+        warmup_days=warmup_days,
+        amount_q=(trading_config.AMOUNT_Q if amount_q is None else float(amount_q)),
+        limit_flags=(True if limit_flags is None else bool(limit_flags)),
         progress=_eng_prog,
     )
     exec_logs += rt.log.buffer[len(exec_logs):]
