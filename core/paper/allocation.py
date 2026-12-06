@@ -42,6 +42,36 @@ def suggest_equity_weight(
     return round(min(max(w, 0.0), 1.0), 4)
 
 
+DEFAULT_REGIME_SCALE = 0.5
+"""弱市叠加系数 `regime_scale` 的默认值。**必须与引擎真源一致**：
+
+- `core.selection.SelectionPolicy.regime_scale` 默认 0.5
+- `core.engine.config.BacktestConfig.regime_scale` 默认 0.5
+
+`tests/test_paper_regime_scale.py` 有 parity 守卫，改任一处不同步会红。
+"""
+
+
+def resolve_regime_scale(risk: dict | None) -> float:
+    """把账户 risk_config 解析成引擎的 `regime_scale` ∈ [0, 1]。
+
+    与 `resolve_position_scale` 同一条纪律：**禁止** `risk.get("regime_scale", 0.5) or 0.5`
+    —— 那是 `or` 家族第三次踩同一个坑（前两次是 `equity_weight`）：`regime_scale=0.0`
+    是「弱市 ADX 门触发时**清仓**」的合法语义（`core/selection.py::scale_for_regime`
+    返回 0.0 ⇒ `build_targets` 把全部目标权重乘成 0 ⇒ `sell_down_to_target` 减到零），
+    被 `or 0.5` 抹成半仓后，风险承诺静默落空且不报错。
+
+    risk 为 None / 缺键 / 值为 None → DEFAULT_REGIME_SCALE（向后兼容）。
+    越界值夹到 [0, 1]。
+    """
+    if not risk:
+        return DEFAULT_REGIME_SCALE
+    raw = risk.get("regime_scale")
+    if raw is None:
+        return DEFAULT_REGIME_SCALE
+    return min(max(float(raw), 0.0), 1.0)
+
+
 def resolve_position_scale(risk: dict | None) -> float:
     """把账户 risk_config 解析成引擎的 position_scale ∈ [0, 1]。
 

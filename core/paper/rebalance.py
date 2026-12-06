@@ -19,7 +19,7 @@ from .details import (
     _update_account_dates, _name_map,
 )
 from .. import trading_config
-from .allocation import resolve_position_scale
+from .allocation import resolve_position_scale, resolve_regime_scale
 
 
 # ---------- 日结主流程 ----------
@@ -250,7 +250,9 @@ def _run_one_event(
             warmup_days=warmup_days,
             amount_q=float(risk.get("amount_q", trading_config.AMOUNT_Q)),
             limit_flags=not is_etf,
-            slippage_bps=float(risk.get("slippage_bps", trading_config.SLIPPAGE_BPS) or trading_config.SLIPPAGE_BPS),
+            # 缺陷 FR 同族：显式 slippage_bps=0.0（零滑点）也不许被配置中心值覆盖（原为 `or`）。
+            slippage_bps=(float(risk["slippage_bps"]) if risk.get("slippage_bps") is not None
+                          else float(trading_config.SLIPPAGE_BPS)),
             max_participation=float(risk.get("max_participation", 0.0) or 0.0),
             short_rate=0.0,
             execution_profile=ETF_PROFILE if is_etf else STOCK_PROFILE,
@@ -398,7 +400,9 @@ def _run_one_factor(
             warmup_days=warmup_days,
             cash_mode=True,
             limit_flags=bool(risk.get("limit_flags", True)) and not is_etf,
-            slippage_bps=float(risk.get("slippage_bps", trading_config.SLIPPAGE_BPS) or trading_config.SLIPPAGE_BPS),
+            # 缺陷 FR 同族：显式 slippage_bps=0.0（零滑点）也不许被配置中心值覆盖（原为 `or`）。
+            slippage_bps=(float(risk["slippage_bps"]) if risk.get("slippage_bps") is not None
+                          else float(trading_config.SLIPPAGE_BPS)),
             max_participation=float(risk.get("max_participation", 0.0) or 0.0),
             spread_bps=(float(risk["spread_bps"]) if risk.get("spread_bps") is not None
                         else None),
@@ -412,7 +416,10 @@ def _run_one_factor(
             chandelier_period=int(risk.get("chandelier_period", 22)),
             regime_adx=(float(risk["regime_adx"])
                         if risk.get("regime_adx") is not None else None),
-            regime_scale=float(risk.get("regime_scale", 0.5) or 0.5),
+            # 缺陷 FR（§70.94）：这里原为 `float(risk.get("regime_scale", 0.5) or 0.5)`，
+            # `or` 会把 regime_scale=0.0（弱市 ADX 门触发时**清仓**）静默改成 0.5（半仓）。
+            # 统一走 allocation.resolve_regime_scale（AGENTS 红线 2 的 `or` 家族第三次）。
+            regime_scale=resolve_regime_scale(risk),
             vol_target_annual=(float(risk["vol_target_annual"])
                                if risk.get("vol_target_annual") is not None
                                else None),
