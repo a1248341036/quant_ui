@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **126 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **127 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.5k 行，§1–§70.77）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.6k 行，§1–§70.78）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -504,7 +504,24 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   没接上变量的指纹**（本次 `probe_eq_ab.py` 因此作废，不得引用）；㊽ 「列覆盖」必须与「值覆盖」
   分开清点，`n_null` 与 `sum(x>0)` 同时报；㊾ 修完口径缺陷要问「**这条链路拿的是哪份素材**」，
   引擎拿不到本地表时会去求远端源，而远端源失败是静默的。
-  复现 `artifacts\_tmp\probe_eq_verify.py` / `probe_eq_spy.py`；回归 `tests/test_panel_st_backfill.py`（5 项）。
+  复现 `artifacts\_tmp\probe_eq_verify.py` / `probe_eq_spy.py`；回归 `tests/test_panel_st_backfill.py`（7 项）。
+- **EQ 的回填把「合并」写成「覆盖」，缓存右端之外静默清零（§70.78，缺陷 FA；2026-12-06 已修）**：
+  `_backfill_is_st` 第一版直接 `merged["is_st"] = 缓存值`，两处错：①**语义错**——`is_st` 是二值事实，
+  两个来源该取**并集**（谁说是 ST 就是 ST），覆盖会让「面板有标记、缓存缺格」的交易日被抹成非 ST
+  （2026-06-01~12-04 面板独有 **229** 格、2026-01-01~06-30 **123** 格）；②**静默清零**——缓存右端
+  （实测 `d0ce05c8` 到 2026-11-25）之外的交易日整列被写成 0，看起来「有值」实则「没数据」，
+  且不再告警。**修法**：`own | cache` 布尔并集（先各自 `>0.5` 再 OR），并**按请求区间 vs 文件实际
+  覆盖区间**判缺口、打可见告警（`缺陷 EQ`）——只要缓存没覆盖就告警，即使面板自带值为全 0
+  （全 0 不可信，EQ 已证 2018–2024 恒为 0）。**被否掉的第三路**：想用 `up_limit` 反推 ST
+  （`pct=5.0` 桶 100% 是 ST），但 `up_limit` 与 `is_st` **同寿命**（2026 都止于 2026-08-14、
+  尾部 100% NULL），且板块带宽规则在 96.4 万非 ST 格里只多标 **184** 格 ⇒ 不引入，删掉死代码。
+  **覆盖边界仍在**：缓存最右端之外、2018-01~2019-10 尾部无本地 ST 源，只能告警——真修是
+  **重建面板缓存到 `end=2026-12-04`**（这是数据活，不是代码活）。
+  **两条纪律**：53 多来源同义标记先定语义（**并集/交集/优先级**）再写代码，二值事实默认并集；
+  54 「有值」必须与「覆盖」分开报——凡按时间区间拼接的外部数据，都要显式比 `请求区间 ⊂ 文件区间`，
+  否则缺失会被写成合法取值。
+  复现 `artifacts\_tmp\probe_eq_merge.py`（真实缓存并集 + 尾部告警）/ `probe_fa_span.py`；
+  回归 `tests/test_panel_st_backfill.py`（7 项，含 `test_backfill_keeps_panel_own_st_flag`）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；
