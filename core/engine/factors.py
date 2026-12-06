@@ -2,10 +2,17 @@
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Callable
 
 import numpy as np
 import pandas as pd
+
+# pred 分数在回测窗口内的「有分数交易日占比」下限。低于它说明分数文件与
+# 回测窗口基本不重叠（典型成因：生产 pred_demo.parquet 被单日预测覆盖成
+# 只剩几天），此时组合几乎从不交易、净值恒 1.0，而指标仍照常输出
+# （年化 0%、超额 −28%），读起来像「策略大幅跑输」而不是「没有信号」。
+PRED_MIN_DAY_COVERAGE = 0.5
 
 
 def _compute_atr(high: pd.DataFrame, low: pd.DataFrame, close: pd.DataFrame,
@@ -193,7 +200,28 @@ def _inject_pred_factor(factors: dict, close: pd.DataFrame,
         raise ValueError(
             "缺少外部预测分数 data/pred_demo.parquet，请先运行 "
             "scripts/qweave_research.py --train-model")
-    factors["pred"] = pred.reindex(index=close.index, columns=close.columns)
+    pred = pred.reindex(index=close.index, columns=close.columns)
+    # 覆盖区间守卫：reindex 之后「全 NaN」不会报错，只会让组合从不交易。
+    total = len(pred.index)
+    covered = int(pred.notna().any(axis=1).sum()) if total else 0
+    if total and covered == 0:
+        print(
+            f"警告: pred 分数在回测窗口 {pred.index[0].date()}~{pred.index[-1].date()} "
+            f"内**没有任何一天**有分数（{total} 个交易日全为 NaN）——"
+            "本次回测将从不交易、净值恒 1.0，指标无意义。"
+            "请先确认 data/stock/pred_demo.parquet 的覆盖区间"
+            "（单日 predict 会把它覆盖成只剩几天）。",
+            file=sys.stderr)
+    elif total and covered / total < PRED_MIN_DAY_COVERAGE:
+        first = pred.notna().any(axis=1)
+        idx = first[first].index
+        print(
+            f"警告: pred 分数只覆盖回测窗口 {covered}/{total} 个交易日"
+            f"（{covered / total:.1%} < {PRED_MIN_DAY_COVERAGE:.0%}，"
+            f"有效区间 {idx[0].date()}~{idx[-1].date()}）——"
+            "其余交易日无信号，组合会退化为「不换仓/不建仓」，读数不可直接当策略表现。",
+            file=sys.stderr)
+    factors["pred"] = pred
     return factors
 
 

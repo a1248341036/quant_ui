@@ -1844,6 +1844,11 @@ def write_pred_parquet(values: np.ndarray, panel: pd.DataFrame, path: Path) -> N
         .melt(id_vars="date", var_name="code", value_name="score")
         .dropna(subset=["score"])
     )
+    from core.store import backup_pred_if_shrinking
+    backup = backup_pred_if_shrinking(path, long["date"])
+    if backup is not None:
+        print(f"警告: 写入 {path.name} 会把覆盖区间缩短，原件已备份到 "
+              f"{backup.name}（缺陷 FM：pred 覆盖区间不得悄悄变短）")
     long.to_parquet(path, index=False)
 
 

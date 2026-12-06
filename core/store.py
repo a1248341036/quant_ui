@@ -72,6 +72,46 @@ def pred_file(channel: str | None = None) -> Path:
 PRED_FILE = pred_file()  # 兼容旧引用（按导入时的通道解析）
 
 
+def backup_pred_if_shrinking(path: Path, new_dates) -> Path | None:
+    """写 pred 前的「覆盖区间收缩」守卫，返回备份路径（无收缩时返回 None）。
+
+    生产分数文件 ``pred_demo.parquet`` 是全链路共用的信号源：回测引擎、
+    模拟盘、门禁全部按 date×code 读取。历史上任何一次 ``--write-pred`` /
+    ``predict_ml_composite`` 单日（或小窗口）预测都会把整份文件覆盖成
+    「本次窗口内」的分数——docstring 上方记的是冲成 2024-07~2024-12，
+    2026-12-06 再次发生（生产文件只剩 2026-11-25~2026-11-27 共 3 天），
+    下游任何更早窗口的回测立刻失去信号，而引擎侧的唯一表现是「pred 因子
+    全 NaN → 从不交易 → 净值恒 1.0」，不报错。
+
+    规则：目标已存在，且新数据的日期区间**不能完整覆盖**旧文件区间时，
+    先把旧文件字节复制到 ``<原名>.bak-shrink-<yyyyMMdd-HHmmss><后缀>``
+    并返回该路径，调用方负责打可见告警。**不阻断写入**——单日增量预测是
+    合法用法，但必须留下可回滚的原件，且不允许「悄悄变短」。
+    """
+    path = Path(path)
+    if not path.is_file():
+        return None
+    try:
+        old = pd.read_parquet(path, columns=["date"])
+    except Exception:                                  # pragma: no cover - 坏文件
+        return None
+    if old.empty:
+        return None
+    old_d = pd.to_datetime(old["date"])
+    new_d = pd.to_datetime(pd.Series(list(new_dates)))
+    new_d = new_d.dropna()
+    if new_d.empty:
+        return None
+    old_min, old_max = old_d.min(), old_d.max()
+    new_min, new_max = new_d.min(), new_d.max()
+    if new_min <= old_min and new_max >= old_max:
+        return None                                    # 覆盖住旧区间，无需备份
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = path.with_name(f"{path.name}.bak-shrink-{stamp}")
+    backup.write_bytes(path.read_bytes())
+    return backup
+
+
 TECH_UNIVERSE = "科技TMT"
 TECH_UNIVERSE_LEGACY = "科技行业"
 WIDE_UNIVERSE = "沪深300+中证500+中证1000"

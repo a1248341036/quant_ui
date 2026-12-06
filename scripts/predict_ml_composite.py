@@ -187,6 +187,13 @@ def _write_pred(frame: pd.DataFrame, out_path: Path, append: bool) -> tuple[int,
                   .sort_values(["date", "code"]).reset_index(drop=True))
         merged.to_parquet(out_path, index=False)
         return len(merged), len(merged) - before
+    from core.store import backup_pred_if_shrinking
+    backup = backup_pred_if_shrinking(out_path, frame["date"])
+    if backup is not None:
+        print(f"警告: 本次只预测 {pd.to_datetime(frame['date']).min().date()}~"
+              f"{pd.to_datetime(frame['date']).max().date()}，会把 {out_path.name} "
+              f"的覆盖区间缩短；原件已备份到 {backup.name}"
+              "（要保留历史分数请加 --append）")
     frame.to_parquet(out_path, index=False)
     return len(frame), len(frame)
 
