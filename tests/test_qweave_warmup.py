@@ -108,3 +108,96 @@ class TestRunnerWiring:
 
         # None ⇒ runner 用 QWEAVE_WARMUP_CALENDAR_DAYS；不再默认吃 400 天的引擎口径
         assert QweaveRunRequest().warmup_days is None
+
+
+class TestHeadLagSelfCheck:
+    """纪律 74：预热不足的指纹是「各因子缺头天数不同」，自检必须落在产物里。
+
+    90 自然日只够 alpha158（最宽 60 交易日）；用户自定义 `ALPHAS` 里出现
+    `TS_MEAN(x, 250)` 这类窗口时预热仍不够，`max_lag > 0` 就是唯一可见信号。
+    """
+
+    def test_warmed_frame_has_no_lag(self, capsys):
+        pl = pytest.importorskip("polars")
+        from backend.qweave_runner import _head_lag_stats
+
+        frame = pl.DataFrame({
+            "date": pd.to_datetime(["2024-01-02", "2024-01-03"]),
+            "code": ["000001"] * 2,
+            "ROC60": [0.01, 0.02],
+            "MA20": [0.3, 0.4],
+        })
+        stats = _head_lag_stats(frame, ["ROC60", "MA20"], 90)
+        assert stats["max_lag"] == 0
+        assert stats["short_count"] == 0
+        assert stats["short_factors"] == []
+        assert "缺陷 FJ" not in capsys.readouterr().err
+
+    def test_detects_per_factor_lags_and_warns(self, capsys):
+        pl = pytest.importorskip("polars")
+        from backend.qweave_runner import _head_lag_stats
+
+        frame = pl.DataFrame({
+            "date": pd.to_datetime(["2024-01-02", "2024-01-03",
+                                    "2024-01-04", "2024-01-05"]),
+            "code": ["000001"] * 4,
+            "FAST": [0.01, 0.02, 0.03, 0.04],
+            "SLOW": [None, 0.02, 0.03, 0.04],
+            "DEAD": [None, None, None, None],
+        })
+        stats = _head_lag_stats(frame, ["FAST", "SLOW", "DEAD"], 90)
+        # FAST 缺 0 天、SLOW 缺 1 天、DEAD 整列无值 ⇒ 按「缺头到窗末」计 4 天
+        assert stats["short_count"] == 2
+        assert stats["max_lag"] == 4
+        assert [row["factor"] for row in stats["short_factors"]] == ["DEAD", "SLOW"]
+        assert stats["short_factors"][0]["missing_days"] == 4
+        err = capsys.readouterr().err
+        assert "缺陷 FJ" in err and "2/3" in err and "warmup_days" in err
+
+    def test_lag_is_per_date_not_per_row(self):
+        """一个 code 有值、另一个 code 还没值，不算缺头（截面只要有人就够算 IC）。"""
+        pl = pytest.importorskip("polars")
+        from backend.qweave_runner import _head_lag_stats
+
+        frame = pl.DataFrame({
+            "date": pd.to_datetime(["2024-01-02", "2024-01-02", "2024-01-03"]),
+            "code": ["000001", "600000", "000001"],
+            "ROC60": [0.01, None, 0.02],
+        })
+        assert _head_lag_stats(frame, ["ROC60"], 90)["max_lag"] == 0
+
+    def test_missing_factor_column_is_ignored(self):
+        pl = pytest.importorskip("polars")
+        from backend.qweave_runner import _head_lag_stats
+
+        frame = pl.DataFrame({"date": pd.to_datetime(["2024-01-02"]),
+                              "ROC60": [0.01]})
+        stats = _head_lag_stats(frame, ["ROC60", "NOT_THERE"], 90)
+        assert stats["max_lag"] == 0
+
+    def test_nan_counts_as_missing(self, capsys):
+        """qweave 的缺头是 `float('nan')` 不是 null（实测 `null_count()==0`）——
+        判据写成 `is_not_null()` 时自检恒报 0，缺陷静默回潮。
+        """
+        import math
+
+        pl = pytest.importorskip("polars")
+        from backend.qweave_runner import _head_lag_stats
+
+        frame = pl.DataFrame({
+            "date": pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"]),
+            "code": ["000001"] * 3,
+            "ROC60": [float("nan"), float("nan"), 0.01],
+        })
+        assert frame["ROC60"].null_count() == 0  # NaN 不是 null
+        stats = _head_lag_stats(frame, ["ROC60"], 90)
+        assert stats["max_lag"] == 2
+        assert stats["short_count"] == 1
+        assert math.isfinite(stats["max_lag"])
+
+    def test_stats_land_in_meta_and_payload(self):
+        import backend.qweave_runner as qr
+
+        src = pathlib.Path(inspect.getfile(qr)).read_text(encoding="utf-8")
+        assert "_head_lag_stats(labeled, names, warmup_days)" in src
+        assert src.count('"warmup_head_lag": head_lag') == 2  # meta.json + 响应

@@ -197,6 +197,61 @@ def _clip_to_window(labeled, start: str | None):
         return labeled
 
 
+def _head_lag_stats(labeled, names, warmup_days):
+    """每个因子在评估窗口内的「缺头」交易日数（缺陷 FJ / §70.88 的自检）。
+
+    预热不足的指纹是**各因子缺头天数不同**（滚动窗口类因子在区间头部为 NaN）：
+    只要 `max_lag > 0`，说明当前 `warmup_days` 仍不够，这批因子的 IC 各自打在
+    不同长度的区间上、跨因子不可比，`ic_mean` 排名也就不可比。
+    返回可直接写进 `meta.json` 的普通类型（不改变任何读数）。
+
+    注意判据是**有限值**而不是「非 null」：qweave 的因子列在缺头位置是
+    `float('nan')` 而不是 null（实测 `ROC60.null_count()==0` 但前 60 行是 NaN），
+    `is_not_null()` 会把 NaN 判成「有值」⇒ 自检恒报 0、缺陷静默。
+    """
+    import polars as pl
+
+    cols = [c for c in names if c in labeled.columns]
+    if not cols or "date" not in labeled.columns:
+        return {"max_lag": 0, "short_count": 0, "short_factors": []}
+
+    def _finite(name):
+        return (
+            pl.col(name).cast(pl.Float64, strict=False).is_finite().fill_null(False).alias(name)
+        )
+
+    flags = (
+        labeled.select([pl.col("date")] + [_finite(c) for c in cols])
+        .group_by("date")
+        .agg([pl.col(c).any().alias(c) for c in cols])
+        .sort("date")
+    )
+    total = flags.height
+    lags = {}
+    for c in cols:
+        try:
+            lags[c] = flags[c].to_list().index(True)
+        except ValueError:
+            lags[c] = total  # 整列无值：按「缺头到窗末」计
+    short = {c: lag for c, lag in lags.items() if lag > 0}
+    stats = {
+        "max_lag": max(lags.values()) if lags else 0,
+        "short_count": len(short),
+        "short_factors": [
+            {"factor": c, "missing_days": lag}
+            for c, lag in sorted(short.items(), key=lambda kv: -kv[1])[:20]
+        ],
+    }
+    if short:
+        print(
+            f"[qweave] 预热仍不足（缺陷 FJ）：{len(short)}/{len(cols)} 个因子在评估"
+            f"窗口头部缺值，最长 {stats['max_lag']} 个交易日；这些因子的 IC 打在"
+            f"各自长度上、跨因子不可比 ⇒ 提高 warmup_days（当前 {warmup_days}）",
+            file=sys.stderr,
+        )
+    return stats
+
+
 def run(req: dict) -> dict:
     import qweave
     from core.data import _pg_parquet_end
@@ -247,6 +302,7 @@ def run(req: dict) -> dict:
     enriched = qweave.with_alphas(df, "code", "date", alphas)
     labeled = qweave.with_labels(enriched, "code", "date", horizons)
     labeled = _clip_to_window(labeled, start)
+    head_lag = _head_lag_stats(labeled, names, warmup_days)
     run_dir = RUN_ROOT / f"custom_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     result = qweave.evaluate(
         labeled, "code", "date", factor_cols=names,
@@ -262,6 +318,7 @@ def run(req: dict) -> dict:
         "asset_type": "etf" if is_etf else "stock", "start": start, "end": end,
         "factors": names, "horizons": horizons, "rows": df.height,
         "warmup_days": warmup_days, "panel_rows": len(panel),
+        "warmup_head_lag": head_lag,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     summary = result.summary.sort("ic_mean", descending=True)
     latest_factor_rows = _latest_factor_rows(labeled, names)
@@ -269,6 +326,7 @@ def run(req: dict) -> dict:
         "ok": True, "engine": "qweave", "run_dir": str(run_dir),
         "alpha_set": req.get("alpha_set", "custom"), "factor_count": len(names),
         "factor_names": names, "horizons": horizons, "rows": df.height,
+        "warmup_days": warmup_days, "warmup_head_lag": head_lag,
         "summary": _records(summary, 200),
         "latest_factor_rows": latest_factor_rows,
         "ic": _records(result.ic, 3000, ["date", "factor", "horizon"]),
