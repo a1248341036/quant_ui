@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**168 个缺陷编号**、**24 条复核问**。
+当前收录：**169 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -189,6 +189,7 @@
 | **GR** | engine_gate 的换手硬门与 stacking_service.gate_daily_turnover 都读 diag["avg_daily_turnover"] = mean(trades.turnover)，而 trades 行只在调仓日 ⇒ 拿「每次调仓」比日频门槛（weekly 档差 4.81 倍，0.5336 比 daily 门槛 0.50 直接误判 high_turnover，真实日频 0.111 只有门槛 22%）；daily 档恰好逐位相等（偏差 0.00e+00）故长期未被发现 | 已修：ENGINE_TURNOVER_CALIBERS / LEGACY_ENGINE_TURNOVER_KEY 单一真源 + turnover_caliber_diag 纯函数一次算齐三个口径（*_source 只随真值写）+ 硬门改读日频键并把口径写进 thresholds.max_avg_daily_turnover_caliber + 缺 n_days 时留空告警不顶替（纪律 95）+ stacking_service 规范键优先/退化标 per_rebalance_legacy + prompt 与 docstring 文案同口径订正；默认（daily）口径零影响 ⇒ §70.62 基线不重跑；存量 diagnostics 只有 legacy 键、不可回算只能重跑；回归 tests/test_engine_gate_turnover_caliber.py（13 项） | [:L21773](alphaagent_effect_diagnosis_20261203.md#L21773) |
 | **GS** | GR 只修了判据与落库两条链，legacy 键 avg_daily_turnover（= 每次调仓单边换手）在四个读数出口仍被当「换手」直读（全池落盘 / 训练头条 / 执行参数选择 / α158 对比表）⇒ 跨 freq 比较时拿两种刻度同表：实测同一份分数、同一窗口，legacy 读成「周频 3.30 倍」，日频口径是 0.69 倍，方向相反；第五处 analyze_overlap_slippage 的 × n_yr 本来就配套 | 已修：engine_gate.turnover_fields(diag) 单一读出口（三档原样 + turnover_caliber 标签，缺值留空、0.0 当值、保留 legacy 键向后兼容）+ 四个出口全部改走它 + 第五处补注释与回归守卫（防「改成日频键却继续乘 n_yr」）+ 兼容 shim 导出；不碰任何判定与净值，§70.62 基线不重跑；存量产物只有 legacy 键、不可反算只能重跑；回归 tests/test_turnover_outlet_labels.py（15 项） | [:L21844](alphaagent_effect_diagnosis_20261203.md#L21844) |
 | **GT** | 因子层换手硬门的四个消费者（stage_one 预检 / MCP 自检 / 宿主挖掘自检 / prompt 三处文案）把每次调仓口径 avg_rebalance_side_turnover 与日频刻度门槛表 turnover_thresholds_by_freq（daily 0.50 / weekly 0.65 / monthly 0.80）直接比较，等于丢掉一个持有期：实测 144 条双口径记录比值中位 2.82、最大 14.01，周频档上 74/144（51.4%） 结论相反（monthly 66、daily 63），且 fail_reason 文案还宣称判据自洽 | 已修：delivery_criteria.daily_side_turnover() 单一口径出口（只读 avg_daily_side_turnover，返回 (value, caliber)，拒 NaN/inf，仅剩调仓口径时打一次可见告警）+ 口径常量 TURNOVER_GATE_METRIC / TURNOVER_GATE_CALIBER / TURNOVER_DIAGNOSTIC_METRIC + 三处代码消费者全部改走它（delivery_checker / mcp_server.tools._gate_fails / harness_mine._flags）+ 「不可判定」三处统一为保守拒绝 + prompt 三处文案改成日频并标注调仓口径仅诊断；enforce_turnover_gate 默认仍 False ⇒ §70.62 基线不重跑；回归 tests/test_engine_gate_buffer_band.py、tests/test_turnover_passthrough.py、tests/test_submit_metrics_cache.py、tests/test_prompt_consistency_audit.py | [:L21953](alphaagent_effect_diagnosis_20261203.md#L21953) |
+| **GU** | 基金腿「结构性不吃」登记表 FUND_STOCK_ONLY_CALIBERS 漏掉缺陷 GG 新增的 exclude_st：它既不在表里也不进 run_fund_backtest 形参，于是 ①基金 universe 上 exclude_st=False 会打通用兜底文案「基金腿入口未接这个旋钮」（把结构性不适用报成漏项，纪律 63/79）②既有完整性守卫 test_every_unextendable_knob_has_a_reason 在 main 上持续为红（['exclude_st']） | 已修：登记表增补 exclude_st 并写明理由（基金面板无 is_st 列、传下去只会触发缺陷 EQ 的掩码降级告警、基金无 ST 概念）；_FUND_KNOB_NOTES 不重复登记；回归 tests/test_fund_leg_knob_disclosure.py 新增两向守卫（test_exclude_st_is_stock_only_not_a_gap、test_stock_only_table_is_not_stale），连同既有完整性不变量 23 项全绿；零净值影响，§70.62 基线不重跑 | [:L22025](alphaagent_effect_diagnosis_20261203.md#L22025) |
 
 ## 复核清单（§36.7）
 

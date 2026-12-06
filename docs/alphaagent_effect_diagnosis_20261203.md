@@ -21951,3 +21951,75 @@ if t in exec_set:      # exec_set = 调仓日集合（core/engine/prepare.py:421
 
 | 编号 | 描述 | 最终状态 |
 | **GT** | 因子层换手硬门的四个消费者（stage_one 预检 / MCP 自检 / 宿主挖掘自检 / prompt 三处文案）把**每次调仓**口径 `avg_rebalance_side_turnover` 与**日频刻度**门槛表 `turnover_thresholds_by_freq`（daily 0.50 / weekly 0.65 / monthly 0.80）直接比较，等于丢掉一个持有期：实测 144 条双口径记录比值中位 **2.82**、最大 **14.01**，周频档上 **74/144（51.4%）** 结论相反（monthly 66、daily 63），且 fail_reason 文案还宣称判据自洽 | 已修：`delivery_criteria.daily_side_turnover()` 单一口径出口（只读 `avg_daily_side_turnover`，返回 `(value, caliber)`，拒 NaN/inf，仅剩调仓口径时打一次可见告警）+ 口径常量 `TURNOVER_GATE_METRIC` / `TURNOVER_GATE_CALIBER` / `TURNOVER_DIAGNOSTIC_METRIC` + 三处代码消费者全部改走它（`delivery_checker` / `mcp_server.tools._gate_fails` / `harness_mine._flags`）+ 「不可判定」三处统一为保守拒绝 + prompt 三处文案改成日频并标注调仓口径仅诊断；`enforce_turnover_gate` 默认仍 False ⇒ §70.62 基线不重跑；回归 `tests/test_engine_gate_buffer_band.py`、`tests/test_turnover_passthrough.py`、`tests/test_submit_metrics_cache.py`、`tests/test_prompt_consistency_audit.py` |
+
+## §70.122 GU：基金腿的「结构性不吃」登记表漏了 `exclude_st`——回归守卫已经红了，而页面在把「不适用」报成「漏项」
+
+> 与 §70.108（GF）/§70.109（GG）同族，位置在两者的**接缝**上：GF 建了「基金腿结构性
+> 吃不到哪些旋钮」的登记表并要求「凡不在这张表里、又不进 `run_fund_backtest` 形参的引擎
+> 参数，一律当作漏项报出来」，GG 后来给请求模型新增了 `exclude_st` 旋钮。
+> 一个加表、一个加旋钮，中间没有人负责同步——于是**手挑清单漏掉了第 N+1 个**这件事，
+> 这次漏在**排除清单**（本该吃掉的名单）上，表现形式是「告警噪音 + 守卫变红」，
+> 而不是上次那种「静默不生效」。
+
+### 一、病征
+
+`core/fund_engine.FUND_STOCK_ONLY_CALIBERS` 是「基金腿缺哪些旋钮」这件事的唯一真源
+（`backend.routers.backtest._fund_leg_unsupported` 拿它排除）。修前它的四个成员是
+`statutory_stamp_duty` / `statutory_fee_split` / `bench_basis_cash` /
+`adjust_corporate_actions`，**没有 `exclude_st`**；而 `run_fund_backtest` 的 44 个形参里
+也没有它、主入口的基金支路 `fund_kw` 同样不传它。三者一交叉，`exclude_st` 就落进
+「漏项」桶：
+
+| 检查 | 修前 |
+|---|---|
+| `_fund_leg_unsupported(req(universe="场外基金", exclude_st=False))` | `[("exclude_st", False)]`，文案走通用兜底「基金腿入口未接这个旋钮」 |
+| `tests/test_fund_leg_knob_disclosure.py::test_every_unextendable_knob_has_a_reason` | **红**：`这些旋钮基金腿吃不到、也没有说明文案：['exclude_st']` |
+
+也就是说：这条缺陷的第 3 个证据本来就是**仓库自带的**——`main` 分支上有一个既有回归
+测试是失败的，只是没有人把它当成缺陷去读（纪律 63 的镜像：**守卫红了不等于有人看**）。
+
+### 二、为什么是「结构性不适用」而不是「漏项」
+
+`exclude_st` 在股票腿里的动作是：装配分数矩阵后，把 `is_st` 为真的票的分数置 NaN
+（缺陷 GG / §70.109，与生产推分 `_apply_st_mask` 同语义）。而基金腿的面板来自
+`core.fund_engine.build_fund_panel`——它把场外基金的单位净值序列同时当成
+`open`/`close`/`high`/`low`，**根本没有 `is_st` 这一列**。于是：
+
+1. 真把开关传下去，`prepare._st_mask_from_panel` 只能走「掩码不可用」分支；
+2. 那条分支是缺陷 EQ（§70.67）刚刚加过可见告警的地方——**给基金腿造一条永远为真的
+   告警**，等价于把 EQ 的降级告警变成背景噪音（纪律㊼/79 的反面）；
+3. 场外基金本来就没有 ST（特别处理）这个制度概念，`is_st` 对它的取值是「无定义」
+   而不是「全为假」。
+
+⇒ 正确登记是「结构性不吃 + 写清原因」，而不是「按漏项报警」。
+
+### 三、修法（零净值影响）
+
+1. `FUND_STOCK_ONLY_CALIBERS` 增补 `exclude_st`，并在表头注释里写明理由（无 `is_st` 列、
+   传下去只会触发 EQ 的掩码告警、基金无 ST 概念）；
+2. 路由层不动：`_FUND_KNOB_NOTES` **不**加 `exclude_st`——一个旋钮只能进一处，
+   两处都写会让「结构性不吃」与「漏项但有说明」两个桶互相覆盖；
+3. 回归测试补**两向**守卫：
+   - `test_exclude_st_is_stock_only_not_a_gap`：`exclude_st=True` / `False` 两个方向都不许进
+     告警（不适用 ≠ 漏项，且默认值方向也不能例外）；
+   - `test_stock_only_table_is_not_stale`：登记表里每个名字都必须真的不在
+     `run_fund_backtest` 形参里——否则哪天基金腿真接了某个旋钮，表里还留着就会把它从
+     告警里**藏起来**，那是漏项静默的镜像。
+
+不碰任何引擎调用参数（`run_fund_backtest` 形参不变、`fund_kw` 不变），基金腿与股票腿的
+净值读数逐位不变；§70.62 四窗基线不重跑。
+
+### 四、纪律
+
+- **102**：**「排除清单」和「白名单」一样会漏第 N+1 个，而且更难发现**——漏在白名单上
+  表现为「少报一个问题」，漏在排除清单上表现为「多报一个不存在的问题」。后者会被读成
+  「告警噪音」而不是「缺陷」，于是长期挂着没人管。凡「结构上不适用」的表，必须**每加
+  一个新旋钮就过一遍**，并且要有**反向**守卫（表里的名字还有效吗）。
+- **103**：**仓库里红着的回归测试就是缺陷报告，不是环境噪音**。本轮之前
+  `test_every_unextendable_knob_has_a_reason` 在 `main` 上是红的，被当成「已知失败」放过了；
+  正确的动作是把它当线索反查是谁破坏了不变量（本次：缺陷 GG 新增旋钮未同步登记表）。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GU** | 基金腿「结构性不吃」登记表 `FUND_STOCK_ONLY_CALIBERS` 漏掉缺陷 GG 新增的 `exclude_st`：它既不在表里也不进 `run_fund_backtest` 形参，于是 ①基金 universe 上 `exclude_st=False` 会打通用兜底文案「基金腿入口未接这个旋钮」（把结构性不适用报成漏项，纪律 63/79）②既有完整性守卫 `test_every_unextendable_knob_has_a_reason` 在 `main` 上持续为红（`['exclude_st']`） | 已修：登记表增补 `exclude_st` 并写明理由（基金面板无 `is_st` 列、传下去只会触发缺陷 EQ 的掩码降级告警、基金无 ST 概念）；`_FUND_KNOB_NOTES` 不重复登记；回归 `tests/test_fund_leg_knob_disclosure.py` 新增两向守卫（`test_exclude_st_is_stock_only_not_a_gap`、`test_stock_only_table_is_not_stale`），连同既有完整性不变量 23 项全绿；零净值影响，§70.62 基线不重跑 |
