@@ -13,9 +13,37 @@ import numpy as np
 import pandas as pd
 
 
-def forward_returns(close: pd.DataFrame, horizon: int = 20) -> pd.DataFrame:
-    """截面未来 horizon 个交易日收益（不含当日，天然避免前视）。"""
-    return close.shift(-horizon) / close - 1.0
+def total_return_close(close: pd.DataFrame,
+                       adjfactor: pd.DataFrame | None = None) -> pd.DataFrame:
+    """把原始价矩阵换算成**总回报计价坐标**（`close × adjfactor`，后复权）。
+
+    引擎面板的 `close` 是未复权原始价，除权除息/送转的 ex-date 跳空在产品眼里不是
+    亏损，但直接 `close.shift(-h)/close-1` 会把它读成真实亏损（缺陷 EC 的同型漏项，
+    纪律㊷）。乘以同一列后复权因子后，**窗口两端的比值**恰好是含企业行为的总回报倍数，
+    而中间路径完全不参与 ⇒ 只换计价坐标，不改任何一跳的收益形态。
+
+    `adjfactor` 为 None 时原样返回（qfq 面板/基金净值面板本身已含企业行为，无需换算）。
+    """
+    if adjfactor is None:
+        return close
+    adj = adjfactor.reindex(index=close.index, columns=close.columns).ffill()
+    arr = adj.to_numpy(dtype=float, copy=True)
+    bad = (~np.isfinite(arr)) | (arr <= 0.0)
+    arr[bad] = 1.0
+    return close * arr
+
+
+def forward_returns(close: pd.DataFrame, horizon: int = 20,
+                    adjfactor: pd.DataFrame | None = None) -> pd.DataFrame:
+    """截面未来 horizon 个交易日收益（不含当日，天然避免前视）。
+
+    `adjfactor`（后复权因子矩阵）非 None 时在总回报坐标里算：除权除息/送转不再被
+    当成亏损（缺陷 EU / §70.72）。实测 2023-05~2026-06 全 A：raw 口径把 20 日前向
+    收益**低估** +0.30%，rev20 的多空价差年化因此被**高估** 1.7pp（脏的正是 G1 里那
+    批送转票）。不传 = 旧口径，读数与 2026-12-06 之前可比。
+    """
+    px = total_return_close(close, adjfactor)
+    return px.shift(-horizon) / px - 1.0
 
 
 def rank_ic(factor: pd.DataFrame, fwd: pd.DataFrame, min_n: int = 10) -> pd.Series:
@@ -98,9 +126,13 @@ def group_summary(gt: pd.DataFrame, horizon: int = 20) -> dict:
 
 def factor_quality(factor: pd.DataFrame, close: pd.DataFrame,
                    horizon: int = 20, groups: int = 5,
-                   min_n: int = 10) -> dict:
-    """一次算完 IC + 分组，返回汇总 dict（供引擎/API/报告复用）。"""
-    fwd = forward_returns(close, horizon=horizon)
+                   min_n: int = 10,
+                   adjfactor: pd.DataFrame | None = None) -> dict:
+    """一次算完 IC + 分组，返回汇总 dict（供引擎/API/报告复用）。
+
+    `adjfactor` 透传给 `forward_returns`（总回报口径，缺陷 EU）；不传走旧口径。
+    """
+    fwd = forward_returns(close, horizon=horizon, adjfactor=adjfactor)
     ic = rank_ic(factor, fwd, min_n=min_n)
     gt = group_analysis(factor, fwd, groups=groups, min_n=min_n)
     return {

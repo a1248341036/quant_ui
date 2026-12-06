@@ -183,9 +183,18 @@ def _daily_rank_ic(factor_mat: pd.DataFrame, fwd_ret: pd.DataFrame,
     return np.mean(ic_list) if ic_list else None
 
 
-def _compute_fwd_returns(close: pd.DataFrame, horizon: int = 1) -> pd.DataFrame:
-    """计算 horizon 日前瞻收益（shift(-horizon) 的 pct_change）。"""
-    return close.pct_change(horizon).shift(-horizon)
+def _compute_fwd_returns(close: pd.DataFrame, horizon: int = 1,
+                         adjfactor: pd.DataFrame | None = None) -> pd.DataFrame:
+    """计算 horizon 日前瞻收益（shift(-horizon) 的 pct_change）。
+
+    `adjfactor` 非 None 时走总回报口径（`close × adjfactor` 后再取比值）——
+    与 `core.performance.forward_returns` 同一套换算，除权除息不再被算成亏损
+    （缺陷 EU / §70.72）。不传 = 旧口径（原始价）。
+    """
+    from .performance import total_return_close
+    px = total_return_close(close, adjfactor)
+    # 保持历史语义（pct_change 的 pad 补停牌），本次只换计价坐标，不动 NaN 处理
+    return px.pct_change(horizon).shift(-horizon)
 
 
 def screen_factors(
@@ -197,6 +206,7 @@ def screen_factors(
     index_high: pd.Series | None = None,
     index_low: pd.Series | None = None,
     all_dates: pd.DatetimeIndex | None = None,
+    adjfactor: pd.DataFrame | None = None,
 ) -> ScreenerResult:
     """在某个信号日评估所有因子，输出动态权重和方向。
 
@@ -214,6 +224,9 @@ def screen_factors(
         指数收盘价序列（用于 regime 检测）。为 None 时用 close 的等权均值近似。
     all_dates : pd.DatetimeIndex, optional
         完整日期索引（regime 检测用）。为 None 时用 close.index。
+    adjfactor : pd.DataFrame, optional
+        后复权因子矩阵，只用于把 Rank IC 的前瞻收益换成总回报口径（缺陷 EU）。
+        regime 检测是纯回看，不需要它。不传 = 旧口径。
     """
     lookback = config.lookback
     min_cs = config.min_cross_section
@@ -241,7 +254,7 @@ def screen_factors(
     # IC 窗口：信号日往前 lookback 天的截面 IC
     start_i = max(0, signal_idx - lookback)
     end_i = signal_idx
-    fwd_ret = _compute_fwd_returns(close, horizon=1)
+    fwd_ret = _compute_fwd_returns(close, horizon=1, adjfactor=adjfactor)
 
     factor_ic: dict[str, float] = {}
     for fname, fmat in factor_frames.items():

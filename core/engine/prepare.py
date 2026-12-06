@@ -205,6 +205,7 @@ def _prepare_backtest(cfg) -> dict:
     #     占全部跌停标记 24.4%）。
     corp_ratio_mat = None
     adjf_mat = None
+    adjf_export = None
     if adjust_corporate_actions:
         if "adjfactor" not in sub.columns:
             # 面板没有 adjfactor 有两种完全不同的情形，警告必须同时交代：
@@ -236,6 +237,12 @@ def _prepare_backtest(cfg) -> dict:
                 corp_ratio_mat = arr
                 # NaN（上市首日之前）按 1.0 处理：该日没有持仓也就没有调整
                 adjf_mat = adjf.fillna(1.0).to_numpy(dtype=float, copy=True)
+                # 对外导出的「水平」因子：给 core.performance.forward_returns 做总回报
+                # 换算用（缺陷 EU）。与上面的比值矩阵同一份素材、同一套越界处理，
+                # 避免两条口径在异常值上分叉成两个答案。
+                _lv = adjf_mat.copy()
+                _lv[(~np.isfinite(_lv)) | (_lv <= 0.0)] = 1.0
+                adjf_export = pd.DataFrame(_lv, index=close.index, columns=close.columns)
             else:
                 print("警告: adjfactor 列全为 NaN，除权除息记账被跳过", file=sys.stderr)
 
@@ -378,6 +385,7 @@ def _prepare_backtest(cfg) -> dict:
         "adx_mat": adx_mat, "stop_mat": stop_mat,
         "close_mat": close_mat, "close_fill_mat": close_fill_mat,
         "corp_ratio_mat": corp_ratio_mat,
+        "adjfactor": adjf_export,
         "open_mat": open_mat, "turn_mat": turn_mat, "am20_mat": am20_mat,
         "valid_close": valid_close, "valid_open": valid_open,
         "dates": dates, "T": T, "K": K, "o2o": o2o, "c2c": c2c, "start_idx": start_idx,

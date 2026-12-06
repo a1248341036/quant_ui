@@ -22,6 +22,10 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
     cal = prep["cal"]
     codes_used = prep["codes_used"]
     profile = prep["profile"]
+    # 后复权因子矩阵（prepare 与 corp_ratio_mat 同源导出）；面板没有 adjfactor 时为
+    # None ⇒ 前瞻收益退回原始价，与 2026-12-06 之前读数可比（缺陷 EU / §70.72）。
+    # prepare 已经就「有没有 adjfactor」打过一次可见告警，这里不再重复。
+    adjf = prep.get("adjfactor")
     factor = cfg.factor
     factor_weights = cfg.factor_weights
     factor_directions = cfg.factor_directions
@@ -66,13 +70,15 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
         quality = None
         if analyze:
             from ..performance import factor_quality
-            quality = factor_quality(combo, close, horizon=20, groups=5, min_n=10)
+            quality = factor_quality(combo, close, horizon=20, groups=5, min_n=10,
+                                     adjfactor=adjf)
     else:
         fmat = factors[factor].values
         quality = None
         if analyze:
             from ..performance import factor_quality
-            quality = factor_quality(factors[factor], close, horizon=20, groups=5, min_n=10)
+            quality = factor_quality(factors[factor], close, horizon=20, groups=5,
+                                     min_n=10, adjfactor=adjf)
 
     use_screener = prep.get("use_screener", False)
 
@@ -106,6 +112,7 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
                 index_high=index_high_s,
                 index_low=index_low_s,
                 all_dates=close_df.index,
+                adjfactor=adjf,
             )
             if not result.weights:
                 # 没有因子通过，该信号日得分全 NaN（选不出股 → 空仓）
@@ -145,7 +152,8 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
         quality = None
         if analyze:
             from ..performance import factor_quality
-            quality = factor_quality(fmat_frame, close, horizon=20, groups=5, min_n=10)
+            quality = factor_quality(fmat_frame, close, horizon=20, groups=5,
+                                     min_n=10, adjfactor=adjf)
         return {
             "fmat": fmat,
             "quality": quality,
@@ -174,7 +182,8 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
         fmat_frame = pd.DataFrame(fmat, index=close.index, columns=codes_used)
         if analyze:
             from ..performance import factor_quality
-            quality = factor_quality(fmat_frame, close, horizon=20, groups=5, min_n=10)
+            quality = factor_quality(fmat_frame, close, horizon=20, groups=5,
+                                     min_n=10, adjfactor=adjf)
     elif industry_neutral and industry_map:
         ind_arr = np.array([industry_map.get(str(c), "?") for c in codes_used])
         raw_fmat = np.array(fmat, dtype=float, copy=True)
