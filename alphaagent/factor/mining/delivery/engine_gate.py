@@ -300,6 +300,9 @@ def run_engine_gate(
     因为落盘是附加能力，不能反过来让一次成功的回测变成失败。
     """
     policy = dict(policy or {})  # 副本：缺键回落写回不得污染调用方传入的配置（审计 F-040）
+    # 调用方**自己**给的值（合并前快照，缺陷 GK：eval_params 要靠它标口径来源）
+    _buffer_ratio_raw = policy.get("buffer_ratio")
+    _no_trade_band_raw = policy.get("no_trade_band")
     # 合并 EngineGateCriteria 默认值：旧 spec 文件无 buffer_ratio/no_trade_band 等新字段，
     # 用默认值回落保证 P1-3 默认启用（预演与终审同口径）。
     from alphaagent.factor.mining.delivery.delivery_criteria import (
@@ -307,9 +310,17 @@ def run_engine_gate(
         EngineGateCriteria,
     )
     _eg_default = EngineGateCriteria()
-    for _f in ("buffer_ratio", "no_trade_band", "enforce_nav_gates", "enforce_turnover_gate"):
+    # 缺陷 GK（docs §70.114）：调仓口径两个旋钮的回落真源是**配置中心常量**
+    # （`trading_config.BACKTEST_*`，缺陷 FB 定的量产口径），不是 `EngineGateCriteria()`
+    # 的类默认——后者只是 spec 渲染用的第二份副本，两处 0.50/0.25 靠「碰巧相等」
+    # 维持（纪律 85）。改配置中心而门禁不动 = 页面/门禁再次分家（FB 的起因）。
+    for _f in ("enforce_nav_gates", "enforce_turnover_gate"):
         if _f not in policy:
             policy[_f] = getattr(_eg_default, _f)
+    if "buffer_ratio" not in policy:
+        policy["buffer_ratio"] = trading_config.BACKTEST_BUFFER_RATIO
+    if "no_trade_band" not in policy:
+        policy["no_trade_band"] = trading_config.BACKTEST_NO_TRADE_BAND
     # 执行换手硬门缺键回落默认分档值（2026-09-22：engine_gate 此前对换手
     # 零约束——诊断仅记录不裁决；显式未配置也必须有约束，否则旧 spec 绕过）。
     # 注意回落走 turnover_gate_limit 而非 engine_gate.max_avg_daily_turnover：
@@ -382,6 +393,16 @@ def run_engine_gate(
     _exclude_st_raw = policy.get("exclude_st")
     _exclude_st = bool(trading_config.BACKTEST_EXCLUDE_ST
                        if _exclude_st_raw is None else _exclude_st_raw)
+    # 调仓口径两个旋钮（缺陷 GK，docs §70.114）：缺键 = 量产口径（配置中心常量），
+    # 不是字面 0.0。`None` 判缺、`0.0` 是值——不用 `or`。
+    _buffer_ratio = float(
+        trading_config.BACKTEST_BUFFER_RATIO
+        if _buffer_ratio_raw is None else _buffer_ratio_raw
+    )
+    _no_trade_band = float(
+        trading_config.BACKTEST_NO_TRADE_BAND
+        if _no_trade_band_raw is None else _no_trade_band_raw
+    )
 
     try:
         bt_kwargs: dict[str, Any] = dict(
@@ -399,9 +420,17 @@ def run_engine_gate(
             max_participation=float(policy.get("max_participation", trading_config.GATE_MAX_PARTICIPATION)),
             selection_mode=selection_mode,
             selection_pct=selection_pct,
-            # P1-3 buffer zone + no-trade band（spec §4.3，默认 0.5/0.15）
-            buffer_ratio=float(policy.get("buffer_ratio", 0.0) or 0.0),
-            no_trade_band=float(policy.get("no_trade_band", 0.0) or 0.0),
+            # P1-3 buffer zone + no-trade band（spec §4.3）。
+            # 缺陷 GK（docs §70.114）：缺键回落值曾是字面 `0.0`，而不是配置中心常量
+            # `BACKTEST_BUFFER_RATIO=0.50` / `BACKTEST_NO_TRADE_BAND=0.25`（缺陷 FB 定
+            # 的量产口径）。于是**同一个 `run_engine_gate`，policy 里带这两个键（submit
+            # 走 `criteria.engine_gate_dict()`）就是严格靠上量产口径，不带就是严格
+            # top-N 每次重排**——批量重采脚本 / 因子评估插件的引擎腿都属于后者，
+            # 实测同因子两套规则年化差 3~14pp（FB 三窗 +14.41/+3.76/+3.21pp）。
+            # 同时去掉 `or`：`0.0` 是**有意义的取值**（复现旧读数），会被 `or` 当缺省
+            # 吃掉（AGENTS 红线 2，与上面 max_swaps / exclude_st 同族）。
+            buffer_ratio=_buffer_ratio,
+            no_trade_band=_no_trade_band,
             # 硬换手上限（docs §70.32 / 缺陷 DZ）：0 = 不限，与历史口径逐位一致。
             max_swaps=_max_swaps,
             # 选股池剔除 ST（缺陷 GG，docs §70.109）。本链路 `external_scores` 是模型
@@ -684,6 +713,19 @@ def run_engine_gate(
             eval_params[_k] = _v
     eval_params["window_start"] = str(val_start)
     eval_params["window_end"] = str(val_end)
+    # 缺陷 GK（docs §70.114）：上面那个循环只记 `policy` 里**有**的键，缺键直接 `continue`
+    # ⇒ 「口径可追溯」这条契约在**最常见的缺键路径上恰好失效**：平时靠回落取值的
+    # `buffer_ratio` / `no_trade_band` 在 eval_params 里一个都没有，事后无法分辨
+    # 这条净值是用 0.50/0.25 还是 0.0/0.0 算的。这里改成**无条件记生效值**，
+    # 并标出它的来源（policy 显式 / 配置中心回落）。
+    eval_params["buffer_ratio"] = _buffer_ratio
+    eval_params["no_trade_band"] = _no_trade_band
+    eval_params["buffer_ratio_source"] = (
+        "policy" if _buffer_ratio_raw is not None else "config_center"
+    )
+    eval_params["no_trade_band_source"] = (
+        "policy" if _no_trade_band_raw is not None else "config_center"
+    )
 
     # 口径来源标签（docs §33/§36）。纯元数据，不参与判定——只回答「这个数出自
     # 哪条链路」。source 决定可信等级：submit 是交付权威，pool_screen 只能粗筛。
@@ -733,6 +775,11 @@ def run_engine_gate(
     # 「剔除后超额腰斩」这件事在 report 里查不出来（与 `st_mask` 标签同一性质，
     # 纪律 CQ/CR/CE：任何改可买集合的开关都要落口径标签）。
     _ruler["exclude_st"] = bool(_exclude_st)
+    # 调仓口径两个旋钮必须与超额同框落盘（缺陷 GK，docs §70.114；与 exclude_st /
+    # bench_basis 同一性质，纪律 76/84）：`eval_params` 是「一次性评估参数」，
+    # `ruler` 是「这把尺子长什么样」，两者都要有，否则 rollup 时读不到。
+    _ruler["buffer_ratio"] = _buffer_ratio
+    _ruler["no_trade_band"] = _no_trade_band
 
     # 基准指标必须跟着裁决一起落盘（docs §47.2，缺陷 BU）。
     # core/engine/result.py:113 早就算出了 bench_metrics，但没有任何上游把它

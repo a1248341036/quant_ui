@@ -345,6 +345,7 @@ def topn_portfolio(context: EvaluationContext, params: dict[str, Any]) -> dict[s
     import numpy as np
 
     from alphaagent.factor.mining.engine_gate import panel_to_engine_frame, run_engine_gate
+    from core import trading_config
 
     panel = context.panel
     dts = panel.index.get_level_values("datetime")
@@ -370,6 +371,13 @@ def topn_portfolio(context: EvaluationContext, params: dict[str, Any]) -> dict[s
         "min_sharpe": -9.0,
         "max_drawdown": 9.0,
         "min_daily_overlap": 0.0,
+        # 调仓口径显式对齐量产口径（缺陷 GK，docs §70.114）：此前的写法是「不传，
+        # 靠 run_engine_gate 的缺键回落」——而那个回落值是字面 0.0（严格 top-N），
+        # 与交付门禁的 0.50/0.25 是两套规则 ⇒ 同一因子的 `engine_backtest` 腿
+        # （研究总结「年化超额」的规范来源，缺陷 DH）与 `engine_gate` 腿不可同表。
+        # 显式传参（而不是靠对方默认值碰巧相等）是纪律 85 的要求。
+        "buffer_ratio": trading_config.BACKTEST_BUFFER_RATIO,
+        "no_trade_band": trading_config.BACKTEST_NO_TRADE_BAND,
     }
 
     def _unavailable(error: str) -> dict[str, Any]:

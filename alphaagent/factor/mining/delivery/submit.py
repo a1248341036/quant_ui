@@ -1163,12 +1163,18 @@ class FactorSubmitService:
         # stage_two 之后执行（回测计算前移，不改变准入顺序）。
         engine_gate_cfg = (self.delivery_policy.get("production") or {}).get("engine_gate")
         # 合并 EngineGateCriteria 默认值（buffer_ratio/no_trade_band 等新字段在旧 spec
-        # 文件中不存在，用 criteria 默认值回落，保证 P1-3 默认启用）
-        if not isinstance(engine_gate_cfg, dict) or "buffer_ratio" not in engine_gate_cfg:
-            eg_default = self.criteria.engine_gate_dict()
-            if isinstance(engine_gate_cfg, dict):
-                eg_default.update(engine_gate_cfg)
-            engine_gate_cfg = eg_default
+        # 文件中不存在，用 criteria 默认值回落，保证 P1-3 默认启用）。
+        # 缺陷 GK（docs §70.114）：旧写法用**一个键在不在**代表「整包齐不齐」——
+        # `if "buffer_ratio" not in engine_gate_cfg`。旧 spec 恰好只有 buffer_ratio
+        # 没有 no_trade_band 时（两个键不是同一天加的），criteria 默认值一条都不合并
+        # ⇒ no_trade_band 静默回落（修 GK 之前是 0.0、之后是配置中心 0.25，但
+        # 「spec 里显式写的 0.25」与「碰巧回落出来的 0.25」在标签上必须可分辨）。
+        # 改成**无条件 overlay**：criteria 默认值为底、spec 显式值覆盖，一个键都不用挑。
+        _eg_defaults = self.criteria.engine_gate_dict()
+        if isinstance(engine_gate_cfg, dict):
+            engine_gate_cfg = {**_eg_defaults, **engine_gate_cfg}
+        else:
+            engine_gate_cfg = dict(_eg_defaults)
         engine_gate_result: dict[str, Any] | None = None
         if isinstance(engine_gate_cfg, dict) and engine_gate_cfg.get("enabled"):
             from alphaagent.factor.mining.engine_gate import run_engine_gate
