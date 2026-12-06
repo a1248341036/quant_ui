@@ -20408,3 +20408,82 @@ _pos_now[codes_used[k]] = w * _eq_now / close_mat[t, k]
 - 权重支路的 `cash_history` 仍是 `capital·nav[t]`（**总权益**当现金），是同一类但**另一个键**
   的问题，本次不动（纪律 65：一次只动一个旋钮），已记入待办。
 - 现金支路的 `positions_history` 本来就是真股数，本次零改动。
+
+## §70.106 权重支路的 `cash_history` 存的是权益，不是现金（缺陷 GD）
+
+**定位**：`core/engine/simulate.py` 权重向量支路（`cash_mode=False` 或 `long_short=True`）
+的每日记账原本只有一行：
+
+```python
+cash_history.append(float(capital * nav[t]))   # = 权益
+```
+
+而现金/整手支路落的是 `_record_holdings` 里的 `float(cash_)`——**真实现金**。
+⇒ 同一个键 `cash_history` 在两条支路下是**两个量**：一条是现金（占权益 0.4%~2.0%），
+一条是权益（占权益 1.000000）。这是缺陷 GC（`positions_history` 一个键两种单位）
+**反向的同族漏项**：GC 是「权重当股数」，本条是「权益当现金」。
+
+**为什么不是记录量**：`alphaagent/factor/mining/delivery/engine_gate.py:559-572` 的执行
+诊断逐字读这个键——
+
+```python
+eq_value = float(eq_ratio) * cap_bt
+ratios.append(1.0 - float(cash_hist[i]) / eq_value)   # = 仓位利用率
+```
+
+权重支路据此恒得 **0.0**；`days_below_half_invested` 恒等于全窗天数；而
+`min_invested_ratio`（`EngineGateCriteria` 默认 **0.8**）在 `:622-627` 是一条**硬门**：
+
+```python
+if avg_inv is None or not np.isfinite(float(avg_inv)) or float(avg_inv) < min_inv:
+    reasons.append("execution_infeasible")
+```
+
+⇒ **满仓组合被读成「资金一天都没投出去」并被拒**。同一把错读数还流向
+`scripts/engine_gate_full_pool.py:305`、`scripts/probe_amount_q_gate.py:179`、
+`scripts/select_ml_exec_params.py:187`、`scripts/alpha158_baseline.py:433` 的报表列。
+
+**取证**（`artifacts\_tmp\probe_gd_cash.py`：合成面板 8 只票、3.5 元~1800 元价格谱、
+两条支路 + 多空臂、平盘与随机游走两块面板、40 个交易日、零成本零滑点、`top_n=4`；
+判据 = 现金支路逐位相同做口径守卫）：
+
+| 支路 | `cash/权益`（末） | 仓位利用率 均 | `<0.5` 天数 | 总敞口 Σ\|w\| | \|现金+市值−权益\|max | `nav`（末） |
+|---|---|---|---|---|---|---|
+| 现金（修前=修后） | 0.003939 | 0.944992 | 1/40 | 0.996061 | 2.33e-10 | 0.923279 |
+| 权重（**修前**） | **1.000000** | **0.000000** | **40/40** | —（无此键） | **1.00e+06** | 0.926124 |
+| 权重（修后） | 0.000000 | 0.975000 | 1/40 | 1.000000 | 1.16e-10 | 0.926124 |
+| 多空（修后） | 1.000000 | 0.000000 | 40/40 | **2.000000** | 2.33e-10 | 1.072508 |
+
+- 残差 `1.00e+06` 恰好等于权益（10 万面板资本 1e6）：修前「现金 + 持仓市值」= 2×权益，
+  纪律 51 的派生状态反查在权重支路**直接破掉**；修后回到 1e-10 量级（浮点）。
+- `nav` 两支路修前修后**逐位相同**（0.926124 / 1.000000）——引擎从不读 `cash_history`，
+  这是**纯记账缺陷**，§70.62 四窗基线不用重跑。
+
+**修复**：权重支路的现金只能取**剩余权重**——该支路的日收益按 `Σw_i·r_i` 计，未投出的
+部分隐含零收益，故 `现金 = 权益·(1 − Σw)`。两支路从此都满足
+`现金 + Σ(持仓×收盘价) = 权益`（GC 已让权重支路 `positions_history = w·权益/收盘价`，
+两者恰好互补）。
+
+**多空臂的残余限制（纪律 105：说清是哪个量缺了）**：美元中性组合 `Σw≈0` ⇒ 现金≈权益
+⇒「仓位利用率」**恒为 0 是正确读数**（净敞口为零），但 `min_invested_ratio` 的语义是
+「多头打满没有」，这个门对它没有意义，缺的量是**总敞口**。故新增
+`gross_weight_history`（Σ\|w\|，两支路同一单位：权重；现金支路 `_record_holdings` 里
+`Σ|w|`、权重支路在行情循环里追加），并在 `long_short` 且净敞口 <0.5、总敞口 >0.5 时
+打印一条可见提示，指名「读到的是净敞口，要总敞口请读 `gross_weight_history`」。
+实测多空臂 净 0.0000 / 总 **2.0000**（4 多 ×+0.25 + 2 空 ×−0.5）。
+
+**读数边界**：
+- 只影响 `cash_mode=False` / `long_short=True` 的 run。**生产默认 `cash_mode=True`**
+  （`trading_config.CASH_MODE`）⇒ 交付链路的 gate 读数一直是对的，「满仓被判
+  `execution_infeasible`」只发生在多空/权重口径的研究臂上。
+- `engine_gate` 本身不传 `cash_mode`/`long_short`（`grep` 零命中）⇒ 它永远走现金支路；
+  本条修的是「研究臂复用它做诊断时」的读数，以及 `cash_history` 这个公开键的语义。
+
+**纪律**：67 一个键名承诺的量，必须在**所有实现路径**上都是那个量（GC/GD 是同一条纪律的
+两次命中，方向相反）；68 修行星级的派生状态（持仓/现金/敞口）之后，验收要么有
+`现金 + 市值 = 权益` 这类**结构等式**，要么显式声明「这个量在此路径上不可表达」并给出
+替代键——不要靠「打印出非零」当通过。
+
+**回归**：`tests/test_engine_cash_history.py`（7 项，含「现金支路不是权益」、
+「权重支路 = 权益·(1−Σw)」、「gate 诊断式不再读到 0」、「两条支路的结构等式」、
+「多空净 0 / 总 2」、「gross 与 cash 对齐」、「`float(capital * nav[t])` 结构守卫」）。

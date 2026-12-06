@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**153 个缺陷编号**、**24 条复核问**。
+当前收录：**154 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -174,6 +174,7 @@
 | **GA** | 向量化支路（cash_mode=False / long_short=True）两处执行约束静默失效：①多头收益按已投资毛额归一化（(rr*hold).sum()/hold.sum()）⇒ position_scale 恒等价满仓（0.5 与 1.0 逐位相同），AGENTS 红线 1「唯一有效回撤控制路径」在该支路空转；②prepare.py 的涨跌停标记只在 use_cash and limit_flags 时计算 ⇒ 该支路 limit_up/limit_down 恒为 None，limit_flags=True 与 False 净值 Δ=0.000e+00（现金支路同面板 Δ=−2.16e−01）。已修：多头收益取 Σ(w_i·r_i)（现金占比自然保留）、标记按 limit_flags 生成、涨停档留现金且已持有保持原仓、跌停卖不出保持原仓次日恢复；默认口径（limit_flags=False）np.array_equal 逐位不变 | 已修（fix/vector-weights2） | [:L20254](alphaagent_effect_diagnosis_20261203.md#L20254) |
 | **GB** | 权重向量支路把「持有」写成「卖出」（缺陷 GB） | — | [:L20256](alphaagent_effect_diagnosis_20261203.md#L20256) |
 | **GC** | positions_history 一个键两种单位：权重支路把「权重」当「股数」写出去（缺陷 GC） | — | [:L20326](alphaagent_effect_diagnosis_20261203.md#L20326) |
+| **GD** | 权重支路的 cash_history 存的是权益，不是现金（缺陷 GD） | — | [:L20412](alphaagent_effect_diagnosis_20261203.md#L20412) |
 
 ## 复核清单（§36.7）
 
