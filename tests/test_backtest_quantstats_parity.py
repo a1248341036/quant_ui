@@ -147,7 +147,9 @@ def test_quantstats_forwards_exactly_the_same_kwargs_as_main_backtest():
     for name in ("backtest", "backtest_quantstats"):
         assert name in stock, f"没找到 {name} 里的股票腿引擎调用：{sorted(stock)}"
     main, report = stock["backtest"], stock["backtest_quantstats"]
-    assert len(main) == 55, f"主入口 kwarg 数变了（{len(main)}），先确认是否有意为之"
+    # 55 → 68：缺陷 FY（§70.101）给两个入口同时补了 13 个引擎旋钮（选股数量 / 权重 /
+    # 波动率目标 / 记账口径），两边必须同步长；只长一边会被下面的对称差抓住。
+    assert len(main) == 68, f"主入口 kwarg 数变了（{len(main)}），先确认是否有意为之"
     missing = main ^ report
     assert not missing, f"两个入口的引擎 kwarg 不一致：{sorted(missing)}"
 
