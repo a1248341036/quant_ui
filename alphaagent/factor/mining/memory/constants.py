@@ -233,6 +233,33 @@ DAILY_TURNOVER_CALIBERS: tuple[tuple[str, str, str], ...] = (
 # 用来把「每次调仓单边换手」折算成年换手：× 244 / holding_days。
 TRADING_DAYS_PER_YEAR = 244
 
+# ── 引擎执行换手口径登记表（缺陷 GR，2026-12-09）──
+# `engine_gate` 的 `diag["avg_daily_turnover"]` 是 `trades["turnover"].mean()`，
+# 而 `trades` 的**行只出现在调仓日**（`core/engine/simulate.py:241 if t in exec_set`）
+# ⇒ 这个「日均」其实是「**每次调仓**的单边换手均值」（免调日记 0 的那几行也在里面）。
+# 两处消费者按日频读它：①`max_avg_daily_turnover` 硬门（阈值真源是
+# `candidate.max_avg_daily_side_turnover` 一档**日频**数字）；②`stacking_service`
+# 的 `gate_daily_turnover` 展示列。低频口径下差着整个持有期（weekly 约 5 倍），
+# 于是「换手 0.9/次」会被当成「0.9/日」直接顶爆 0.5 的门。
+#
+# 每项：(诊断键名, 来源标签, 语义说明)。**顺序即优先级**，越靠前越接近
+# 「每个交易日的单边换手」。
+ENGINE_TURNOVER_CALIBERS: tuple[tuple[str, str, str], ...] = (
+    (
+        "avg_daily_side_turnover",
+        "per_trading_day",
+        "每个**交易日**的单边执行换手（= Σ调仓日单边换手 / 交易日数；非调仓日记 0）",
+    ),
+    (
+        "avg_rebalance_side_turnover",
+        "per_rebalance",
+        "每个**调仓日**的单边执行换手均值（只统计真正调仓的日子，成本口径）",
+    ),
+)
+
+# 存量键：名字说「日均」，实际是「每次调仓」（缺陷 GR）。只作回溯读，不得当门槛口径。
+LEGACY_ENGINE_TURNOVER_KEY = "avg_daily_turnover"
+
 # 年化收益/超额的「口径可疑」界限：|值| > 300%/年 即标记，**只标记不裁剪**。
 # 取证（缺陷 DH 二）：存量 1817 条带 `annualized_excess_return` 的记录里有 17 条
 # |值| > 300%（最大 2400%），同记录 `long_group` 同量级（24.00 vs 36.36）、

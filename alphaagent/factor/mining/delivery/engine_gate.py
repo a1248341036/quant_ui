@@ -8,6 +8,7 @@ core.panel_schema 负责，本模块不再重复实现。
 """
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -15,9 +16,53 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from alphaagent.factor.mining.memory.constants import (
+    ENGINE_TURNOVER_CALIBERS,
+    LEGACY_ENGINE_TURNOVER_KEY,
+)
 from core import trading_config
 from core.metrics import compute_excess_profile, compute_metrics
 from core.panel_schema import alpha_panel_to_engine_frame as panel_to_engine_frame
+
+logger = logging.getLogger(__name__)
+
+
+def turnover_caliber_diag(trades: Any, n_days: int) -> dict[str, Any]:
+    """把回测 `trades` 的执行换手折算成登记表里的三个口径（缺陷 GR，§70.119）。
+
+    `trades` 的**行只出现在调仓日**（`core/engine/simulate.py:241 if t in exec_set`），
+    且免调日会写一行 `turnover=0.0` ⇒ 同一个 trades 表里有三个不同的量：
+
+      - `mean(turnover)`            = 每次调仓的单边换手（含免调日的 0）——旧键
+      - `sum(turnover) / 交易日数`  = 每个交易日的单边换手（**门槛实际该比的量**）
+      - `mean(turnover[turnover>0])`= 真正调仓那些天的单边换手（成本口径）
+
+    三者数量级差「持有期」（实测 weekly 是 daily 的 4.81 倍，见 docs §70.119）。
+    返回的键名全部来自 `ENGINE_TURNOVER_CALIBERS`，不在这里手写第二份白名单。
+    """
+    out: dict[str, Any] = {k: None for k, _label, _ in ENGINE_TURNOVER_CALIBERS}
+    # 存量键同一并占位：它也是诊断的一部分，消费者不该因缺键而 KeyError。
+    out[LEGACY_ENGINE_TURNOVER_KEY] = None
+    out["n_trading_days"] = int(max(n_days, 0))
+    out["n_rebalances"] = 0
+    if trades is None or not len(trades) or "turnover" not in getattr(trades, "columns", ()):
+        return out
+    to = pd.to_numeric(trades["turnover"], errors="coerce").dropna()
+    if not len(to):
+        return out
+    active = to[to > 0]
+    out["n_rebalances"] = int(active.size)
+    if active.size:
+        out["avg_rebalance_side_turnover"] = round(float(active.mean()), 4)
+        out["avg_rebalance_side_turnover_source"] = "per_rebalance"
+    if n_days > 0:
+        out["avg_daily_side_turnover"] = round(float(to.sum()) / float(n_days), 4)
+        out["avg_daily_side_turnover_source"] = "per_trading_day"
+    # 存量键原样保留（旧 run 可比性 + 排序兜底），但**打上口径标签**，不冒充日均。
+    out[LEGACY_ENGINE_TURNOVER_KEY] = round(float(to.mean()), 4)
+    out[f"{LEGACY_ENGINE_TURNOVER_KEY}_source"] = "legacy_per_rebalance"
+    out[f"{LEGACY_ENGINE_TURNOVER_KEY}_flag"] = "per_rebalance"
+    return out
 
 
 def rolling_drawdown_stats(
@@ -614,7 +659,12 @@ def run_engine_gate(
         "n_rejections": 0,
         "top_rejection_reasons": {},
         "avg_num_hold": None,
+        # 换手三键（缺陷 GR）：键名带单位，三个量互不相同，**必须同时报**。
         "avg_daily_turnover": None,
+        "avg_daily_turnover_source": None,
+        "avg_daily_turnover_flag": None,
+        "n_trading_days": 0,
+        "n_rebalances": 0,
         # 滚动多窗口回撤（docs §34，缺陷 AM 的对照诊断）：
         # 单段 max_drawdown 对窗口选择极度敏感（val 段 dd 分布 min 0.3389、
         # 门槛 0.30 落在支撑集外 ⇒ 100% 拒绝；OOS 段中位 0.2273 ⇒ 只拒 4/38）。
@@ -625,6 +675,11 @@ def run_engine_gate(
         # 累计超额 / 超额最大回撤 / 月度超额胜率 / 覆盖月数。同样只测量不裁决。
         "excess_profile": None,
     }
+    # 口径登记表的两个规范键从登记表派生（纪律 89/90：手写白名单必漏第 N+1 个；
+    # 登记表有「落库 / 排序 / 显示 / 导出」四个消费者，键名只能有一处真源）。
+    # 只占位不算来源：`*_source` 在真正算出值时才写（否则「没量到」会带来源标签）。
+    for _tk, _tlabel, _ in ENGINE_TURNOVER_CALIBERS:
+        diag.setdefault(_tk, None)
     # 提到 try 外面：下面 _build_ruler 与 nav 落盘都要用它们算（docs §41/§42），
     # 而 try 有任何异常时它们就没定义。
     nav_bt: Any = None
@@ -654,11 +709,15 @@ def run_engine_gate(
         diag["top_rejection_reasons"] = dict(sorted(reason_counts.items(), key=lambda kv: -kv[1])[:5])
         tr = result.get("trades")
         if tr is not None and len(tr):
-            if "num_hold" in tr.columns:
+            if "num_hold" in getattr(tr, "columns", ()):
                 diag["avg_num_hold"] = round(float(pd.to_numeric(tr["num_hold"], errors="coerce").mean()), 1)
-            if "turnover" in tr.columns:
-                diag["avg_daily_turnover"] = round(
-                    float(pd.to_numeric(tr["turnover"], errors="coerce").mean()), 4)
+            # ── 换手三键（缺陷 GR）──────────────────────────────────────
+            # 算式见 `turnover_caliber_diag`：trades 行只在调仓日，故
+            # `mean(turnover)` 是「每次调仓」而非「日均」，两者差一个持有期。
+            _n_days = int(len(nav_bt)) if nav_bt is not None else 0
+            if not _n_days:
+                _n_days = len(cash_hist) or int(len(tr))
+            diag.update(turnover_caliber_diag(tr, _n_days))
         # 滚动回撤：用同一条 nav 序列，与上面的单段 drawdown 完全同源，
         # 保证两个数字可比。cap 上限防止 nan 混入（rolling_drawdown_stats 内部已滤）。
         if nav_bt is not None:
@@ -701,17 +760,34 @@ def run_engine_gate(
         if avg_inv is None or not np.isfinite(float(avg_inv)) or float(avg_inv) < min_inv:
             reasons.append("execution_infeasible")
 
-    # 执行换手硬门（2026-09-22）：回测 trades 日均执行换手上限。此前换手
+    # 执行换手硬门（2026-09-22）：回测**日均**执行换手上限。此前换手
     # 仅诊断记录不裁决（slippage=0 成本惩罚也≈0），engine_gate 对换手零约束。
     # 数据缺失（无 trades/diag 异常）不拦，仅在值可得且超标时裁决。
     # 2026-10-26 ML 终局口径：enforce_turnover_gate=False（默认）时整段跳过——
     # 单因子换手交给 ML 组合层消化，不再阻断晋升；回测照跑仅诊断。
+    #
+    # 口径（缺陷 GR，2026-12-09）：这里比的是**每个交易日**的单边换手
+    # （`avg_daily_side_turnover`），因为门槛真源 `turnover_gate_limit` /
+    # `candidate.max_avg_daily_side_turnover` 本身就是日频档位（daily 0.5 / weekly 0.65，
+    # 见 delivery_criteria.turnover_gate_limit）。修前读的是 `avg_daily_turnover`，
+    # 而那个键是「每次调仓」的均值（trades 行只出现在调仓日）⇒ 低频档上
+    # 「0.9/次」会被当成「0.9/日」顶爆 0.5 的门（weekly 约差 5 倍）。
     if policy.get("enforce_turnover_gate", _eg_default.enforce_turnover_gate):
         max_avg_to = policy.get("max_avg_daily_turnover")
         if max_avg_to is not None:
             thresholds["max_avg_daily_turnover"] = float(max_avg_to)
-            avg_to = diag.get("avg_daily_turnover")
-            if avg_to is not None and np.isfinite(float(avg_to)) and float(avg_to) > float(max_avg_to):
+            avg_to = diag.get("avg_daily_side_turnover")
+            thresholds["max_avg_daily_turnover_caliber"] = (
+                "per_trading_day" if avg_to is not None else "unavailable")
+            if avg_to is None:
+                # 纪律 95：缺量就显式留空 + 告警，**不拿每次调仓值顶日频**
+                # （两者的差是持有期倍数，顶上去等于偷偷改阈值）。
+                logger.warning(
+                    "缺陷 GR：换手门已启用但算不出日频换手（diag.avg_daily_side_turnover=None，"
+                    "退化键 avg_daily_turnover=%s 是每次调仓口径），本门的换手裁决跳过",
+                    diag.get(LEGACY_ENGINE_TURNOVER_KEY),
+                )
+            elif np.isfinite(float(avg_to)) and float(avg_to) > float(max_avg_to):
                 reasons.append("high_turnover")
 
     # 评估口径参数留痕（2026-12-05，docs §25.4）：同一批因子在 registry 原生口径

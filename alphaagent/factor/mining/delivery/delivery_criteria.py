@@ -331,8 +331,19 @@ class EngineGateCriteria:
     max_excess_drawdown: float | None = None
     min_daily_overlap: float = trading_config.GATE_MIN_DAILY_OVERLAP
     min_invested_ratio: float = trading_config.GATE_MIN_INVESTED_RATIO
-    # 引擎执行换手硬门（2026-09-22）：diag 的 avg_daily_turnover（回测 trades
-    # 日均执行换手）不得超过本值，超过 → fail_reasons.append("high_turnover")。
+    # 引擎执行换手硬门（2026-09-22）：diag 的 `avg_daily_side_turnover`
+    # （回测 **每个交易日** 的单边执行换手）不得超过本值，超过 →
+    # fail_reasons.append("high_turnover")。
+    #
+    # 【口径（缺陷 GR，2026-12-09）】修前判据读的是 `diag["avg_daily_turnover"]`，
+    # 而那个键是 `trades["turnover"].mean()`，`trades` 的行**只出现在调仓日**
+    # （core/engine/simulate.py:241 `if t in exec_set`）⇒ 它是「每次调仓」的单边
+    # 换手，不是日均。实测同一份分数同一窗口（probe_gr_turnover.py）：
+    #   daily  每次 0.1615 / 日均 0.1615（1.00×，**逐位相同** ⇒ 改动对默认是 no-op）
+    #   weekly 每次 0.5336 / 日均 0.1110（4.81×）
+    #   ⇒ 低频档上「0.53/次」会被当成「0.53/日」顶爆 0.5 的门（假阳性）。
+    # 本字段的数值档位（daily 0.5 / weekly 0.65）与 stage_one 的
+    # `max_avg_daily_side_turnover` 同为**日频**刻度，故判据统一按日频比。
     # None = 由 DeliveryCriteria 派生为 candidate 的分档换手门（turnover_gate_limit，
     # 同 engine_gate.freq），保证显式未配置时也有约束（旧 spec/tests 直传 policy
     # 缺键时 engine_gate.py 回落 defaults 分档值）。
@@ -719,7 +730,11 @@ class DeliveryCriteria:
         # `...{turnover_txt}）` ⇒ 渲染出 `…>= 80.0%、单因子换手不设门（…）、）`
         # 这种断在括号前的多余顿号。分隔符交给调用处拼接，本变量只出内容。
         if self.candidate.enforce_turnover_gate:
-            turnover_txt = f"调仓口径单边换手 <= {gate_max_to}"
+            # 「日均」不是随口加的定语（缺陷 GR，§70.119）：引擎回测的换手判据
+            # 是 `Σ调仓日单边换手 / 交易日数`，与本节档位同为日频刻度。
+            # 修前写「调仓口径单边换手」，与判据实际比的量不一致，模型会按
+            # 「每次调仓」自我审查（低频档上差一个持有期）。
+            turnover_txt = f"回测日均单边换手 <= {gate_max_to}"
         else:
             turnover_txt = "单因子换手不设门（ML 终局口径，组合层消化）"
         if eg.enforce_nav_gates:

@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from alphaagent.factor.mining.memory.constants import LEGACY_ENGINE_TURNOVER_KEY
+
 ROOT = Path(__file__).resolve().parents[1]
 STACKING_ROOT = ROOT / "artifacts" / "alphaagent" / "stacking"
 PYTHON_EXECUTABLE = ROOT / ".venv" / "Scripts" / "python.exe"
@@ -182,7 +184,21 @@ def list_trainings(limit: int = 30) -> list[dict[str, Any]]:
                     item["gate_excess_sharpe"] = gm.get("excess_sharpe")
                     item["gate_max_drawdown"] = gm.get("max_drawdown")
                     item["gate_daily_overlap"] = gm.get("daily_overlap")
-                    item["gate_daily_turnover"] = gd.get("avg_daily_turnover")
+                    # 换手（缺陷 GR，2026-12-09）：修前这里直接取
+                    # `gd["avg_daily_turnover"]`——那个键名说「日均」，值其实是
+                    # **每次调仓**的单边换手均值（`trades` 行只出现在调仓日，
+                    # core/engine/simulate.py:241）。低频档上两者差一个持有期，
+                    # 展示列会让人以为「换手 0.9/日」。
+                    # 规范键优先；只剩存量键时**带口径标签**返回，不冒充日频。
+                    _daily_to = gd.get("avg_daily_side_turnover")
+                    if _daily_to is None and gd.get(LEGACY_ENGINE_TURNOVER_KEY) is not None:
+                        _daily_to = gd.get(LEGACY_ENGINE_TURNOVER_KEY)
+                        item["gate_daily_turnover_caliber"] = "per_rebalance_legacy"
+                    else:
+                        item["gate_daily_turnover_caliber"] = (
+                            "per_trading_day" if _daily_to is not None else None)
+                    item["gate_daily_turnover"] = _daily_to
+                    item["gate_rebalance_turnover"] = gd.get("avg_rebalance_side_turnover")
                     model_ics: dict[str, float] = {}
                     worst: float | None = None
                     for kind, rows in (report.get("fold_metrics") or {}).items():
