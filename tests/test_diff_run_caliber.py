@@ -85,7 +85,8 @@ def test_missing_key_is_not_none() -> None:
 
 
 def test_missing_gate_section_does_not_crash() -> None:
-    assert D.build_diff({"run_id": "x"}, _report())["verdict"] == "different_caliber"
+    """整份 report 没有 `gate` ⇒ 一侧口径全缺，判「缺记」而不是崩（96 份里有 2 份这种）。"""
+    assert D.build_diff({"run_id": "x"}, _report())["verdict"] == "incomplete_caliber"
 
 
 def test_resolve_and_cli_with_tmp_runs(tmp_path: Path, capsys) -> None:
@@ -145,12 +146,29 @@ def test_absent_caliber_section_is_unknown_not_same() -> None:
     assert any("不得同表" in n for n in diff["notes"])
 
 
-def test_one_side_absent_is_different_caliber() -> None:
-    """只有一侧缺 ⇒ 有差 ⇒ 不同口径（「缺记」本身就是一个口径差）。"""
+def test_one_side_absent_is_incomplete_not_different() -> None:
+    """只有一侧缺 ⇒ 「无从比较」，不是「参数不同」（纪律 163 第二形态）。
+
+    实测 96 份存量 report 里 `ruler` 只有 8 份、`fee_caliber` 0 份 ⇒ 若把「一侧整段缺」
+    判成「不同」，读者会去追根本不存在的口径漂移（那 20 个键在另一侧不存在）。
+    """
     a = _report()
     b = _report()
     b["gate"].pop("fee_caliber")
-    assert D.build_diff(a, b)["verdict"] == "different_caliber"
+    diff = D.build_diff(a, b)
+    assert diff["verdict"] == "incomplete_caliber"
+    assert any("口径缺记" in n for n in diff["notes"])
+
+
+def test_incomplete_caliber_exit_code_5(tmp_path: Path, capsys) -> None:
+    a, b = _report(), _report()
+    b["gate"].pop("fee_caliber")
+    for name, rep in (("runA", a), ("runB", b)):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "report.json").write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
+    assert D.main([str(tmp_path / "runA"), str(tmp_path / "runB")]) == 5
+    assert "口径缺记" in capsys.readouterr().out
 
 
 def test_unknown_caliber_exit_code_3(tmp_path: Path, capsys) -> None:
@@ -226,3 +244,45 @@ def test_window_exit_code_4(tmp_path: Path, capsys) -> None:
         (d / "report.json").write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
     assert D.main([str(tmp_path / "runA"), str(tmp_path / "runB")]) == 4
     assert "不同裁决窗口" in capsys.readouterr().out
+
+# ---------------------------------------------------------------- 谁和谁能同表（--matrix） ------
+def test_matrix_clusters_only_same_caliber_runs() -> None:
+    """簇 = 「同口径」连通块；`different_window` 也必须分开（窗口不同不可同表）。"""
+    a = _report()
+    b = _report(metrics={"超额年化": 0.11})          # 只有读数不同 ⇒ 与 a 同口径
+    c = _report(ruler={"exclude_st": False})         # 旋钮不同 ⇒ 与 a/b 不同口径
+    flats = [(n, D._flat(r)) for n, r in (("a", a), ("b", b), ("c", c))]
+    matrix = D.comparability_matrix(flats)
+    assert matrix["codes"][("a", "b")] == "same_caliber"
+    assert matrix["codes"][("a", "c")] == "different_caliber"
+    assert matrix["clusters"][0] == ["a", "b"]
+    assert ["c"] in matrix["clusters"]
+
+
+def test_matrix_counts_which_key_blocks_comparison() -> None:
+    c = _report(ruler={"exclude_st": False})
+    flats = [(n, D._flat(r)) for n, r in (("a", _report()), ("c", c))]
+    matrix = D.comparability_matrix(flats)
+    assert matrix["key_counts"]["ruler.exclude_st"] == 1
+
+
+def test_matrix_reports_caliber_coverage_per_section() -> None:
+    """覆盖率是这张表的头条：存量 96 份里 `ruler` 只有 8 份、`fee_caliber` 0 份。"""
+    no_fee = _report()
+    no_fee["gate"].pop("fee_caliber")
+    flats = [(n, D._flat(r)) for n, r in (("a", _report()), ("b", no_fee))]
+    matrix = D.comparability_matrix(flats)
+    assert matrix["coverage"]["ruler"] == 2
+    assert matrix["coverage"]["fee_caliber"] == 1
+
+
+def test_matrix_cli_exit_zero_and_prints_cluster(tmp_path: Path, capsys) -> None:
+    for name in ("runA", "runB", "runC"):
+        rep = _report() if name != "runC" else _report(ruler={"exclude_st": False})
+        d = tmp_path / name
+        d.mkdir()
+        (d / "report.json").write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
+    assert D.main(["--matrix", "--root", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "口径登记覆盖率" in out
+    assert "同口径簇 1 个" in out

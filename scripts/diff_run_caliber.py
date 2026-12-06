@@ -31,6 +31,7 @@
     .venv\\Scripts\\python.exe scripts\\diff_run_caliber.py 20261206_121740 20261206_172139
     .venv\\Scripts\\python.exe scripts\\diff_run_caliber.py --list          # 列最近 20 个 run
     .venv\\Scripts\\python.exe scripts\\diff_run_caliber.py A B --json       # 机读
+    .venv\\Scripts\\python.exe scripts\\diff_run_caliber.py --matrix        # 谁能和谁能同表
 
     `<runA>` 可以是 run_id（相对 `artifacts/alphaagent/stacking/`）、run 目录、
     或任意 `report.json` 路径。
@@ -43,6 +44,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -96,6 +98,7 @@ _EXIT_CODES = {
     "different_threshold": 2,
     "different_caliber": 2,
     "different_window": 4,
+    "incomplete_caliber": 5,
     "unknown_caliber": 3,
 }
 
@@ -215,17 +218,36 @@ def unknown_sections(flat_a: dict[str, dict[str, Any]],
     return [s for s in CALIBER_SECTIONS if not flat_a.get(s) and not flat_b.get(s)]
 
 
+def one_side_absent(flat_a: dict[str, dict[str, Any]],
+                    flat_b: dict[str, dict[str, Any]]) -> list[str]:
+    """只有一侧记了口径的段：不是「不同」，是「一侧没记」（纪律 163 的第二形态）。
+
+    实测 96 份存量 report：`ruler` / `eval_params` 只有 **8 份**有，`fee_caliber` **0 份**
+    ⇒ 绝大多数跨 run 对比里，一侧的段根本不存在。逐键做差会把「另一侧整段缺失」写成
+    「这 20 个键都不同」，读者会去追根本不存在的口径漂移。
+    """
+    return [s for s in CALIBER_SECTIONS
+            if bool(flat_a.get(s)) != bool(flat_b.get(s))]
+
+
 def verdict(diffs: dict[str, list[tuple[str, Any, Any]]],
             flat_a: dict[str, dict[str, Any]] | None = None,
             flat_b: dict[str, dict[str, Any]] | None = None) -> tuple[str, list[str]]:
     """判读：口径是否相同。返回 `(结论代码, 说明行)`。
 
-    结论代码是机读的（`same_caliber` / `different_caliber` /
-    `different_threshold` / `unknown_caliber`），说明行是给人看的。
+    结论代码是机读的（`same_caliber` / `different_caliber` / `incomplete_caliber` /
+    `different_threshold` / `different_window` / `unknown_caliber`），说明行是给人看的。
     **口径不同时不给「谁更好」**——那不是本脚本能回答的问题。
+
+    「不可比」按成因分三档（纪律 165）：`different_caliber`（两边都记了、确实不同）＞
+    `incomplete_caliber`（一边记了、一边没记）＞ `unknown_caliber`（两边都没记）。
+    三档都禁止同表，但排查动作完全不同：改参数 / 重跑缺的那条 / 两边都得重跑。
     """
     notes: list[str] = []
-    caliber_diff = {s: diffs.get(s) or [] for s in CALIBER_SECTIONS}
+    have_flats = flat_a is not None and flat_b is not None
+    one_side = one_side_absent(flat_a or {}, flat_b or {}) if have_flats else []
+    caliber_diff = {s: (diffs.get(s) or []) for s in CALIBER_SECTIONS
+                    if s not in one_side}
     if any(caliber_diff.values()):
         for name, rows in caliber_diff.items():
             if rows:
@@ -234,6 +256,13 @@ def verdict(diffs: dict[str, list[tuple[str, Any, Any]]],
             "结论：**口径不同** ⇒ 两条读数可以记录，不可同表比较、不可换算"
             "（§70.62 纪律；换算会把窗口内送转/ST/基准边界混成常数偏移）")
         return "different_caliber", notes
+    if one_side:
+        notes.append(f"口径段只有一侧有：{', '.join(one_side)}"
+                     "（另一侧整段没落盘）⇒ **不是「口径不同」，是「无从比较」**")
+        notes.append(
+            "结论：**口径缺记** ⇒ 不得同表；处置是重跑缺记的那条并落全口径段，"
+            "不要去追「参数哪里不一样」——那 20 个键在另一侧根本不存在（纪律 163）")
+        return "incomplete_caliber", notes
     absent = unknown_sections(flat_a or {}, flat_b or {})
     if absent:
         notes.append(f"口径段两侧都缺：{', '.join(absent)} ⇒ **口径未知**，"
@@ -303,15 +332,139 @@ def _escape_pipes(text: str) -> str:
     return text.replace("|", "/")
 
 
+def comparability_matrix(flat_list: list[tuple[str, dict[str, dict[str, Any]]]]) -> dict[str, Any]:
+    """两两比较一批 run，给出「谁和谁能同表」。
+
+    为什么需要它：单次 `A vs B` 只能回答一对，而真实决策是「在一堆 run 里挑」——
+    那正是 §70.26 DSR 说的多重比较场景。先把**同口径簇**划出来，簇内才谈读数比较；
+    跨簇的读数不是「差不多」，是**不可换算**（§70.62）。
+
+    `key_counts` 是行动项：口径不同时最常差的那几个键，就是「要对齐什么才能比」。
+    """
+    codes: dict[tuple[str, str], str] = {}
+    key_counts: Counter[str] = Counter()
+    absent_counts: Counter[str] = Counter()
+    coverage: Counter[str] = Counter()
+    for _name, flat in flat_list:
+        for section in CALIBER_SECTIONS:
+            if flat.get(section):
+                coverage[section] += 1
+    n = len(flat_list)
+    for i in range(n):
+        name_a, flat_a = flat_list[i]
+        for j in range(i + 1, n):
+            name_b, flat_b = flat_list[j]
+            sections = sorted(set(flat_a) | set(flat_b))
+            diffs = {s: diff_section(flat_a.get(s, {}), flat_b.get(s, {}))
+                     for s in sections}
+            code, _notes = verdict(diffs, flat_a, flat_b)
+            codes[(name_a, name_b)] = code
+            if code == "different_caliber":
+                for section in CALIBER_SECTIONS:
+                    for key, _va, _vb in diffs.get(section) or []:
+                        key_counts[f"{section}.{key}"] += 1
+            elif code == "unknown_caliber":
+                for section in unknown_sections(flat_a, flat_b):
+                    absent_counts[section] += 1
+    return {"n": n, "codes": codes, "key_counts": key_counts,
+            "absent_counts": absent_counts, "coverage": coverage,
+            "clusters": _clusters([name for name, _ in flat_list], codes)}
+
+
+def _clusters(names: list[str], codes: dict[tuple[str, str], str]) -> list[list[str]]:
+    """并查集：`same_caliber` 是等价关系（同一批键全等），簇内可两两同表。"""
+    parent = {name: name for name in names}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for (a, b), code in codes.items():
+        if code != "same_caliber":
+            continue
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+    groups: dict[str, list[str]] = {}
+    for name in names:
+        groups.setdefault(find(name), []).append(name)
+    return sorted((sorted(g) for g in groups.values()), key=len, reverse=True)
+
+
+def format_matrix(matrix: dict[str, Any], top_keys: int = 12) -> str:
+    codes = matrix["codes"]
+    clusters = matrix["clusters"]
+    tally = Counter(codes.values())
+    pairs = len(codes)
+    lines = [f"run 数 {matrix['n']}，两两比较 {pairs} 对", ""]
+    coverage = matrix.get("coverage") or Counter()
+    lines.append("口径登记覆盖率（有多少个 run 真的落了这一段）：")
+    for section in CALIBER_SECTIONS:
+        lines.append(f"  {section:34s} {coverage.get(section, 0)}/{matrix['n']}")
+    lines.append("")
+    lines.append("结论分布：" + " / ".join(
+        f"{code} {tally.get(code, 0)}" for code in
+        ("same_caliber", "different_threshold", "different_window",
+         "different_caliber", "incomplete_caliber", "unknown_caliber")))
+    multi = [c for c in clusters if len(c) > 1]
+    lines.append("")
+    lines.append(f"同口径簇 {len(multi)} 个（簇内两两可同表；跨簇不可换算）：")
+    for idx, group in enumerate(multi, 1):
+        lines.append(f"  #{idx}（{len(group)} 个）{', '.join(group)}")
+    if not multi:
+        lines.append("  ——（没有任何两个 run 口径相同：所有跨 run 读数都不可同表）")
+    keys = matrix["key_counts"].most_common(top_keys)
+    if keys:
+        lines.append("")
+        lines.append("要把口径对齐，最常不同的键（出现在多少对里）：")
+        for key, count in keys:
+            lines.append(f"  {key:34s} {count}")
+    absent = matrix.get("absent_counts") or Counter()
+    if absent:
+        lines.append("")
+        lines.append("「口径未知」的成因（哪一段两侧都没落盘，出现在多少对里）：")
+        for section, count in absent.most_common():
+            lines.append(f"  {section:34s} {count}"
+                         + ("   ⇒ 只能重跑，补不上去" if section == "fee_caliber" else ""))
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="对比两次 run 的口径与读数")
     ap.add_argument("run_a", nargs="?", help="run_id / run 目录 / report.json")
     ap.add_argument("run_b", nargs="?", help="同上")
     ap.add_argument("--root", default=str(DEFAULT_ROOT), help="run 根目录")
     ap.add_argument("--list", action="store_true", help="列出最近的 run 后退出")
+    ap.add_argument("--matrix", action="store_true",
+                    help="两两比较最近 N 个 run，划出「谁和谁能同表」（不传 runA/runB）")
+    ap.add_argument("--limit", type=int, default=20, help="--matrix 取最近多少个 run")
     ap.add_argument("--json", action="store_true", help="机读输出")
     args = ap.parse_args(argv)
     root = Path(args.root)
+
+    if args.matrix:
+        names = _list_runs(root, limit=args.limit)
+        if len(names) < 2:
+            print(f"{root} 下不足 2 个 run（report.json）", file=sys.stderr)
+            return 1
+        flat_list = [(name, _flat(load_report(resolve_report(name, root))))
+                     for name in names]
+        matrix = comparability_matrix(flat_list)
+        if args.json:
+            print(json.dumps({
+                "n": matrix["n"],
+                "pairs": len(matrix["codes"]),
+                "verdicts": {f"{a}|{b}": c for (a, b), c in matrix["codes"].items()},
+                "clusters": [g for g in matrix["clusters"] if len(g) > 1],
+                "key_counts": dict(matrix["key_counts"].most_common()),
+                "absent_counts": dict((matrix.get("absent_counts") or Counter()).most_common()),
+                "coverage": dict(matrix.get("coverage") or {}),
+            }, ensure_ascii=False, indent=2))
+        else:
+            print(_escape_pipes(format_matrix(matrix)))
+        return 0
 
     if args.list or not (args.run_a and args.run_b):
         runs = _list_runs(root)
