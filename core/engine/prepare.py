@@ -372,7 +372,12 @@ def _prepare_backtest(cfg) -> dict:
         # 与模拟盘一致：窗口起点即首次调仓日（立即建仓）
         exec_dates = sorted(set(exec_dates) | {start_idx})
     limit_up = limit_down = None
-    if use_cash and limit_flags:
+    if limit_flags:
+        # 缺陷 FY（§70.103）：修前这里是 `if use_cash and limit_flags:` ⇒ 权重向量支路
+        # （`cash_mode=False` 或 `long_short=True`）**连涨跌停标记都不计算**，
+        # `limit_flags=True` 与 `False` 给出同一条净值（实测 Δ=0.000e+00），
+        # 而现金支路同面板 Δ=−2.16e−01。涨跌停是执行可成交性约束，
+        # 与撮合方式无关 ⇒ 标记按开关生成，由各支路自行消费。
         # ST 标记优先取面板自带的 is_st：面板覆盖率满（实测 100%），而
         # CNE trading_status 会整体取不到（CneUnavailable）⇒ 静默退化成
         # 「ST 按板块 10% 判涨跌停」，于是引擎会以为 ST 涨停还能买入、

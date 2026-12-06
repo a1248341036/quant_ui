@@ -364,7 +364,14 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
             else:
                 gross = float(np.abs(hold).sum())
                 if gross > 0:
-                    raw = float((rr * hold).sum()) / hold.sum()
+                    # 缺陷 FY（§70.103）：修前是 `float((rr*hold).sum()) / hold.sum()`
+                    # ——按「已投资毛额」归一化，等价于**永远满仓**：`position_scale=0.5`
+                    # 与 `1.0` 给出逐位相同的净值（合成面板实测末值 1.01373 vs 1.01373），
+                    # 余量现金既不吃收益也不进波动。而 `position_scale` 是本仓库
+                    # 唯一的回撤控制路径（AGENTS 代码红线 1）。
+                    # 现金收益为 0 ⇒ 正确式子是 Σ(w_i·r_i)，**不除 gross**：权重和
+                    # s<1 时新权重和 = (s+raw)/(1+raw) < 1，现金占比自然保留。
+                    raw = float((rr * hold).sum())
                     hold = hold * (1.0 + rr) / (1.0 + raw)
                 else:
                     raw = 0.0
@@ -387,7 +394,13 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 if adx_ok is not None:
                     valid = valid & adx_ok
                 cand = np.where(valid)[0]
-                cant_sell = np.where((hold != 0) & ~valid_open[t])[0]
+                # 缺陷 FY（§70.103）：跌停卖不出。现金支路在 `core/execution.py:253/298`
+                # 拒单，权重口径下唯一等价表达是「保持原持仓不动」；修前这里只看
+                # `valid_open`（停牌），`limit_flags` 在向量化支路里连标记都没算。
+                _blocked_sell = ~valid_open[t]
+                if limit_down is not None:
+                    _blocked_sell = _blocked_sell | limit_down[t]
+                cant_sell = np.where((hold != 0) & _blocked_sell)[0]
                 new_hold = np.zeros(K)
                 if len(cand) > 0:
                     scores = fmat[sig, cand]
@@ -489,19 +502,42 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                                     # 标记跳过
                                     chosen = None
                             if chosen is not None:
+                                # 缺陷 FY（§70.103）：涨停买不进——现金支路在
+                                # `core/execution.py:358-362` 拒单，权重向量支路修前
+                                # 没有这道检查（`limit_up` 当时根本没被计算）。
+                                # 被挡掉的那一档**留作现金**：不把它的权重摊给同组
+                                # 其他名字（摊薄等于凭空加仓，与「买不进」相反）。
+                                n_slot = len(chosen)
+                                if limit_up is not None and n_slot:
+                                    # 已持有的那一档只是「不能再加」，不是「卖掉」：
+                                    # 保持原仓，且它占掉的名额不摊给别人（摊薄=凭空加仓）。
+                                    _lu = limit_up[t][chosen]
+                                    _pinned = chosen[_lu & (hold[chosen] > 0)]
+                                    chosen = chosen[~_lu]
+                                    if len(_pinned):
+                                        new_hold[_pinned] = hold[_pinned]
+                                    if len(chosen) == 0:
+                                        chosen = None
+                                        last_chosen = [codes_used[int(c)] for c in _pinned]
+                            if chosen is not None:
                                 long_stuck = float(np.maximum(hold[cant_sell], 0).sum()) if len(cant_sell) else 0.0
                                 # 策略仓位缩放（权重向量口径）：总额 = scale，余量为现金
                                 _scale = _resolve_scale(cfg)
                                 remain_long = max(_scale - long_stuck, 0.0)
-                                new_hold[chosen] = remain_long / len(chosen)
+                                new_hold[chosen] = remain_long / max(n_slot, 1)
                                 last_chosen = [codes_used[int(c)] for c in chosen]
                             if long_short and short_count > 0:
                                 # `ordered_sel[-0:]` 等于 `ordered_sel[0:]`（切片 ≠ 负数索引），
                                 # 不挡住 short_count=0 会把**整条全序**当空腿建仓。
                                 shorts = ordered_sel[-short_count:]
-                                short_stuck = float(np.maximum(-hold[cant_sell], 0).sum()) if len(cant_sell) else 0.0
-                                remain_short = 1.0 - short_stuck
-                                new_hold[shorts] = -remain_short / len(shorts)
+                                # 缺陷 FY：开空腿＝卖出，跌停同样卖不出（与 cant_sell 同义）。
+                                n_short_slot = len(shorts)
+                                if limit_down is not None and n_short_slot:
+                                    shorts = shorts[~limit_down[t][shorts]]
+                                if n_short_slot and len(shorts) > 0:
+                                    short_stuck = float(np.maximum(-hold[cant_sell], 0).sum()) if len(cant_sell) else 0.0
+                                    remain_short = 1.0 - short_stuck
+                                    new_hold[shorts] = -remain_short / max(n_short_slot, 1)
                 new_hold[cant_sell] = hold[cant_sell]
 
                 buy = float(np.maximum(new_hold - hold, 0).sum())
