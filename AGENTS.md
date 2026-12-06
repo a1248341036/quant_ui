@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **123 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **124 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.0k 行，§1–§70.74）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.1k 行，§1–§70.75）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -659,7 +659,36 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   不同取值数」，比任何净值 A/B 都快；②`_winsorize` 这类压制器把上游错误变成静默错误
   （「99% 落在阈值上」是上游尺度错了，不是特征没区分度）；③派生状态列被跨模块消费时，
   它的定义错误=多处口径错误，按「全库重交付」对待。
-  **未做**：面板缓存 `style_state` 仍是旧代码算的（需下一轮重建才生效）；
+  **未做**：面板缓存 `style_state` 仍是旧代码算的（需下一轮重建才生效）
+
+- **`style_state` 的载体也用未复权价，4.85% 的交易日被贴上错误状态（§70.75，缺陷 EX；2026-12-06 已修）**：
+  `style_state.py::_state_from_wide`（生产插件，面板 `style_state` 列由它算）与
+  `scripts/rotation_phase1_validation.py::_style_beta_from_panel`（canonical 基准）都把
+  `mom20`/`vol20`（两个风格暴露）和 `rets`（逐日横截面 OLS 因变量）建在**未复权 `close`** 上
+  ⇒ 一次 10 转 10 在 `rets` 里就是一个 **−50% 的杠杆点**，被系统性归给 small / high-vol /
+  low-value 三个暴露。**EC 在状态层的同型第五处**（EP 归因、EU 前瞻收益、EV 因子定义、EW 标准化之后）。
+  这一列是 `state_conditional_ic` 的**分组键**。
+  **取证**（α 缓存 864 日 × 5,370 票，两臂只差 `adjfactor` 一维）：`value_growth_spread`
+  可比 842 天，std **0.003495 → 0.003458**（×0.989）、corr **+0.9932**、平均绝对偏差 1.99e-04、
+  符号一致率 **0.9774**、**`mean(raw − fixed) = −1.51e-05`（单边，raw 恒低估 value−growth 差）**。
+  状态码可比 743 天：**同码率 0.9515、换码 36 天**，raw `{1:68,2:473,3:13,4:189}` →
+  fixed `{1:94,2:447,3:21,4:181}`；换码方向 `2→1` **27**、`4→3` **8**、`1→2` **1**
+  ⇒ **35/36 单边「成长→价值」**，与那个负的偏差均值同向（**单边换码 = 系统偏差，双向 = 噪声**）。
+  **量级比 EC 家族前四处小**（载体是市场级单序列 + 5,370 名宽截面把事件摊薄），
+  但它动的是分组键，rotation / 状态持续期 / 切换点全部漂移；**不影响净值**（`style_state`
+  不进 `core/engine/` 的选股成交路径）⇒ §70.62 四窗净值基线逐位不变。
+  **修复**：`_state_from_wide(..., adjfactor=None)` 内 `px = total_return_close(close, adjfactor)`
+  后三处价格派生量全用 `px`；载体构建抽成纯函数 `_style_carrier(px, …)`（**取证位置在因子值
+  不在 NAV**）；`load()` 从 `swd` 透传 `adjfactor`、缺列打可见告警；canonical 脚本同改
+  （生产插件与权威基准必须一起改，否则「一致率」这个检查项本身失效）。
+  **两条纪律**：①一条素材缺陷要按「消费位点清单」逐个清点 —— **下次改价格坐标先 grep 出所有
+  `close.pct_change` / `close/close.shift` 调用点**，逐条判「收益率」还是「价格水平」；
+  ②**判据是「被消费的位置是不是分组键」，不是「偏差有多大」**（这里偏差只有 std 的 0.4%，
+  门口效应把 0.4% 放大成 4.85% 换码率）。
+  **未做**：面板缓存 `style_state` 列仍是旧代码算的（与 §70.74 叠加共两个原因），实测它与
+  两臂同码率只有 **0.6245 / 0.6420** ⇒ 该列来自另一份 universe / 快照 / 更早一版 `build_exposures`，
+  不可由当前代码复现，**须在下一轮面板重建时一起再生**；在此之前 rotation 读数不可引用。
+  复现 `artifacts\_tmp\probe_ex_style.py`；回归 `tests/test_style_state_total_return.py`（6 项）。；
   `covariance_from_exposures` 的 `X_mean` 时序均值近似；`style_state.py` 的 `mom20`/`vol20`
   仍建在原始价上（EC 家族）。
   复现 `artifacts\_tmp\probe_ew_risk_std.py`（暴露/β/中性化/归因/`style_state` 五段）、
