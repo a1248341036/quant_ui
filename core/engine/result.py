@@ -166,6 +166,32 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
     cost["fee_annual_pct_incl_borrow"] = (
         (cost["fee_total"] + cost["borrow_fee_total"]) / float(capital) / _yrs * 100.0
         if _yrs == _yrs and capital else float("nan"))
+    # 缺陷 HO（§70.140）：成本必须与**换手**同屏。§70.39 实测 `max_swaps=1` 能把
+    # 年成本 9.45%→0.04%，代价是组合被冻结（换手 0.196→0.001/日、超额两窗同向 −25.52pp
+    # / −15.50pp）⇒ 只有成本列时，用户会把「不交易」读成「降本成功」。
+    # 换手**不在这里重算**（纪律 116：只有一份实现），直接汇总 `simulate` 写在
+    # `trades[*]["turnover"]` 的日均单边换手；缺列时显式 `turnover_available=False`
+    # （纪律 134：结构性缺列 ≠ 换手为零）。
+    _turn_col = (pd.to_numeric(trades_df["turnover"], errors="coerce")
+                 if "turnover" in trades_df.columns else None)
+    if _turn_col is not None and len(_turn_col) and _turn_col.notna().any():
+        _turn = _turn_col.fillna(0.0)
+        # 分母是**净值天数**，不是 `trades` 行数：`trades` 只在调仓日追加一行
+        # （周频/免调带下比净值天数少一半以上），拿它当分母会把日均换手放大
+        # 数倍，正好撞上纪律 58「参数有值≠生效」之外的第二类错读（单位对、分母错）。
+        _nav_days = int(len(nav_s)) or int(len(_turn))
+        cost["turnover_daily"] = float(_turn.sum() / _nav_days)
+        # 年化口径与 §70.32 的事后分账同源：日均单边换手 × 244 交易日（不是日历天）。
+        cost["turnover_annual"] = cost["turnover_daily"] * 244.0
+        cost["turnover_trade_days"] = int((_turn > 0).sum())
+        cost["turnover_days"] = _nav_days
+        cost["turnover_available"] = True
+    else:
+        cost["turnover_daily"] = None
+        cost["turnover_annual"] = None
+        cost["turnover_trade_days"] = None
+        cost["turnover_days"] = None
+        cost["turnover_available"] = False
     # 口径标签随读数走（纪律 79）：现金支路的滑点/冲击被折进**成交价**，不进 `fee`，
     # 所以那一列的「成本」只是显性费用（佣金/印花税/过户费/最低佣金）；权重支路没有
     # 成交价，滑点与点差是显式费率项，因此两列的绝对量级不可直接比。这条差异必须由

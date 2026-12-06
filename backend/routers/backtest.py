@@ -1010,6 +1010,13 @@ def backtest(req: BacktestRequest):
             "fee_basis": cost.get("fee_basis"),
             "cost_branch": cost.get("branch"),
             "cost_available": cost.get("available"),
+            # 缺陷 HO（§70.140）：成本列必须带换手列一起落盘。只看 `fee_annual_pct`
+            # 会把「冻结组合」（`max_swaps=1`）读成「降本成功」，而那一列的全部信息
+            # 在换手里（换手 0.196→0.001/日）。缺列时 `turnover_available=False`，
+            # 与「换手为零」可区分（纪律 134）。
+            "turnover_daily": cost.get("turnover_daily"),
+            "turnover_annual": cost.get("turnover_annual"),
+            "turnover_available": cost.get("turnover_available"),
         },
         data_version=data_version,
     )
@@ -1239,6 +1246,10 @@ def backtest_compare(req: CompareRequest):
                 "last_signal_date": it["last_signal_date"],
                 "fee_annual_pct": it["cost"].get("fee_annual_pct"),
                 "fee_basis": it["cost"].get("fee_basis"),
+                # 缺陷 HO：对比页的成本必须带换手，否则「谁更省成本」里混着
+                # 「谁更不交易」（§70.39）。
+                "turnover_annual": it["cost"].get("turnover_annual"),
+                "turnover_available": it["cost"].get("turnover_available"),
             } for it in items],
         },
         data_version=data_version,

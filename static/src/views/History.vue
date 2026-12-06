@@ -238,7 +238,7 @@
 <script>
 import { store } from '../store/index.js'
 import { api } from '../utils/api.js'
-import { fmt, pct, sign, num, numOrNull, toNum, sortCompare, metricText } from '../utils/format.js'
+import { fmt, pct, sign, num, numOrNull, toNum, sortCompare, metricText, turnoverText } from '../utils/format.js'
 import { renderLine } from '../utils/charts.js'
 
 export default {
@@ -266,6 +266,7 @@ export default {
     toNum,
     sortCompare,
     metricText,
+    turnoverText,
     /**
      * 年成本列（缺陷 HN / HM）：`fee_annual_pct` 是小数口径；**缺列必须与 0 区分**——
      * `cost_available === false` 或该键根本不存在时显示「未测」，不得落成 0.00%
@@ -277,7 +278,10 @@ export default {
       const v = s.fee_annual_pct;
       if (v == null || v === '') return '未测';
       const n = Number(v);
-      return Number.isFinite(n) ? (n * 100).toFixed(2) + '%' : '未测';
+      if (!Number.isFinite(n)) return '未测';
+      // 缺陷 HO（§70.140）：成本列必须自带换手（§70.39：`max_swaps=1` 靠冻结组合
+      // 把年成本压到 0.04%）。旧 run 没有 `turnover_annual` ⇒ 只显示成本，不补零。
+      return (n * 100).toFixed(2) + '%（换手 ' + turnoverText(s.turnover_annual) + '/年）';
     },
     labHistRows() {
       return (store.labHistory || []).slice(0, this.labHist.limit)

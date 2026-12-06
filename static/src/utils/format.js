@@ -112,6 +112,18 @@ export function numOrNull(x) {
   return Number.isFinite(n) ? n : null;
 }
 
+/**
+ * 年换手（单边，倍/年）。缺陷 HO（§70.140）：成本读数必须与换手同屏 ——
+ * `max_swaps=1` 能把年成本 9.45% 压到 0.04%，靠的是把组合冻结
+ * （换手 0.196→0.001/日），只看成本会把「不交易」读成「降本成功」。
+ * 缺列（`turnover_available === false`，HM 之前归档的 run）显示「未测」，
+ * 不得落成 0.0×（纪律 134：结构性缺列 ≠ 换手为零）。
+ */
+export function turnoverText(x) {
+  const n = numOrNull(x);
+  return n === null ? '未测' : n.toFixed(1) + '×';
+}
+
 export function toNum(x) {
   const n = numOrNull(x);
   return n === null ? 0 : n;

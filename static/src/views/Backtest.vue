@@ -91,6 +91,8 @@
         <h3>交易成本<span class="muted" v-if="btResult.cost.branch"> · 撮合支路 {{costBranch(btResult.cost.branch)}}</span></h3>
         <div class="cards" v-if="btResult.cost.available !== false">
           <div class="metric"><div class="label">年成本（占净值）</div><div class="value neg">{{pct(btResult.cost.fee_annual_pct)}}</div></div>
+          <!-- 缺陷 HO（§70.140）：成本必须与换手同屏，否则「冻结组合」被读成「降本成功」。 -->
+          <div class="metric"><div class="label">年换手（单边）</div><div class="value">{{turnoverText(btResult.cost.turnover_annual)}}</div></div>
           <div class="metric" v-if="borrowShare(btResult.cost) !== null"><div class="label">其中融券费</div><div class="value neg">{{pct(borrowShare(btResult.cost))}}</div></div>
           <div class="metric"><div class="label">费用合计</div><div class="value">{{fmtAmt(btResult.cost.fee_total)}}</div></div>
         </div>
@@ -276,7 +278,7 @@
 <script>
 import { store } from '../store/index.js'
 import { api, getTradingDefaults, getWindowDefaults } from '../utils/api.js'
-import { fmt, pct, sign, stock, metricText, sortCompare, fmtAmt } from '../utils/format.js'
+import { fmt, pct, sign, stock, metricText, sortCompare, fmtAmt, turnoverText } from '../utils/format.js'
 import { today } from '../utils/format.js'
 import { renderLine, renderMonthlyHeatmap } from '../utils/charts.js'
 
@@ -330,6 +332,7 @@ export default {
     sign,
     metricText,
     fmtAmt,
+    turnoverText,
     /**
      * 成本读数（缺陷 HM 的后端 → HN 的前端消费者，§70.139）。
      *
