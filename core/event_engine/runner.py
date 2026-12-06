@@ -56,6 +56,7 @@ def run_event_backtest(
     buy_tax: float = 0.0,
     sell_tax: float = 0.0,
     execution_profile: AssetExecutionProfile | None = None,
+    bench_basis: str = "close",
     progress=None,
 ) -> dict:
     """事件驱动回测。
@@ -66,6 +67,11 @@ def run_event_backtest(
     short_rate: 空头年化融券费率（占空头市值比例/年），每日按 short_rate/252 扣。
     progress(done, total, date, nav): 每个交易日收盘估值后回调一次
         (done=t, total=T-1, 含窗口前预热段); 抛异常(如 BacktestAborted)即终止。
+    bench_basis: 基准估值边界。本引擎的净值是**收盘对收盘**
+        (`nav[t] = ctx.portfolio_value/capital`，持仓按 `close_mat[t]` 估值)，
+        基准因此默认取 `"close"`(收盘对收盘等权池)；`"open"` 是老口径
+        (开盘对开盘)，两者日内腿错开一天，混用会把超额 σ 撑大约 2.3 倍
+        (缺陷 EJ 的第二处，详见 docs/alphaagent_effect_diagnosis_20261203.md §70.63)。
     """
     profile = execution_profile or STOCK_PROFILE
     if profile.asset_type == "etf":
@@ -141,6 +147,15 @@ def run_event_backtest(
 
     open_ff = df_open.ffill()
     o2o = np.nan_to_num(open_ff.pct_change().values, nan=0.0)
+    # 收盘对收盘收益（与 nav 同估值边界）：停牌日按 ffill 价格补 0 收益，
+    # 与本文件 o2o 的约定一致；有效集合仍在循环里按 valid_close 逐日重算。
+    close_ff = df_close.ffill()
+    c2c = np.nan_to_num(close_ff.pct_change().values, nan=0.0)
+    _basis = str(bench_basis or "close").strip().lower()
+    if _basis not in ("close", "open"):
+        print(f"[event_engine] 未知 bench_basis={bench_basis!r}，回退 'close'（与净值同边界）")
+        _basis = "close"
+    bench_is_close = _basis == "close"
     start_idx = int(np.argmax(dates >= start_ts)) if (dates >= start_ts).any() else 0
 
     limit_up = limit_down = None
@@ -190,9 +205,14 @@ def run_event_backtest(
                 progress(t, T - 1, dates[t], 1.0)
             continue
 
-        # 基准：股票池等权（开盘到开盘收益）
-        elig = valid_close[prev] & valid_open[prev] & valid_open[t]
-        bench_ret = float(np.nanmean(np.where(elig, o2o[t], np.nan))) if elig.any() else 0.0
+        # 基准：股票池等权。默认收盘对收盘（与 nav 同估值边界，缺陷 EJ）；
+        # "open" = 老口径开盘对开盘，日内腿与净值错开一天，仅供对账历史读数。
+        if bench_is_close:
+            elig = valid_close[prev] & valid_close[t]
+            bench_ret = float(np.nanmean(np.where(elig, c2c[t], np.nan))) if elig.any() else 0.0
+        else:
+            elig = valid_close[prev] & valid_open[prev] & valid_open[t]
+            bench_ret = float(np.nanmean(np.where(elig, o2o[t], np.nan))) if elig.any() else 0.0
 
         # 构造信号日截面
         bar = Bar(
