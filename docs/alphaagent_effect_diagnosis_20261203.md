@@ -22023,3 +22023,75 @@ if t in exec_set:      # exec_set = 调仓日集合（core/engine/prepare.py:421
 
 | 编号 | 描述 | 最终状态 |
 | **GU** | 基金腿「结构性不吃」登记表 `FUND_STOCK_ONLY_CALIBERS` 漏掉缺陷 GG 新增的 `exclude_st`：它既不在表里也不进 `run_fund_backtest` 形参，于是 ①基金 universe 上 `exclude_st=False` 会打通用兜底文案「基金腿入口未接这个旋钮」（把结构性不适用报成漏项，纪律 63/79）②既有完整性守卫 `test_every_unextendable_knob_has_a_reason` 在 `main` 上持续为红（`['exclude_st']`） | 已修：登记表增补 `exclude_st` 并写明理由（基金面板无 `is_st` 列、传下去只会触发缺陷 EQ 的掩码降级告警、基金无 ST 概念）；`_FUND_KNOB_NOTES` 不重复登记；回归 `tests/test_fund_leg_knob_disclosure.py` 新增两向守卫（`test_exclude_st_is_stock_only_not_a_gap`、`test_stock_only_table_is_not_stale`），连同既有完整性不变量 23 项全绿；零净值影响，§70.62 基线不重跑 |
+
+## §70.123 缺陷 GV：NaN 冒充「有值」，规范键被占位、落库 JSON 变成非法文本
+
+> 定位 2026-12-09；修复同轮。前序：§70.111（缺陷 DH，`_pick` 的引入）、§70.118（缺陷 GQ，换手口径）。
+> 家族：纪律 80/81（同名列多生产者要先建登记表；`setdefault` 决定胜者是缺陷形态）+ 红线 2
+> （`or` 吃 0.0）的**第三态**版本——这次被吃掉的是「缺失」，被冒充成「有值」。
+
+### 一、病征两处
+
+`_pick`（缺陷 DH 引入）把「这个来源没给」定义成 `is None`，注释里也写得很清楚：三个来源都
+可能给 `0.0`，只有 `None` 才代表没给，所以不许用 `or`。**但本仓还有第三态：NaN。**
+
+1. **规范键被 NaN 占位**。插件腿失败时 `plugins.py::_unavailable()` 显式写
+   `float("nan")` 占位（`annualized_return` / `annualized_excess_return` /
+   `sharpe` / `max_drawdown` / `daily_overlap` 五个键）。而 `EXCESS_CALIBERS` 与
+   `RETURN_CALIBERS` 的首位**都是** `engine_gate` ⇒ 引擎腿一不可用，
+   `_pick` 就把 NaN 当「引擎给了值」收下，规范键落成 NaN、`*_source` 还照标
+   `engine_gate`，后面 `topn_portfolio` / `quantile_portfolio` 的**有效读数被整条丢弃**。
+   研究总结这一列于是显示成「有来源、没值」——正是纪律 81 要抓的「没给」与「给了 NaN」
+   被压成同一状态，只不过这次被压掉的是**真读数**。
+2. **落库 JSON 非法**。`_metrics_json` 是裸 `json.dumps(..., ensure_ascii=False,
+   separators=(",", ":"))`，默认 `allow_nan=True` ⇒ NaN / ±inf 原样写成**字面量**
+   `NaN` / `Infinity`。那不是合法 JSON：`json.loads(parse_constant=...)`、JS
+   `JSON.parse`、`pandas.read_json` 都会**整条记录**解析失败。
+
+### 二、取证（存量 68,584 行 `memory_entries`）
+
+| 项 | 读数 |
+|---|---|
+| 规范键为 NaN 的记录 | **0**（引擎腿在这批记录里从未整体不可用，`available=False` 也是 0） |
+| `metrics_json` 里带字面量 `NaN` 的记录 | **5**，全部是冷门赛道 `second_order_unlock` 的 `ct_*`，坏键固定为 `resid_ic` 与 `crowd_proxy_corr` |
+| 这两处能不能换算 | 不能：NaN 没有信息，只能重算；坏 JSON 的 5 条记录只能在**下次写同 id** 时被净化 |
+
+⇒ 第 1 处是**潜伏缺陷**（代码路径无条件存在，只等引擎腿失败一次），第 2 处是**已发生缺陷**
+（5 条记录现在就对严格消费者不可读）。两条同一个根：**判据只认 `None`**。
+
+### 三、修法（口径优先级一位没动）
+
+1. 新增 `_is_missing(value)`：`None` **或非有限浮点**（NaN / ±inf）是缺值；
+   `0.0` / `False` / `0` / `""` / `-1e-12` **不是**缺值（红线 2 的两向守卫写进单测）。
+2. `_pick` 与 `_flatten_backtest_metrics` 内**所有判缺点**统一走它：显式来源写入、
+   规范键选择、来源标签、离群标记、派生指标（sharpe / 回撤 / overlap）、换手口径选择与
+   legacy 分支。
+3. 新增 `_json_safe()` 递归净化（dict/list 下钻，非有限数 → `None`），`_metrics_json`
+   改 `allow_nan=False` 兜底 ⇒ 非有限数落 `null`（与 `_pick` 同语义：**缺失不是 0**），
+   今后任何路径再漏进来都会显式 `ValueError` 而不是静默写坏 JSON。
+   `_metrics_json` 是 `metrics` / `stage_metrics` / `observations` 三条写入路径的
+   **唯一序列化口**，只改这一处就全覆盖。
+4. 口径优先级、登记表顺序、净值/回测主体**零影响**（不碰 `run_backtest` /
+   `run_engine_gate` / 插件），§70.62 四窗基线不重跑。
+
+语义守卫（`artifacts/_tmp/probe_gv_guard.py`，6 组 24 项全绿）：引擎腿 `_unavailable()`
+形态下规范键落到 `topn_portfolio` 的 **0.0567** 且来源标签同步；引擎腿真给 `0.0` 时
+仍是 `0.0` 优先（不许被当缺值让位）；三来源全 NaN 时不产生来源标签；落库文本过严格解析、
+`0.0` 与 `False` 原样保留。
+
+### 四、纪律
+
+- **104**：**「缺失」有三种形态——`None`、NaN、键不存在**。判缺统一用
+  `_is_missing` 类工具，禁止在业务里手写 `is None`；任何「多来源择优」在**写判据的那一刻**
+  就要问「第三态长什么样」。NaN 最阴的地方是它**通过所有 `is None` 检查**，却让
+  下游算术全军覆没（`abs(nan) > 3.0` 为 `False`，连离群标记都不会触发）。
+- **105**：**落库/传输边界的 `json.dumps` 必须 `allow_nan=False`**。默认 `allow_nan=True`
+  写出的 `NaN` / `Infinity` 是**非法 JSON**，Python 自家宽松解析器能吃，JS 与严格解析器
+  整条失败——这类缺陷只在「换一个消费者」时爆，且表现为「这条记录打不开」而不是
+  「一个字段是坏的」。同一处还要做**净化**（非有限数 → `null`），否则严格模式只是把
+  静默坏数据换成静默丢整条记录。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GV** | `_pick` 只认 `is None`，而插件腿失败时显式写 NaN 占位、评估链路到处是 pandas NaN：①引擎腿不可用时规范键 `annualized_excess_return` / `annualized_return` 落成 NaN、`*_source` 仍标 engine_gate，把 topn/quantile 的有效读数整条挡掉（纪律 81 第二次命中）②`_metrics_json` 裸 `json.dumps` 默认 `allow_nan=True`，NaN/±inf 写成字面量 `NaN`/`Infinity`，严格解析器与 JS `JSON.parse` 整条记录失败（存量 5 条 `ct_*` 记录已带 `"resid_ic": NaN`） | 已修：新增 `_is_missing`（None/NaN/±inf 是缺，0.0/False/"" 不是）并铺满 `_flatten_backtest_metrics` 全部判缺点；新增 `_json_safe` 递归净化 + `_metrics_json` 改 `allow_nan=False`，非有限数落 `null`；口径优先级与净值主体零影响（§70.62 基线不重跑）；回归 `tests/test_memory_metric_nan.py`（10 项，含严格 JSON 解析与 0.0/False 两向守卫）；存量 5 条坏 JSON 只能等同 id 重写时净化，不可反算 |
