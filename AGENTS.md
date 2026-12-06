@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **157 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **158 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（20.8k 行，§1–§70.109）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（20.9k 行，§1–§70.110）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -611,6 +611,22 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   两条链路（凡见 `_apply_*_mask` / `--keep-*` 先 grep 引擎侧）；77 「标记」与其「消费者」必须解耦
   ——mask 构造写进某个消费者的 `if` 里，第二个消费者出现时它会静默拿不到（纪律 75 的构造版）。
   回归 `tests/test_engine_exclude_st.py`（12 项）。
+- **事件腿静默丢弃 4 个旋钮，`max_weight` 从没到过策略类（§70.110，缺陷 GH；2026-12-06 已修）**：
+  `/api/backtest/attribution` 的 `AttributionRequest` 从主回测页照抄而来，于是带进 4 个事件腿
+  做不到的旋钮。其中 **`max_weight` 是策略类的类属性**（`strategies.py:14/65`，由 `on_bar` 的
+  `self.max_weight` 读取），**不在 `run_event_backtest` 签名里** ⇒ 输入框保存成功、归因表一位不变
+  （纪律 63）；另 3 个 `amount_q`/`affordable`/`cash_mode` **结构性无对应物**（候选域由策略决定、
+  只有现金账本一条撮合路），此前只有引擎里一行 stderr 告警（FH），**读数不带这条信息**。
+  **修复**：`_event_strategy_with_knobs` 动态子类落地 `max_weight`（**不改原类**——`EVENT_STRATEGIES`
+  来自用户临时模块，改类属性会污染下一次请求）+ `EVENT_LEG_UNSUPPORTED_KNOBS` 常量表**逐项原因**
+  （纪律 73）+ `EVENT_LEG_APPLIED_KNOBS` 与引擎形参同源单测 + 响应新增 `caliber` **随读数走** +
+  请求要了做不到时可见告警；策略类没有 `max_weight` 时按策略**逐个判**并进 `unsupported`。
+  **语义守卫**（`probe_gh_event_knobs.py` 三臂）：覆盖值==类默认时净值偏差 **0.000e+00**、
+  0.10 vs 0.30 = **4.765e-02** ⇒ 旋钮真能改组合且不是假阳性。**存量归因表无法回算，只能重跑**。
+  **两条纪律**：78 同一字段名在两个分页上有两个含义 = 缺陷（复制请求模型到别的引擎必须逐字段
+  回答「有没有落点」）；79 结构性不支持只能「显式不支持 + 随读数返回」，静默忽略的后果是用户
+  会得出「这个旋钮没用」并据此改研究路线。
+  回归 `tests/test_event_leg_knobs.py`（11 项）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；

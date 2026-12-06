@@ -20803,3 +20803,96 @@ spec 拒非布尔、`from_spec` 保住显式 False、三个请求模型暴露该
 复现 `artifacts/_tmp/probe_gg_knob.py`（三臂语义守卫，~70 秒）。
 
 | **GG** | 引擎选股从不排除 ST（`is_st` 只喂 5% 涨跌停判定），而生产推分 `predict_ml_composite._apply_st_mask` 默认把 ST 分数置 NaN ⇒ 回测页/交付门禁在**实盘买不到的名字**上建仓；四窗超额差 −29.19/−12.22/−18.13/−13.86 pp、4/4 同号、最长窗 HAC t=−2.49；且 `st_mask` 的构造长在 `if limit_flags:` 里，「要剔 ST × 不要涨跌停」的调用方连标记都拿不到 | 已修（引擎 `exclude_st` 旋钮 + `factor_matrix` 单一落点置 NaN + `st_mask` 构造与消费者解耦 + `trading_config.BACKTEST_EXCLUDE_ST=True` 作页面/门禁默认（引擎 dataclass 仍 False，双口径故意）+ 6 条路由调用点透传 + `engine_gate`/spec/`--gate-keep-st` 链路；语义守卫 B≡C 偏差 0.000e+00、B≠A 3.384e-01；剔除后残余超额四窗 z 全 <1；tests/test_engine_exclude_st.py 12 项） |
+
+## §70.110 事件腿的旋钮静默丢弃：`max_weight` 从没到过策略类（缺陷 GH）
+
+**结论先行**：`/api/backtest/attribution` 的 `AttributionRequest` 是从主回测页照抄的请求
+模型，于是带进了 4 个**事件腿做不到**的旋钮，其中 `max_weight` 是**能用却没接**的那种：
+
+- `max_weight` —— 它是**策略类的类属性**（`core/event_engine/strategies.py:14`
+  `GoldenCrossStrategy.max_weight = 0.5`、`:65` `RiskParityStrategy.max_weight = 0.4`），
+  由 `on_bar` 里的 `self.max_weight` 读取，**不在 `run_event_backtest` 签名里** ⇒
+  输入框保存成功、归因表一位不变（纪律 63 的教科书形状）。
+- `amount_q` / `affordable` / `cash_mode` —— 事件腿**结构性无对应物**：候选域由策略类
+  `on_bar` 决定（引擎只执行）、只有「现金账本 → 整手撮合 → 拒单」一条撮合路。
+
+`amount_q` 这处此前只有引擎里一行 `print(..., file=sys.stderr)`（缺陷 FH / §70.86），
+**读数本身不带这条信息**——归因表落盘、被拿去当证据时，那行 stderr 早就没了。
+
+### 一、机制：`max_weight` 走在「策略类属性」这条小众路径上
+
+事件引擎的执行链是 `run_event_backtest → Context → strategy_class() → on_bar`：
+引擎不知道「单票上限」这个概念，权重完全由策略代码写进 `ctx.order_target_pct(...)` 或
+`ctx.optimize_risk_parity(..., self.max_weight)`。所以：
+
+- 主回测页传 `max_weight` 走的是 `BacktestConfig`/`PortfolioBuilder`，**有落点**；
+- 归因页传同一个字段，事件腿没有落点 ⇒ **同一个输入框在两个分页上是两个含义**
+  （一个生效、一个丢弃），这正是纪律 61「页面族 > 页面」要抓的形态。
+
+### 二、取证：结构 + 语义双证
+
+**结构**（`grep -n "max_weight" core/event_engine/*.py`）：`run_event_backtest` 的 19 个形参
+里没有 `max_weight`；`max_weight` 只出现在 `strategies.py` 的类属性与 `context.py` 的
+`optimize_*` 形参上 ⇒ 请求字段无落点。
+
+**语义**（`artifacts/_tmp/probe_gh_event_knobs.py`，合成面板 1440 行、单策略按
+`self.max_weight` 买两只、资本 100 万）：
+
+| 臂 | 实现 | 净值末端 | 年化 |
+|---|---|---|---|
+| C0 | 策略类默认 `max_weight=0.30`（≡ 修前：请求值被丢掉） | 0.938372 | −8.31% |
+| B1 | 子类覆盖 `max_weight=0.10` | 0.979625 | −2.77% |
+| B2 | 子类覆盖 `max_weight=0.30`（= 类默认） | 0.938372 | −8.31% |
+
+- **守卫①** B2 vs C0 = **0.000e+00** ⇒ 覆盖成同一个值不引入任何差异
+  （探针没接上变量的假阳性会被这一格挡掉，纪律 ㊼）。
+- **守卫②** B1 vs C0 = **4.765e-02** ⇒ 旋钮真能改变组合，不是空转。
+
+本表是**实现正确性旁证**，不是参数优劣读数——1.5pp 级别的年化差来自「权重上限变了」，
+与 alpha 无关，不得当收益结论引用。
+
+### 三、修复：能接的接上，接不上的写进读数
+
+| 位置 | 改动 |
+|---|---|
+| `backend/routers/backtest.py` | 新增 `_event_strategy_with_knobs(strategy_class, max_weight)`：`max_weight` 非空且策略类**有该属性**时返回**动态子类**（`type(name, (cls,), {"max_weight": ...})`） |
+| 同上 | `EVENT_LEG_UNSUPPORTED_KNOBS` 常量表：`amount_q` / `affordable` / `cash_mode` 逐项写「引擎实际口径 + 原因」，原因是给人看的（指向 FH / `simulate.py:471` / `prepare.py:380`） |
+| 同上 | `EVENT_LEG_APPLIED_KNOBS`：确实生效的 8 个键，唯一展开点；单测断言每个都是 `run_event_backtest` 的形参 |
+| 同上 | `_event_leg_caliber(req, strategy_class)`：`{applied, unsupported}`；`max_weight` **按策略类逐个判**——没有该属性时进 `unsupported` 而不是静默忽略 |
+| 同上 | `backtest_attribution` 用子类跑，响应新增 `"caliber"`；有「请求要了但做不到」的旋钮时打可见 stderr 告警（纪律①：降级必须可见） |
+| 同上 | `AttributionRequest` docstring 写明哪 4 个字段在事件腿不落地、原因在哪张表 |
+
+**为什么用动态子类而不是改类属性**：`EVENT_STRATEGIES` 来自用户临时模块
+（`load_module(tmp_path)`），直接写 `cls.max_weight = ...` 会把这次请求的改动带到下一次
+（同一进程内模块类被复用）。子类一次性、原类零改动，探针已断言
+`_FixedWeight.max_weight == 0.30` 保持不变。
+
+**为什么保留这 4 个字段**：前端表单不分叉（同一套输入框），删字段只会让 pydantic
+静默忽略 extra（更糟：连告警都没有）。保留 + 写进 `caliber` 才是「读数自带口径」。
+
+### 四、影响面与不重跑声明
+
+- **归因页读数**：`max_weight` 传了就变（此前恒定用策略类默认）；**存量归因表如果
+  `max_weight` ≠ 策略类默认，就等于记错了口径**，但归因表没有落 `max_weight` 字段 ⇒
+  **无法回算，只能重跑**。
+- **§70.68（缺陷 EP）的归因读数不受影响**：那批取证显式用同一份权重（不经过策略类）。
+- **净值主体（主回测页 / 交付门禁 / `probe_*`）不受影响**：本次只改归因入口。
+- `lab_runner.py:71` 的事件调用**有意不动**：它是单因子探索沙箱（默认 `top_n=3`），
+  且不透传 `limit_flags`/`lot_size` 时取的是引擎默认（True / 100），不是死旋钮。
+
+### 五、纪律（新增两条）
+
+- **78** 「同一个字段名在两个分页上有两个含义」= 缺陷，**不管页面上看起来多一致**。
+  凡从主回测页复制请求模型到别的引擎（事件腿 / 聚宽腿 / 基金腿），必须逐个字段回答
+  「这条腿有没有落点」，没有落点的进**常量表 + 原因**，并把表随读数返回。
+- **79** 结构性不支持只能「显式不支持」，不能「静默忽略」：静默忽略的后果不是报错，
+  而是**用户会得出「这个旋钮没用」的结论**并据此改研究路线（本条的 `amount_q` 就这样
+  被误读了整整一轮，直到 FH 才在引擎里加了 stderr 告警——而 stderr 不进读数）。
+
+**回归**：`tests/test_event_leg_knobs.py`（11 项：不支持表完整性 + 逐项原因 + 能指到 FH、
+生效表每个键都是引擎形参、`max_weight=None` 返回原类、覆盖不改原类、策略无该属性时进
+`unsupported`、设 vs 不设净值必须不同、覆盖值 == 类默认时**逐位相同**、
+`caliber` 的 applied/unsupported 结构、调用点结构守卫）。
+复现 `artifacts/_tmp/probe_gh_event_knobs.py`（三臂，~25 秒）。
+
+| **GH** | 事件腿（Brinson 归因入口）静默丢弃 4 个旋钮：`max_weight` 其实是**策略类的类属性**、不在 `run_event_backtest` 签名里 ⇒「输入框改了、归因表一位不变」；`amount_q`/`affordable`/`cash_mode` 结构性无对应物且**读数不带这条信息**（`amount_q` 的 stderr 告警不进落盘结果） | 已修（`_event_strategy_with_knobs` 动态子类落地 `max_weight`（不改原类）+ `EVENT_LEG_UNSUPPORTED_KNOBS` 常量表逐项原因 + `EVENT_LEG_APPLIED_KNOBS` 与引擎形参同源单测 + 响应新增 `caliber` 随读数走 + 请求要了做不到时可见告警；语义守卫 覆盖==默认 0.000e+00 / 0.10 vs 0.30 = 4.765e-02；存量归因表无法回算只能重跑；tests/test_event_leg_knobs.py 11 项） |
