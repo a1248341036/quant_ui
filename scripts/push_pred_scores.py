@@ -42,16 +42,23 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core import boards  # noqa: E402
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # 代码根与数据根分离：在 git worktree 里跑时，代码是本 worktree 的，
 # 但 data/ artifacts/ 属未跟踪产物，仍指向共享工作区。
 DATA_ROOT = Path(os.environ.get("QUANT_DATA_ROOT", str(PROJECT_ROOT)))
 DATA_DIR = DATA_ROOT / "data" / "stock"
 
-# 主板代码前缀（与 backend.routers.paper.JQ_UNIVERSE「全A主板」口径一致）：
-# 沪市 600/601/603/605，深市 000/001/002/003。排除 688/689（科创）、
-# 300/301/302（创业）、8/4（北交所）。
-MB_PREFIX = ("600", "601", "603", "605", "000", "001", "002", "003")
+# 主板代码前缀 = `core.boards.MAINBOARD_PREFIXES`（唯一真源，缺陷 HC，docs §70.130）：
+# 沪市 600/601/603/605，深市 000/001/002/003。排除 688/689（科创）、300/301/302（创业）、
+# 8x/4x/92（北交所）。此前这里自带一份字面量，注释写了「300/301/302」而集合里没体现
+# 302 —— 与 `backend/services/common.py` 的 `startswith(("300","301","688","689"))`
+# 是同一类「手挑前缀必漏第 N+1 个」（纪律 102）。现在全部从板块表派生。
+MB_PREFIX = boards.MAINBOARD_PREFIXES
 
 # 低价池默认阈值（元）。改这里 = 改口径，须同步更新单测与本模块文档。
 DEFAULT_PRICE_MAX = 10.0

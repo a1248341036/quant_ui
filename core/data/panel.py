@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from .. import boards
 from ..store import (
     DATA_DIR, PANEL_FILE, LEGACY_DATA_DIR,
     PG_PARQUET_DIR, QUANT_DATASET_DIR, SENTIMENT_DIR,
@@ -36,14 +37,17 @@ _panel_codes_cache: tuple[str, set] | None = None
 SIGNAL_LOOKBACK_DAYS = int(os.getenv("QUANT_SIGNAL_LOOKBACK_DAYS", "800"))
 
 # 板块代码前缀与过滤开关。
+# **前缀表的唯一真源是 `core.boards`**（缺陷 HC，docs §70.130）：本文件此前自带三份
+# 字面量，`alphaagent/data/adapters/cnequity.py` 又各抄一份，`backend/services/common.py`
+# 再手写一遍（且漏了 302 = 创业板 2023 年启用的新段）——四处口径各写一次，必然不同步。
 # 各板块投资者准入要求不同，回测/信号/股票池默认口径：
 # - 北交所（92/83/87/43）：50 万 + 24 个月，默认排除（QUANT_EXCLUDE_BSE=1）
 # - 科创板（688/689）：50 万 + 24 个月，默认包含（QUANT_EXCLUDE_KECHUANG=0）
-# - 创业板（300/301）：10 万 + 24 个月，默认包含（QUANT_EXCLUDE_CHINEXT=0）
+# - 创业板（300/301/302）：10 万 + 24 个月，默认包含（QUANT_EXCLUDE_CHINEXT=0）
 # 开关值：1/true/yes/on = 排除，0/false/no/off = 包含。
-BSE_PREFIXES = ("92", "83", "87", "43")
-KECHUANG_PREFIXES = ("688", "689")
-CHINEXT_PREFIXES = ("300", "301")
+BSE_PREFIXES = boards.BSE_PREFIXES
+KECHUANG_PREFIXES = boards.STAR_PREFIXES
+CHINEXT_PREFIXES = boards.CHINEXT_PREFIXES
 
 
 def _is_bse_code(code: str) -> bool:

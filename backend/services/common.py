@@ -18,6 +18,7 @@ from backend.logging_config import error_logger, main_logger, api_logger, data_l
 from backend.logging_decorators import log_function_call, log_data_operation
 
 # 保持原有导入不变
+from core import boards
 from core.data import (data_status, load_etf, load_etf_panel, load_fund,
                        load_fund_nav, load_fund_panel, load_index, load_panel,
                        load_tech, load_universe)
@@ -266,8 +267,11 @@ def build_codes(universe: str, exclude_kechuang: bool,
         panel_codes = load_panel_codes()
     codes &= panel_codes
     if exclude_kechuang:
-        # 排除科创板/创业板（300/301/688/689）
-        codes = {c for c in codes if not c.startswith(("300", "301", "688", "689"))}
+        # 排除科创板/创业板 —— 集合来自 `core.boards`（缺陷 HC，docs §70.130）。
+        # 此前这里是手写的 ("300", "301", "688", "689")，**漏了 302**（创业板
+        # 2023 年启用的新段，本库面板里真实存在），于是「剔除科创/创业」这个开关
+        # 对 302 开头的票完全失效。板块表里 CHINEXT 已含 302。
+        codes = {c for c in codes if boards.board_of(c) not in ("star", "chinext")}
     # 板块过滤开关（与 core.data.panel 同口径）：
     # QUANT_EXCLUDE_BSE 默认开启（北交所 50 万+24 个月准入）
     # QUANT_EXCLUDE_KECHUANG / QUANT_EXCLUDE_CHINEXT 默认关闭
@@ -275,11 +279,11 @@ def build_codes(universe: str, exclude_kechuang: bool,
         return os.getenv(name, default).strip().lower() not in ("0", "false", "no", "off")
 
     if _flag("QUANT_EXCLUDE_BSE", "1"):
-        codes = {c for c in codes if not c.startswith(("92", "83", "87", "43"))}
+        codes = {c for c in codes if boards.board_of(c) != "bse"}
     if _flag("QUANT_EXCLUDE_KECHUANG", "0"):
-        codes = {c for c in codes if not c.startswith(("688", "689"))}
+        codes = {c for c in codes if boards.board_of(c) != "star"}
     if _flag("QUANT_EXCLUDE_CHINEXT", "0"):
-        codes = {c for c in codes if not c.startswith(("300", "301"))}
+        codes = {c for c in codes if boards.board_of(c) != "chinext"}
     return sorted(codes)
 
 

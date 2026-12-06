@@ -20,6 +20,7 @@ from alphaagent.factor.mining.memory.constants import (
     ENGINE_TURNOVER_CALIBERS,
     LEGACY_ENGINE_TURNOVER_KEY,
 )
+from core import boards as boards_mod
 from core import trading_config
 from core.metrics import compute_excess_profile, compute_metrics
 from core.panel_schema import alpha_panel_to_engine_frame as panel_to_engine_frame
@@ -292,6 +293,32 @@ def _build_ruler(
     return ruler
 
 
+def _filter_codes_by_board(
+    codes: list[str], policy: dict[str, Any]
+) -> tuple[list[str], str, tuple[str, ...]]:
+    """按 policy 的 `board` 收窄候选域（缺陷 HD，docs §70.131）。
+
+    返回 `(过滤后的 codes, 实际生效的口径名, 展开后的板块元组)`。
+    口径名的来源顺序：`policy["board"]` → `trading_config.GATE_BOARD`（当前 "main"）。
+    **缺键回落主口径而不是回落 "all"**：缺键意味着「没表态」，而没表态时正确的
+    答案是与实盘名单同源（主板），不是「全买」——旧行为恰好相反，且没有任何地方
+    声明过它要全板池。
+
+    这里必须**显式过滤**，不能指望引擎自己收敛：`codes` 就是候选域，不过滤 =
+    在实盘买不到的名字上建仓。同时口径名要进 ruler，否则「主板池 vs 全板池」
+    两条读数在 report 里长得一样（缺陷 CY/CR 的形态）。
+    """
+    board = trading_config.GATE_BOARD if policy.get("board") is None else str(policy["board"])
+    allowed = boards_mod.resolve_boards(board)
+    kept = boards_mod.filter_codes(codes, allowed)
+    if not kept:
+        raise ValueError(
+            f"engine_gate: board={board!r} 过滤后候选域为空"
+            f"（分数覆盖的板块不在这组里：{sorted(allowed)}）"
+        )
+    return kept, board, allowed
+
+
 def run_engine_gate(
     panel: pd.DataFrame,
     factor_values: np.ndarray,
@@ -486,6 +513,8 @@ def run_engine_gate(
 
     wide = scores.unstack("instrument")
     codes = [str(c) for c in wide.columns]
+    # 可买板块集合（缺陷 HD，docs §70.131）：见 `_filter_codes_by_board`。
+    codes, _board, _allowed_boards = _filter_codes_by_board(codes, policy)
 
     # 选股模式：支持固定 top_n 或动态百分比 top_pct。
     # 默认用动态百分比（selection_pct=0.02 ≈ A股 5000 只的 2% ≈ 100 只），
@@ -933,6 +962,12 @@ def run_engine_gate(
     # 「剔除后超额腰斩」这件事在 report 里查不出来（与 `st_mask` 标签同一性质，
     # 纪律 CQ/CR/CE：任何改可买集合的开关都要落口径标签）。
     _ruler["exclude_st"] = bool(_exclude_st)
+    # 可买板块集合（缺陷 HD，docs §70.131）：与 `exclude_st` 同一性质——改「可买集合」
+    # 的开关必须随读数落盘，否则「主板池 vs 全板池」两条读数在 report 里长得一样。
+    # 落 `board`（配置名）与 `boards`（展开后的板块元组），后者便于统计脚本直接过滤。
+    _ruler["board"] = _board
+    _ruler["boards"] = list(_allowed_boards)
+    _ruler["n_codes_after_board"] = int(len(codes))
     # 调仓口径两个旋钮必须与超额同框落盘（缺陷 GK，docs §70.114；与 exclude_st /
     # bench_basis 同一性质，纪律 76/84）：`eval_params` 是「一次性评估参数」，
     # `ruler` 是「这把尺子长什么样」，两者都要有，否则 rollup 时读不到。

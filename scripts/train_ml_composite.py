@@ -59,6 +59,7 @@ from alphaagent.factor.stacking import resolution as _resolution  # noqa: E402
 from alphaagent.factor.stacking import significance as _significance  # noqa: E402
 from alphaagent.factor.mining.research_spec import default_research_spec  # noqa: E402
 from alphaagent.factor.stacking.dataset import _to_utc_naive, forward_return_label  # noqa: E402
+from core import boards as boards_mod  # noqa: E402
 from core import trading_config  # noqa: E402
 
 SCHEME_LABELS = {
@@ -226,6 +227,17 @@ def _parse_args() -> argparse.Namespace:
              "修前门禁因此可以、而且确实在买 ST。同分数四窗 A/B（只改这一项）：组合超额"
              "−29.19 / −12.22 / −18.13 / −13.86 pp，4/4 同号为负，最长 3.07 年窗 HAC t=−2.49"
              "（docs §70.109 / 缺陷 GG）。")
+    ap.add_argument(
+        "--gate-board", default=None,
+        choices=sorted(boards_mod.BOARD_SETS),
+        help="engine_gate 的可买板块集合（core.boards.BOARD_SETS 的组合名）："
+             "main=沪深主板 / main_chinext=加创业板 / all=全板池。"
+             "缺省保持配置中心默认 trading_config.GATE_BOARD（='main'）。"
+             "为什么需要（docs §70.131 / 缺陷 HD）：门禁此前零过滤，把分数里的所有板块喂给引擎；"
+             "而每周名单（stacking_ops_service 只出主板）、推分（push_pred_scores --board main）、"
+             "回测页（exclude_kechuang=True）全是主板口径 ⇒ 门禁读数的主语不是实盘能买的组合。"
+             "同分数四窗实测：门禁前 10 名里 40~60%% 非主板，换主板池后超额 4/4 窗同向差 4.17~5.53pp"
+             "（HAC t +0.22~+0.72，量级判不动）。传 all 可逐位复现 2026-12-09 之前的读数。")
     ap.add_argument(
         "--exec-params", default=None,
         help="执行参数锁定文件（select_ml_exec_params.py 在 train/val 段产出 exec_params.json）。"
@@ -1287,6 +1299,11 @@ def main() -> None:
         # `--gate-keep-st` 显式回退到旧口径。两个方向都写进 policy，不靠引擎兜底，
         # 这样 report 的 ruler 与 policy 一定说同一件事。
         policy = {**policy, "exclude_st": not bool(args.gate_keep_st)}
+        # 可买板块集合（docs §70.131 / 缺陷 HD）：缺省走配置中心默认（"main"），
+        # 两个方向都显式写进 policy，不靠引擎兜底 —— 与 exclude_st 同一处理，
+        # 这样 report 的 ruler 与 policy 一定说同一件事。
+        _gate_board = str(args.gate_board or trading_config.GATE_BOARD)
+        policy = {**policy, "board": _gate_board}
         sel_desc = (
             f"Top-N={policy['top_n']}" if policy["selection_mode"] == "top_n"
             else f"top {policy['selection_pct'] * 100:.2f}%"
@@ -1319,6 +1336,11 @@ def main() -> None:
                 # 「因子表达式有没有施加 ST 掩码」（本链路 False = 原始分），
                 # 与「引擎会不会买 ST」是两件事——后者由这个标签说明。
                 "exclude_st": not bool(args.gate_keep_st),
+                # 可买板块集合（docs §70.131 / 缺陷 HD）：`gate_board_arg` 记「用户传了什么」
+                # （None = 用配置中心默认），`board` 记「实际生效的口径」——两者都要有，
+                # 否则「缺键」与「显式 main」在 report 里不可区分（纪律 CQ/CR）。
+                "gate_board_arg": args.gate_board,
+                "board": _gate_board,
             },
             # 净值序列落盘（docs §42.4，缺陷 BE）：历史 88 个 report.json 零个
             # 存 nav，导致换判据必须全量重跑、且无法做「同一批 run 在不同判据下

@@ -5,25 +5,27 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 import pandas as pd
 
+from core import boards
+
 from .stacking_service import STACKING_ROOT, list_trainings
 
-# 沪深主板前缀（600/601/603/605 沪主板 + 000/001/002/003 深主板）；
-# 显式排除科创板 688/689 与创业板 300/301——用户可能无相应交易权限。
-MAINBOARD_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003")
+# 板块前缀的**唯一真源**是 `core.boards`（缺陷 HC，docs §70.130）。本模块此前自带一份
+# `MAINBOARD_PREFIXES`，而 `scripts/push_pred_scores.py` 另有一份、`services/common.py`
+# 又用四个 `startswith` 手写一份（且漏了 302）——四处口径各写一遍，必然不同步。
+# 这里保留同名导出是为了不打断既有 import（`MAINBOARD_PREFIXES` / `_is_mainboard`）。
+MAINBOARD_PREFIXES = boards.MAINBOARD_PREFIXES
 
 
 def _norm6(c: Any) -> str:
-    m = re.search(r"(\d{6})", str(c))
-    return (m.group(1) if m else str(c)).zfill(6)
+    return boards.norm6(c)
 
 
 def _is_mainboard(code: Any) -> bool:
-    return str(_norm6(code))[:3] in MAINBOARD_PREFIXES
+    return boards.is_mainboard(code)
 
 
 def _parquet_rows(path) -> int | None:

@@ -47,6 +47,7 @@ from alphaagent.data.adapters.registry import (
     PluginRegistry,
     get_registry,
 )
+from core import boards
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +58,10 @@ CNE_SOURCE = "cne://"
 # - QUANT_EXCLUDE_BSE 默认开启（北交所 50 万 + 24 个月准入）
 # - QUANT_EXCLUDE_KECHUANG / QUANT_EXCLUDE_CHINEXT 默认关闭
 
-# 板块代码段前缀单一真源：主面板（本模块）与 style_state 插件共用，
-# 两侧必须引用同一集合，避免任一侧增改前缀后静默漂移。
-BSE_PREFIXES = ("92", "83", "87", "43")
+# 板块代码段前缀单一真源：`core.boards`（缺陷 HC，docs §70.130）。
+# 本模块与 style_state 插件、core.data.panel、backend.services.common 共用同一张表，
+# 任一处增改前缀不会再静默漂移（此前每个文件各抄一份，其中一份漏了创业板 302）。
+BSE_PREFIXES = boards.BSE_PREFIXES
 
 
 def _env_flag(name: str, default: str) -> bool:
@@ -1333,9 +1335,9 @@ def load_panel_from_cne(
         if _exclude_bse_enabled():
             excluded += list(BSE_PREFIXES)
         if _exclude_kechuang_enabled():
-            excluded += ["688", "689"]
+            excluded += list(boards.STAR_PREFIXES)
         if _exclude_chinext_enabled():
-            excluded += ["300", "301"]
+            excluded += list(boards.CHINEXT_PREFIXES)
         if excluded:
             mask = inst.str.startswith(tuple(excluded))
             if mask.any():

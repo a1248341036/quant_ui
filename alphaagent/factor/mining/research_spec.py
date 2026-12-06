@@ -12,6 +12,7 @@ from alphaagent.factor.evaluation.defaults import DEFAULT_EVALUATION_POLICY
 from alphaagent.factor.evaluation.profile import default_evaluation_profiles, resolve_profiles
 from alphaagent.factor.mining.interactions import INTERACTION_TYPES
 from alphaagent.core.paths import RESEARCH_SPECS_DIR
+from core import boards as boards_mod
 from core import trading_config
 from core.research_modes import RESEARCH_MODES as _MODE_REGISTRY, get_research_mode
 
@@ -587,6 +588,12 @@ def _require_bool(value: Any, name: str) -> bool:
     return value
 
 
+# `engine_gate.board` 的合法取值 = `core.boards.BOARD_SETS` 的组合名（缺陷 HD，
+# docs §70.131）。**不要在这里另抄一份字面量**——那是「手挑白名单必漏第 N+1 个」
+# （纪律 102）的老路；板块表新增组合时这里自动跟上。
+_BOARD_CHOICES: tuple[str, ...] = tuple(boards_mod.BOARD_SETS)
+
+
 def _bounded_number(value: Any, name: str, lower: float, upper: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not lower <= float(value) <= upper:
         raise ValueError(f"research_spec.{name}_must_be_between_{lower}_and_{upper}")
@@ -998,6 +1005,18 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
     # −29.19/−12.22/−18.13/−13.86 pp，4/4 同号，最长窗 HAC t=−2.49。
     if eg.get("exclude_st") is not None:
         eg["exclude_st"] = _require_bool(eg.get("exclude_st"), "engine_gate.exclude_st")
+    # 可买板块集合（2026-12-09，docs §70.131 / 缺陷 HD）。默认值唯一真源是
+    # `trading_config.GATE_BOARD`（"main"），`EngineGateCriteria` 直接引用它；
+    # 这里只校验取值，不写默认——写默认会让「缺键」与「显式 all」不可区分，
+    # 而这两者的含义正好相反（缺键 = 实盘主口径，all = 复现旧全板池读数）。
+    # 合法值就是 `core.boards.BOARD_SETS` 的三个组合名，别在这里另抄一份。
+    if eg.get("board") is not None:
+        _board_raw = str(eg.get("board")).strip().lower()
+        if _board_raw not in _BOARD_CHOICES:
+            raise ValueError(
+                f"engine_gate.board 只能是 {sorted(_BOARD_CHOICES)} 之一，收到 {eg.get('board')!r}"
+            )
+        eg["board"] = _board_raw
 
     # ── label 与调仓频率强制一致（2026-10-04 用户定调，fail-closed）──────────────
     # 规则：engine_gate.freq 的持有期 == label 的持有期（daily↔1d、weekly↔5d、monthly↔20d）。

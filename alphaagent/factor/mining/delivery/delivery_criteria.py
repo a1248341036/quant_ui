@@ -230,6 +230,19 @@ class EngineGateCriteria:
     #      来自实盘买不到的名字。**这是「读数的主语错了」，不是「参数调优」。**
     # False = 回到 2026-12-06 之前的门禁口径（仅供复现历史读数）。
     exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
+    # ── 可买板块集合（缺陷 HD，docs §70.131）─────────────────────────────────
+    # 取值是 `core.boards.BOARD_SETS` 的组合名：`"main"`（沪深主板）/
+    # `"main_chinext"`（加创业板）/`"all"`（全板池）。
+    # 为什么必须有这项：门禁此前 `codes = [str(c) for c in wide.columns]` —— **零过滤**，
+    # 把分数里出现的**所有板块**喂给引擎；而实盘只有主板权限：
+    #   ① 每周名单 `stacking_ops_service._is_mainboard` 只出主板；
+    #   ② 推分 `push_pred_scores.py --board main` 只推主板；
+    #   ③ 回测页 `exclude_kechuang=True` 只买主板。
+    # 同分数四窗实测：门禁前 10 名里 **40~60% 非主板**（创业板 26.5~41.0%、
+    # 科创板 13.4~25.1%），换成主板池后超额 4/4 窗同向变动 4.17~5.53pp
+    # （HAC t +0.22~+0.72，量级判不动；判据是「读数的主语必须是实盘能买的组合」）。
+    # `"all"` = 复现 2026-12-09 之前的门禁口径（仅供历史读数对账）。
+    board: str = trading_config.GATE_BOARD
     min_am20_yuan: float = trading_config.GATE_MIN_AM20_YUAN
     # 流动性**分位**下限（2026-12-03 审计，docs 12.14/12.15）：剔掉当日在册股票中
     # am20 最低的 amount_q 比例。与 min_am20_yuan（**绝对金额**下限）互相独立——

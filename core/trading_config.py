@@ -112,6 +112,19 @@ BACKTEST_EXCLUDE_ST: bool = True
 # 这里给出配置中心常量，模拟盘与页面都从这里取，且可被账户 `risk_config` 显式覆盖。
 BACKTEST_ADJUST_CORPORATE_ACTIONS: bool = True
 BACKTEST_BENCH_BASIS_CASH: str = "close"  # "close"=收盘对收盘（与净值同边界）/"open"=旧口径
+# 交付门禁的**可买板块集合**（缺陷 HD，§70.131）。取值来自 `core.boards.BOARD_SETS`：
+#   "main"          沪深主板（600/601/603/605/000/001/002/003）
+#   "main_chinext"  加创业板 300/301/302
+#   "all"           全板池（= 2026-12-09 之前的门禁实际口径）
+# 默认 `main` 的取值依据同样是「口径必须同源」，与 `BACKTEST_EXCLUDE_ST` 成对：
+#   ① 每周名单 `backend/stacking_ops_service.py` 用 `_is_mainboard` **只出主板**
+#      （页面上直接写着「无创业板/科创板权限，本表仅含沪深主板」）；
+#   ② 实盘推分 `scripts/push_pred_scores.py --board main` 默认 **只推主板**；
+#   ③ 回测页 `BacktestRequest.exclude_kechuang=True` 默认 **只买主板**。
+# 而门禁此前 `codes = [str(c) for c in wide.columns]`（全板池）⇒ 门禁读数的主语不是
+# 实盘能买的那个组合。同分数四窗实测：门禁前 10 名里 **40~60% 非主板**
+# （创业板 26.5~41.0%、科创板 13.4~25.1%），超额差 4/4 窗同号为 4.17~5.53pp（HAC t<1）。
+GATE_BOARD: str = "main"
 
 # ── ETF / 基金覆盖（当用户未显式指定时）──
 ETF_BUY_COST: float = 0.0003       # ETF 买入费率（万3）
@@ -304,6 +317,7 @@ def defaults() -> dict:
         "gate_min_invested_ratio": GATE_MIN_INVESTED_RATIO,
         "gate_freq": GATE_FREQ,
         "gate_max_swaps": GATE_MAX_SWAPS,
+        "gate_board": GATE_BOARD,
     }
 
 
@@ -325,4 +339,5 @@ def gate_policy() -> dict:
         "min_invested_ratio": GATE_MIN_INVESTED_RATIO,
         "freq": GATE_FREQ,
         "max_swaps": GATE_MAX_SWAPS,
+        "board": GATE_BOARD,
     }
