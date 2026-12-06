@@ -143,6 +143,44 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
     metrics = compute_metrics(nav_s)
     metrics.update(compute_excess_metrics(nav_s, bench_s))
 
+    # 缺陷 HL（§70.137）：成本随读数走。修前成本只进了净值——权重支路
+    # （`cash_mode=False` / `long_short=True`）不产 `trades_detail`，于是
+    # `sum(t.fee for t in trades_detail)` 恒为 0，UI/探针把年成本读成 0.00%，
+    # 而这条支路的净值其实扣过佣金/印花税/滑点/点差。现在两条支路都在
+    # `trades[*]["fee"]` 里报当日成交费，融券费单列（`borrow_fee_total`），
+    # 这里只做汇总，不重算（纪律 116：成本只有一份实现，在 `simulate` 里）。
+    cost = {
+        "fee_total": (float(pd.to_numeric(trades_df["fee"], errors="coerce")
+                             .fillna(0.0).sum())
+                      if "fee" in trades_df.columns else 0.0),
+        "borrow_fee_total": float(sim.get("borrow_fee_total") or 0.0),
+        "fee_days": (int((pd.to_numeric(trades_df["fee"], errors="coerce")
+                          .fillna(0.0) != 0.0).sum())
+                     if "fee" in trades_df.columns else 0),
+        "years": float(len(nav_s) / 244.0),
+    }
+    _yrs = cost["years"] or float("nan")
+    # 年化口径：占比按初始资本算（与 §70.32 的事后分账同源，可直接对账）。
+    cost["fee_annual_pct"] = (cost["fee_total"] / float(capital) / _yrs * 100.0
+                              if _yrs == _yrs and capital else float("nan"))
+    cost["fee_annual_pct_incl_borrow"] = (
+        (cost["fee_total"] + cost["borrow_fee_total"]) / float(capital) / _yrs * 100.0
+        if _yrs == _yrs and capital else float("nan"))
+    # 口径标签随读数走（纪律 79）：现金支路的滑点/冲击被折进**成交价**，不进 `fee`，
+    # 所以那一列的「成本」只是显性费用（佣金/印花税/过户费/最低佣金）；权重支路没有
+    # 成交价，滑点与点差是显式费率项，因此两列的绝对量级不可直接比。这条差异必须由
+    # 读数自己说出来，否则「成本率」会被当成同口径数字横向比较。
+    _vector = bool(getattr(cfg, "long_short", False)
+                   or not getattr(cfg, "cash_mode", True))
+    cost["branch"] = "vector_weight" if _vector else "cash_lots"
+    cost["fee_basis"] = ("explicit_fees_plus_spread_and_slippage" if _vector
+                         else "explicit_fees_only")
+    cost["fee_basis_note"] = (
+        "权重支路：fee 含佣金/印花税/过户费 + 点差 + 滑点（均为显式费率项），不含融券"
+        if _vector else
+        "现金支路：fee 只含显性费用；滑点/冲击折进成交价，不在这一列"
+    )
+
     return {
         "nav": nav_s,
         "bench": bench_s,
@@ -153,6 +191,9 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         "drawdown": drawdown_series(nav_s),
         "metrics": metrics,
         "bench_metrics": compute_metrics(bench_s),
+        # 缺陷 HL（§70.137）：成本汇总（`fee_total` / `fee_annual_pct` /
+        # `borrow_fee_total`），两条支路同键同义；成交费明细仍在 `trades[*]["fee"]`。
+        "cost": cost,
         "trades": trades_df,
         "holdings": holdings_df,
         "last_signal_date": last_signal_date,

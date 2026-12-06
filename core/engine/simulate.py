@@ -184,6 +184,23 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     gross_weight_history: list[float] = []
     rejections: list[dict] = []
     last_chosen = []
+    # 缺陷 HL（§70.137）：成本必须随读数一起出来。修前两条支路都是「成本进了净值、
+    # 不进读数」——权重支路（`cash_mode=False` / `long_short=True`）压根不产出
+    # `trades_detail`（它按权重向量撮合，没有逐笔成交），于是下游任何
+    # `sum(t.fee for t in trades_detail)` 的“事后分账”（`scripts/probe_trade_cost.py`、
+    # 回合盈亏 `core/metrics.py`、UI 成交明细）在这条支路上恒为 0：净值已经扣过
+    # 佣金/印花税/滑点/点差，读数却说年成本 0.00%。多空腿的融券费按日计、没有逐笔
+    # 成交可挂，单列一支累计值，不摊进任何一天的成交费（两套口径分开报，纪律 125）。
+    borrow_fee_total = 0.0
+
+    def _fee_since(start: int) -> float:
+        """当日已发生成交费的**唯一来源**：`trades_detail[start:]` 的 `fee` 之和。
+
+        不手挑字段（纪律 102）：`execute_stop_losses`（Chandelier 止损）与
+        `execute_targets`（常规调仓）都往同一个 `trades_detail` 追加，将来任何新增
+        成交类型自动被计入；若改成「累加 execute_targets 的返回值」就会漏掉止损那一路。
+        """
+        return float(sum(float(d.get("fee") or 0.0) for d in trades_detail[start:]))
 
     def _record_holdings(day: int, cash_: float, pos: dict[int, float]) -> float:
         eq = float(cash_)
@@ -246,6 +263,8 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
 
         for t in range(1, T):
             prev = t - 1
+            # 缺陷 HL：当日成交费的切片起点（止损与调仓都会往 trades_detail 追加）。
+            _td_start = len(trades_detail)
             if corp_ratio_mat is not None and positions:
                 # 除权除息（缺陷 EC）：开盘前按 adjfactor 比值缩放持有股数。
                 # r 已在 prepare 归一到 1.0（非除权日/异常值），这里只处理真事件。
@@ -361,6 +380,8 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                         "turnover": 0.0,
                         "bought": "",
                         "sold": "",
+                        # 缺陷 HL：不调仓也可能有成本（当日 Chandelier 止损卖出）
+                        "fee": _fee_since(_td_start),
                     })
                 else:
                     # sell-down-to-target 开关透传（getattr 兜底：旧 cfg 对象安全默认关）
@@ -394,6 +415,8 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                         "turnover": float(turn),
                         "bought": ",".join(bought_codes[:12]),
                         "sold": ",".join(sold_codes[:12]),
+                        # 缺陷 HL：当日成交费（含止损那一路），与 `trades_detail` 同源。
+                        "fee": _fee_since(_td_start),
                     })
 
             eq = _record_holdings(t, cash, positions)
@@ -443,6 +466,14 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 f"或把读数当作「无此功能」的基线（缺陷 GE）", file=sys.stderr)
         for t in range(1, T):
             prev = t - 1
+            # 缺陷 HL：本支路没有逐笔成交，当日成本只能在记账处按「买/卖权重 ×
+            # 每边费率 + 融券费」就地算出，随 `trades` 一起下发（否则净值扣了成本、
+            # 读数却是 0.00%）。注意这里 `buy/sell` 是**权重**（raw 是收益率），
+            # 所以成本先出「占权益比例」，上报时再乘当期权益换成**金额**——单位必须
+            # 与现金支路（`trades_detail.fee` 是元）一致，否则同一列两种量纲（缺陷 GC 同型）。
+            _cost_trade = 0.0
+            _borrow_today = 0.0
+            _eq_prev = float(capital) * float(nav[t - 1])
             if t == start_idx and warmup_days:
                 # 窗口起点：持仓清零、净值归 1，只输出预热段之后的净值
                 hold = np.zeros(K)
@@ -478,7 +509,9 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                     new_hold[short_mask] = (hold[short_mask] * (1.0 + rr[short_mask])
                                             / (1.0 + u_short))
                 hold = new_hold
-                raw -= short_notional * short_cost_rate / 252.0
+                # 缺陷 HL：融券费按日计（不随调仓发生），单列累计，不摊进成交费。
+                _borrow_today = short_notional * short_cost_rate / 252.0
+                raw -= _borrow_today
             else:
                 gross = float(np.abs(hold).sum())
                 if gross > 0:
@@ -676,8 +709,11 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 # spread=2bps、min_commission=5 元）⇒ 同分数同面板下改成本旋钮，
                 # 本支路净值逐位不变。滑点与点差是每边线性费率，直接进成本即可，
                 # 口径与现金支路一致（买 (1+sl+spr)、卖 (1−sl−spr)）。
-                raw = raw - buy * (buy_cost + transfer_fee + _side_cost) - sell * (
-                    sell_rate_here + transfer_fee + _side_cost)
+                # 缺陷 HL（§70.137）：同一笔成本同时**记账**（净值）与**上报**（读数），
+                # 只算一次、只写一处，避免两个数各算一遍后漂移。
+                _cost_trade = (buy * (buy_cost + transfer_fee + _side_cost)
+                               + sell * (sell_rate_here + transfer_fee + _side_cost))
+                raw = raw - _cost_trade
                 # 缺陷 GB（§70.104）：修前是 `(hold > 0) & (new_hold <= hold)` ⇒
                 # **每一只持有中的票每天都被列进 sold**（减仓、不动、以及「只是没
                 # 加仓」全算），只有当天被加仓的那几只被排除。现金支路的 `sold` 来自
@@ -694,8 +730,21 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                     "turnover": turn,
                     "bought": ",".join(bought_codes[:12]),
                     "sold": ",".join(sold_codes[:12]),
+                    # 缺陷 HL：本支路唯一的成本读数出口。单位换成**元**（× 当期权益），
+                    # 与现金支路 `trades_detail.fee` 同量纲；`fee_pct` 保留占权益比例，
+                    # 「成本拖累几个 pp」与「付了多少钱」两个问题各自有列可读。
+                    # `fee` **不含**融券费（融券按日计、与调仓无关，只进
+                    # `borrow_fee_total`），否则 `fee_total + borrow_fee_total` 会双算。
+                    "fee": _cost_trade * _eq_prev,
+                    "trade_fee": _cost_trade * _eq_prev,
+                    "borrow_fee": _borrow_today * _eq_prev,
+                    "fee_pct": _cost_trade,
                 })
                 hold = new_hold
+
+            _borrow_ccy = _borrow_today * _eq_prev
+            if long_short:
+                borrow_fee_total += _borrow_ccy
 
             nav[t] = nav[t - 1] * (1.0 + raw)
             bench[t] = bench[t - 1] * (1.0 + bench_ret)
@@ -774,5 +823,9 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
         # 多空对冲下净权重≈0 ⇒ `cash_history` 的净口径会让「仓位利用率」恒为 0，
         # 要表达「一共用了多少仓位」只能用这个量。
         "gross_weight_history": gross_weight_history,
+        # 缺陷 HL（§70.137）：融券费累计（只有多空支路会非零）。它与 `trades[*]["fee"]`
+        # 里的成交费**分开报**：成交费挂在发生当天的调仓记录上，融券费按日计、没有
+        # 逐笔成交可挂，混在一起会让「日均单笔费用」这类读数失真。
+        "borrow_fee_total": borrow_fee_total,
         "rejections": rejections, "last_chosen": last_chosen, "hold": hold,
     }
