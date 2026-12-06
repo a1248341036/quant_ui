@@ -89,8 +89,16 @@ def walk_forward_factor(
     warmup_days: int = 400,
     amount_q: float = trading_config.AMOUNT_Q,
     affordable: bool = True,
+    buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO,
+    no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND,
 ) -> pd.DataFrame:
-    """对旧因子轮动策略做 walk-forward，返回逐窗口指标明细。"""
+    """对旧因子轮动策略做 walk-forward，返回逐窗口指标明细。
+
+    `buffer_ratio` / `no_trade_band` 是**调仓规则**（缺陷 FB/FC）：页面主回测与
+    交付门禁 `EngineGateCriteria` 用的都是量产口径 0.50 / 0.25，本函数是同一个
+    「回测」页面的「参数稳健性扫描」分页，必须同一套规则，否则同一策略在相邻两个
+    分页给出不同净值。默认值直接取配置中心常量，调用方可覆盖。
+    """
     from .engine import run_backtest
 
     rows: list[dict] = []
@@ -99,6 +107,7 @@ def walk_forward_factor(
             panel, codes, factor, ascending, ws, we, capital,
             top_n=top_n, freq=freq, warmup_days=warmup_days,
             amount_q=amount_q, affordable=affordable,
+            buffer_ratio=buffer_ratio, no_trade_band=no_trade_band,
         )
         rows.append(_metrics_row(i, ws, we, res))
     return pd.DataFrame(rows)
@@ -142,6 +151,8 @@ def rolling_train_test_factor(
     warmup_days: int = 400,
     amount_q: float = trading_config.AMOUNT_Q,
     affordable: bool = True,
+    buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO,
+    no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """滚动训练-测试（因子策略）。
 
@@ -153,6 +164,9 @@ def rolling_train_test_factor(
     - windows：逐测试窗口指标 + 训练区间 + 所选参数
     - summary：单行汇总
     - param_history：每窗口训练结果（train_sharpe / 所选参数）
+
+    `buffer_ratio` / `no_trade_band` **必须同时传给训练段与测试段**（缺陷 FC）：
+    只在测试段生效会让「用 A 规则挑参数、用 B 规则报指标」，参数选择本身就不可归因。
     """
     from .engine import run_backtest
 
@@ -172,6 +186,8 @@ def rolling_train_test_factor(
                         capital, top_n=int(tn), freq=str(fr),
                         warmup_days=warmup_days, amount_q=amount_q,
                         affordable=affordable,
+                        buffer_ratio=buffer_ratio,
+                        no_trade_band=no_trade_band,
                     )
                     sharpe = float(tres["metrics"].get("夏普", np.nan))
                     if not np.isfinite(sharpe):
@@ -185,6 +201,7 @@ def rolling_train_test_factor(
             panel, codes, factor, ascending, tws, twe, capital,
             top_n=params["top_n"], freq=params["freq"],
             warmup_days=warmup_days, amount_q=amount_q, affordable=affordable,
+            buffer_ratio=buffer_ratio, no_trade_band=no_trade_band,
         )
         row = _metrics_row(i + 1, tws, twe, res)
         row.update({

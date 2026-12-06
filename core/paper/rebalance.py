@@ -425,6 +425,12 @@ def _run_one_factor(
                                else 60),
             sell_down_to_target=bool(risk.get("sell_down_to_target", False)),
             reject_fallback=bool(risk.get("reject_fallback", False)),
+            # 调仓规则（缺陷 FC）：模拟盘此前没有这两个入口，只能吃引擎默认 0.0/0.0
+            # = 严格 top-N 每次重排，而交付口径是 0.50/0.25。这里**只补入口不改默认**
+            # （默认仍 0.0，历史账户重放逐位不变），需要量产口径的账户在
+            # risk_config 里显式写 no_trade_band / buffer_ratio。
+            buffer_ratio=float(risk.get("buffer_ratio", 0.0) or 0.0),
+            no_trade_band=float(risk.get("no_trade_band", 0.0) or 0.0),
             weight_band=(float(risk["weight_band"])
                          if risk.get("weight_band") is not None else 0.15),
             position_scale=resolve_position_scale(risk),

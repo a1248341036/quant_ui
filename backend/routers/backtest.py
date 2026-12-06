@@ -799,6 +799,10 @@ class SweepRequest(BaseModel):
     strategy: str = "双均线多头 5/20"
     top_n_list: list[int] = [3, 5]  # rolling 训练-测试：训练期候选持仓数
     freq_list: list[str] = ["monthly"]  # rolling 训练-测试：候选调仓频率
+    # 调仓规则（缺陷 FB/FC）：默认取配置中心量产口径，与 /run 主回测同一套；
+    # 显式传 0.0 / 0.0 可回到「严格 top-N、每次重排」的旧口径。
+    buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO
+    no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND
 
 
 class AttributionRequest(BaseModel):
@@ -1176,6 +1180,7 @@ def sweep(req: SweepRequest):
             req.start, req.end, req.capital,
             top_n_list=req.top_n_list, freq_list=req.freq_list,
             n_folds=req.folds,
+            buffer_ratio=req.buffer_ratio, no_trade_band=req.no_trade_band,
         )
         run_id = backtest_archive.save_run(
             kind="sweep",
@@ -1183,6 +1188,8 @@ def sweep(req: SweepRequest):
                 "mode": "rolling", "strategy": req.strategy, "start": req.start,
                 "end": req.end, "capital": req.capital, "folds": req.folds,
                 "top_n_list": req.top_n_list, "freq_list": req.freq_list,
+                "buffer_ratio": req.buffer_ratio,
+                "no_trade_band": req.no_trade_band,
             },
             summary={
                 "mode": "rolling", "strategy": req.strategy,
@@ -1208,6 +1215,7 @@ def sweep(req: SweepRequest):
     windows = walk_forward_factor(
         panel, codes, strat["factor"], strat["ascending"],
         req.start, req.end, req.capital, top_n=req.top_n, n_folds=req.folds,
+        buffer_ratio=req.buffer_ratio, no_trade_band=req.no_trade_band,
     )
     run_id = backtest_archive.save_run(
         kind="sweep",
@@ -1215,6 +1223,8 @@ def sweep(req: SweepRequest):
             "mode": "factor", "strategy": req.strategy, "start": req.start,
             "end": req.end, "capital": req.capital, "folds": req.folds,
             "top_n": req.top_n,
+            "buffer_ratio": req.buffer_ratio,
+            "no_trade_band": req.no_trade_band,
         },
         summary={
             "mode": "factor", "strategy": req.strategy,
