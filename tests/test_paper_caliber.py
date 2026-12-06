@@ -41,6 +41,8 @@ def test_reference_caliber_comes_from_config_center():
         "bench_basis_cash": str(trading_config.BACKTEST_BENCH_BASIS_CASH),
         # 缺陷 HF：可买板块集合的真源是 `trading_config.GATE_BOARD`（它取自 core.boards）
         "board": str(trading_config.GATE_BOARD),
+        # 缺陷 HI：回测页三处请求模型的默认值就是 `trading_config.AMOUNT_Q`
+        "amount_q": float(trading_config.AMOUNT_Q),
     }
     assert storage.NEW_ACCOUNT_RISK_CALIBER == storage.BACKTEST_REFERENCE_CALIBER
 
