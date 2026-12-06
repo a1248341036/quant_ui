@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**191 个缺陷编号**、**24 条复核问**。
+当前收录：**192 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -212,6 +212,7 @@
 | **HQ** | cost.fee_annual_pct 是百分数（引擎侧已 ×100），而 Backtest.vue 用 pct()、History.vue::costText 用 n*100 ⇒ 年成本显示 100 倍（默认口径 8.15% 印成 815.00%），所有降本实验的起点读数是假的 | 已修：format.js::feeAnnualText（百分数口径、缺列「未测」，全仓唯一实现）+ 两个视图改调它 + 单测锁死「视图里不得再 ×100」「feeAnnualText 只有一份」；复现 artifacts\_tmp\probe_hp_cost_unit.py | [:L23603](alphaagent_effect_diagnosis_20261203.md#L23603) |
 | **HR** | QuantStats 报告标题对 fee_annual_pct 再乘 100（backend/routers/backtest.py:2083/2085）⇒ 报告第一行成本读数放大 100 倍；HQ 的静态守卫只扫前端两个视图，把「页面对了」当成「没人乘 100」（纪律 144） | 已修：标题直接格式化百分数 + 新增 test_no_backend_rescales_fee_annual_pct（4 个后端文件参数化）；回归 22 项 | [:L23672](alphaagent_effect_diagnosis_20261203.md#L23672) |
 | **HS** | 实盘推分 _apply_low_price_floor 默认只留当日 close ≤ 10 元的票，而引擎/门禁/回测页/扫描/模拟盘没有任何价格约束（core/ grep min_price / price_floor / 低价 修前命中 0）⇒ raw top10 的 97.8% 被掩掉、top10 重合度中位 0.000、0/530 天一致；三窗 A/B 超额 −38.04/−5.59/−5.87 pp（HAC abs(t) 0.33~0.93，判不动但同号）（纪律 145/146/147） | 已修：trading_config.GATE_PRICE_CEILING=10.0 + 引擎 price_ceiling（默认 0.0 双口径）+ factor_matrix 单一落点 + 门禁 bt_kwargs/ruler + EngineGateCriteria 字段 + spec 范围校验 + 推分 default=None + 三个请求模型与 6 个调用点；语义守卫 B≡C（0.000e+00）、B≠A（6.865e-01）；回归 tests/test_engine_price_ceiling.py（11 项） | [:L23794](alphaagent_effect_diagnosis_20261203.md#L23794) |
+| **HU** | 模拟盘因子回放没有选股池价格上界（git grep price_ceiling HEAD -- core/paper = 0），而页面/门禁/实盘推分默认 10.0 元 ⇒ 同一份因子表达式，页面买不到的票模拟盘照买；PAPER_CALIBER_KEYS 缺登记 ⇒ 差异永远报不出来（纪律 123/145/148） | 已修：口径表登记 + 参照真源 GATE_PRICE_CEILING + DEFAULT_RISK 保持 0.0（存量逐位不变）+ 新账户 10.0 + rebalance 从 caliber 透传 + ETF 例外 0.0 + 3 处老断言同步；回归 tests/test_paper_price_ceiling.py（13 项） | [:L23874](alphaagent_effect_diagnosis_20261203.md#L23874) |
 
 ## 复核清单（§36.7）
 

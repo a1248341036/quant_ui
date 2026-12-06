@@ -23792,3 +23792,83 @@ _apply_low_price_floor(frame, panel, floor=10.0)   # 当日 close > floor 的 (d
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HS** | 实盘推分 `_apply_low_price_floor` 默认只留当日 close ≤ 10 元的票，而引擎/门禁/回测页/扫描/模拟盘**没有任何价格约束**（`core/` grep min_price / price_floor / 低价 修前命中 0）⇒ raw top10 的 97.8% 被掩掉、top10 重合度中位 0.000、0/530 天一致；三窗 A/B 超额 −38.04/−5.59/−5.87 pp（HAC abs(t) 0.33~0.93，判不动但同号）（纪律 145/146/147） | 已修：`trading_config.GATE_PRICE_CEILING=10.0` + 引擎 `price_ceiling`（默认 0.0 双口径）+ `factor_matrix` 单一落点 + 门禁 `bt_kwargs`/`ruler` + `EngineGateCriteria` 字段 + spec 范围校验 + 推分 `default=None` + 三个请求模型与 6 个调用点；语义守卫 B≡C（0.000e+00）、B≠A（6.865e-01）；回归 `tests/test_engine_price_ceiling.py`（11 项） |
+## §70.144 收窄只进了四条腿，第五条（模拟盘因子回放）连入口都没有（缺陷 HU，2026-12-12）
+
+### 一、现象：HS 修完，第三条「执行链路」还是空
+
+HS（§70.143）把「当日 close > 10 元不可买」从**实盘推分**一路补到**回测页 / 对比 / 扫描 /
+事件腿 / 交付门禁**。但仓库里真正会**下单**的链路有三条，HS 只覆盖了两条半：
+
+| 链路 | 谁在窄化候选域 | HS 后 |
+|---|---|---|
+| 实盘推分 `predict_ml_composite` | `_apply_low_price_floor`（默认 10.0） | 原本就有 |
+| 回测页 / 门禁 / 扫描 | `BacktestConfig.price_ceiling` / `EngineGateCriteria.price_ceiling` | 已接 |
+| **模拟盘因子回放 `core/paper/rebalance._run_one_factor`** | **无** | **漏了** |
+
+修前取证（三条各自独立、可复算）：
+
+```
+git grep -c "price_ceiling" HEAD -- core/paper      → 0 个文件命中
+git show HEAD:core/paper/storage.py  | grep price_ceiling → 0
+git show HEAD:core/paper/rebalance.py | grep price_ceiling → 0
+```
+
+即：模拟盘这条链路吃的是引擎 dataclass 默认 `price_ceiling=0.0`（= **不设上界**），
+而 `PAPER_CALIBER_KEYS` 里也没有这个键 ⇒ 按纪律 123，缺登记等于
+「这条差异永远不可能被 `risk_caliber()` 报出来」；按纪律 145，可买集合的收窄必须
+**同时**存在于读数链路与下单链路。这是 HS / HF / GG 之后**同族第四次**。
+
+### 二、谁真的会被咬到：分清「ML 分数回放」与「因子表达式回放」
+
+这条缺陷**不是**「所有模拟盘账户立刻读歪」，量级取决于账户重放的是什么：
+
+- **重放 ML 分数（`pred_demo.parquet`）**：`max(close) = 10.00` 精确落在阈值上（§70.143 二），
+  分数在上游已经被掩过 ⇒ 引擎侧不设上界**碰巧无害**。这是它半年没被发现的第二个原因。
+- **重放因子表达式（`acc["factor"]`，`run_backtest(factor=...)`）与任何未经推分链路的外部
+  分数**：候选域是**全池**，>10 元的票照买 ⇒ 同一份因子、同一天，页面/门禁买不到的名字
+  模拟盘会建仓。这不是「收益差几 pp」，是**两个组合共用一个账户名**。
+
+⇒ 判据不是「改完净值变好」，而是「参数必须存在且生效」（纪律 63/145）。
+本仓库对这类缺陷的处置一贯是：**先把入口补齐 + 差异显式随读数走**，再由使用者决定
+是否重跑历史（与 GI/HI 完全同构）。
+
+### 三、修复：口径表 → 回放入口 → ETF 例外，三处缺一不可
+
+| 位置 | 改动 |
+|---|---|
+| `core/paper/storage.py` | `PAPER_CALIBER_KEYS` 增 `price_ceiling`；`BACKTEST_REFERENCE_CALIBER` 增该键（真源 `trading_config.GATE_PRICE_CEILING`，不写第二份字面量）；`DEFAULT_RISK` 增 **0.0**（= 引擎 dataclass 默认 ⇒ 存量账户全量重放**逐位不变**）；`NEW_ACCOUNT_RISK_CALIBER` 自动获得 10.0 |
+| `core/paper/rebalance.py` | `price_ceiling=0.0 if is_etf else float(caliber["price_ceiling"])` 传进 `run_backtest`，取值走 `caliber` 单一真源（不许第二份 `risk.get(...)`） |
+| `tests/test_paper_price_ceiling.py` | 13 项：口径登记 / 参照真源 / 新账户口径 / 存量划界 / 显式 0.0 是值 / 传参结构守卫 / ETF 例外 / 禁止字面量 |
+| `tests/test_paper_caliber.py` | 3 处「键集合相等」断言同步补 `price_ceiling`（否则新键会静默把老断言变成假绿） |
+
+**ETF 腿为什么必须传 0.0**：10 元是**个股 close** 的门槛（HS 的判据来自实盘推分，
+实盘只推个股）。基金净值量级与个股不可比，且 `/api/backtest/*` 三条 `run_backtest`
+调用点里 ETF 一律 `req.price_ceiling if not _is_etf(req.universe) else 0.0`
+⇒ 模拟盘若给 ETF 套 10 元上界，等于**自己发明一个页面没有的口径**，那是第二个缺陷。
+
+### 四、验收：口径表与结构守卫，而不是净值
+
+- `risk_caliber(None)`（存量账户）现在会**明确报出** `price_ceiling: 0.0 vs 10.0`
+  ——它本来就在报 `buffer_ratio 0.0/0.5`、`no_trade_band 0.0/0.25`、`exclude_st False/True`，
+  这条缺登记时是唯一「看不见」的那个键；
+- `risk_caliber({"price_ceiling": 10.0})` ⇒ 该键从 `differences` 消失（显式对齐可验）；
+- `risk_caliber({"price_ceiling": 0.0})` ⇒ 0.0 **是值**，不许被 `or` 掉成 10.0（红线 2）；
+- 结构守卫：`caliber = risk_caliber(` 必须出现在 `res = run_backtest(` **之前**，
+  且 `rebalance` 里 grep `risk.get("price_ceiling"` 命中最少化（纪律 59：只改默认不传参 = 空转）。
+
+回归：`tests/test_paper_price_ceiling.py`（13 项）+ `tests/test_paper_caliber.py`（同步）；
+`tests/test_paper_amount_q_caliber.py` 一次同一份 `caliber` 契约下 47 项全绿。
+
+### 五、纪律
+
+- **148**：**「可买集合」类的收窄，验收清单要按「链路」列而不是按「页面」列。**
+  HS 修完时看起来全齐（页面/门禁/推分），但仓库里会下单的链路有**三条**，
+  第二条（模拟盘因子回放）在 `core/paper/`——它不叫「页面」，所以每次都被漏掉。
+  正确写法：先 `grep` 出所有「会调 `run_backtest` / 会生成委托」的模块，再逐个问
+  「它拿的是哪套可买集合」（与纪律 76/77 同源，这是它的第三次命中）。
+
+### 六、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HU** | 模拟盘因子回放没有选股池价格上界（`git grep price_ceiling HEAD -- core/paper` = 0），而页面/门禁/实盘推分默认 10.0 元 ⇒ 同一份因子表达式，页面买不到的票模拟盘照买；`PAPER_CALIBER_KEYS` 缺登记 ⇒ 差异永远报不出来（纪律 123/145/148） | 已修：口径表登记 + 参照真源 `GATE_PRICE_CEILING` + `DEFAULT_RISK` 保持 0.0（存量逐位不变）+ 新账户 10.0 + rebalance 从 `caliber` 透传 + ETF 例外 0.0 + 3 处老断言同步；回归 `tests/test_paper_price_ceiling.py`（13 项） |
