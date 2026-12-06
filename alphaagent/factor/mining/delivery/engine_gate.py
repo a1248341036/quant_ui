@@ -372,6 +372,82 @@ def _filter_codes_by_board(
     return kept, board, allowed
 
 
+#: `bt_kwargs` 里**不是口径**的输入：候选域/分数/区间/预取面板。
+#: 出现在这里只因为它们是「喂数据」，换掉它们不是「同一批因子换了一批口径」。
+_ENGINE_NON_CALIBER_KEYS = frozenset({
+    "codes",
+    "factor",
+    "ascending",
+    "start",
+    "end",
+    "external_scores",
+})
+
+#: 只存在于 policy、不进 `bt_kwargs` 的判定侧键（记录用，不影响净值）。
+#: 引擎旋钮不在此列——它们必须从 `bt_kwargs` 派生（缺陷 HY）。
+_POLICY_ONLY_RESULT_KEYS = (
+    "min_am20_yuan",        # 日均成交额硬过滤（在打分层置 NaN，不进引擎签名）
+    "min_positions",
+    "max_positions",
+    "enforce_nav_gates",    # 收益类判据是否裁决
+    "enforce_turnover_gate",
+)
+
+
+def _caliber_value(value: Any) -> Any:
+    """口径值原样留痕：`0` / `False` / `0.0` 都是**值**，不许被压成缺省（红线 2）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return value
+    return value
+
+
+def build_eval_params(
+    bt_kwargs: dict[str, Any],
+    policy: dict[str, Any],
+    val_start: Any,
+    val_end: Any,
+    explicit_keys: set[str] | None = None,
+) -> dict[str, Any]:
+    """从**实际喂给引擎的那一份 kwargs** 派生口径留痕（缺陷 HY，docs §70.148）。
+
+    修前这里是一张手挑的十四元组，从 `policy` 取键：既漏掉真的改变净值的旋钮
+    （`max_swaps` / `exclude_st` / `price_ceiling` / `warmup_days`），又在缺键路径上
+    整条 `continue` 掉（GK 修过一半）。纪律 102：**手挑字段必然漏第 N+1 个**。
+    真源是 `bt_kwargs`——它就是 `run_backtest(**bt_kwargs)` 的入参集合，
+    新增旋钮自动随之进归档，不需要谁记得改这里。
+
+    `*_source` 标签：调用方显式给了 → `"policy"`；否则 → `"config_center"`。
+    `explicit_keys` 必须是**写回生效值之前**的 policy 快照（`run_engine_gate` 会把
+    生效值写回 policy 副本，拿写回后的 policy 判断「谁给的」必然全成 `policy`）。
+    缺键回落值也一律留痕（否则「这个数是 0.50 还是 0.0 算的」永远反推不了）。
+    """
+    explicit = {k for k, v in policy.items() if v is not None} if explicit_keys is None \
+        else set(explicit_keys)
+    out: dict[str, Any] = {}
+    for key, value in bt_kwargs.items():
+        if key in _ENGINE_NON_CALIBER_KEYS:
+            continue
+        out[key] = _caliber_value(value)
+    for key in _POLICY_ONLY_RESULT_KEYS:
+        value = policy.get(key)
+        if value is None:
+            continue
+        out[key] = _caliber_value(value)
+    for key in list(out):
+        if key in explicit:
+            out[f"{key}_source"] = "policy"
+        elif key in bt_kwargs:
+            out[f"{key}_source"] = "config_center"
+    out["window_start"] = str(val_start)
+    out["window_end"] = str(val_end)
+    return out
+
+
 def run_engine_gate(
     panel: pd.DataFrame,
     factor_values: np.ndarray,
@@ -462,6 +538,11 @@ def run_engine_gate(
     因为落盘是附加能力，不能反过来让一次成功的回测变成失败。
     """
     policy = dict(policy or {})  # 副本：缺键回落写回不得污染调用方传入的配置（审计 F-040）
+    # 调用方**自己**给的值（合并前快照，缺陷 GK：eval_params 要靠它标口径来源）。
+    # 缺陷 HY 补充：这张快照必须覆盖**所有**键、且在下面那批 `policy[k] = 生效值`
+    # 写回**之前**取——否则写回会让每个键看起来都像「调用方显式给的」，
+    # `*_source` 标签全部失真（第一版就是这么错的，被 GK 的回归测试逮住）。
+    _explicit_policy_keys = {k for k, v in policy.items() if v is not None}
     # 调用方**自己**给的值（合并前快照，缺陷 GK：eval_params 要靠它标口径来源）
     _buffer_ratio_raw = policy.get("buffer_ratio")
     _no_trade_band_raw = policy.get("no_trade_band")
@@ -927,58 +1008,21 @@ def run_engine_gate(
     # 与批量重采口径下，超额中位差 12.77pp、符号一致率仅 58.6%（rho +0.4577）。
     # 根因无法反推，因为旧产物只存结果不存参数。这里把影响净值结果的执行参数
     # 全量落进返回值，让「这个数字是在什么口径下算出来的」可追溯、可复现。
-    # 显式列举而非 dict(policy)：policy 会带入大量与结果无关的判定阈值，
-    # 且可能含 None；只记真正改变回测行为的键。
-    _RESULT_AFFECTING = (
-        "amount_q",            # 流动性分位下限（§21 实测影响 9.77pp）
-        "capital",             # 资金规模（决定买得起几手）
-        "min_am20_yuan",       # 日均成交额硬过滤
-        "slippage_bps",        # 滑点
-        "max_participation",   # 单票参与率上限
-        "buffer_ratio",        # 缓冲带（保留老仓比例，降换手）
-        "no_trade_band",       # 无交易带（拦截微调）
-        "selection_mode",      # top_n | top_pct（决定下面哪个生效）
-        "selection_pct",
-        "top_n",
-        "freq",
-        "min_positions",
-        "max_positions",
-        "enforce_nav_gates",   # 收益类判据是否裁决
-        "enforce_turnover_gate",
-    )
-    eval_params: dict[str, Any] = {}
-    for _k in _RESULT_AFFECTING:
-        _v = policy.get(_k)
-        if _v is None:
-            continue
-        try:
-            eval_params[_k] = float(_v) if isinstance(_v, (int, float)) and not isinstance(_v, bool) else _v
-        except (TypeError, ValueError):
-            eval_params[_k] = _v
-    eval_params["window_start"] = str(val_start)
-    eval_params["window_end"] = str(val_end)
-    # 缺陷 GK（docs §70.114）：上面那个循环只记 `policy` 里**有**的键，缺键直接 `continue`
-    # ⇒ 「口径可追溯」这条契约在**最常见的缺键路径上恰好失效**：平时靠回落取值的
-    # `buffer_ratio` / `no_trade_band` 在 eval_params 里一个都没有，事后无法分辨
-    # 这条净值是用 0.50/0.25 还是 0.0/0.0 算的。这里改成**无条件记生效值**，
-    # 并标出它的来源（policy 显式 / 配置中心回落）。
-    eval_params["buffer_ratio"] = _buffer_ratio
-    eval_params["no_trade_band"] = _no_trade_band
-    eval_params["buffer_ratio_source"] = (
-        "policy" if _buffer_ratio_raw is not None else "config_center"
-    )
-    eval_params["no_trade_band_source"] = (
-        "policy" if _no_trade_band_raw is not None else "config_center"
-    )
-    # 缺陷 GN（docs §70.115）：基准侧口径无条件留痕 + 来源标签。缺这两行时，归档里
-    # 「超额是相对什么算的」只能靠猜（§47.2 / BU 的另一半）。
-    eval_params["bench_basis_cash"] = _bench_basis
-    eval_params["bench_basis_cash_source"] = (
-        "policy" if _bench_basis_raw is not None else "config_center"
-    )
-    eval_params["adjust_corporate_actions"] = _adjust_ca
-    eval_params["adjust_corporate_actions_source"] = (
-        "policy" if _adjust_ca_raw is not None else "config_center"
+    #
+    # 缺陷 HY（docs §70.148，纪律 102/116）：修前这里是**手挑的 `_RESULT_AFFECTING`
+    # 十四元组**，从 `policy` 里取键 ⇒ 只要有一个引擎旋钮没被想进这个元组，它就从
+    # 归档里消失，而且**事后无法判断该数在哪个口径下算的**。这不是假设：同一个
+    # 元组已经补过三次（GK 补 `buffer_ratio`/`no_trade_band`、GN 补
+    # `bench_basis_cash`/`adjust_corporate_actions`，每次都是「发现某条净值差异反推不了
+    # 才补一行」）。而修前仍然缺 **`max_swaps`（§70.39：=1 等于冻结组合，超额 −25.52pp）、
+    # `exclude_st`（§70.109 GG：超额差 13.86~29.19pp）、`price_ceiling`（§70.143 HS：
+    # raw top10 里 97.8% 的行被它剔掉）、`warmup_days`** 四个真的改变净值的键
+    # ——它们都在 `bt_kwargs` 里，只是没在元组里。
+    # 正解不是再补四行，而是**让真源自己说话**：`bt_kwargs` 就是喂给 `run_backtest`
+    # 的那一份，凡它带的键（除 `codes`/`factor`/区间/外部分数这类非口径输入）
+    # 一律留痕，缺键回落值同样留痕并标来源 ⇒ 以后新增引擎旋钮自动进归档。
+    eval_params = build_eval_params(
+        bt_kwargs, policy, val_start, val_end, explicit_keys=_explicit_policy_keys
     )
 
     # 口径来源标签（docs §33/§36）。纯元数据，不参与判定——只回答「这个数出自
