@@ -605,6 +605,36 @@ class CompareRequest(BaseModel):
     statutory_fee_split: bool = _engine_default("statutory_fee_split")
 
 
+def _cost_payload(cost) -> dict:
+    """把引擎的成本读数规整成 JSON 友好形态并原样带出（缺陷 HM / §70.138）。
+
+    引擎自 §70.137（缺陷 HL）起在两个撮合支路都下发 ``cost``（单位统一为**元**，
+    含 ``fee_total`` / ``fee_annual_pct`` / ``borrow_fee_total`` / ``branch`` /
+    ``fee_basis``），但**修前没有任何 API 返回它、也不进归档 summary** ⇒ 页面
+    与存量 run 都读不到年成本，只能靠「再跑一遍零成本对照相减」才知道付了多少钱
+    （正是纪律 130 记的那个原始场景）。
+
+    这里只做两件事：
+    ①数值统一过 ``services._to_float``（NaN/inf → None，前端不会画炸）；
+    ②``branch`` / ``fee_basis`` / ``fee_basis_note`` 原样保留 —— 现金支路的
+      ``fee`` 不含滑点（滑点折进成交价）、权重支路含点差与滑点，**两列的绝对
+      量级不可比**，口径必须随读数走（纪律 79）。
+
+    ``cost`` 缺失时返回显式的「不可用」而不是空 dict：缺列 ≠ 成本为零。
+    """
+    if not isinstance(cost, dict) or not cost:
+        return {"available": False,
+                "note": "该引擎未上报成本读数（结构性缺列，不代表成本为零）"}
+    out: dict = {}
+    for key, value in cost.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            out[key] = value
+        else:
+            out[key] = services._to_float(value)
+    out["available"] = True
+    return out
+
+
 @router.get("/strategies")
 def strategies(universe: str | None = None):
     """统一策略源：配置池优先，空配置池回退注册表全量。
@@ -928,6 +958,7 @@ def backtest(req: BacktestRequest):
     metrics = {k: services._to_float(v) for k, v in res["metrics"].items()}
     bench_metrics = {k: services._to_float(v)
                      for k, v in res["bench_metrics"].items()}
+    cost = _cost_payload(res.get("cost"))
     nav_points = services.series_to_points(res["nav"])
     bench_points = services.series_to_points(res["bench"])
     dd_points = services.series_to_points(res["drawdown"])
@@ -971,6 +1002,14 @@ def backtest(req: BacktestRequest):
             "excess_sharpe": metrics.get("超额夏普"),
             "max_drawdown": metrics.get("最大回撤"),
             "last_signal_date": last_signal,
+            # 成本口径随 run 落盘（缺陷 HM）：历史 run 里 `fee_total` 缺失即
+            # 「当年没测成本」，与「成本为零」必须能区分开（纪律 79）。
+            "fee_total": cost.get("fee_total"),
+            "fee_annual_pct": cost.get("fee_annual_pct"),
+            "fee_annual_pct_incl_borrow": cost.get("fee_annual_pct_incl_borrow"),
+            "fee_basis": cost.get("fee_basis"),
+            "cost_branch": cost.get("branch"),
+            "cost_available": cost.get("available"),
         },
         data_version=data_version,
     )
@@ -990,6 +1029,8 @@ def backtest(req: BacktestRequest):
         "brinson": brinson,
         "metrics": metrics,
         "bench_metrics": bench_metrics,
+        # 成本读数随响应走（缺陷 HM）：修前 `res["cost"]` 到不了任何消费者。
+        "cost": cost,
         "nav": nav_points,
         "bench": bench_points,
         "drawdown": dd_points,
@@ -1166,6 +1207,9 @@ def backtest_compare(req: CompareRequest):
             "group": strat.get("group", ""),
             "desc": strat.get("desc", ""),
             "metrics": {k: services._to_float(v) for k, v in res["metrics"].items()},
+            # 对比页是「哪个策略好」的决策面：成本不可见时，高换手策略的
+            # 优势会被系统性高估（缺陷 HM，与 FB/FC 同一族口径分叉）。
+            "cost": _cost_payload(res.get("cost")),
             "nav": services.series_to_points(res["nav"]),
             "drawdown": services.series_to_points(res["drawdown"]),
             "holdings": holdings.to_dict(orient="records"),
@@ -1193,6 +1237,8 @@ def backtest_compare(req: CompareRequest):
                 "sharpe": it["metrics"].get("夏普"),
                 "max_drawdown": it["metrics"].get("最大回撤"),
                 "last_signal_date": it["last_signal_date"],
+                "fee_annual_pct": it["cost"].get("fee_annual_pct"),
+                "fee_basis": it["cost"].get("fee_basis"),
             } for it in items],
         },
         data_version=data_version,
@@ -2019,6 +2065,15 @@ def backtest_quantstats(req: BacktestRequest):
     out_path = out_dir / f"quantstats_{safe}_{req.start}_{req.end}_{tag}.html"
     title = (f"{label} · {req.universe} · {req.start}~{req.end} · "
              f"top{req.top_n} / {req.capital:,.0f} / {req.freq} / band {req.no_trade_band}")
+    # 报告标题带成本读数（缺陷 HM）：本报告只有净值曲线，而成本是唯一符号
+    # 已知的量（§70.32/DZ）；不写进来，打开报告的人会把净额当毛额读。
+    _cost = _cost_payload(res.get("cost"))
+    if _cost.get("available") and _cost.get("fee_annual_pct") is not None:
+        title += f" · 年成本 {_cost['fee_annual_pct'] * 100:.2f}%"
+        if _cost.get("fee_annual_pct_incl_borrow") not in (None, _cost.get("fee_annual_pct")):
+            title += f"（含融券 {_cost['fee_annual_pct_incl_borrow'] * 100:.2f}%）"
+        if _cost.get("fee_basis") == "explicit_fees_only":
+            title += " · 仅显式费用（滑点已折进成交价）"
     html_path = quantstats_html(res["nav"], res["bench"], title=title,
                                 out_path=out_path)
     if html_path is None or not html_path.exists():
