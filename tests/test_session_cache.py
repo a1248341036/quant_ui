@@ -143,5 +143,61 @@ def test_session_manager_cache_stats():
     assert stats["current_size"] == 0
 
 
+def test_session_manager_hash_covers_eval_caliber():
+    """缓存键必须覆盖所有改变会话内容的字段（2026-12-06 缺陷：键漏字段 + 调不存在的方法）。
+
+    早先 ``_hash_params`` 只哈希 panel/日期/label/funda，``asset_type`` / ``universe`` /
+    ``focus_facets`` / ``columns`` / ``engine_gate_policy`` 全不在键里 ⇒
+    「同 panel 同区间但股票 vs ETF」「同区间不同评估池」会静默复用第一个会话，
+    IC/覆盖率按错的池与口径算；且它调用 ``req.resolved_test_end()``，而
+    ``SessionCreateRequest`` 上没有这个方法（解析方法在 ``StockEvalContext`` 上）
+    ⇒ 一进建会话路径就 ``AttributeError``。
+    """
+    from alphaagent.factor.mining.schemas import SessionCreateRequest
+
+    manager = SessionManager(max_cached_sessions=3)
+    base = dict(
+        panel_path="cne://",
+        train_start="2020-01-01",
+        train_end="2022-12-31",
+        val_start="2023-01-01",
+        val_end="2024-12-31",
+        label_col="label_1d_open_to_open",
+        include_fundamentals=False,
+    )
+
+    baseline = manager._hash_params(SessionCreateRequest(**base))
+    for field, value in [
+        ("asset_type", "etf"),
+        ("universe", "szcomp"),
+        ("focus_facets", ("price",)),
+        ("columns", ("close", "amount")),
+        ("engine_gate_policy", {"top_n": 10}),
+    ]:
+        other = manager._hash_params(SessionCreateRequest(**base, **{field: value}))
+        assert other != baseline, f"{field} 未进缓存键 ⇒ 不同口径会命中同一会话"
+
+
+def test_session_manager_hash_resolves_dynamic_test_end():
+    """``test_end=None``（动态解析数据源最新交易日）不得让算键崩掉，且与显式日期不同键。"""
+    from alphaagent.factor.mining.schemas import SessionCreateRequest
+
+    manager = SessionManager(max_cached_sessions=3)
+    base = dict(
+        panel_path="cne://",
+        train_start="2020-01-01",
+        train_end="2022-12-31",
+        val_start="2023-01-01",
+        val_end="2024-12-31",
+        label_col="label_1d_open_to_open",
+        include_fundamentals=False,
+    )
+
+    dynamic = manager._hash_params(SessionCreateRequest(**base, test_end=None))
+    assert isinstance(dynamic, str) and len(dynamic) == 16
+    explicit = manager._hash_params(SessionCreateRequest(**base, test_end="2024-12-31"))
+    assert dynamic != explicit
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
