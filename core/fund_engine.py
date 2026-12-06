@@ -7,6 +7,22 @@ from .assets import FUND_NAV_ADAPTER, FUND_NAV_PROFILE
 from .engine import run_backtest
 from .execution import detect_fund_share_class
 
+# 场外基金腿**结构性不吃**的股票腿口径（接口里没有形参是故意的，不是漏项）。
+# 这张表是「基金腿缺哪些旋钮」这件事的唯一真源：路由层的可见告警
+# （`backend.routers.backtest._fund_leg_unsupported`）拿它排除，凡不在这张表里、
+# 又不进 `run_fund_backtest` 形参的引擎参数，一律当作**漏项**报出来（缺陷 GF）。
+#   · `statutory_stamp_duty` / `statutory_fee_split`：印花税只作用于股票，
+#     场外基金走申购费 + 赎回费阶梯（`FundNavExecutionAdapter`）。
+#   · `bench_basis_cash`：o2o / c2c 是「价格表有没有开盘价」的口径问题，
+#     基金面板 `open == close == 净值`（`core.assets.FundNavAdapter`），两者等价。
+#   · `adjust_corporate_actions`：股票腿靠 `adjfactor` 缩放股数（缺陷 EC）；
+#     基金腿没有 adjfactor，分红由 `repair_fund_nav_payouts` 在价格矩阵内
+#     前复权（缺陷 ES），不需要开关。
+FUND_STOCK_ONLY_CALIBERS: frozenset[str] = frozenset({
+    "statutory_stamp_duty", "statutory_fee_split", "bench_basis_cash",
+    "adjust_corporate_actions",
+})
+
 
 def build_fund_panel(nav: pd.DataFrame) -> pd.DataFrame:
     """把场外基金净值序列转成回测引擎可用的最小 panel。
@@ -64,6 +80,10 @@ def run_fund_backtest(
     reject_fallback: bool = False,
     sell_down_to_target: bool = False,
     weight_band: float = 0.15,
+    spread_bps: float = 0.0,
+    min_commission: float = 0.0,
+    impact_coef: float = 0.0,
+    impact_vol: float = 0.02,
     selection_mode: str = "top_n",
     selection_pct: float = 0.10,
     min_positions: int = 1,
@@ -85,6 +105,13 @@ def run_fund_backtest(
     此前**没有**在场外基金入口暴露（缺陷 ET 的同族问题：执行器支持、入口不透传），
     导致基金腿无法做降仓位/免调带实验。``position_scale < 1`` 时引擎会自动
     打开 ``sell_down_to_target``（AGENTS.md 红线 1），这里不重复判断。
+
+    ``spread_bps`` / ``min_commission`` / ``impact_coef`` / ``impact_vol`` 是**执行成本**
+    四参数。场外基金按净值申赎，价差/最低佣金/平方根冲击都**不参与定价**（成交价就是
+    当日净值，成本只走申购费与赎回费阶梯）。但它们必须能传进来 —— 缺陷 ET 给
+    ``FundNavExecutionAdapter`` 加的那句「已忽略」可见告警，修前因为入口没有形参、
+    调用方按旧签名不敢传而**永远不可达**（缺陷 GF / §70.108）：参数被静默丢弃，
+    用户以为成本已计入。现在接进来，非 0 时由适配器打可见告警。
     """
     panel = build_fund_panel(nav)
 
@@ -130,6 +157,13 @@ def run_fund_backtest(
         reject_fallback=reject_fallback,
         sell_down_to_target=sell_down_to_target,
         weight_band=weight_band,
+        # 执行成本四参数（缺陷 GF / §70.108）：场外基金按净值申赎，这四项不参与定价，
+        # 但必须传下去——`FundNavExecutionAdapter` 在非 0 时会打可见告警，
+        # 修前入口没有形参 ⇒ 那句告警永远不可达、参数被静默丢弃。
+        spread_bps=spread_bps,
+        min_commission=min_commission,
+        impact_coef=impact_coef,
+        impact_vol=impact_vol,
         # 选股数量 / 权重 / 波动率目标（缺陷 FY / §70.101）：这三组旋钮此前在**所有**入口
         # 都没有参数位置，基金腿同理。`statutory_*` / `adjust_corporate_actions` /
         # `bench_basis_cash` 不在此列——它们是股票腿专用口径（印花税只作用于股票，

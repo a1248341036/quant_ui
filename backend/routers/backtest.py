@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import inspect
 import json
+import sys
 import pandas as pd
 from pathlib import Path
 import tempfile
@@ -24,7 +26,7 @@ from core.engine import latest_signals, run_backtest
 from core.engine.config import BacktestConfig
 from core import trading_config
 from core.event_engine import run_event_backtest
-from core.fund_engine import run_fund_backtest
+from core.fund_engine import FUND_STOCK_ONLY_CALIBERS, run_fund_backtest
 from core.performance import quantstats_html
 from core.store import normalize_universe
 from core.strategy_pool import resolve_strategy as resolve_pool_strategy
@@ -377,6 +379,119 @@ def _archive_params(req, **derived) -> dict:
 _TAG_IGNORE_KWARGS = frozenset({"fund_names", "industry_map"})
 
 
+# ── 场外基金腿「不支持的旋钮」必须可见（缺陷 GF / §70.108）────────────────────
+#
+# 修前：场外基金腿（`run_fund_backtest`，40 个形参）对股票腿的 50 个可调量**没有位置**，
+# 而 `BacktestRequest` 把它们全暴露给页面。用户在基金回测里设 `chandelier_mult=2`、
+# `min_score=0.5`、`industry_cap=2`、`long_short=True`…. 参数被 pydantic 收下、
+# 存档里也有值，**净值逐位不变、零告警**（纪律 63：参数有值 ≠ 生效）。
+# 同一请求换成股票 universe 就真的生效 —— 于是「同一策略换资产类别比」这件事
+# 在基金腿上是静默的假比较（纪律 62）。
+#
+# 更糟的是 ET 那次修复：`FundNavExecutionAdapter` 拿到非 0 的 spread/min_commission/
+# impact 会打「已忽略」告警，但入口没有形参、调用方按旧签名不敢传 ⇒
+# **那段告警代码永远不可达**（参数有值、告警不触发，纪律 59 的变体）。
+#
+# 现在：告警不靠手挑清单，靠**结构推导** ——
+#   候选集 = 请求模型字段 ∩ `run_backtest` 形参（= 股票腿真能吃的东西）
+#   排除   = 真正传给 `run_fund_backtest` 的 kwargs ∪ `FUND_STOCK_ONLY_CALIBERS`
+#            （后者是基金腿结构上不吃的股票专用口径，唯一真源在 core/fund_engine）
+# 剩下的一律报出来 ⇒ 引擎侧新增一个旋钮、基金腿没跟上，第二天就会自己出现在告警里。
+_FUND_KNOB_NOTES: dict[str, str] = {
+    "chandelier_mult": "ATR 追踪止损要 high/low，基金面板 open==close==净值",
+    "chandelier_period": "ATR 追踪止损要 high/low，基金面板无振幅",
+    "adx_filter": "ADX 要 high/low，基金面板无振幅",
+    "regime_adx": "弱市 regime 降仓依赖 ADX，基金面板无振幅",
+    "regime_scale": "弱市 regime 降仓依赖 ADX，基金面板无振幅",
+    "min_score": "分数门槛还没接到基金腿（股票腿已实现）",
+    "industry_cap": "场外基金没有申万行业映射",
+    "industry_neutral": "场外基金没有申万行业映射",
+    "risk_neutral": "场外基金没有申万行业映射（中性化要行业/风格暴露）",
+    "long_short": "场外基金不能做空",
+    "short_n": "场外基金不能做空",
+    "short_cost_rate": "场外基金不能做空",
+    "use_screener": "regime 因子筛选只在股票腿实现",
+    "screener_lookback": "regime 因子筛选只在股票腿实现",
+    "screener_min_ic": "regime 因子筛选只在股票腿实现",
+    "screener_max_corr": "regime 因子筛选只在股票腿实现",
+    "use_financial": "财务因子字段不在基金面板里",
+}
+
+_ENGINE_PARAM_CACHE: dict[int, tuple[str, ...]] = {}
+
+
+def _engine_param_names(fn) -> tuple[str, ...]:
+    """`run_backtest` 的形参名（缓存：告警在每次请求里都要算）。"""
+    key = id(fn)
+    if key not in _ENGINE_PARAM_CACHE:
+        _ENGINE_PARAM_CACHE[key] = tuple(inspect.signature(fn).parameters)
+    return _ENGINE_PARAM_CACHE[key]
+
+
+def _request_default(req, name):
+    """请求模型字段的默认值（pydantic v2 FieldInfo；拿不到就 None）。"""
+    fields = getattr(type(req), "model_fields", None)
+    if not fields:
+        fields = getattr(type(req), "__fields__", None) or {}
+    field = fields.get(name)
+    if field is None:
+        return None
+    default = getattr(field, "default", None)
+    factory = getattr(field, "default_factory", None)
+    if default is None and factory is not None:
+        try:
+            return factory()
+        except Exception:      # pragma: no cover - 工厂异常不该影响回测
+            return None
+    if type(default).__name__ == "PydanticUndefinedType":
+        return None
+    return default
+
+
+def _fund_leg_unsupported(req, passed: dict,
+                         effective: dict | None = None) -> list[tuple[str, object, str]]:
+    """请求里设了、但**场外基金腿结构上吃不到**的引擎旋钮（缺陷 GF）。
+
+    `passed`：真正传给 `run_fund_backtest` 的 kwargs；`effective`：策略表合并后的
+    生效值（`_merge_strategy_params` 的结果），用于 `long_short` / `adx_filter` /
+    `min_score` / `industry_neutral` 这些「请求里可能留空、由策略定义给值」的量。
+
+    只报**值 ≠ 默认**的项：默认值就是「没设」，不必打扰；显式设成默认值同理。
+    """
+    engine_params = set(_engine_param_names(run_backtest))
+    effective = effective or {}
+    out: list[tuple[str, object, str]] = []
+    for name in _request_field_names(req):
+        if name in passed or name in FUND_STOCK_ONLY_CALIBERS:
+            continue
+        if name not in engine_params:
+            continue          # 路由层自己的字段（universe / strategies / folds …）
+        value = effective[name] if name in effective else getattr(req, name)
+        if value == _request_default(req, name):
+            continue
+        out.append((name, value, _FUND_KNOB_NOTES.get(name, "基金腿入口未接这个旋钮")))
+    return out
+
+
+def _warn_fund_leg_unsupported(req, passed: dict,
+                               effective: dict | None = None) -> list[str]:
+    """把 `_fund_leg_unsupported` 的结果打一行可见告警，返回被丢弃的旋钮名。"""
+    dropped = _fund_leg_unsupported(req, passed, effective)
+    if not dropped:
+        return []
+    detail = "、".join(
+        f"{name}={value if not isinstance(value, float) else format(value, 'g')}——{note}"
+        for name, value, note in dropped
+    )
+    print(
+        f"[fund] 场外基金腿不支持这 {len(dropped)} 个旋钮，本次请求已设置但**不会生效**："
+        f"{detail}。要验这些旋钮请换股票 / ETF universe（缺陷 GF / §70.108）",
+        file=sys.stderr, flush=True,
+    )
+    return [name for name, _, _ in dropped]
+
+
+
 def _tag_value(value):
     """把引擎 kwarg 值规约成稳定、可比、可 JSON 化的对象（口径指纹用）。"""
     if value is None or isinstance(value, (bool, int, float, str)):
@@ -616,7 +731,7 @@ def backtest(req: BacktestRequest):
     etf_cost = _is_etf(req.universe) and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
     
     if is_fund:
-        res = run_fund_backtest(
+        fund_kw = dict(
             nav=data["fund_nav"],
             codes=codes,
             factor="composite" if is_composite else strat["factor"],
@@ -633,6 +748,13 @@ def backtest(req: BacktestRequest):
             limit_flags=False,
             slippage_bps=req.slippage_bps,
             max_participation=req.max_participation,
+            # 执行成本四项（缺陷 GF / §70.108）：场外基金按净值申赎，这四项不参与定价，
+            # 但**必须传下去** —— 适配器在非 0 时会打「已忽略」告警；修前入口没有形参
+            # ⇒ 参数被静默丢弃，那段告警永远不可达。
+            spread_bps=req.spread_bps,
+            min_commission=req.min_commission,
+            impact_coef=req.impact_coef,
+            impact_vol=req.impact_vol,
             max_weight=req.max_weight,
             lot_size=1,
             buy_cost=trading_config.FUND_BUY_COST if fund_cost else req.buy_cost,
@@ -661,6 +783,10 @@ def backtest(req: BacktestRequest):
             vol_target_hi=req.vol_target_hi,
             vol_target_window=req.vol_target_window,
         )
+        # 基金腿结构上吃不到的旋钮必须可见（缺陷 GF / §70.108）：修前它们被
+        # pydantic 收下、进存档，净值逐位不变、零告警（纪律 63）。
+        _warn_fund_leg_unsupported(req, fund_kw, merged)
+        res = run_fund_backtest(**fund_kw)
     else:
         # AlphaAgent 因子模式：从 DSL 求值注入 external_scores
         external_scores = None
@@ -906,7 +1032,7 @@ def backtest_compare(req: CompareRequest):
     for sname in req.strategies:
         strat = _resolve_strategy(sname) or {}
         if is_fund:
-            res = run_fund_backtest(
+            fund_kw = dict(
                 nav=data["fund_nav"], codes=codes, factor=strat["factor"],
                 ascending=strat["ascending"], start=req.start, end=req.end,
                 capital=req.capital, top_n=req.top_n, freq=req.freq,
@@ -914,9 +1040,12 @@ def backtest_compare(req: CompareRequest):
                 warmup_days=req.warmup_days, cash_mode=req.cash_mode,
                 limit_flags=False, slippage_bps=req.slippage_bps,
                 max_participation=req.max_participation,
-                # 执行成本四参数里 spread_bps / min_commission 在基金腿**结构性不支持**
-                # （`run_fund_backtest` 签名无此二参数，传了会 TypeError）⇒ 不传，
-                # 与主入口基金腿一致；见 §70.90 遗留项。
+                # 执行成本四项（缺陷 GF / §70.108）：场外基金不参与定价，但要传下去
+                # 才会触发适配器的「已忽略」告警；修前这里按旧签名整组不传。
+                spread_bps=req.spread_bps,
+                min_commission=req.min_commission,
+                impact_coef=req.impact_coef,
+                impact_vol=req.impact_vol,
                 max_weight=req.max_weight, lot_size=1,
                 buy_cost=trading_config.FUND_BUY_COST if fund_cost else req.buy_cost,
                 sell_cost=trading_config.FUND_SELL_COST if fund_cost else req.sell_cost,
@@ -942,6 +1071,9 @@ def backtest_compare(req: CompareRequest):
                 vol_target_hi=req.vol_target_hi,
                 vol_target_window=req.vol_target_window,
             )
+            # 基金腿吃不到的旋钮必须可见（缺陷 GF / §70.108）。
+            _warn_fund_leg_unsupported(req, fund_kw)
+            res = run_fund_backtest(**fund_kw)
         else:
             res = run_backtest(
                 panel=panel, codes=codes, factor=strat["factor"],
@@ -1646,6 +1778,12 @@ def backtest_quantstats(req: BacktestRequest):
             warmup_days=req.warmup_days, cash_mode=req.cash_mode,
             limit_flags=False, slippage_bps=req.slippage_bps,
             max_participation=req.max_participation,
+            # 执行成本四项（缺陷 GF / §70.108）：场外基金按净值申赎、不参与定价，
+            # 但必须传下去才会触发适配器的「已忽略」告警（修前按旧签名整组不传）。
+            spread_bps=req.spread_bps,
+            min_commission=req.min_commission,
+            impact_coef=req.impact_coef,
+            impact_vol=req.impact_vol,
             max_weight=req.max_weight, lot_size=1,
             # 费率与主入口同源（缺陷 FL）：修前无条件取基金默认费率。
             buy_cost=trading_config.FUND_BUY_COST if fund_cost else req.buy_cost,
@@ -1673,6 +1811,8 @@ def backtest_quantstats(req: BacktestRequest):
             vol_target_hi=req.vol_target_hi,
             vol_target_window=req.vol_target_window,
         )
+        # 基金腿吃不到的旋钮必须可见（缺陷 GF / §70.108）：报告页与回测页同一条告警。
+        _warn_fund_leg_unsupported(req, engine_kw)
         res = run_fund_backtest(**engine_kw)
     else:
         # AlphaAgent 因子模式：与主回测入口同一份外部分数（缺陷 FL / §70.90）
