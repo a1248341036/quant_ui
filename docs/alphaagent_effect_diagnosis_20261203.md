@@ -24031,3 +24031,84 @@ return {k: cal[k] for k in PAPER_CALIBER_KEYS if k in params}
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HW** | 「模拟盘 == 回测」的唯一机器判据 `verify_paper_backtest_alignment.py` 手挑 5 个 kwarg 跑对照臂，而模拟盘链路按口径表传 8 个 ⇒ 守卫自身不带口径，`DEFAULT_RISK` 与引擎默认分叉时会把「不成立的对齐」报成 PASS（纪律 102/144 的守卫版） | 已修：`storage.engine_caliber_kwargs()` 从 `PAPER_CALIBER_KEYS ∩ run_backtest 形参` 派生整份口径 kwarg，脚本改为 `**caliber_kw` 并删除手挑的 `amount_q`（否则重复关键字 TypeError），输出新增「对照口径键数 / 与回测页默认一致」两列；回归 `tests/test_paper_alignment_guard.py`（14 项） |
+
+## §70.147 `weight_band` 的默认值从来没生效过：`None` 被读成 0.0（缺陷 HX，2026-12-12）
+
+### 一、发现路径
+
+写完 §70.146 之后顺手把「`or <默认>` 吃掉 0 / None」这条红线（AGENTS 红线 2）做成
+**机器扫描**，扫两个方向：
+
+1. `get(...) or 0.0 / 0 / 1.0 / False / True`：全仓命中 **730** 处，绝大多数是良性
+   （`fee` 缺失当 0 本来就是语义）；
+2. **声明默认与回落默认不一致**：`get(k, A) or B` 且 `A ≠ B`，且 `A` 是**非零/非 False**
+   —— 这一格只有 **3 处真代码**（其余是注释与测试里的示例）：
+
+| 位置 | 声明默认 | 回落 | 判定 |
+|---|---|---|---|
+| `core/engine/simulate.py:392` | `0.15` | `0.0` | **缺陷**：`None` 被吃成 0.0，方向与 0.15 相反 |
+| `backend/alphaagent_service.py:334/335` | `"2"` / `"2.0"` | `0` / `0` | 不是缺陷：0 在这两处就是合法档（0 表示不设上限/不设门槛），且 env 缺失走的是声明默认 |
+| `alphaagent/.../agentscope_run.py:1264` | `8` | `0` | 不是缺陷：`0` 是显式档（阈值 0 语义自洽），缺键仍走 8 |
+
+### 二、缺陷本体
+
+```python
+sell_band = float(getattr(cfg, "weight_band", 0.15) or 0.0)     # 修前
+```
+
+`weight_band` 是**减仓容差带**（`core/engine/config.py:159`：占组合市值的小数，不是
+目标权重的倍数），`0.15` 表示「超出目标 15% 组合市值才卖」，`0.0` 表示「一超目标就卖」。
+两种语义方向相反，而这一行里：
+
+- `cfg.weight_band` 存在且为 `0.0` → 结果 `0.0`（正确，0 是值）；
+- `cfg.weight_band` 为 `None` → `None or 0.0` → **`0.0`（错的：应当走声明默认 0.15）**；
+- 键缺失 → `0.15 or 0.0` → `0.15`（正确）。
+
+也就是说 **`getattr` 里那个 0.15 只在「键缺失」这一种情形生效，而 `None` 这种最常见的
+「没配」形态反而落到最严的一档**。这跟 §70.15（`max_drawdown` 空串被当 0 让阈值变更狠）、
+§70.31（`position_scale` 的 `or 1.0` 把 0.0 变满仓）是同一族的第三次复现：**「没配」与
+「配了最严的那档」被压成同一个结果，且不报错。**
+
+影响面诚实划界：页面/门禁/模拟盘三条链路传的都是 `float`（`BacktestRequest.weight_band:
+float = 0.15`、`paper.rebalance` 用 `if ... is not None else 0.15`），**所以默认口径下的
+净值没有被污染**；能触到的是探针、脚本、`walkforward` 透传、以及任何用
+`dict.get("weight_band")` 拼 cfg 的调用方——它们一旦把 `None` 传下去，读到的就是 0.0，
+而读数上完全看不出来。
+
+### 三、修复
+
+`core/engine/simulate.py` 抽出唯一读取入口（与 `_resolve_scale` 同构）：
+
+```python
+def _resolve_weight_band(cfg) -> float:
+    raw = getattr(cfg, "weight_band", 0.15)
+    if raw is None:
+        return 0.15
+    return float(raw)
+```
+
+三条语义就此分开：**键缺失 → 0.15**、**`None` → 0.15**、**`0.0` → 0.0**。
+
+### 四、验收
+
+`tests/test_engine_weight_band_default.py`（6 项）：键缺失 / `None` 都返回 0.15；
+`0.0` 是值原样返回；显式值透传；**AST 结构守卫**——`core/engine/simulate.py` 里
+`weight_band` 只允许被读一次（注释与 docstring 里的示例不算），且不许再出现
+`getattr(cfg, "weight_band", …) or …` 形状。同批回归 `test_weight_mode` /
+`test_position_scale` / `test_zero_semantic_fallbacks` / `test_sell_down` /
+`test_engine_gate_no_trade_band` 共 56 项全绿。
+
+### 五、纪律
+
+- **152**：「`get(k, A) or B` 且 `A ≠ B`」是**可机器扫描的缺陷指纹**，扫出来只有三种
+  处置：改成 `is None` 判缺、把 `B` 改成 `A`、或在原处写清「0 在这里就是合法档」。
+  这条比「凭经验找 `or 0.0`」有效得多：730 处 `or` 里真正有问题的是**声明默认非零**的
+  那 1 处。
+- **153**：「声明默认」与「回落默认」不一致时，**声明默认往往已经死了**——读代码时
+  看到 `getattr(x, k, 0.15) or 0.0` 要先问「那 0.15 什么时候能生效」。
+
+### 六、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HX** | `core/engine/simulate.py` 用 `float(getattr(cfg, "weight_band", 0.15) or 0.0)` 读减仓容差带 ⇒ `None`（最常见的「没配」）被吃成 **0.0**（一超目标就卖，最严档），与声明默认 0.15 方向相反且静默；`0.15` 只在键缺失时生效。页面/门禁/模拟盘三条链路传 float，默认口径净值未被污染，但探针/脚本/`walkforward` 透传把 `None` 传下去就会读到反向口径 | 已修：抽出 `_resolve_weight_band(cfg)` 作唯一读取入口（`None`→0.15、`0.0`→0.0、键缺失→0.15），调用点改为 helper；回归 `tests/test_engine_weight_band_default.py`（6 项，含 AST 单读路径守卫） |

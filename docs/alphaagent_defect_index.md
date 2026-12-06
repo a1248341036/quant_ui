@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**194 个缺陷编号**、**24 条复核问**。
+当前收录：**195 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -215,6 +215,7 @@
 | **HU** | 模拟盘因子回放没有选股池价格上界（git grep price_ceiling HEAD -- core/paper = 0），而页面/门禁/实盘推分默认 10.0 元 ⇒ 同一份因子表达式，页面买不到的票模拟盘照买；PAPER_CALIBER_KEYS 缺登记 ⇒ 差异永远报不出来（纪律 123/145/148） | 已修：口径表登记 + 参照真源 GATE_PRICE_CEILING + DEFAULT_RISK 保持 0.0（存量逐位不变）+ 新账户 10.0 + rebalance 从 caliber 透传 + ETF 例外 0.0 + 3 处老断言同步；回归 tests/test_paper_price_ceiling.py（13 项） | [:L23874](alphaagent_effect_diagnosis_20261203.md#L23874) |
 | **HV** | 硬换手上限 max_swaps 在页面（BacktestRequest）、门禁（bt_kwargs）都有入口，模拟盘因子回放连键都没有（DEFAULT_RISK 无此键、run_backtest 不传）⇒ 账户存档写 max_swaps 静默无效；而 max_swaps=1 等于冻结组合（§70.39 两窗超额 −25.52/−15.50pp），是「有 A/B 实证会改读数」的旋钮（纪律 63/123） | 已修：口径表登记 + 参照真源 GATE_MAX_SWAPS + DEFAULT_RISK 保持 0（存量为入口缺失，非分叉）+ rebalance 从 caliber 透传；同时新增 tests/test_paper_knob_parity.py 把三路对表固化成结构守卫，23 个刻意不接的旋钮逐条写理由；回归 test_paper_max_swaps.py（10 项）+ test_paper_knob_parity.py（9 项） | [:L23967](alphaagent_effect_diagnosis_20261203.md#L23967) |
 | **HW** | 「模拟盘 == 回测」的唯一机器判据 verify_paper_backtest_alignment.py 手挑 5 个 kwarg 跑对照臂，而模拟盘链路按口径表传 8 个 ⇒ 守卫自身不带口径，DEFAULT_RISK 与引擎默认分叉时会把「不成立的对齐」报成 PASS（纪律 102/144 的守卫版） | 已修：storage.engine_caliber_kwargs() 从 PAPER_CALIBER_KEYS ∩ run_backtest 形参 派生整份口径 kwarg，脚本改为 caliber_kw 并删除手挑的 amount_q（否则重复关键字 TypeError），输出新增「对照口径键数 / 与回测页默认一致」两列；回归 tests/test_paper_alignment_guard.py（14 项） | [:L24033](alphaagent_effect_diagnosis_20261203.md#L24033) |
+| **HX** | core/engine/simulate.py 用 float(getattr(cfg, "weight_band", 0.15) or 0.0) 读减仓容差带 ⇒ None（最常见的「没配」）被吃成 0.0（一超目标就卖，最严档），与声明默认 0.15 方向相反且静默；0.15 只在键缺失时生效。页面/门禁/模拟盘三条链路传 float，默认口径净值未被污染，但探针/脚本/walkforward 透传把 None 传下去就会读到反向口径 | 已修：抽出 _resolve_weight_band(cfg) 作唯一读取入口（None→0.15、0.0→0.0、键缺失→0.15），调用点改为 helper；回归 tests/test_engine_weight_band_default.py（6 项，含 AST 单读路径守卫） | [:L24114](alphaagent_effect_diagnosis_20261203.md#L24114) |
 
 ## 复核清单（§36.7）
 
