@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **127 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **128 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.6k 行，§1–§70.78）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.7k 行，§1–§70.79）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -522,6 +522,29 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   否则缺失会被写成合法取值。
   复现 `artifacts\_tmp\probe_eq_merge.py`（真实缓存并集 + 尾部告警）/ `probe_fa_span.py`；
   回归 `tests/test_panel_st_backfill.py`（7 项，含 `test_backfill_keeps_panel_own_st_flag`）。
+- **页面/API 回测的调仓规则与交付门禁不是同一套（§70.79，缺陷 FB；2026-12-06 已修）**：
+  `no_trade_band` / `buffer_ratio` 在 `backend/routers/backtest.py` 的请求模型里**一个字段都没有**
+  （修前 grep 命中 **0**）⇒ 页面一直吃 `core/engine/config.py` 的 dataclass 默认 **0.0 / 0.0**
+  （严格 top-N、每次重排），而交付门禁 `EngineGateCriteria:356-357` 与 docs 全部头条 A/B
+  （`probe_ec_engine.BASE`）是 **0.50 / 0.25**。同族缺字段还有 `position_scale` / `max_swaps` /
+  `reject_fallback` / `sell_down_to_target` / `weight_band`。
+  **三窗实测（`probe_fb_band0.py`，只改 band）**：量产口径 vs 页面旧口径 年化
+  **+14.41 / +3.76 / +3.21 pp**、年费率 **−0.83 / −1.75 / −1.11 pp**、换手
+  0.211→0.202 / 0.107→0.089 / 0.154→0.137，**3/3 窗同向为正且毛超额都变高**（成本降、收益不降）；
+  拒单 697/2697/4461 → 280/475/1378，名数几乎不变（9.94→9.62、10.00→9.90）⇒ 差别全在「换不换」
+  不在「买不买得起」。差值 HAC t 只有 **+0.58~+1.66（0/3 窗 ≥2）** ⇒ 量级判不动，
+  走纪律⑨「多窗同向」通路，与 §70.46 同性质；探针面板缺 `adjfactor`（EC 未生效），
+  对高换手臂更不利 ⇒ 量级对 0.25 臂保守。
+  **修复**：`core/trading_config.py` 新增 `BACKTEST_BUFFER_RATIO=0.50` /
+  `BACKTEST_NO_TRADE_BAND=0.25` / `BACKTEST_SELL_DOWN_TO_TARGET=False`；两个请求模型补 7 个
+  （对比页 4 个）字段；**6 条引擎调用点全部透传**（backtest/compare/quantstats × 股票/基金）；
+  `core/fund_engine.py::run_fund_backtest` 补 `buffer_ratio` 并转交（ET 同族第二次）。
+  **引擎 dataclass 默认仍 0.0/0.0 不动**——探针/回归靠它逐位复现旧口径，双口径是故意的。
+  前端仍不暴露这些输入（本次只让默认值对齐）。
+  **三条纪律**：58 双口径必须收口成配置中心常量 + 注释（谁该传哪个）；
+  59 **只改默认值不传参 = 空转**（验收看调用点有没有带 kwarg，本条的 AST 结构守卫就是它）；
+  60 「页面 = 生产」是断言，要能被 grep 证伪（修前命中数是 0）。
+  回归 `tests/test_backtest_router_knobs.py`（6 项）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；
