@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**193 个缺陷编号**、**24 条复核问**。
+当前收录：**194 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -214,6 +214,7 @@
 | **HS** | 实盘推分 _apply_low_price_floor 默认只留当日 close ≤ 10 元的票，而引擎/门禁/回测页/扫描/模拟盘没有任何价格约束（core/ grep min_price / price_floor / 低价 修前命中 0）⇒ raw top10 的 97.8% 被掩掉、top10 重合度中位 0.000、0/530 天一致；三窗 A/B 超额 −38.04/−5.59/−5.87 pp（HAC abs(t) 0.33~0.93，判不动但同号）（纪律 145/146/147） | 已修：trading_config.GATE_PRICE_CEILING=10.0 + 引擎 price_ceiling（默认 0.0 双口径）+ factor_matrix 单一落点 + 门禁 bt_kwargs/ruler + EngineGateCriteria 字段 + spec 范围校验 + 推分 default=None + 三个请求模型与 6 个调用点；语义守卫 B≡C（0.000e+00）、B≠A（6.865e-01）；回归 tests/test_engine_price_ceiling.py（11 项） | [:L23794](alphaagent_effect_diagnosis_20261203.md#L23794) |
 | **HU** | 模拟盘因子回放没有选股池价格上界（git grep price_ceiling HEAD -- core/paper = 0），而页面/门禁/实盘推分默认 10.0 元 ⇒ 同一份因子表达式，页面买不到的票模拟盘照买；PAPER_CALIBER_KEYS 缺登记 ⇒ 差异永远报不出来（纪律 123/145/148） | 已修：口径表登记 + 参照真源 GATE_PRICE_CEILING + DEFAULT_RISK 保持 0.0（存量逐位不变）+ 新账户 10.0 + rebalance 从 caliber 透传 + ETF 例外 0.0 + 3 处老断言同步；回归 tests/test_paper_price_ceiling.py（13 项） | [:L23874](alphaagent_effect_diagnosis_20261203.md#L23874) |
 | **HV** | 硬换手上限 max_swaps 在页面（BacktestRequest）、门禁（bt_kwargs）都有入口，模拟盘因子回放连键都没有（DEFAULT_RISK 无此键、run_backtest 不传）⇒ 账户存档写 max_swaps 静默无效；而 max_swaps=1 等于冻结组合（§70.39 两窗超额 −25.52/−15.50pp），是「有 A/B 实证会改读数」的旋钮（纪律 63/123） | 已修：口径表登记 + 参照真源 GATE_MAX_SWAPS + DEFAULT_RISK 保持 0（存量为入口缺失，非分叉）+ rebalance 从 caliber 透传；同时新增 tests/test_paper_knob_parity.py 把三路对表固化成结构守卫，23 个刻意不接的旋钮逐条写理由；回归 test_paper_max_swaps.py（10 项）+ test_paper_knob_parity.py（9 项） | [:L23967](alphaagent_effect_diagnosis_20261203.md#L23967) |
+| **HW** | 「模拟盘 == 回测」的唯一机器判据 verify_paper_backtest_alignment.py 手挑 5 个 kwarg 跑对照臂，而模拟盘链路按口径表传 8 个 ⇒ 守卫自身不带口径，DEFAULT_RISK 与引擎默认分叉时会把「不成立的对齐」报成 PASS（纪律 102/144 的守卫版） | 已修：storage.engine_caliber_kwargs() 从 PAPER_CALIBER_KEYS ∩ run_backtest 形参 派生整份口径 kwarg，脚本改为 caliber_kw 并删除手挑的 amount_q（否则重复关键字 TypeError），输出新增「对照口径键数 / 与回测页默认一致」两列；回归 tests/test_paper_alignment_guard.py（14 项） | [:L24033](alphaagent_effect_diagnosis_20261203.md#L24033) |
 
 ## 复核清单（§36.7）
 

@@ -23965,3 +23965,69 @@ HU 是页面默认 10.0 / 模拟盘 0.0 的**真分叉**。两类必须分开写
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HV** | 硬换手上限 `max_swaps` 在页面（`BacktestRequest`）、门禁（`bt_kwargs`）都有入口，模拟盘因子回放**连键都没有**（`DEFAULT_RISK` 无此键、`run_backtest` 不传）⇒ 账户存档写 `max_swaps` 静默无效；而 `max_swaps=1` 等于冻结组合（§70.39 两窗超额 −25.52/−15.50pp），是「有 A/B 实证会改读数」的旋钮（纪律 63/123） | 已修：口径表登记 + 参照真源 `GATE_MAX_SWAPS` + `DEFAULT_RISK` 保持 0（存量为入口缺失，非分叉）+ rebalance 从 `caliber` 透传；同时新增 `tests/test_paper_knob_parity.py` 把三路对表固化成结构守卫，23 个刻意不接的旋钮逐条写理由；回归 `test_paper_max_swaps.py`（10 项）+ `test_paper_knob_parity.py`（9 项） |
+
+## §70.146 「模拟盘 == 回测」的守卫自己不带口径（缺陷 HW，2026-12-12）
+
+### 一、修 §70.145 时顺着问的一个问题
+
+§70.145 把「页面有入口、模拟盘没有」的旋钮逐个对齐到 23 条之后，剩下的守卫是
+`scripts/verify_paper_backtest_alignment.py`——它是全仓**唯一**一条机器判据，
+用来回答「模拟盘净值能不能和回测净值同表」。打开它看到的是：
+
+```python
+res = run_backtest(panel, codes, s["factor"], s["ascending"], start, end,
+                   50000, 3, freq, amount_q=0.2, warmup_days=400,
+                   cash_mode=True, limit_flags=True, max_weight=0.5)   # 5 个 kwarg
+```
+
+而模拟盘那条链路（`core/paper/rebalance.py`）按 `PAPER_CALIBER_KEYS` 实际传了
+**8 个口径键**（`buffer_ratio` / `no_trade_band` / `exclude_st` /
+`adjust_corporate_actions` / `bench_basis_cash` / `amount_q` / `price_ceiling` /
+`max_swaps`）。也就是说：**守卫的两条臂从同一个「对齐」概念出发，却各自手挑字段。**
+这与纪律 102 是同一个病，但后果更重——业务代码漏字段会让某个旋钮静默无效，
+**守卫漏字段会把「不成立的对齐」报成 PASS**。修前它之所以还能 PASS，纯粹是运气：
+`DEFAULT_RISK` 恰好在那几个键上与引擎 dataclass 默认相同（两者都是 legacy 值）。
+而 `NEW_ACCOUNT_RISK_CALIBER` 一旦真的被写进新账户（0.50 / 0.25 / True / 10.0），
+同一份脚本立刻变成「拿 A 规则跑、用 B 规则比」，输出 `FAIL` 而没有任何人能看出
+FAIL 来自守卫自己。
+
+### 二、修法：对照臂的口径从口径表派生，不手挑
+
+`core/paper/storage.py` 新增 `engine_caliber_kwargs(risk_config)`：
+
+```python
+params = inspect.signature(run_backtest).parameters
+cal = risk_caliber(risk_config)
+return {k: cal[k] for k in PAPER_CALIBER_KEYS if k in params}
+```
+
+三个性质让它可以长期不动：①键集合自动派生（新增口径键不用回来改，`board` 这类
+非引擎形参的键自动跳过）；②值取自 `risk_caliber()`，天然带「账户覆盖 > 默认」的合并
+顺序与 `None` 归一，`0`/`False` 是值不会被吃掉（AGENTS 红线 2）；③调用方只剩一个
+`**caliber_kw`，重复关键字那种低级错误（脚本里原本还有一句 `amount_q=0.2`）在测试里
+直接炸。
+
+脚本同时新增两列随读数走（纪律 79）：`对照口径键数`（现在是 8）与
+`与回测页默认一致`。⇒ **PASS 从此写明它是在哪套口径上对齐的**，看到 PASS 不会
+再误以为「所有旋钮都比过了」。
+
+### 三、验收
+
+`tests/test_paper_alignment_guard.py`（14 项）：helper 覆盖
+`PAPER_CALIBER_KEYS ∩ run_backtest 形参` 的**全部**键且都是合法形参；账户覆盖值真的
+出现在对照臂里；`0`/`False` 不被当缺；8 个有 A/B 实证的键一个不少；
+脚本里 `run_backtest` 调用必须展开 `caliber_kw`、**不许**再手挑口径键（AST 检查）；
+脚本必须 import 该 helper；输出必须带口径两列。
+
+### 四、纪律
+
+- **151**：**守卫、探针、对照臂的入参必须从被守护对象的真源派生，不许各自挑一份。**
+  纪律 144 说「守卫必须覆盖全部消费者」，这里补上更狠的一条：守卫**自己的入参**
+  也在「消费者」之列。判断方法很简单——把守卫的 kwarg 列表与被守护链路的 kwarg 列表
+  并排写出来，若两者不是同一来源，那个守卫的结论就不成立（本例修前 5 vs 8）。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HW** | 「模拟盘 == 回测」的唯一机器判据 `verify_paper_backtest_alignment.py` 手挑 5 个 kwarg 跑对照臂，而模拟盘链路按口径表传 8 个 ⇒ 守卫自身不带口径，`DEFAULT_RISK` 与引擎默认分叉时会把「不成立的对齐」报成 PASS（纪律 102/144 的守卫版） | 已修：`storage.engine_caliber_kwargs()` 从 `PAPER_CALIBER_KEYS ∩ run_backtest 形参` 派生整份口径 kwarg，脚本改为 `**caliber_kw` 并删除手挑的 `amount_q`（否则重复关键字 TypeError），输出新增「对照口径键数 / 与回测页默认一致」两列；回归 `tests/test_paper_alignment_guard.py`（14 项） |
