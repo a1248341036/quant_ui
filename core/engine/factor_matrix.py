@@ -11,6 +11,8 @@ from .factors import (
     _inject_pred_factor,
     _ensure_ma_cross_factor,
     build_composite_factor,
+    matrix_coverage,
+    _warn_score_coverage,
 )
 from ..industry import lookup_industry
 from ..screener import screen_factors, ScreenerConfig
@@ -165,6 +167,12 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
             from ..performance import factor_quality
             quality = factor_quality(fmat_frame, close, horizon=20, groups=5,
                                      min_n=10, adjfactor=adjf)
+        # 缺陷 JA（§70.161）：最终分数矩阵的覆盖画像。Screener 支路的 fmat 在
+        # 非信号日恒 NaN（得分只写在信号日行上），所以这里量它与主支路同义。
+        score_cov = matrix_coverage(fmat, index=close_df.index,
+                                    reading_start=prep.get("start_ts"))
+        score_cov["used"] = True
+        _warn_score_coverage(score_cov, "screener")
         return {
             "fmat": fmat,
             "quality": quality,
@@ -172,6 +180,7 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
             "_risk_names": [],
             "screener_log": screener_log,
             "pred_coverage": pred_cov,
+            "score_coverage": score_cov,
         }
 
     if factor_weights:
@@ -267,6 +276,15 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
                                     dtype=bool)
             fmat = np.where(too_pricey, np.nan, np.array(fmat, dtype=float, copy=True))
 
+    # 缺陷 JA（§70.161）：最终分数矩阵的覆盖画像——**所有**支路（单因子 / 多因子 /
+    # 中性化 / ST / 价格上界）在上面都把 fmat 装配完、掩码落完之后，这里量一次。
+    # 与 `pred_coverage` 分两层：素材有分数 ≠ 最终矩阵有分数（长窗口因子在窗口开头
+    # 必然全空，而它根本不经过 pred 那条路）。
+    score_cov = matrix_coverage(fmat, index=close.index,
+                                reading_start=prep.get("start_ts"))
+    score_cov["used"] = True
+    _warn_score_coverage(score_cov, str(factor))
+
     return {
         "fmat": fmat,
         "quality": quality,
@@ -274,4 +292,5 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
         "_risk_names": _risk_names,
         "screener_log": [],
         "pred_coverage": pred_cov,
+        "score_coverage": score_cov,
     }

@@ -1068,6 +1068,10 @@ def backtest(req: BacktestRequest):
         # 缺陷 HG（§70.159）：pred 分数覆盖画像（两端缺口/占比）。修前覆盖守卫只打
         # stderr，「占比 63.3% 但前 1.15 年全空」这类读数在页面上完全看不出来。
         "pred_coverage": res.get("pred_coverage"),
+        # 缺陷 JA（§70.161）：**最终分数矩阵**的覆盖画像（占比 / 两端缺口 / 首个有效日）。
+        # 与上一行分两层：pred 说的是「素材有没有」，这里说的是「落点有没有」——
+        # 长窗口因子（如 `ma_cross10_500`）在窗口开头必然全空，根本不经过 pred。
+        "score_coverage": res.get("score_coverage"),
     }
 def backtest_compare(req: CompareRequest):
     if not req.strategies:
@@ -1479,6 +1483,8 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
     # 缺陷 HG（§70.159）：这份名单可能来自陈旧的 pred（右端比面板早几天），
     # 覆盖画像与名单同响应下发，页面才能标出「名单日期」与「面板日期」的差。
     sig_cov: dict = {"used": False}
+    # 缺陷 JA（§70.161）：落点覆盖（最后一个截面有几只票有分数）与 pred 覆盖分开两栏。
+    sig_score_cov: dict = {"used": False}
     sig, sig_date = latest_signals(
         panel, codes,
         "composite" if is_composite else strat["factor"],
@@ -1491,6 +1497,7 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         use_financial=use_financial,
         asset_type=_asset_type,
         coverage_out=sig_cov,
+        score_cov_out=sig_score_cov,
     )
     nm = services.get_name_map()
     if _is_fund(universe):
@@ -1504,6 +1511,10 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         "ascending": False if is_composite else strat["ascending"],
         "composite": is_composite,
         "pred_coverage": sig_cov,
+        # 缺陷 JA（§70.161）：名单空不空是「落点」的事——`last_row_finite=0`
+        # 说明最后那个截面**一只票都没有分数**（因子窗口太长 / 掩码剔空），
+        # 而 `pred_coverage` 可能显示全覆盖（pred 根本不是这个名单的素材）。
+        "score_coverage": sig_score_cov,
         "items": items,
     }, None
 

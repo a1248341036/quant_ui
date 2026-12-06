@@ -64,6 +64,9 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
     # 缺陷 HG（§70.159）：pred 分数相对窗口的覆盖画像（两端缺口/占比）。
     # 缺键 ⇒ None（老调用方/老 fctx 没这一项），与「用了 pred 且全覆盖」可区分。
     pred_coverage = fctx.get("pred_coverage")
+    # 缺陷 JA（§70.161）：**最终分数矩阵**的覆盖画像（与 pred 素材层是两件事）。
+    # 缺键 ⇒ None，同 pred_coverage。
+    score_coverage = fctx.get("score_coverage")
 
     exec_in_out = sorted(e for e in exec_set if e > 0)
     last_signal_date = dates[exec_in_out[-1] - 1] if exec_in_out else None
@@ -236,6 +239,8 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         # 缺陷 HG（§70.159）：pred 覆盖画像随读数走。`None` = 本引擎版本没产出
         # （不是「全覆盖」）；`used=False` = 本次读数没用 pred。
         "pred_coverage": pred_coverage,
+        # 缺陷 JA（§70.161）：最终分数矩阵的覆盖画像（占比 / 两端缺口 / 首个有效日）。
+        "score_coverage": score_coverage,
     }
 
 
@@ -248,7 +253,14 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
                    use_financial: bool = False,
                    adx_filter: float | None = None,
                    asset_type: str = "stock",
-                   coverage_out: dict | None = None) -> pd.DataFrame:
+                   coverage_out: dict | None = None,
+                   score_cov_out: dict | None = None) -> pd.DataFrame:
+    """最新一期的选股名单。
+
+    `coverage_out`：pred 素材的覆盖画像（缺陷 HG）。
+    `score_cov_out`：**落点**覆盖——最后一个截面有几只票有分数（缺陷 JA）。
+    两者分开：名单为空可能是「pred 停在旧日期」，也可能是「因子窗口长于历史」。
+    """
     sub = panel[panel["code"].isin(codes)].copy()
 
     cal = pd.DatetimeIndex(sorted(sub["date"].unique()))
@@ -316,6 +328,15 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
         factor = "composite"
     else:
         row = factors[factor].iloc[-1]
+    # 缺陷 JA（§70.161）：名单链路的「落点覆盖」= 最后一个截面有几只票有分数。
+    # 名单为空时页面只显示「无信号」，读不出是「当天全池被掩码剔空」还是
+    # 「因子窗口长于历史长度」——这两个的处置完全不同，必须随名单一起交出去。
+    if score_cov_out is not None:
+        _row_vals = np.asarray(row.to_numpy(), dtype=float)
+        score_cov_out["last_date"] = last_date
+        score_cov_out["last_row_finite"] = int(np.isfinite(_row_vals).sum())
+        score_cov_out["last_row_total"] = int(_row_vals.size)
+        score_cov_out["factor"] = str(factor)
     am_row = am20.iloc[-1]
     turn_row = turnover.iloc[-1]
     close_row = close.iloc[-1]

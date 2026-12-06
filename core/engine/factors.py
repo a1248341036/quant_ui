@@ -24,32 +24,61 @@ PRED_MIN_DAY_COVERAGE = 0.5
 PRED_MAX_HEAD_GAP_DAYS = 5
 PRED_MAX_TAIL_GAP_DAYS = 5
 
+# 缺陷 JA（§70.161）：同一套守卫此前只装在 **pred 素材**这一条路上，而「最终分数
+# 矩阵」在**任何**因子路径上都会整段为空——因子的滚动窗口比 `warmup_days` 长时
+# （`ma_cross10_500` 要 500 个交易日、预热 250），读数窗口开头就有一大段全 NaN，
+# 引擎把 NaN 读作「不可选」⇒ 不建仓、净值平线。实测 2023-05~2026-06：
+# 有分数日占比 **56.3%**、头缺口 **334 个交易日**、零成交日 335 天，
+# **一条告警都不打**；同一时段的短窗口因子（`mom20`）是 100% / 0 天。
+# ⇒ 占比、两端缺口这三把尺子在「落点层」必须再量一次：素材有分数不等于最终矩阵
+# 有分数（枚举口径与掩码都在素材之后才作用）。
+SCORE_MIN_DAY_COVERAGE = 0.5
+SCORE_MAX_HEAD_GAP_DAYS = 5
+SCORE_MAX_TAIL_GAP_DAYS = 5
 
-def pred_coverage(pred: pd.DataFrame,
-                  reading_start=None) -> dict:
-    """pred 分数矩阵相对回测窗口的覆盖画像（含两端缺口）。
 
+def matrix_coverage(mat, index=None, reading_start=None) -> dict:
+    """分数矩阵相对读数窗口的覆盖画像（含两端缺口）。
+
+    一份实现两处共用（纪律 185：同一标识符两端归一必须共用函数）：
+    `pred_coverage` 量的是 pred **素材**，`score_coverage` 量的是**最终分数矩阵**
+    （所有枚举/掩码落完之后）。两者返回的键完全一致，可以直接对读。
+
+    `mat`：DataFrame，或 ndarray + `index`（引擎内部 fmat 是裸 ndarray）。
     `reading_start`：读数起点（预热段之后的第一个净值日）。给了就只量**会被读数
-    用到的那一段**——预热段缺分数无害（pred 不需要历史窗口），把它算进缺口会让
-    「窗口内缺 281 天」被写成「缺 446 天」，两段混在一起（纪律 161：同一窗口）。
+    用到的那一段**——预热段缺分数无害，把它算进缺口会让「窗口内缺 281 天」被写成
+    「缺 446 天」，两段混在一起（纪律 161：同一窗口）。
 
-    返回的键就是落进 `result["pred_coverage"]` 的那一份（纪律 79：读数要能自带
-    「这段有没有信号」）：
+    返回（落进 `result["score_coverage"]` / `result["pred_coverage"]`）：
       `window_start` / `window_end` 量覆盖用的首末交易日
       `covered_days` / `total_days` / `ratio` 有分数的交易日个数与占比
       `first_covered` / `last_covered` 首末有分数日（全 NaN 时为 None）
       `head_gap_days` / `tail_gap_days` 窗口首/末到首个/末个有分数日之间的交易日数
       `warmup_excluded_days` 因早于 `reading_start` 而未计入的交易日数
+
+    「有分数」= 该行**至少一个**有限值。`inf` 不算：引擎的选择器只认有限值
+    （`np.isfinite`），`inf` 排出来的名次是垃圾（§70.55 的 `open=0` 事故）。
     """
+    if isinstance(mat, pd.DataFrame):
+        idx = mat.index
+        arr = np.asarray(mat.to_numpy(), dtype=float)
+    else:
+        arr = np.asarray(mat, dtype=float)
+        if index is None:
+            raise ValueError("matrix_coverage 收到 ndarray 时必须同时给 index")
+        idx = pd.DatetimeIndex(index)
+    if len(idx) != arr.shape[0]:
+        raise ValueError(
+            f"matrix_coverage 行列不对齐：index {len(idx)} 行 vs 矩阵 {arr.shape[0]} 行")
     warmup_excluded = 0
-    if reading_start is not None and len(pred.index):
-        mask = pred.index >= pd.Timestamp(reading_start)
+    if reading_start is not None and len(idx):
+        mask = np.asarray(idx >= pd.Timestamp(reading_start), dtype=bool)
         if not mask.all():
             warmup_excluded = int((~mask).sum())
-            pred = pred.loc[mask]
-    idx = pred.index
+            idx = idx[mask]
+            arr = arr[mask]
     total = int(len(idx))
-    has = pred.notna().any(axis=1) if total else pd.Series(dtype=bool)
+    has = np.isfinite(arr).any(axis=1) if total else np.zeros(0, dtype=bool)
     covered = int(has.sum()) if total else 0
     out = {
         "window_start": None if not total else idx[0],
@@ -65,13 +94,18 @@ def pred_coverage(pred: pd.DataFrame,
     }
     if not covered:
         return out
-    good = idx[has.to_numpy()]
+    good = idx[has]
     out["first_covered"] = good[0]
     out["last_covered"] = good[-1]
     # 缺口按**交易日**数，不按日历天：年化与 SE 都按交易日算（纪律 BB）。
     out["head_gap_days"] = int((idx < good[0]).sum())
     out["tail_gap_days"] = int((idx > good[-1]).sum())
     return out
+
+
+def pred_coverage(pred: pd.DataFrame, reading_start=None) -> dict:
+    """pred 分数矩阵的覆盖画像（`matrix_coverage` 的 DataFrame 入口，旧名保留）。"""
+    return matrix_coverage(pred, reading_start=reading_start)
 
 
 def _compute_atr(high: pd.DataFrame, low: pd.DataFrame, close: pd.DataFrame,
@@ -280,6 +314,50 @@ def _warn_pred_coverage(cov: dict) -> None:
             f"（{last.date()} 之后到 {cov['window_end'].date()} 无分数，"
             f"阈值 {PRED_MAX_TAIL_GAP_DAYS}）——这段组合冻结在最后一份名单上，"
             "而「最近一周名单」正的就在这几天。请重推 data/stock/pred_demo.parquet。",
+            file=sys.stderr)
+
+
+def _warn_score_coverage(cov: dict, label: str) -> None:
+    """最终分数矩阵的覆盖告警（缺陷 JA）。
+
+    `label` = 因子名/模式名，让告警能直接定位到「哪个旋钮设错了」。
+    与 `_warn_pred_coverage` 同样的四段结构、各自独立阈值：pred 段说的是
+    「素材有没有」，本段说的是「落点有没有」（枚举/掩码/中性化都在素材之后）。
+    """
+    total = cov["total_days"]
+    if not total:
+        return
+    if cov["covered_days"] == 0:
+        print(
+            f"警告: 因子 {label} 在读数窗口 {cov['window_start'].date()}~"
+            f"{cov['window_end'].date()} 内**没有任何一天**产生有效分数"
+            f"（{total} 个交易日全为 NaN）——组合从不交易、净值恒 1.0，指标无意义。"
+            "先查两处：①因子窗口是否长于 `warmup_days`（长窗口因子在窗口开头必然全空）；"
+            "②可买集合掩码（ST/价格/流动性）是否把整列置空（缺陷 JA）。",
+            file=sys.stderr)
+        return
+    first, last = cov["first_covered"], cov["last_covered"]
+    if cov["ratio"] < SCORE_MIN_DAY_COVERAGE:
+        print(
+            f"警告: 因子 {label} 的分数只覆盖读数窗口 {cov['covered_days']}/{total} "
+            f"个交易日（{cov['ratio']:.1%} < {SCORE_MIN_DAY_COVERAGE:.0%}，"
+            f"有效区间 {first.date()}~{last.date()}）——其余交易日引擎读作「不可选」，"
+            "组合空仓或冻结在旧名单上，读数不可直接当策略表现（缺陷 JA）。",
+            file=sys.stderr)
+    if cov["head_gap_days"] > SCORE_MAX_HEAD_GAP_DAYS:
+        print(
+            f"警告: 因子 {label} 的分数在窗口开头缺 {cov['head_gap_days']} 个交易日"
+            f"（{cov['window_start'].date()} ~ {first.date()} 之前无有效分数，"
+            f"阈值 {SCORE_MAX_HEAD_GAP_DAYS}）——这段不建仓、净值是平线，整窗年化/超额"
+            f"把这段和真实交易期混在一起算。把 `warmup_days` 调到 ≥ 因子窗口"
+            f"（首次有分行 {first.date()}），或把回测起点改到该日或之后（缺陷 JA）。",
+            file=sys.stderr)
+    if cov["tail_gap_days"] > SCORE_MAX_TAIL_GAP_DAYS:
+        print(
+            f"警告: 因子 {label} 的分数在窗口末尾缺 {cov['tail_gap_days']} 个交易日"
+            f"（{last.date()} 之后到 {cov['window_end'].date()} 无有效分数，"
+            f"阈值 {SCORE_MAX_TAIL_GAP_DAYS}）——这段组合冻结在最后一份名单上，"
+            "而「最近一周名单」正的就在这几天（缺陷 JA）。",
             file=sys.stderr)
 
 
