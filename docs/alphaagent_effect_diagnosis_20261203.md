@@ -18533,3 +18533,123 @@ DL（口径落库三处退出路径）是**同一族**：口径不落库 ⇒ 读
 
 本节**不改变任何既有基线**：默认口径下 `max_participation` 0.0→0.10 实测逐位无差异
 （只影响 `≥` 数百万资本的绑定区），其余旋钮的默认值与面板默认值本来就一致。
+
+## §70.87 缺陷 FI：11 个 CLI 开关「进了 help、能被解析、全脚本零引用」（2026-12-06）
+
+**定位**：`scripts/test_signal_lag.py:88`／`scripts/blind_drawdown_attribution.py:61`／
+`scripts/execution_waterfall.py:111`／`scripts/full_period_sharpe.py:195`（`--start` 只进面板预热、
+不进评估窗口）／`scripts/etf_strategy_survey.py:40`（`--min-codes`）／
+`scripts/diag_panel_memory.py:46-47`（`--start`/`--end`）／`scripts/train_ml_composite.py:228`
+（`--exec-selection`）／`scripts/alphaagent_factor_mining.py:166` `:305`（`--max-cs-corr` 被 spec 覆盖）／
+`scripts/select_ml_exec_params.py:53` `:87`（`--mining-end` 被 `_resolve_mining_end` 覆盖）／
+`scripts/_replay_3754_harvest.py:45` `:124`（`--dry-run` 仍落盘）
+
+### 一、现象
+
+先做一遍静态普查：对 `scripts/*.py` 的每个 `add_argument` 解出 `dest`（显式 `dest=` 优先，
+否则取最后一个 `--long` 选项、`-` 换 `_`），再检查文件里是否出现 `args.<dest>`。
+**11 个开关在 10 个脚本里零引用**——它们出现在 `--help` 里、能被 argparse 正常解析、
+传进命令行的值被无声丢弃，退出码 0、无告警。按危害排：
+
+| # | 脚本 | 开关 | 修前真实行为 |
+|---|---|---|---|
+| 1–4 | `test_signal_lag` / `blind_drawdown_attribution` / `execution_waterfall` / `full_period_sharpe` | `--start` | 只影响 `load_panel_from_cne(start=…)`（**预热起点的语义**），评估窗口恒为**分数缓存全区间**：`day_list` 直接取自 `score.index.unique()`。传 `--start 2024-11-01` 想只看 2024H2，实际仍从 2023-05 算起，年化/夏普/换手/成本全是全区间读数 |
+| 5 | `select_ml_exec_params` | `--mining-end` | 它就是**盲测段界线**（`print` 里写着「本脚本绝不使用其之后数据」），但值恒由 `_resolve_mining_end(entries)` 从记录推断；显式传日期无任何效果 |
+| 6 | `alphaagent_factor_mining` | `--max-cs-corr` | `default=0.8`，而 `submit` 实收 `research_spec["delivery_policy"]["candidate"]["max_abs_corr"]`。两值不同（0.8 vs spec 默认 0.5）⇒ **看着能调、实际永远是 spec 那个数**；若有人以为放宽到 0.8 生效，会把「照旧被拦」误读成「阈值不起作用」 |
+| 7 | `_replay_3754_harvest` | `--dry-run` | 模块 docstring 第 12 行明确广告 `--dry-run # 只看链路是否打通`，脚本里却无条件 `out.write_text(...)` ⇒ 「只看」也覆盖结果文件 |
+| 8–9 | `diag_panel_memory` | `--start` / `--end` | 值从未进入任何调用；`SessionCreateRequest` 根本没有对应字段（**概念不存在**，纪律 68） |
+| 10 | `etf_strategy_survey` | `--min-codes` | 「只回测至少包含 N 个 ETF 的策略」——过滤逻辑一行都没写 |
+| 11 | `train_ml_composite` | `--exec-selection` | help 自己写着「（已废弃 → 用 `scripts/select_ml_exec_params.py`）」，但参数还在收，传了既不生效也不报错 |
+
+### 二、根因（三类，别混成一条）
+
+1. **`--start` 的语义被面板预热吃掉**（占 4/11，最贵）：这 4 个脚本都有
+   `load_panel_from_cne(start=args.start_days_before_end, end=args.end)` 这类写法，
+   `args.start` 在 `grep` 里有命中——命中的是**文档字符串、面板加载注释、打印语句**。
+   只在「面板取数」处看引用就会误判为「已接线」。真正的判据是：**评估段的日期集合是不是
+   由 `args.start` 裁出来的**。
+2. **值被另一层配置覆盖**（`--max-cs-corr` / `--mining-end`）：`args` 有值、代码里也**有**一处
+   看似使用的位置，但那处直接读了 spec / 推断函数。这类比「零引用」更难发现，
+   因为 `args.<dest>` 的静态检查会**放过**它（`--max-cs-corr` 例外，它连引用都没有）。
+3. **废弃 / 未实现的概念留在解析层**（`--exec-selection` / `--min-codes` /
+   `diag_panel_memory` 的 `--start`·`--end` / `--dry-run`）：参数进了 help 就等于**承诺**，
+   而 CLI 是唯一没有「点保存看着没反应」这种反馈面的入口——传错了也没有 UI 提示。
+
+### 三、修复
+
+| # | 位置 | 改动 |
+|---|---|---|
+| 1 | `test_signal_lag.py` / `blind_drawdown_attribution.py` / `execution_waterfall.py` / `full_period_sharpe.py` | 在 `day_list` 成型**之前**按 `[args.start, args.end]` 裁日期（`_lo/_hi` + 布尔过滤/列表推导），窗口内无交易日打 stderr 并 `return 1`。面板仍按预热区间取数——**预热与评估窗口从此分开** |
+| 2 | `select_ml_exec_params.py` | 显式 `--mining-end` 优先（`"auto"` 才推断）；与推断值不一致时打可见告警（`[warn] … 盲测段界线以命令行值为准`）；`--mining-end` 补 help 说明它决定 train/val 折的右端 |
+| 3 | `alphaagent_factor_mining.py` | `--max-cs-corr` 默认 `0.8 → None`；`None` = 不覆盖、照旧吃 `research_spec`，显式数字才生效。help 写明回落来源 |
+| 4 | `_replay_3754_harvest.py` | `args.dry_run` 时打印汇总并 `return 0`，**不写** `replay_3754c22c40c8_results.json` |
+| 5 | `diag_panel_memory.py` | 删 `--start`/`--end`（`SessionCreateRequest` 无此字段，诊断恒用面板全区间） |
+| 6 | `etf_strategy_survey.py` | 删 `--min-codes`（过滤未实现；`--min-history` 是真实现的，保留） |
+| 7 | `train_ml_composite.py` | 删 `--exec-selection`（help 自述已废弃），改成注释指向 `select_ml_exec_params.py` |
+
+结构守卫：新增 `tests/test_cli_flags_wired.py`，对 `scripts/*.py` 的每个 `add_argument`
+断言 dest 至少被读一次。「被读」的口径收三条：`args.<dest>`、文件里出现 `"<dest>"` 字面量
+（覆盖 `getattr(args, k)` 循环与 `("a","b")` 键元组——`harness_mine.py` 的 `_win` 就是这种，
+本轮它被误报过一次）、文件里出现 `vars(args)`（整包转发）。
+
+### 四、取证（普查口径本身要能过阳性/阴性对照）
+
+- **阳性对照**：修前这套判据返回 11 条（上表全量），修后返回 0 条；脚本集合覆盖
+  `scripts/` 下全部含 `add_argument` 的文件。
+- **阴性对照（两次误报，都已收进口径）**：
+  1. 第一版不解析 `dest=` ⇒ `promote_candidates.py --no-include-fundamentals` 被判死，
+     实际 `dest="exclude_fundamentals"` 在 `:383-385` 被读；
+  2. 第二版只认 `args.<dest>` ⇒ `harness_mine.py --val-start/--val-end` 被判死，
+     实际在 `:609-616` 走 `_win = {k: getattr(args, k) for k in (...)}` 再 `**_win`。
+     ⇒ **「零引用」必须按「间接读也算读」放宽**，否则守卫会逼人删掉真正生效的开关
+     （这比漏报更坏）。
+- **另两个候选不是缺陷**，本轮不动：`code.py` 的 `QweaveRunRequest` 字段经
+  `req.model_dump()`（`:128`）整体转发；`alphaagent` 的若干 pydantic 模型同型。
+  `core/engine` 的 `except …: return None` 静默退化只扫到 1 处
+  （`prepare.py:75`），已有可见告警（缺陷 ED 修复），不新增缺陷。
+- **通过性检查**：10 个改动脚本 `py_compile` 全通过；`tests/test_cli_flags_wired.py` 3 项通过，
+  其中 `test_window_flags_are_actually_sliced` 盯的就是第 1 类——它要求 4 个脚本里
+  同时出现 `args.start` 与 `lo <= d <= hi` 形状的比较，**只出现参数名不算通过**。
+
+### 五、处置边界（有意不做）
+
+- **不给这些读数脚本补「窗口已生效」的运行时自检**：`--start` 裁日期之后，
+  `day_list` 长度与 `panel` 区间不再一致，某些「panel 与 score 对齐」的陈旧假设会浮出来；
+  本轮只做最小切口（裁日期 + 空窗口早退），不重构脚本的取数结构。
+- **不动 `full_period_sharpe.py` 内部的 train/val 切分**（`:153` 仍硬编码
+  `("2025-01-01", args.end)`）：那是「滚动训练起点」的语义，与 `--start` 不是同一个窗口，
+  改它等于改读数口径，需要独立 A/B，不在本次范围。
+- **不给 `--max-cs-corr` 加范围校验**：spec 侧 `build_run_research_spec` 已有约束，
+  CLI 侧再拦一次会形成第二个真源（违反统一配置中心纪律）。
+- **不批量清理「已废弃」参数的历史**：本轮只删本轮证死的 4 个；`scripts/` 下还有大量
+  一次性探针脚本，它们的参数是否生效不影响交付读数。
+
+### 六、纪律
+
+- **69 CLI 参数同样受纪律 63 约束**：「进 help」= 承诺能改读数。验收标准不是
+  `--help` 里有这行，而是「设 vs 不设」跑出差异（窗口类还要跑「窗口内空 → 应报错」）。
+- **70 `args.X` 有命中不等于接线**：先分清命中的是**注释/打印/面板取数**还是**评估段**。
+  凡「取数区间」与「评估区间」分开的脚本，两者都要各查一次。
+- **71 参数值的第二真源是静默覆盖的高发点**：`default=0.8` + 实际读 spec、
+  `default="auto"` + 实际走推断函数，都是「有值、有使用点、值不生效」。
+  凡是「默认值不是 `None`」的开关，都要问一句「不传时到底谁说了算」。
+- **72 结构守卫的判据必须能容下间接读法**：`getattr(args, k)` 循环、`vars(args)`、
+  键元组展开都是合法接线；守卫只认最直白的那种写法，就会把正确代码判成缺陷。
+- 本节是「参数有值 ≠ 生效」的第 **13** 次复现（前 12 次：FD/FB/FC/EQ/FA/FE/FF/FG/FH 等），
+  也是第一次落在**命令行**而非面板/请求模型上。
+
+### 七、回归
+
+`tests/test_cli_flags_wired.py`（3 项）：
+
+1. `test_no_dead_cli_flags_in_scripts`：`scripts/*.py` 全量 AST 普查，死开关集合必须为空；
+   失败信息直接打印「文件:行号 --flag」，便于定位；
+2. `test_known_unwired_entries_still_dead`：`KNOWN_UNWIRED` 登记表不许留僵尸条目
+   （登记的文件/dest 不存在即失败）⇒ 登记表只允许变短；
+3. `test_window_flags_are_actually_sliced`：4 个读数脚本必须同时出现 `args.start` **与**
+   按 `_lo/_hi` 的比较（防「只加参数名就通过」的假修）。
+
+本节**不改变任何已有基线**：4 个读数脚本此前传 `--start` 得到的都是全区间读数，
+本轮只让窗口语义生效；不传 `--start` 的默认路径行为不变（默认本就是面板起点 ~ 今天）。
+`--max-cs-corr` 默认 `None` 与修前实际生效值（spec）相同 ⇒ 挖掘提交路径读数不变。
+
