@@ -25283,3 +25283,76 @@ HG 量的是 `pred` **素材**：`pred_demo.parquet` 有没有分数、两端够
   ——但那条 `True` 是硬编码实参，`exclude_kechuang` 没有随请求走，仍属同族残余。
 - 复现：`artifacts\_tmp\probe_jb_signals.py`（四臂 × 6 个调仓日，~2 分钟）；
   回归 `tests/test_signals_buyable_caliber.py`（9 项）。
+
+## §70.163 名单链路的股票池是字面量实参：默认池一半的票被静默剔掉（缺陷 JC）
+
+### 一、症状
+
+`/api/backtest/signals` 与 `/api/backtest/signals/orders` 里取池那一行是
+
+```python
+codes = services.build_codes(universe, True)   # ← 第二个实参是字面量
+```
+
+而 `BacktestRequest` / `CompareRequest` / `SweepRequest` / `CodeRequest` 都带
+`exclude_kechuang` 字段（默认 `True`，可被取消勾选）。于是在回测页把「剔除科创/创业」
+取消勾选之后：
+
+- 回测、对比、参数扫描三条链路按**全池**跑，读数是全池的；
+- 「最新名单」和「隔夜单」仍按**只主板**出票。
+
+两条链路主语不同，页面一个字都不提示（纪律 79：结构性不支持/不支持必须显式）。
+`grep` 取证（修前）：`build_codes(universe, True)` 命中 1 处；
+`SignalsRequest` / `SignalOrderRequest` 里 `exclude_kechuang` 命中 **0**。
+
+### 二、量级：不是边缘差异
+
+同一天（面板右端 2026-11-25）、同一份池，只改这一个实参：
+
+| universe | 全池 | 只主板 | 剔掉 | 占比 | 板块构成（全池） |
+|---|---|---|---|---|---|
+| 科技TMT | 185 | 89 | 96 | **51.9%** | main 89 / chinext 48 / star 48 |
+| 全部A股 | 1800 | 1249 | 551 | 30.6% | main 1249 / chinext 337 / star 214 |
+
+名单层（mom20 top10，`artifacts\_tmp\probe_jc_pool.py`，不做回测、不判涨跌停）：
+
+- 科技TMT：全池名单头名是 `301606`/`688981`/`688347`…，只主板名单是
+  `002739`/`000100`/`600941`/`601019`…，**交集只有 3/10（30%）**；
+- 全部A股：交集 7/10（70%）。
+
+⇒ 默认池（科技TMT）**一半以上的票**因这个开关被静默剔掉，菜单里被取消勾选的效果
+在名单上一票都体现不出来。这是纪律 76（可买集合类开关必须同时出现在两条链路）在
+**股票池**维度上的复现：上一轮 JB 修的是「池内哪几只可买」，这一条是「池本身是哪一池」。
+
+### 三、修复
+
+1. `core/trading_config.py` 新增 `BACKTEST_EXCLUDE_KECHUANG: bool = True` 作**唯一真源**
+   （此前 4 个请求模型各写一遍字面量 `True`）；
+2. 四个请求模型的默认值改为引用该常量；
+3. `_compute_signals` 增 `exclude_kechuang: bool | None = None`（`None` ⇒ 配置中心默认），
+   **在加载面板之前**就定下 `codes`（它参与 `load_signal_panel`），删除字面量实参；
+4. `SignalsRequest` / `SignalOrderRequest` / GET `/signals` 三处声明字段并透传；
+5. 名单响应新增 `pool = {universe, exclude_kechuang, n_codes}`
+   ——**股票池本身也是口径**，不随读数交出去，用户无法判断名单与回测是不是同一池
+   （纪律 190）。
+
+**默认行为零变化**：常量值等于原来的字面量 `True`，未传字段的调用方读到同一份池。
+
+### 四、语义守卫
+
+`tests/test_signals_pool_caliber.py`（8 项）：
+
+- 结构守卫：`services.build_codes(universe, True)` 不许复现；三个入口都必须声明字段；
+  请求模型默认值必须是配置中心常量（`is` 比较）；`_compute_signals` 必须收这个参数；
+- **功能守卫**（纪律 63 的正解）：把数据层整段打桩，只留取池那段逻辑，断言
+  `exclude_kechuang=True/False` 两臂传给 `build_codes` 的值真的不同、且 `pool.n_codes`
+  随之变化 —— 光看签名不够，参数「有值」不等于「生效」；
+- 下单链路单独一项：`signal_orders` 走的是同一个池（怕它自己再复制一份）。
+
+### 五、残余（仍是 JC 同族，单独做）
+
+- `latest_signals` 的 `signal_date` 仍是面板右端（与 JB 五同一条），未治；
+- `backend/qweave_runner.py` / `paper.py` 内部还有几处自取池（沙箱/模拟盘语义，
+  默认值与配置中心一致，本次不动，避免把「页面口径」与「沙箱口径」合成一个变量）；
+- 复现：`artifacts\_tmp\probe_jc_pool.py`（两个池 × 两份名单，读缓存 parquet 的
+  `close` 列，~10 秒）；回归 `tests/test_signals_pool_caliber.py`（8 项）。
