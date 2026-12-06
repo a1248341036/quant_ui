@@ -424,6 +424,12 @@ _FUND_KNOB_NOTES: dict[str, str] = {
     "screener_min_ic": "regime 因子筛选只在股票腿实现",
     "screener_max_corr": "regime 因子筛选只在股票腿实现",
     "use_financial": "财务因子字段不在基金面板里",
+    # 缺陷 HZ（docs §70.149）：HS 给股票腿加了「选股池价格上界」，但没给基金腿留
+    # 披露文案 ⇒ 结构推导出来的 gap 里有它、`_FUND_KNOB_NOTES` 里没有，这条守卫
+    # 在 main 上就是红的。基金腿结构上做不到：`price_ceiling` 的语义是「当日 close
+    # ≤ 10 元的低价池」（与实盘推分 `_apply_low_price_floor` 同口径），而场外基金
+    # 的 `close` 是单位净值（0.5~5 元极常见）⇒ 套上去不是「筛低价股」，是随机踢池。
+    "price_ceiling": "价格上界是股票低价池口径（close≤10 元），基金 close 是单位净值，语义不成立",
 }
 
 _ENGINE_PARAM_CACHE: dict[int, tuple[str, ...]] = {}
