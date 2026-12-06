@@ -168,6 +168,14 @@ def test_precheck_expression(ctx: ServerContext) -> None:
 
 
 def test_list_runs_and_run_summary(ctx: ServerContext) -> None:
+    # run 历史在 `logs/factor_mining/ui/`（gitignore，不进版本库）⇒ 干净 worktree / 新机器上
+    # 一条都没有。与下面 memory 用例同处理：按工具自己的发现函数判，缺数据就 skip ——
+    # 不能让「本机没跑过挖掘」表现为一条红用例（那是环境，不是回归）。
+    from alphaagent.mcp_server import tools as mcp_tools
+
+    base = mcp_tools._runs_dir(ctx)
+    if not base.is_dir() or not any(d.is_dir() for d in base.iterdir()):
+        pytest.skip(f"{base} 下没有 run 历史")
     runs = _call(ctx, "list_runs", limit=3)["payload"]["runs"]
     assert runs and all("run_id" in r for r in runs)
     latest = _call(ctx, "run_summary")["payload"]

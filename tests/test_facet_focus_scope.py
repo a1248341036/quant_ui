@@ -229,13 +229,13 @@ class TestInputColumnGrouping:
 
 # ── 3. 记忆检索按面过滤 ──
 
-def _eval_row(name, expr, factor_name, ic):
+def _eval_row(name, expr, factor_name, ic, split="train"):
     return {
         "name": name,
         "arguments_raw": json.dumps({"multi_line_expr": expr, "factor_name": factor_name}),
         "result": {
             "ok": True,
-            "split": "train",
+            "split": split,
             "metrics": {
                 "cross_sectional_core": {"ic": ic, "icir": 0.4, "factor_coverage": 0.9},
             },
@@ -282,10 +282,23 @@ class TestMemoryScopeFilter:
         assert "price_mom_20" not in block
 
     def test_guaranteed_positives_scope(self, tmp_path):
-        store = self._store(tmp_path)
+        # 保底正向只收真验证/入库档（`train_passed` 从 2026-09-25 起明确不算质量结论，
+        # retrieval.py 的 tier 表里没有它）⇒ 夹具必须给 **val 档**行，否则这条通道恒空、
+        # 整条守卫变成空转（缺陷 GX 同族：夹具给的不是被测契约的样本）。
+        store = ResearchMemoryStore(tmp_path / "gp.db")
+        for expr, name, split in (
+            ("TS_MEAN($adj_close, 20)", "price_mom_20", "val"),
+            ("TS_RANK($mgn_balance, 20)", "mgn_bal_rank", "val"),
+            ("TS_MEAN($adj_close, 40)", "train_only_mom", "train"),
+        ):
+            store.record_tool_result(
+                run_id="r1",
+                row=_eval_row("evaluate_factor", expr, name, ic=0.031, split=split),
+            )
         all_pos = store._guaranteed_positives(5)
         names = {e.get("factor_name") for e in all_pos}
         assert "price_mom_20" in names
+        assert "train_only_mom" not in names, "train_passed 被当成「值得作为父本」的正样本了"
         scoped = store._guaranteed_positives(5, facet_scope={"两融面"})
         scoped_names = {e.get("factor_name") for e in scoped}
         assert "mgn_bal_rank" in scoped_names
