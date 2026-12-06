@@ -166,6 +166,33 @@ def test_stock_only_calibers_are_not_reported():
     assert _reported(req) == []
 
 
+def test_exclude_st_is_stock_only_not_a_gap():
+    """缺陷 GU / §70.122：`exclude_st` 是结构性不适用，不是漏项。
+
+    场外基金面板由 `build_fund_panel` 从净值合成、**没有 `is_st` 列**，把开关传下去只会
+    触发 `prepare._st_mask_from_panel` 的「掩码不可用」告警（缺陷 EQ 的退化判据）。
+    修前它既不在 `FUND_STOCK_ONLY_CALIBERS`、也不进 `run_fund_backtest` 形参 ⇒
+    基金 universe 上 `exclude_st=False` 会打出通用文案「基金腿入口未接这个旋钮」，
+    并让 `test_every_unextendable_knob_has_a_reason` 变红（缺陷 GG 加旋钮时漏同步本表）。
+    """
+    assert "exclude_st" in FUND_STOCK_ONLY_CALIBERS
+    assert "exclude_st" not in inspect.signature(run_fund_backtest).parameters
+    # 两个方向都不许报：默认（True）当然不报，显式关掉（False）也是「不适用」而非「漏项」。
+    assert _reported(_req(exclude_st=True)) == []
+    assert _reported(_req(exclude_st=False)) == []
+
+
+def test_stock_only_table_is_not_stale():
+    """反向守卫：登记表里的每个名字都真的不在基金腿形参里。
+
+    否则哪天基金腿真的接了某个旋钮，表里还留着就会把它从告警里**藏起来**
+    （纪律 63 的镜像：登记表腐化 = 漏项静默）。
+    """
+    fundable = set(inspect.signature(run_fund_backtest).parameters)
+    stale = sorted(FUND_STOCK_ONLY_CALIBERS & fundable)
+    assert not stale, f"这些名字已进基金腿形参、却仍登记为「结构性不吃」：{stale}"
+
+
 def test_effective_strategy_values_are_reported():
     """策略表给的生效值也算「用户设了」：`long_short` / `min_score` 请求里留空。"""
     reported = _reported(_req(), {"long_short": True, "min_score": 0.3})
