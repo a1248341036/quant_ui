@@ -327,7 +327,8 @@ def _cached_ingest_metrics(
 def _gate_caliber_patch(
     gate: dict[str, Any] | None, *, prefix: str = "engine_gate_"
 ) -> dict[str, Any]:
-    """把一次门禁裁决的**口径**（ruler / thresholds / diagnostics）打包成平级键。
+    """把一次门禁裁决的**口径**（ruler / thresholds / diagnostics / eval_params /
+    bench_metrics）打包成平级键。
 
     缺陷 DL（docs §68.9，2026-12-05 修）：``gate.metrics`` 里那 9 个裸数字
     （``excess_annual`` / ``max_drawdown`` / …）**不足以复现**——同一因子在不同
@@ -359,6 +360,13 @@ def _gate_caliber_patch(
         # 落库路径带上它 —— 于是「这个 +23% 是在 10 万本金 / top_n=5 / 日频下算的」
         # 仍然只能靠猜。这里一并打包成 `engine_gate_eval_params`。
         ("eval_params", "eval_params"),
+        # 缺陷 GN（docs §70.115）：`run_engine_gate` 早就把基准自己的指标算好并返回
+        # （`engine_gate.py` 的 `bench_metrics`，来自 `core/engine/result.py:113`），
+        # 但**本函数一个键都没打包** ⇒ 归档里永远只有 `ruler.bench_annual` 一个数字，
+        # 「这条超额是相对什么算的、对面夏普/回撤多少」仍然答不上（§47.2 / BU 的另一半：
+        # BU 只把年化挂进 ruler，指标全丢）。基准是超额的分母，分母不可追溯的超额
+        # 不可复核——与 `ruler` 缺失同一性质（§70.10 / DL）。
+        ("bench_metrics", "bench_metrics"),
     ):
         val = gate.get(src)
         if isinstance(val, dict) and val:

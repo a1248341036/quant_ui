@@ -303,6 +303,9 @@ def run_engine_gate(
     # 调用方**自己**给的值（合并前快照，缺陷 GK：eval_params 要靠它标口径来源）
     _buffer_ratio_raw = policy.get("buffer_ratio")
     _no_trade_band_raw = policy.get("no_trade_band")
+    # 缺陷 GN（docs §70.115）：基准侧的两个口径同样要「谁给的」才判得出标签
+    _bench_basis_raw = policy.get("bench_basis_cash")
+    _adjust_ca_raw = policy.get("adjust_corporate_actions")
     # 合并 EngineGateCriteria 默认值：旧 spec 文件无 buffer_ratio/no_trade_band 等新字段，
     # 用默认值回落保证 P1-3 默认启用（预演与终审同口径）。
     from alphaagent.factor.mining.delivery.delivery_criteria import (
@@ -321,6 +324,33 @@ def run_engine_gate(
         policy["buffer_ratio"] = trading_config.BACKTEST_BUFFER_RATIO
     if "no_trade_band" not in policy:
         policy["no_trade_band"] = trading_config.BACKTEST_NO_TRADE_BAND
+    # 缺陷 GN（docs §70.115）：**基准的口径与基准的数字都要跟着裁决走**。
+    #
+    # 修前这条链路上一个都没有：
+    #   · `bench_basis_cash` 从没传给 `run_backtest`，靠的是引擎形参默认 `"close"`
+    #     （EJ 定的 c2c，与净值同估值边界）；`adjust_corporate_actions` 同样靠默认
+    #     `True`（EC/§70.52）⇒ 读数今天是碰巧对的，改配置中心（`trading_config.
+    #     BACKTEST_BENCH_BASIS_CASH` / `BACKTEST_ADJUST_CORPORATE_ACTIONS`，页面与
+    #     模拟盘都读它）而门禁不动 —— 与缺陷 GK 完全同族（纪律 85/86），只是这次
+    #     「碰巧一致」的是基准而不是调仓带。
+    #   · 两个标签在 `eval_params` / `ruler` 里都不存在（`grep bench_basis
+    #     engine_gate.py` 修前只有一句注释），于是「这条超额是 o2o 还是 c2c 算的」
+    #     在归档里**无法回答**——而 o2o→c2c 能让 σ(超额) 差 32.84%/年、短窗几何
+    #     年化差 13.8pp（§70.62），不是小数。
+    # `None` 视为未配置（与 buffer_ratio 同语义）；`"open"` 与 `False` 是**有意义的
+    # 取值**（复现旧口径），不能用 `or` 吃掉（AGENTS 红线 2）。
+    _bench_basis = str(
+        trading_config.BACKTEST_BENCH_BASIS_CASH
+        if _bench_basis_raw is None
+        else _bench_basis_raw
+    )
+    _adjust_ca = bool(
+        trading_config.BACKTEST_ADJUST_CORPORATE_ACTIONS
+        if _adjust_ca_raw is None
+        else _adjust_ca_raw
+    )
+    policy["bench_basis_cash"] = _bench_basis
+    policy["adjust_corporate_actions"] = _adjust_ca
     # 执行换手硬门缺键回落默认分档值（2026-09-22：engine_gate 此前对换手
     # 零约束——诊断仅记录不裁决；显式未配置也必须有约束，否则旧 spec 绕过）。
     # 注意回落走 turnover_gate_limit 而非 engine_gate.max_avg_daily_turnover：
@@ -439,6 +469,11 @@ def run_engine_gate(
             # 就等于在量「实盘买不到的组合」。缺键回落配置中心默认（当前 True）。
             # 注意不用 `policy.get(...) or 默认`：`False` 是**有意义的取值**（缺陷 AT/DY）。
             exclude_st=_exclude_st,
+            # 基准估值边界与除权记账（缺陷 GN，docs §70.115）：显式传，不再靠引擎形参
+            # 默认值「碰巧一致」。`bench_basis_cash="close"` ⇒ 基准与净值同边界（c2c）；
+            # 传 "open" 即复现 §70.53 的 o2o 旧口径。
+            bench_basis_cash=_bench_basis,
+            adjust_corporate_actions=_adjust_ca,
         )
         # 流动性分位下限可显式覆盖：alpha 集中在低流动性尾部（实测 top10 的 am20
         # 中位 0.12~0.45 亿，而全市场 20% 分位阈值约 0.5 亿）。
@@ -726,6 +761,16 @@ def run_engine_gate(
     eval_params["no_trade_band_source"] = (
         "policy" if _no_trade_band_raw is not None else "config_center"
     )
+    # 缺陷 GN（docs §70.115）：基准侧口径无条件留痕 + 来源标签。缺这两行时，归档里
+    # 「超额是相对什么算的」只能靠猜（§47.2 / BU 的另一半）。
+    eval_params["bench_basis_cash"] = _bench_basis
+    eval_params["bench_basis_cash_source"] = (
+        "policy" if _bench_basis_raw is not None else "config_center"
+    )
+    eval_params["adjust_corporate_actions"] = _adjust_ca
+    eval_params["adjust_corporate_actions_source"] = (
+        "policy" if _adjust_ca_raw is not None else "config_center"
+    )
 
     # 口径来源标签（docs §33/§36）。纯元数据，不参与判定——只回答「这个数出自
     # 哪条链路」。source 决定可信等级：submit 是交付权威，pool_screen 只能粗筛。
@@ -780,6 +825,10 @@ def run_engine_gate(
     # `ruler` 是「这把尺子长什么样」，两者都要有，否则 rollup 时读不到。
     _ruler["buffer_ratio"] = _buffer_ratio
     _ruler["no_trade_band"] = _no_trade_band
+    # 基准口径两件套（缺陷 GN，docs §70.115）：与 `bench_annual` / `exclude_st` 同框，
+    # 否则 rollup 时读得到「基准年化多少」却读不到「基准是哪个估值边界」。
+    _ruler["bench_basis_cash"] = _bench_basis
+    _ruler["adjust_corporate_actions"] = _adjust_ca
 
     # 基准指标必须跟着裁决一起落盘（docs §47.2，缺陷 BU）。
     # core/engine/result.py:113 早就算出了 bench_metrics，但没有任何上游把它
