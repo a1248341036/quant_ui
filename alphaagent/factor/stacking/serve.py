@@ -38,7 +38,7 @@ from .dataset import (
     transform_factor_values,
 )
 from .groups import daily_zscore
-from .model import make_model
+from .model import make_model, ridge_fill
 
 SERVED_MODEL_NAME = "served_model.joblib"
 MODEL_CARD_NAME = "model_card.json"
@@ -206,13 +206,15 @@ def _fit_one(
 ) -> Any | None:
     """单 kind 在全量有效行上拟合；有效行不足 100 返回 None（与训练侧同阈值）。"""
     valid = mask.copy()
+    X = dataset.feature_matrix
     if kind == "ridge":
-        if dataset.feature_matrix.shape[1]:
-            valid &= np.isfinite(dataset.feature_matrix).all(axis=1)
+        # 与 model.walk_forward_predict 同源：缺失填 0（截面中位）+ 覆盖率门限
+        ridge_rows, X = ridge_fill(X)
+        valid &= ridge_rows
     if int(valid.sum()) < 100:
         return None
     model = make_model(kind, n_seeds=n_seeds)  # type: ignore[arg-type]
-    model.fit(dataset.feature_matrix[valid], dataset.label[valid])
+    model.fit(X[valid], dataset.label[valid])
     return model
 
 
@@ -378,15 +380,15 @@ def _group_matrix(
 
 
 def _predict_group(group: GroupModel, features: np.ndarray) -> np.ndarray:
-    """组内多 kind 等权平均；ridge 保守（特征全有限行才预测），lgbm 吃 NaN。"""
+    """组内多 kind 等权平均；ridge 走缺失填 0 + 覆盖率门限（与训练侧同源），lgbm 吃 NaN。"""
     n = features.shape[0]
     preds: list[np.ndarray] = []
     for kind, model in group.models.items():
         if kind == "ridge":
-            ok = np.isfinite(features).all(axis=1) if features.shape[1] else np.zeros(n, dtype=bool)
+            ok, X = ridge_fill(features)
             pred = np.full(n, np.nan, dtype=np.float32)
             if ok.any():
-                pred[ok] = np.asarray(model.predict(features[ok]), dtype=np.float32)
+                pred[ok] = np.asarray(model.predict(X[ok]), dtype=np.float32)
         else:
             pred = np.asarray(model.predict(features), dtype=np.float32)
         preds.append(pred)
