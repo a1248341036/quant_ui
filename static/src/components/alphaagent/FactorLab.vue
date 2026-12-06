@@ -394,9 +394,13 @@ export default {
           train_icir: this.lab.results.train_screen?.metrics?.cross_sectional_core?.icir,
           val_ic: this.lab.results.validation?.metrics?.cross_sectional_core?.ic,
           val_icir: this.lab.results.validation?.metrics?.cross_sectional_core?.icir,
-          // ↓ 与因子库导出列对齐：多头年化/超额年化/夏普/回撤
+          // ↓ 与因子库导出列对齐：组合年化/超额年化/夏普/回撤
+          // 缺陷 GP：实验室只跑十分位组内口径（quantile_portfolio），落盘必须自报来源，
+          // 否则进库后这一格与交付门禁的引擎净值口径长得一模一样（纪律 80/90）。
           annualized_return: qp.top_group_annualized_return,
+          annualized_return_source: 'quantile_top_group',
           annualized_excess_return: qp.top_group_annualized_excess_return,
+          annualized_excess_return_source: 'quantile_top_group',
           sharpe: qp.top_group_sharpe,
           max_drawdown: qp.top_group_max_drawdown,
           val_annualized_return: valQp.top_group_annualized_return,
@@ -422,7 +426,9 @@ export default {
             metrics: primaryResult.metrics,
             quantile_portfolio: primaryResult.metrics?.quantile_portfolio,
             annualized_return: qp.top_group_annualized_return,
+            annualized_return_source: 'quantile_top_group',
             annualized_excess_return: qp.top_group_annualized_excess_return,
+            annualized_excess_return_source: 'quantile_top_group',
             sharpe: qp.top_group_sharpe,
             max_drawdown: qp.top_group_max_drawdown,
             profile: primaryResult.profile,

@@ -1698,21 +1698,177 @@ def _freq_trace(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# ── 组合层口径登记（缺陷 GP，2026-12-09）──
+# `_portfolio_view` 此前**固定**从 `quantile_portfolio` 取「多头年化 / 超额 / 夏普」，
+# 于是同一个字段名 `annualized_excess_return` 在两类页面上指两个量：
+#   · 因子库（本文件 list/detail）＝十分位**组内**宽截面（无整手/拒单）；
+#   · 研究总结（缺陷 GO 之后）＝登记表优先级，engine_gate 引擎净值优先。
+# 因子库 CSV 的「超额年化」列还不带任何口径标记，两页同名不同义（纪律 78）。
+#
+# 现在优先级**只从** memory/constants 的 EXCESS_CALIBERS / RETURN_CALIBERS 读
+# （顺序即优先级，纪律 89/90），下面这张表只登记「素材形状」（字段名），
+# 标注复用同一套 `annotate_metric_calibers` —— 与记忆层读侧同一条规则。
+_PV_CALIBER_FIELDS: dict[str, dict[str, Any]] = {
+    "engine_gate": {          # metrics["engine_gate"]（registry 里是摊平后的 gate.metrics）
+        "nested": "engine_gate",
+        "return": ("annual_return",),
+        "excess": ("excess_annual",),
+        "sharpe": ("sharpe",),
+        "drawdown": ("max_drawdown",),
+        "overlap": ("daily_overlap",),
+        "turnover": (),
+    },
+    "topn_portfolio": {       # evaluate 插件产物
+        "nested": "topn_portfolio",
+        "return": ("annualized_return",),
+        "excess": ("annualized_excess_return",),
+        "sharpe": ("sharpe",),
+        "drawdown": ("max_drawdown",),
+        "overlap": ("daily_overlap",),
+        "turnover": ("avg_daily_side_turnover",),
+    },
+    "quantile_top_group": {   # 十分位组内（宽截面，不能当组合净值读）
+        "nested": "quantile_portfolio",
+        "return": ("top_group_annualized_return",),
+        "excess": ("top_group_annualized_excess_return",),
+        "sharpe": ("top_group_sharpe",),
+        "drawdown": ("top_group_max_drawdown",),
+        "overlap": (),
+        "turnover": ("avg_daily_side_turnover",),
+    },
+    "long_group": {           # 只有毛值超额，无嵌套字典
+        "nested": None,
+        "return": (),
+        "excess": (),
+        "sharpe": (),
+        "drawdown": (),
+        "overlap": (),
+        "turnover": (),
+    },
+}
+
+_PV_BLOCK_FIELDS: tuple[str, ...] = ("return", "excess", "sharpe", "drawdown", "overlap", "turnover")
+
+
+def _portfolio_caliber_blocks(metrics: dict[str, Any]) -> dict[str, dict[str, float | None]]:
+    """按登记表顺序（=优先级）摊平每个口径来源的 return/excess/sharpe/回撤/换手。
+
+    取值先看**显式落库键**（记忆层形状，如 `excess_annual_engine_gate`），再看嵌套字典
+    （registry 形状）。`_safe_float` 把 NaN 归 None —— `topn_portfolio` 不可用时写的是
+    NaN，按「没有这个口径」处理，不当成 0 参与优先级竞争（红线 2 同族）。
+    """
+    from alphaagent.factor.mining.memory.constants import EXCESS_CALIBERS, RETURN_CALIBERS
+
+    explicit: dict[str, dict[str, str]] = {}
+    for key, label, _sem in EXCESS_CALIBERS:
+        explicit.setdefault(label, {})["excess"] = key
+    for key, label, _sem in RETURN_CALIBERS:
+        explicit.setdefault(label, {})["return"] = key
+
+    blocks: dict[str, dict[str, float | None]] = {}
+    for _key, label, _sem in EXCESS_CALIBERS:        # 顺序即优先级
+        fields = _PV_CALIBER_FIELDS.get(label) or {}
+        nested_key = fields.get("nested")
+        nested = metrics.get(nested_key) if nested_key else None
+        if isinstance(nested, dict) and isinstance(nested.get("metrics"), dict):
+            nested = nested["metrics"]        # engine_gate 的两种落盘形态
+        nested = nested if isinstance(nested, dict) else {}
+        names = explicit.get(label) or {}
+        block: dict[str, float | None] = {}
+        for field in _PV_BLOCK_FIELDS:
+            value = metrics.get(names[field]) if names.get(field) else None
+            if value is None:
+                for name in tuple(fields.get(field) or ()):
+                    value = nested.get(name)
+                    if value is not None:
+                        break
+            block[field] = _safe_float(value)
+        blocks[label] = block
+    return blocks
+
+
+def _annotated_portfolio_calibers(blocks: dict[str, dict[str, float | None]]) -> dict[str, Any]:
+    """把各口径块写成登记表键，再交给 `annotate_metric_calibers` 补规范键 + 来源 + flag。
+
+    标注函数是记忆层读侧那一个（缺陷 GO）：同一个量在所有页面上因此叫同一个名字、
+    带同一个 `_source` 标签，避免出现「服务端一套优先级、页面另一套」。
+    """
+    from alphaagent.factor.mining.memory.constants import EXCESS_CALIBERS, RETURN_CALIBERS
+    from alphaagent.factor.mining.memory.schema import annotate_metric_calibers
+
+    annotated: dict[str, Any] = {}
+    for key, label, _sem in EXCESS_CALIBERS:
+        value = (blocks.get(label) or {}).get("excess")
+        if value is not None:
+            annotated[key] = value
+    for key, label, _sem in RETURN_CALIBERS:
+        value = (blocks.get(label) or {}).get("return")
+        if value is not None:
+            annotated[key] = value
+    return annotate_metric_calibers(annotated)
+
+
 def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
-    """组合层指标单一事实源：quantile_portfolio 顶层字段 + 三段组合 + 换手。
+    """组合层指标单一事实源：口径登记表优先级 + 三段组合 + 换手。
 
     candidate 与 production 此前各自 metrics.get("quantile_portfolio") 取
     avg_daily_side_turnover / annualized_*，口径分散，统一在此。
+
+    2026-12-09（缺陷 GP）：头条四项不再固定读十分位组内，而是走登记表优先级
+    （engine_gate > topn_portfolio > quantile_top_group > long_group），
+    并随读数返回 `*_source`（口径标签）与 `*_flag`（爆表标记）。
+    派生指标（夏普/回撤/换手）**跟着超额选中的那个来源走**——否则同一行里
+    「超额=引擎净值」而「夏普=十分位组内」，两个量根本不在同一张表里（纪律 91）。
     """
+    blocks = _portfolio_caliber_blocks(metrics)
+    annotated = _annotated_portfolio_calibers(blocks)
+
+    excess_src = annotated.get("annualized_excess_return_source")
+    primary_label = str(excess_src) if excess_src else ""
+    primary = blocks.get(primary_label) or {}
+
+    def _derived(field: str, fallback_label: str | None = None) -> tuple[float | None, str | None]:
+        value = primary.get(field)
+        if value is not None:
+            return value, primary_label or None
+        if fallback_label:
+            fb = blocks.get(fallback_label) or {}
+            value = fb.get(field)
+            if value is not None:
+                return value, fallback_label
+        return None, None
+
+    sharpe, sharpe_src = _derived("sharpe", "quantile_top_group")
+    drawdown, drawdown_src = _derived("drawdown", "quantile_top_group")
+    turnover, turnover_src = _derived("turnover", "quantile_top_group")
+
     qp = metrics.get("quantile_portfolio") if isinstance(metrics.get("quantile_portfolio"), dict) else {}
     portfolio_by_segment = metrics.get("portfolio_by_segment") if isinstance(metrics.get("portfolio_by_segment"), dict) else None
+
+    caliber: dict[str, Any] = {
+        "annualized_return": annotated.get("annualized_return"),
+        "annualized_return_source": annotated.get("annualized_return_source"),
+        "annualized_return_flag": annotated.get("annualized_return_flag"),
+        "annualized_excess_return": annotated.get("annualized_excess_return"),
+        "annualized_excess_return_source": annotated.get("annualized_excess_return_source"),
+        "annualized_excess_return_flag": annotated.get("annualized_excess_return_flag"),
+        "sharpe": sharpe,
+        "sharpe_source": sharpe_src,
+        "max_drawdown": drawdown,
+        "max_drawdown_source": drawdown_src,
+        "avg_daily_side_turnover": turnover,
+        "avg_daily_side_turnover_source": turnover_src,
+        # 全部口径的原始读数：页面上要「两个数一起看」时有据可查，不必再回 registry 翻
+        "portfolio_calibers": {
+            label: dict(block) for label, block in blocks.items()
+            if any(block.get(f) is not None for f in _PV_BLOCK_FIELDS)
+        },
+    }
     return {
         "qp": qp,
         "portfolio_by_segment": portfolio_by_segment,
-        "avg_daily_side_turnover": _safe_float(qp.get("avg_daily_side_turnover")),
-        "annualized_return": _safe_float(qp.get("top_group_annualized_return")),
-        "annualized_excess_return": _safe_float(qp.get("top_group_annualized_excess_return")),
-        "sharpe": _safe_float(qp.get("top_group_sharpe")),
+        "caliber": caliber,
+        **{k: v for k, v in caliber.items() if k != "portfolio_calibers"},
     }
 
 
@@ -1808,6 +1964,9 @@ def _candidate_factor_view(factor_id: str, entry: dict[str, Any], *, category: s
             "portfolio_by_segment": portfolio_by_segment,
             "engine_gate": metrics.get("engine_gate"),
             "engine_gate_test": metrics.get("engine_gate_test"),
+            # 口径标注随读数走（缺陷 GP）：与记忆层读侧同一个 annotate，前端
+            # `metricCaliber(metrics, 'annualized_return')` 直接读出值与标签。
+            **(_pv.get("caliber") or {}),
         },
         "extra": entry,
     }
@@ -1932,7 +2091,11 @@ def list_factors(*, library: str = "production", category: str = "technical", fa
         # 三段指标 + 组合指标 + 数据面 + 调仓溯源：全部走单一事实源
         _ee = entry.get("evaluation_evidence") if isinstance(entry.get("evaluation_evidence"), dict) else {}
         merged.update(_split_factor_metrics(metrics, _ee))
-        merged.update(_portfolio_view(metrics))
+        _pv2 = _portfolio_view(metrics)
+        _caliber = _pv2.pop("caliber", None) or {}
+        merged.update(_pv2)
+        # 口径标注随读数走（缺陷 GP）：与 candidate 路径、记忆层读侧同一条规则
+        merged["metrics"] = {**metrics, **_caliber}
         merged.update(_classify_facets(entry, expr_text))
         merged.update(_freq_trace(entry))
         merged["factor_uid"] = str(entry.get("factor_uid") or "") or factor_uid(
@@ -2015,7 +2178,10 @@ def get_factor_detail(factor_id: str, *, library: str = "production", category: 
             # 三段 + 组合 + 调仓溯源：单一事实源（与 list/candidate 同口径）
             _ee = entry.get("evaluation_evidence") if isinstance(entry.get("evaluation_evidence"), dict) else {}
             detail.update(_split_factor_metrics(metrics, _ee))
-            detail.update(_portfolio_view(metrics))
+            _pv3 = _portfolio_view(metrics)
+            _caliber3 = _pv3.pop("caliber", None) or {}
+            detail.update(_pv3)
+            detail["metrics"] = {**(detail.get("metrics") or {}), **_caliber3}
             detail.update(_freq_trace(entry))
     return detail
 

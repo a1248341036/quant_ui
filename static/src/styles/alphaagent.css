@@ -520,6 +520,10 @@ textarea.lab-input { resize:vertical; font:12px/1.5 var(--font-mono); }
 .lib-facet-tag { display:inline-block; margin-right:4px; padding:1px 5px; border-radius:8px; font-size:9px; font-weight:600; }
 .lib-facet-tag.fusion { border:1px solid rgb(190 132 255 / .55); background:rgb(190 132 255 / .12); color:#c98aff; }
 .lib-gate-tag { display:inline-block; margin-left:4px; padding:1px 5px; border-radius:8px; font-size:9px; font-weight:600; border:1px solid rgb(255 190 100 / .55); background:rgb(255 190 100 / .12); color:#ffbe64; white-space:nowrap; vertical-align:middle; }
+/* 组合层口径标签（缺陷 GP）：因子库的「组合年化/超额年化」已是登记表优先级那一档
+   （engine_gate 优先），这个小标签把「这一格是谁」直接写在数字旁边。 */
+.lib-caliber-tag { display:inline-block; margin-left:4px; padding:1px 5px; border-radius:8px; font-size:9px; font-weight:600; border:1px solid rgb(126 168 255 / .5); background:rgb(126 168 255 / .12); color:#7ea8ff; white-space:nowrap; vertical-align:middle; }
+.lib-caliber-tag.suspect { border-color:rgb(255 179 122 / .6); background:rgb(255 179 122 / .14); color:#ffb37a; }
 .lib-export-all { padding:4px 12px; border:1px solid rgb(126 168 255 / .45); border-radius:6px; background:rgb(79 140 255 / .1); color:#7ea8ff; font-size:11px; cursor:pointer; }
 .lib-export-all:hover { background:rgb(79 140 255 / .2); }
 .lib-export-json { margin-left:auto; padding:4px 12px; border:1px solid rgb(94 224 160 / .45); border-radius:6px; background:rgb(94 224 160 / .1); color:#5ee0a0; font-size:11px; cursor:pointer; }

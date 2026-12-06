@@ -90,8 +90,19 @@
           <td :class="icClass(f.val_ic)">{{ formatMetricValue(f.val_ic ?? '—') }}</td>
           <td :class="icClass(f.metrics?.ic)"><strong>{{ formatMetricValue(f.metrics?.ic) }}</strong></td>
           <td>{{ formatMetricValue(f.metrics?.icir) }}</td>
-          <td :class="{neg: (f.annualized_return ?? 0) < 0}">{{ formatMetricValue(f.annualized_return ?? '—') }}</td>
-          <td>{{ formatMetricValue(f.sharpe ?? '—') }}</td>
+          <td :class="{neg: (retCaliber(f)?.value ?? 0) < 0}">
+            {{ formatMetricValue(retCaliber(f)?.value ?? '—') }}<span
+              v-if="retCaliber(f)?.short" class="lib-caliber-tag"
+              :class="{ suspect: retCaliber(f).suspect }"
+              :title="retCaliber(f).hint">{{ retCaliber(f).short }}</span>
+          </td>
+          <td :class="{neg: (excessCaliber(f)?.value ?? 0) < 0}">
+            {{ formatMetricValue(excessCaliber(f)?.value ?? '—') }}<span
+              v-if="excessCaliber(f)?.short" class="lib-caliber-tag"
+              :class="{ suspect: excessCaliber(f).suspect }"
+              :title="excessCaliber(f).hint">{{ excessCaliber(f).short }}</span>
+          </td>
+          <td :title="sharpeHint(f)">{{ formatMetricValue(f.sharpe ?? '—') }}</td>
           <td class="lib-time" :title="(lib.library==='removed' && f.created_at) ? '原加入时间 ' + f.created_at : ''">{{ lib.library === 'removed' ? fmtTime(f.removed_at) : fmtTime(f.created_at) }}</td>
           <td class="lib-freq">
             <span v-if="f.rebalance_freq" class="lib-freq-tag"
@@ -203,7 +214,8 @@
 import { api } from '../../utils/api.js'
 import { agentStore } from '../../store/alphaagent.js'
 import { downloadCsv } from '../../utils/export.js'
-import { formatMetricValue, formatTime, fmtTime, labelShort, icClass, freqShort, freqCadence, freqSourceHint } from '../../utils/alphaagent.js'
+import { formatMetricValue, formatTime, fmtTime, labelShort, icClass, freqShort, freqCadence, freqSourceHint,
+         metricCaliber, caliberShort, caliberHint } from '../../utils/alphaagent.js'
 
 export default {
   name: 'FactorLibrary',
@@ -234,7 +246,8 @@ export default {
           { key: 'test_ic_retention', label: '盲测保留', sortable: true },
           { key: 'ic', label: '全区间 IC', sortable: true },
           { key: 'icir', label: 'ICIR', sortable: true },
-          { key: 'annualized_return', label: '多头年化', sortable: true },
+          { key: 'annualized_return', label: '组合年化', sortable: true },
+          { key: 'annualized_excess_return', label: '超额年化', sortable: true },
           { key: 'sharpe', label: '夏普', sortable: true },
           { key: 'created_at', label: '加入时间', sortable: true },
           { key: 'rebalance_freq', label: '调仓', sortable: true },
@@ -390,6 +403,19 @@ export default {
     freqCadence,
     freqSourceHint,
     icClass,
+    // 组合层口径标签（缺陷 GP）：值来自后端 `_portfolio_view`，那里已按
+    // memory/constants 的口径登记表选了「引擎净值优先」那一档并带 `_source`。
+    // 这里只负责把标签显示出来——**不再自己写回落链**（手写链 = 第二套口径）。
+    retCaliber(f) {
+      return metricCaliber(f?.metrics, 'annualized_return')
+    },
+    excessCaliber(f) {
+      return metricCaliber(f?.metrics, 'annualized_excess_return')
+    },
+    sharpeHint(f) {
+      const src = f?.metrics?.sharpe_source
+      return src ? `夏普口径：${caliberHint(src)}` : '夏普口径未标（该条目没有 engine_gate/topn/quantile 组合读数）'
+    },
     async loadFactors() {
       this.lib.loading = true
       this.lib.error = ''
@@ -433,7 +459,7 @@ export default {
       }
       const cols = ['加入时间', 'factor_id', '中台ID', '名称', '数据面', '融合', '调仓频率', '研究档位', '准入状态', '审查判定',
                     'Train IC', 'Val IC', '盲测 IC', '盲测保留', '全区间 IC', 'ICIR', 'RankIC', 'Coverage',
-                    '多头年化', '超额年化', '夏普', 'val保留比', 'val多头超额',
+                    '组合年化', '组合年化口径', '超额年化', '超额年化口径', '夏普', 'val保留比', 'val多头超额',
                     'Label', 'Expr']
       const num = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '' : Number(v)
       const data = rows.map(f => [
@@ -444,7 +470,9 @@ export default {
         num(f.train_ic), num(f.val_ic), num(f.test_ic), num(f.test_ic_retention),
         num(f.metrics?.ic), num(f.metrics?.icir),
         num(f.metrics?.rank_ic), num(f.metrics?.factor_coverage),
-        num(f.annualized_return), num(f.annualized_excess_return), num(f.sharpe),
+        num(f.annualized_return), caliberShort(f.metrics?.annualized_return_source),
+        num(f.annualized_excess_return), caliberShort(f.metrics?.annualized_excess_return_source),
+        num(f.sharpe),
         num(f.val_ic_retention), num(f.val_long_excess),
         f.label_col || '', f.expr || '',
       ])
