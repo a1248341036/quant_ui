@@ -1,6 +1,8 @@
 """阶段 4 收尾 + latest_signals 信号计算。"""
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pandas as pd
 
@@ -254,12 +256,21 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
                    adx_filter: float | None = None,
                    asset_type: str = "stock",
                    coverage_out: dict | None = None,
-                   score_cov_out: dict | None = None) -> pd.DataFrame:
+                   score_cov_out: dict | None = None,
+                   exclude_st: bool = False,
+                   amount_q: float = 0.0,
+                   caliber_out: dict | None = None) -> pd.DataFrame:
     """最新一期的选股名单。
 
     `coverage_out`：pred 素材的覆盖画像（缺陷 HG）。
     `score_cov_out`：**落点**覆盖——最后一个截面有几只票有分数（缺陷 JA）。
     两者分开：名单为空可能是「pred 停在旧日期」，也可能是「因子窗口长于历史」。
+
+    `exclude_st` / `amount_q` / `caliber_out`（缺陷 JB，§70.162）：可买集合收窄。
+    这两个开关在回测页/交付门禁（`trading_config.BACKTEST_EXCLUDE_ST` /
+    `AMOUNT_Q`）与生产推分链路上都生效，而**预览/下单链路此前一条都不带**——
+    `/signals` 的名单与 `/signals/orders` 的隔夜单因此可能落在实盘买不到的名字上。
+    收窄了什么、剔掉几只票一律写进 `caliber_out`，随名单一起交出去（纪律 190）。
     """
     sub = panel[panel["code"].isin(codes)].copy()
 
@@ -340,6 +351,56 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
     am_row = am20.iloc[-1]
     turn_row = turnover.iloc[-1]
     close_row = close.iloc[-1]
+
+    # 缺陷 JB（§70.162）：「可买集合」开关只在回测/门禁那条链路上（缺陷 GG 修的是那边），
+    # 预览 `/signals` 与真下单 `/signals/orders` 这条链路一条都没有 ⇒
+    # 名单里会出现 ST（5% 涨跌停带、多数券商需单独签风险书）与 am20 最低那档
+    # （一手都吃不下 / 参与率超限）。这里就地收窄，并把剔掉多少只写进 caliber_out。
+    # 注意：掩码只改 `row`（选股候选），**不动** score_cov_out（那是落点覆盖，修前口径）。
+    jb_caliber: dict = {
+        "exclude_st": bool(exclude_st),
+        "amount_q": float(amount_q),
+        "st_applied": False,
+        "st_in_universe": None,
+        "st_dropped": 0,
+        "am_threshold_yuan": None,
+        "amount_q_dropped": 0,
+    }
+    if exclude_st:
+        if "is_st" in sub.columns:
+            _st_raw = pd.to_numeric(
+                pivot("is_st").reindex(index=close.index, columns=close.columns).iloc[-1],
+                errors="coerce")
+            if _st_raw.notna().any():
+                _st_flag = (_st_raw.fillna(0.0) > 0.5).reindex(row.index).fillna(False)
+                jb_caliber["st_applied"] = True
+                jb_caliber["st_in_universe"] = int(_st_flag.sum())
+                jb_caliber["st_dropped"] = int((_st_flag & row.notna()).sum())
+                row = row.where(~_st_flag)
+            else:
+                # `is_st` 列在但全 NaN：按「没有标记」处理，且必须让人看见（纪律 79）
+                print("警告: 名单链路要剔 ST，但面板 is_st 全为空 ⇒ 本次名单仍含 ST"
+                      "（缺陷 JB）", file=sys.stderr)
+        else:
+            print("警告: 名单链路要剔 ST，但面板没有 is_st 列 ⇒ 本次名单仍含 ST"
+                  "（缺陷 JB）", file=sys.stderr)
+    if amount_q and float(amount_q) > 0:
+        _am_vals = np.asarray(am_row.to_numpy(), dtype=float)
+        _finite = _am_vals[np.isfinite(_am_vals)]
+        _thr = float(np.quantile(_finite, float(amount_q))) if _finite.size else float("nan")
+        if np.isfinite(_thr):
+            # 与引擎 `_liquidity_buyable` 同口径：阈值取**全截面**分位；
+            # am20 缺失视为不可买（引擎侧 `~isnan(am20)` 已经把它挡在候选域外）。
+            _low = (~(am_row >= _thr)).reindex(row.index).fillna(True)
+            jb_caliber["am_threshold_yuan"] = _thr
+            jb_caliber["amount_q_dropped"] = int((_low & row.notna()).sum())
+            row = row.where(~_low)
+        else:
+            print(f"警告: 名单链路要按 am20 {float(amount_q):.0%} 分位剔流动性，"
+                  "但当日 am20 全为空 ⇒ 本次名单未做流动性收窄（缺陷 JB）",
+                  file=sys.stderr)
+    if caliber_out is not None:
+        caliber_out.update(jb_caliber)
 
     cand = row.dropna()
     valid = (am_row[cand.index].notna() & (turn_row[cand.index] > 0)

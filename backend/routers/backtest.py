@@ -1296,6 +1296,11 @@ class SignalsRequest(BaseModel):
     long_short: bool | None = None
     short_n: int | None = None
     use_financial: bool = False
+    # 缺陷 JB（§70.162）：可买集合开关。回测页/交付门禁（`BACKTEST_EXCLUDE_ST` /
+    # `AMOUNT_Q`）与生产推分链路都生效，而这条「最新名单」链路此前**一个字段都没有**
+    # ⇒ 名单可能落在 ST 与 am20 最低那档上，`/signals/orders` 又直接把它变成隔夜单。
+    exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
+    amount_q: float = trading_config.AMOUNT_Q
 
 
 class SweepRequest(BaseModel):
@@ -1455,7 +1460,9 @@ def _event_leg_caliber(req: "AttributionRequest", strategy_class) -> dict:
 
 def _compute_signals(universe, strategy, top_n, composite_weights=None,
                      composite_directions=None, long_short=None, short_n=None,
-                     use_financial=False):
+                     use_financial=False,
+                     exclude_st: bool | None = None,
+                     amount_q: float | None = None):
     is_composite = bool(composite_weights)
     strat = None if is_composite else _resolve_strategy(strategy)
     if not is_composite:
@@ -1485,6 +1492,13 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
     sig_cov: dict = {"used": False}
     # 缺陷 JA（§70.161）：落点覆盖（最后一个截面有几只票有分数）与 pred 覆盖分开两栏。
     sig_score_cov: dict = {"used": False}
+    # 缺陷 JB（§70.162）：可买集合收窄（ST / am20 分位）此前这条链路一条都没带。
+    # `None` = 调用方没传 ⇒ 用配置中心默认值（与回测页/门禁同一个口径，纪律 76）。
+    if exclude_st is None:
+        exclude_st = trading_config.BACKTEST_EXCLUDE_ST
+    if amount_q is None:
+        amount_q = trading_config.AMOUNT_Q
+    sig_caliber: dict = {"used": False}
     sig, sig_date = latest_signals(
         panel, codes,
         "composite" if is_composite else strat["factor"],
@@ -1498,7 +1512,11 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         asset_type=_asset_type,
         coverage_out=sig_cov,
         score_cov_out=sig_score_cov,
+        exclude_st=bool(exclude_st),
+        amount_q=float(amount_q),
+        caliber_out=sig_caliber,
     )
+    sig_caliber["used"] = True
     nm = services.get_name_map()
     if _is_fund(universe):
         nm = {**nm, **services.get_fund_name_map()}
@@ -1515,6 +1533,8 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         # 说明最后那个截面**一只票都没有分数**（因子窗口太长 / 掩码剔空），
         # 而 `pred_coverage` 可能显示全覆盖（pred 根本不是这个名单的素材）。
         "score_coverage": sig_score_cov,
+        # 缺陷 JB（§70.162）：这份名单收窄了什么（ST / am20 分位 / 剔掉几只）随名单走。
+        "caliber": sig_caliber,
         "items": items,
     }, None
 
@@ -1523,11 +1543,14 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
 def signals(universe: str = "科技TMT", strategy: str = "低换手冷门", top_n: int = 10,
             composite_weights: str | None = None, composite_directions: str | None = None,
             long_short: bool | None = None, short_n: int | None = None,
-            use_financial: bool = False):
+            use_financial: bool = False,
+            exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST,
+            amount_q: float = trading_config.AMOUNT_Q):
     weights = json.loads(composite_weights) if composite_weights else None
     directions = json.loads(composite_directions) if composite_directions else None
     data, err = _compute_signals(universe, strategy, top_n, weights, directions,
-                                 long_short, short_n, use_financial)
+                                 long_short, short_n, use_financial,
+                                 exclude_st=exclude_st, amount_q=amount_q)
     return err if err is not None else data
 
 
@@ -1536,7 +1559,8 @@ def signals_post(req: SignalsRequest):
     data, err = _compute_signals(
         req.universe, req.strategy, req.top_n,
         req.composite_weights, req.composite_directions,
-        req.long_short, req.short_n, req.use_financial)
+        req.long_short, req.short_n, req.use_financial,
+        exclude_st=req.exclude_st, amount_q=req.amount_q)
     return err if err is not None else data
 
 
@@ -1563,6 +1587,9 @@ class SignalOrderRequest(BaseModel):
     stoploss_pct: float = 0.07       # 止损条件单触发价: avg_cost*(1-该值)
     account_id: int | None = None
     holdings: list[dict] | None = None
+    # 缺陷 JB（§70.162）：这条链路把名单变成**真隔夜单**，可买集合必须与回测/门禁同口径。
+    exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
+    amount_q: float = trading_config.AMOUNT_Q
 
 
 @router.post("/signals/orders")
@@ -1574,7 +1601,8 @@ def signal_orders(req: SignalOrderRequest):
     """
     data, err = _compute_signals(
         req.universe, req.strategy, req.top_n, req.composite_weights,
-        req.composite_directions, req.long_short, req.short_n, req.use_financial)
+        req.composite_directions, req.long_short, req.short_n, req.use_financial,
+        exclude_st=req.exclude_st, amount_q=req.amount_q)
     if err:
         return {"error": err}
     # 订单单只做纯多头（空头腿不适合散户隔夜单场景）
