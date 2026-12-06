@@ -17839,3 +17839,123 @@ top10 日频，只改 `no_trade_band`：
    路由两个分支都写 `buffer_ratio=req.buffer_ratio` / `no_trade_band=req.no_trade_band`；
 6. `test_paper_rebalance_exposes_knobs_without_changing_default`：模拟盘透传两个旋钮，
    同时 `DEFAULT_RISK` 里**不许**出现这两个键（默认不变的结构保证）。
+
+
+## §70.81 缺陷 FD：`industry_cap` 在量产配置下几乎空转（2026-12-06）
+
+FC 修完「同一页面族四个入口」之后，按纪律 ㊻（同一份原料喂出来的消费者必须等量修）
+回头扫**选股约束**这一族。`industry_cap`（每个行业最多几只）在 `core/selection.py` 里
+有三条消费路径，修前只有第一条真的执行：
+
+| 消费路径 | 修前是否执行 `industry_cap` | 说明 |
+|---|---|---|
+| `rank_select` 返回的选股名单 | **是**（但数量口径有二次收缩） | 只有它检查 |
+| `build_targets` 的 `last_ordered`（`reject_fallback` 顺延队列） | **否** | 补位可以顶穿上限 |
+| buffer zone 拉回的老持仓 / `max_swaps` 补位 | **否** | 两条都从老持仓补，不看行业 |
+
+### 一、为什么这条是「静默空转」而不是「少配了一个参数」
+
+三条路径互相耦合，量产配置恰好把「不执行的那两条」变成主路径：
+
+1. `EngineGateCriteria.industry_cap` 默认 `None`；一旦用户设成 2，`rank_select` 只约束
+   **第一个** top-N 名单；
+2. AGENTS 红线 3 规定 `position_scale < 1` 必须同时开 `reject_fallback=True`，于是
+   买不起整手的名字会从 `last_ordered` **顺延补位**——而这条队列修前完全不看上限；
+3. `buffer_ratio=0.50`（FB 已改的量产默认）会把老持仓从 top-(N+M) 里**拉回**名单，
+   这段同样不看上限。
+
+结果：**加了 `industry_cap` 和不加，跑出来的净值逐位相同**（见三的取证）。参数读得到、
+进得了日志、`PortfolioBuilder.industry_cap` 也有值——只有约束不生效。
+
+### 二、第二处：`top_pct` 的分母用了收缩后的名单
+
+`rank_select` 修前是：
+
+```python
+ordered = <行业上限过滤后的名单>
+count = self.selection_count(len(ordered), top_n, selection_mode, selection_pct, ...)
+```
+
+`selection_mode="top_pct"` 时 `count = round(len(ordered) * selection_pct)` —— **分母是
+已经被上限缩小过的长度**，等于在收缩后的名单上再取一次比例（双重收缩）。
+门控后 10 只、`industry_cap=2`、`pct=0.5` 时修前返回 **2** 只（用户预期 4 只）。
+`top_n` 模式不受影响（`limit_count` 优先），所以这条只在 `top_pct` 下暴露。
+
+### 三、取证（`artifacts/_tmp/probe_fd_cap.py`，日志 `probe_fd_cap.log`）
+
+做法：从 `git show HEAD:core/selection.py` 把修前实现落到临时模块挂回同一个类
+（`legacy` 臂），与修后实现（`fixed` 臂）在同分数、同面板、同窗口上对撞；两臂都设
+`industry_cap=2`、`reject_fallback=True`、`position_scale=0.6`、`sell_down_to_target=True`、
+band 0.25、buffer 0.50、`slippage=0`、资本 10 万、top10 日频（主力模型 `20260914_123346`）。
+第三臂 `cap=None` 作集中度基线。
+
+| 窗口 | 臂 | 名数 | 换手 | 年成本 | 年化 | 超额 | z | 拒单 | 单行业最大名数均值 | 超 2 的交易日占比 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2024H2 | cap=None | 14.88 | 0.172 | 10.28% | +62.67% | +3.00% | +0.07 | 6 | 3.00 | 65.8% |
+| 2024H2 | cap=2 修前 | 14.88 | 0.172 | 10.28% | +62.67% | +3.00% | +0.07 | 6 | 3.00 | 65.8% |
+| 2024H2 | cap=2 修后 | 14.83 | 0.183 | 11.09% | +87.92% | +18.98% | +0.38 | 5 | 2.28 | 30.0% |
+| 2024-07~2026-06 | cap=None | 15.55 | 0.080 | 5.14% | +47.41% | +12.00% | +0.62 | 10 | 3.20 | 82.3% |
+| 2024-07~2026-06 | cap=2 修前 | 15.55 | 0.080 | 5.14% | +47.41% | +12.00% | +0.62 | 10 | 3.20 | 82.3% |
+| 2024-07~2026-06 | cap=2 修后 | 15.55 | 0.081 | 5.17% | +36.30% | +3.55% | +0.19 | 9 | 2.39 | 37.7% |
+
+差值序列（修后 − 修前，纪律 ㊽ 只看差值）：`2024H2` **+14.39%**（HAC t=+1.63，n=124）、
+`2024-07~2026-06` **−7.79%**（t=−1.34，n=466）⇒ 符号随窗翻、0/2 窗 `|t|≥2`。
+
+四个读数要点：
+
+1. **修前 `cap=2` 与 `cap=None` 逐位相同**（两窗各 12 个指标全一致，含换手/成本/净值）。
+   这是本条最硬的证据：那两行不是「差不多」，是同一个数。行业上限在量产配置下**空转**。
+2. **修后集中度确实下降但不归零**：单行业最大名数均值 3.00→2.28、3.20→2.39，
+   超 2 的交易日 65.8%→30.0%、82.3%→37.7%。残余部分来自**卖出端**：
+   `industry_cap` 现在约束的是「目标名单」，而非目标老持仓只要没超目标权重就不会被清掉
+   （`sell_down_to_target` 只减不零），跌停/停牌也卖不出。这是持仓漂移，不是选股漏洞，
+   本条**不**在卖出端加硬约束（那会改掉 `sell_down_to_target` 的语义）。
+3. **净值差额方向不稳（+14.39pp / −7.79pp，0/2 过 t）** ⇒ 本条与 FB/FC 同性质：
+   判据是**「参数必须真的生效」**，不是「改完收益更高」。真正的空转证据是第 1 点。
+4. **默认口径零影响**：`industry_cap` 默认 `None`，不进 `industry_capped` 分支
+   （`not (self.industry_cap and self.industry_map)` 直接原样返回）⇒ §70.62 基线与
+   §70.53 四窗表**不受本条影响、不需要重跑**。这条只是让「设了就该生效」成立。
+   探针面板缺 `adjfactor`（EC 未生效，日志有可见警告），两臂同缺，不影响对照。
+
+### 四、修复
+
+1. `core/selection.py` 抽出 `PortfolioBuilder.industry_capped(ordered, limit_count=None)`
+   —— **单一实现**，未配置上限时 `return list(ordered)`（旧行为逐位不变）。
+2. `build_targets`：`self.last_ordered = self.industry_capped(ordered_all)`——
+   补位队列与选股队列同约束；**不动** buffer zone 的「名次带」口径（那里比较的是
+   全序名次，混进行业约束会把「行业上限」和「免调带宽」两件事塞进同一次改动）。
+3. `build_targets` 收口：buffer zone / `max_swaps` 处理完之后，对 `chosen` 再做一次
+   `industry_capped`，优先序 = 现有 `chosen`（老持仓优先）→ 已过上限的全序（补位安全），
+   凑满 `long_n` 为止。这样无论名单是 `rank_select` 给的、buffer 拉回的、还是
+   `max_swaps` 补的，出来都过上限。
+4. `rank_select`：数量分母改回 `len(candidates)`（门控后候选池），最后
+   `count = min(count, len(capped))`。
+
+### 五、纪律
+
+- **63 参数「有值」不等于「生效」，验收动作是「设与不设逐位相同」**：给任何约束类参数
+  （上限/下限/掩码/带宽）做验收，不能只看它进了日志或进了 dataclass，要跑一次
+  「设成明显生效的值 vs 不设」的 A/B；**读数一致即该参数在量产配置下空转**。
+  本条就是这么发现的（两臂 12 个指标全一致）。
+- **64 凡「从全序顺延补位」的地方，都要问一遍主队列的约束是否也在**：补位/回填/兜底
+  一类路径天然只关心「还有没有货」，最容易漏掉主队列的准入约束。扫法：
+  `grep '<约束名>' <选股文件>`，看命中处是否覆盖 `last_ordered` / `fallback_list`。
+- **65 别把两个旋钮塞进同一次改动**：第一版把上限直接施加到流入 buffer zone 的全序上，
+  两窗读数变成 +25.16pp / +1.51pp —— 那里面同时混了「行业上限」和「免调带宽」的效应
+  （buffer zone 的候选集被改变 ⇒ 老持仓留与不留全变了）。收窄成「只收口补位队列 + 目标名单」
+  之后才是本条的效应。
+
+### 六、回归
+
+`tests/test_selection_industry_cap.py`（8 项）：
+
+1. `test_fallback_queue_respects_industry_cap`：`cap=1`、`top_n=2` 时 `chosen == [0,3]`、
+   `last_ordered == [0,3,5]`（修前是 `[0,1,2,3,4,5]`）；
+2. `test_fallback_queue_empty_cap_keeps_old_behaviour`：不设上限时队列逐位不变；
+3. `test_top_pct_counts_candidate_pool_not_capped_list`：`top_pct` 的分母是候选池不是收缩后名单；
+4. `test_top_pct_shrink_before_fix_case`：10 只 / cap 1 / pct 0.5 ⇒ `[0,5]`（修前 1 只）；
+5. `test_rank_select_top_n_unchanged_without_cap`：`top_n` 模式不受影响；
+6. `test_buffer_zone_and_swaps_also_capped`：buffer zone 拉回的老持仓也要过上限
+   （修前名单里同行业 3 只，修后 `[1,3,5]`）；
+7. `test_buffer_zone_unprofitable_keeps_old_holding`：上限不生效时 buffer 的老持仓优先语义不变；
+8. `test_industry_capped_single_implementation`：`rank_select` 与 `build_targets` 不许各写一份。

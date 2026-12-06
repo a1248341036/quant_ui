@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **129 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **130 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.8k 行，§1–§70.80）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.9k 行，§1–§70.81）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -565,6 +565,29 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   列出来逐一 grep 对齐；62 同一页面内相邻分页给出不同净值 = 缺陷，**不管哪个读数更好**
   （差值符号会翻，正因如此不能用「取高的那个」来选）。
   回归 `tests/test_walkforward_knobs.py`（6 项）。
+- **`industry_cap` 在量产配置下几乎空转（§70.81，缺陷 FD；2026-12-06 已修）**：
+  `core/selection.py` 里 `industry_cap` 有三条消费路径，修前只有 `rank_select` 的选股名单
+  真的执行；**`build_targets` 的 `last_ordered`（`reject_fallback` 顺延队列）不看上限**，
+  buffer zone 拉回的老持仓与 `max_swaps` 补位也不看。而量产配置恰好把这两条变成主路径
+  （AGENTS 红线 3：`position_scale<1` 必须开 `reject_fallback`；FB 已把 `buffer_ratio`
+  改成 0.50）⇒ **加了 `industry_cap` 和不加，净值逐位相同**（探针两窗各 12 个指标全一致，
+  含换手/成本/净值）——参数有值、进日志、就是不生效。第二处：`top_pct` 的 `count` 用
+  `len(ordered)`（已按上限收缩过的长度）当分母 ⇒ 双重收缩（10 只 / cap 2 / pct 0.5 返回 2 只）。
+  **取证**（`probe_fd_cap.py`：`git show HEAD:core/selection.py` 载入修前实现当 legacy 臂，
+  同分数同面板同窗，两臂都 `cap=2` + `reject_fallback=True` + `position_scale=0.6`）：
+  修前 ≡ `cap=None`（逐位）；修后单行业最大名数均值 **3.00→2.28 / 3.20→2.39**、
+  超 2 天数 **65.8%→30.0% / 82.3%→37.7%**；净值差 **+14.39pp（t+1.63）/ −7.79pp（t−1.34）**
+  ⇒ 符号随窗翻、0/2 过 t，**判据是「参数必须生效」不是「改完更好」**。残余超限来自卖出端
+  （`sell_down_to_target` 只减不零 + 跌停卖不出），**不在卖出端加硬约束**（会改掉它的语义）。
+  **修复**：抽出 `PortfolioBuilder.industry_capped(ordered, limit_count=None)` 单一实现；
+  `last_ordered` 走它；buffer/`max_swaps` 之后对 `chosen` 再收口一次（优先序 = 老持仓
+  → 已过上限的全序）；`rank_select` 的分母改回 `len(candidates)` + `min(count, len(capped))`。
+  **默认口径零影响**（`industry_cap=None` 走原样返回）⇒ §70.62 基线与 §70.53 四窗表不用重跑。
+  **三条纪律**：63 参数「有值」≠「生效」，验收要跑「设 vs 不设」的 A/B，**读数一致即空转**；
+  64 凡「从全序顺延补位」的地方都要问主队列的约束是否也在（补位只关心「还有没有货」）；
+  65 别把两个旋钮塞进同一次改动（第一版直接改流入 buffer zone 的全序，读数变成
+  +25.16pp/+1.51pp，混了「行业上限」与「免调带宽」两个效应，收窄后才干净）。
+  回归 `tests/test_selection_industry_cap.py`（8 项）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；
