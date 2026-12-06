@@ -396,6 +396,67 @@ def _family_loaded(prefix: str, avail: set[str]) -> bool:
     return any(col.startswith(prefix) for col in avail)
 
 
+# 题面「建议基础字段」的历史落库形态（按优先级）。生产侧有两套题库：
+# 内置/旧题库写顶层 ``suggested_fields``；研报抽取题库写
+# ``primary.spec_requirements.fields``（LLM 抽取侧，带 ``$`` 前缀）。
+_QUESTION_FIELD_CHAINS: tuple[tuple[str, ...], ...] = (
+    ("suggested_fields",),
+    ("primary", "spec_requirements", "fields"),
+    ("spec_requirements", "fields"),
+    ("primary", "fields"),
+)
+
+
+def _as_field_list(value: Any) -> list[str]:
+    """把字段列表归一成裸列名（去 ``$`` 前缀、去 ``@`` 后缀、去重、保序）。
+
+    LLM 抽取侧与内置题库都可能给字符串而不是列表（纪律 84 的异质形态），字符串按
+    **整体**视为单元素，绝不按字符迭代。
+    """
+    if isinstance(value, str):
+        raw: list[Any] = [value]
+    elif isinstance(value, (list, tuple, set)):
+        raw = list(value)
+    else:
+        return []
+    out: list[str] = []
+    for item in raw:
+        token = str(item).strip().lstrip("$").split("@", 1)[0].strip()
+        if token and token not in out:
+            out.append(token)
+    return out
+
+
+def question_suggested_fields(question: dict[str, Any] | None) -> list[str]:
+    """课题的「建议基础字段」：把多种落库形态归一成裸列名列表（**唯一读取口**）。
+
+    背景（缺陷 GW，2026-12-09）：题库有两个生产者、两种落库形态——内置/旧题库写顶层
+    ``suggested_fields``，研报抽取题库写 ``primary.spec_requirements.fields``。消费侧
+    原先各自直接读顶层那一处 ⇒ 研报题的字段**全部读空**（实测 196 道研报题：顶层
+    ``suggested_fields`` **0/196**、``primary.spec_requirements.fields`` **162/196**）：
+    ①`classify_question_fields` 拿到空列表 ⇒ `_question_fields_eligible` 走
+    ``known==0 → True`` ⇒ **字段门 196/196 无条件放行**（参数有值、闸门空转，纪律 63/76）；
+    ②`render_reproduce_task` 从不渲染「建议字段」，复现题面比题库少一整块物料。
+
+    纪律 96：生产者有 N 种形态时，消费侧必须共用一个归一函数，否则新增第 N+1 个生产者
+    时必然漏读——已写成 `tests/test_question_field_resolver.py` 的两向守卫。
+    """
+    if not isinstance(question, dict):
+        return []
+    for chain in _QUESTION_FIELD_CHAINS:
+        node: Any = question
+        for key in chain:
+            if isinstance(node, dict) and key in node:
+                node = node[key]
+            else:
+                node = None
+                break
+        fields = _as_field_list(node)
+        if fields:
+            return fields
+    return []
+
+
 def classify_question_fields(
     question: dict[str, Any] | None,
     available: Iterable[str] | None,
@@ -419,7 +480,7 @@ def classify_question_fields(
     unknown: list[str] = []
     if not avail:
         return hits, missing, unknown
-    for raw in (question or {}).get("suggested_fields") or []:
+    for raw in question_suggested_fields(question):
         token = str(raw).strip()
         if not token:
             continue
@@ -442,6 +503,16 @@ def classify_question_fields(
                     prefix = cand
                     break
         if prefix is None:
+            # 列族清单是手挑的（纪律 102）：面板实际有 40+ 个族（`rc_`/`ac_`/`fsi_`/`ann_`/
+            # `reg_`/`ss_`/`unlock_`/`dv_`/`idx_`…），题面引用了没登记的族就只能判「无法判定」
+            # ⇒ 这些题**同族字段缺失也照样放行**。这里补一条**通用族确认**（token 首段 + `_`）：
+            # 命中已载入的族就算可用；**未命中不回退成「缺列」**（散文词 `momentum_20d` 的首段
+            # 不是真实列族，判缺会误杀好题——与 docstring「其余为无法判定」契约一致）。
+            if "_" in low:
+                generic = low.split("_", 1)[0] + "_"
+                if _family_loaded(generic, avail):
+                    hits.append(token)
+                    continue
             unknown.append(token)
             continue
         if avail and _family_loaded(prefix, avail):
@@ -1330,7 +1401,7 @@ def render_reproduce_task(question: dict, spec: dict | None = None, card: dict |
     topic = str(question.get("topic") or "").strip()
     guide = _clean_question_text(question.get("construction_guide"), 700)
     findings = _clean_question_text(question.get("empirical_findings"), 400)
-    fields = question.get("suggested_fields") or []
+    fields = question_suggested_fields(question)
     ops = question.get("suggested_operators") or []
     shape = question.get("expected_shape") or "-"
     sign = question.get("expected_sign")
@@ -1673,7 +1744,7 @@ def _render_question_task(
         ])
 
     lines.extend([
-        f"- **建议基础字段**：{', '.join(q.get('suggested_fields', []))}",
+        f"- **建议基础字段**：{', '.join(question_suggested_fields(q))}",
         f"- **推荐算子构想**：{', '.join(q.get('suggested_operators', []))}",
         f"- **预期检验形态**：形态={q.get('expected_shape')}，符号={q.get('expected_sign')}",
     ])
