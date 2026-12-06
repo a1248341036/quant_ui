@@ -1092,6 +1092,17 @@ def run_engine_gate(
     # 否则 rollup 时读得到「基准年化多少」却读不到「基准是哪个估值边界」。
     _ruler["bench_basis_cash"] = _bench_basis
     _ruler["adjust_corporate_actions"] = _adjust_ca
+    # 缺陷 IA（docs §70.150）：上面这七行与 HY 是同一种病——**ruler 的引擎旋钮也是手挑的**。
+    # `eval_params` 的真源已经是 `bt_kwargs`（HY），ruler 却还在逐个 `_ruler[...] = ...`，
+    # 于是「新增一个改可买集合 / 改读数的引擎旋钮」时：eval_params 自动有、ruler 没有，
+    # 而 rollup / 统计脚本读的是 ruler。
+    # 这里把 ruler 的引擎旋钮同样从 `eval_params` 派生：**只补 ruler 还没有的键**，
+    # 已有的键沿用上面的显式行（`bench_basis_cash` 是 `bench_basis` 的历史别名，
+    # 不能改名，否则下游按老键读会静默拿 None）。两条路径不得漂移——
+    # `tests/test_engine_gate_eval_params.py::test_ruler_and_eval_params_agree` 守着。
+    for _k, _v in eval_params.items():
+        if _k not in _ruler:
+            _ruler[_k] = _v
 
     # 基准指标必须跟着裁决一起落盘（docs §47.2，缺陷 BU）。
     # core/engine/result.py:113 早就算出了 bench_metrics，但没有任何上游把它
