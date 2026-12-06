@@ -245,7 +245,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **120 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **121 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
@@ -583,6 +583,34 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   引擎每加一个无条件透传的 kwarg，三个适配器都要有**签名回归测试**兜住（本次「补上一个又
   冒出下一个」说明缺的是护栏，不是这一次的修复）。回归 `tests/test_fund_execution_adapter.py`
   （6 项，含 `run_fund_backtest` 端到端）。
+
+- **前瞻收益用未复权价，因子 IC/分组价差被企业行为污染（§70.72，缺陷 EU；2026-12-06 已修）**：
+  `core/performance.py::forward_returns` = `close.shift(-h)/close − 1`，而 `close` 是
+  `prep["close"]`（**未复权原始价**，EC 定的口径）⇒ 除权除息/送转的 ex-date 跳空被当成
+  真实亏损，纯噪声地砸进「差组」。**这是 EC 在评价层的同型漏项、EP（归因）的同型第三处。**
+  **取证**（α 面板缓存 2023-05~2026-06，748×5,337；`adjfactor` 变动占 (票,日) **0.6962%**）：
+  前向收益差 `TR − raw` 均值 1 日 +0.0154% / 5 日 +0.0772% / **20 日 +0.2979%**
+  （**恒为正**，后复权因子只累积）；20 日窗 **0.88% 的 (票,日) 被吃掉 5% 以上**。
+  **IC 影响很小**（Δ 0.003、相对 <5%），但 **分组价差年化被高估 1.7~2.6pp**：
+  1 日 +10.36%→+7.84%、5 日 +19.62%→+17.06%、20 日 +13.77%→+12.05%，三档同号；
+  G1 的 5 日读数**由正翻负**（−0.0265%→+0.0683%）——G1 几乎整个由送转票的假亏损构成。
+  **修复**：`total_return_close(close, adjfactor)`（`close × adjfactor` 换后复权坐标，
+  窗口两端之比即含企业行为的总回报倍数，中间路径不参与）+ `forward_returns(...,
+  adjfactor=None)`；`prepare.py` 新增导出 `"adjfactor"`（**水平**矩阵，与 `corp_ratio_mat`
+  同源同处理），`factor_matrix.py` 透传给 **5 处** `factor_quality`/`screen_factors`
+  调用，`screener._compute_fwd_returns` 复用**同一个** `total_return_close`（不复制实现）。
+  **`adjfactor=None` 时逐位等于旧口径** ⇒ qfq 面板（UI 链路已含企业行为）、基金净值面板、
+  `adjust_corporate_actions=False` 的读数与 2026-12-06 之前**可比**。
+  入口已取证（spy 拦 `factor_quality`，合成面板 120×12 含 10 转 10）：
+  `adjfactor is None = False`、`shape=(120,12)`、`prepare→factor_matrix→factor_quality` 通。
+  **两条纪律**：①**同步率不是精度**——IC 的 Δ 小到可放过，但 `spread_pa` 把每格偏差**年化
+  放大**一个数量级 ⇒ 判「要不要修」看下游怎么用它，不看单点数值；②改计价坐标**保持 NaN
+  语义不变**（screener 那条仍用 `pct_change` 的 `pad`，一次只动一个变量）。
+  **未做**：**因子本身仍用原始价**（动量/反转/波动率含 ex-date 跳空）——那是因子**定义**
+  问题，改它会静默重写全库因子值、让存量 `scores.parquet`/registry 失效，得单独一轮重交付。
+  `alphaagent/` 侧 ML 标签**本来就是 `adj_close`**（`alphaagent/data/panel.py:154`），无需改。
+  复现 `artifacts\_tmp\probe_forward_tr.py`（全 A 三档 × 三因子）、`probe_eu_entry.py`（引擎入口）；
+  回归 `tests/test_forward_return_total_return.py`（7 项）。
 
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
