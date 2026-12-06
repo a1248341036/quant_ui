@@ -19719,3 +19719,58 @@ pred 覆盖 **522/2829** 个面板交易日（有效区间 2024-07-01 ~ 2026-08-
 | **FS** | 预测分数文件被重写成 3 天区间，ML 策略「从不交易」，NaN 指标被当策略跑输 | 已修（`fix/weight-mode-exposure`；`store.backup_pred_if_shrinking` 写入侧备份 + `factors._inject_pred_factor` 覆盖率告警 `PRED_MIN_DAY_COVERAGE=0.5` + 数据合并修复 1,043,479 行/586 天；回归 `tests/test_pred_coverage_guard.py` 8 项） |
 | **FT** | `latest_signals`：DataFrame 真值歧义崩 + 排序方向与取头尾不自洽（反向净值不报错） | 已修（`.to_numpy().any()`；`sort_values(ascending=ascending)` + `head/tail`；回归 `tests/test_latest_signals_direction.py` 5 项） |
 | **FU** | 自检脚本被基金因子 KeyError 打断，12 个检查段从未跑过；后端未启即 traceback；字面量市值断言 | 已修（两处 `types` 过滤 + API 段 health 预检 + 市值断言改派生值；修后 **223 通过 / 0 失败**） |
+
+### §70.98 缺陷 FV：「0 有语义」的旋钮被 `or <默认>` 抹掉——`short_n=0` 变成满额对冲、零成本 A/B 变成无效实验（2026-12-06）
+
+#### 一、现象与落点
+
+AGENTS 红线 2 记了 `position_scale` / `equity_weight`（0.0 = 清仓被抹成满仓），缺陷 FR（§70.94）
+记了 `regime_scale`（0.0 被抹成 0.5）。同一族在**整数 0** 与**成本 0.0** 上还有四处，全在一次
+清扫里收口：
+
+| 落点 | 修前写法 | 显式传 0 的语义 | 实际发生 |
+|---|---|---|---|
+| `core/engine/simulate.py:397` | `short_count = short_n or long_n` | 「不要空腿，纯多头」 | 建满额空腿 |
+| `core/engine/result.py:240` | `short_count = short_n or top_n` | 同上（预览页） | 预览名单里凭空多出 `top_n` 个「空」 |
+| `backend/lab_runner.py:80/82/83` | `float(cfg.get("buy_cost", BUY_COST) or BUY_COST)`（`sell_cost` / `slippage_bps` 同形） | 「零成本 / 零滑点回测」——§70.32 事后分账与零成本重跑正是这个口径 | 静默换回万 2.5 / 万 12.5 ⇒ 两条臂逐位相同，读成「成本不影响结果」 |
+| `core/paper/rebalance.py:227/372` | `warmup_days = int(risk.get("warmup_days", 400) or 400)` | 「不预热，按起始日直接取数」 | 起点被静默前移 400 天 |
+
+**还有一层更隐蔽的**：修 `short_count` 之后 `short_n=0` 仍然建空头，因为
+`shorts = ordered_sel[-short_count:]` —— **`x[-0:]` 等于 `x[0:]`（切片不是负数索引）**
+⇒ 数量为 0 时取到的是**整条全序**。这两个坑叠加，所以只看「`or` 改 `is None`」修不干净。
+
+#### 二、取证（合成面板，同分数同窗口，只改一个变量）
+
+`artifacts/_tmp/probe_fv_shortn.py`（4 只票 / 180 天 / `top_n=2` / 月度 / 零费率）：
+
+| 臂 | 末值 nav | 空头天数 | 说明 |
+|---|---|---|---|
+| `long_short=True, short_n=0`（修后） | 0.974288 | **0** | 纯多头，空腿不存在 |
+| `long_short=True, short_n=None` | 1.018845 | 51 | 不传才回落成整条空腿（向后兼容，逐位不变） |
+| `long_short=False` | 0.977794 | 0 | 参考臂（该分支 `positions_history` 存股数，不能与权重列同比） |
+
+修前 `short_n=0` 走的是第二行那条路：一个明确要求纯多头的配置拿到的是**满额多空对冲**，
+净敞口 0、收益来自多空差而不是选股，而且全程不报错、指标照常出。
+
+#### 三、修复
+
+- 四处一律改成 `x is None` 判定（`short_count = top_n/long_n if short_n is None else max(0, int(short_n))`、
+  `float(cfg["buy_cost"]) if cfg.get("buy_cost") is not None else trading_config.BUY_COST`、
+  `400 if risk.get("warmup_days") is None else max(0, int(...))`）；
+- `if long_short and short_count > 0:` 挡住 `[-0:]` 切片取全序；
+- `tests/test_zero_semantic_fallbacks.py`（10 项）：3 项预览行为 + 2 项回测行为 + 6 项**结构守卫**
+  ——把上面六条修前写法当字符串钉死，复发即 fail（纪律 59 的同类手法：验收看调用点，不看注释）。
+
+**默认口径零影响**：`short_n` 缺省仍是 `None` ⇒ 回落成 `top_n`/`long_n`，与修前逐位相同；
+`lab_runner` 不传成本时仍取配置中心常量。⇒ §70.62 基线与 §70.53 四窗表不用重跑。
+
+#### 四、新纪律
+
+- **98 一步做完两件事：`or` 回落 + 「数量为 0 取尾部」的切片守卫。** 「0 有语义」的键一律
+  `is None` 回落（纪律 92 的判定口径同样适用于 `int`）；而任何形如 `xs[-n:]` 的取尾部，只要
+  `n` 可能为 0 就必须显式 `if n > 0`——Python 里 `xs[-0:] == xs[0:]`，静默取到全部，
+  而且这种错误只会在「用户显式要求关掉某个腿」时才出现，日常 A/B 永远撞不到。
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **FV** | `short_n or top_n/long_n` 把「不要空腿」抹成满额对冲；`ordered_sel[-0:]` 取整条全序；`buy_cost/sell_cost/slippage_bps or 默认` 让零成本 A/B 空转；`warmup_days or 400` 让「不预热」失效 | 已修（4 处 `is None` 判定 + `short_count > 0` 切片守卫；默认口径逐位不变；回归 `tests/test_zero_semantic_fallbacks.py` 10 项含 6 项结构守卫） |
