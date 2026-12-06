@@ -18653,3 +18653,104 @@ DL（口径落库三处退出路径）是**同一族**：口径不落库 ⇒ 读
 本轮只让窗口语义生效；不传 `--start` 的默认路径行为不变（默认本就是面板起点 ~ 今天）。
 `--max-cs-corr` 默认 `None` 与修前实际生效值（spec）相同 ⇒ 挖掘提交路径读数不变。
 
+
+## §70.88 缺陷 FJ：代码面板的「研究窗口」比请求的短，58/158 个因子的 IC 各打在各自长度上（2026-12-06）
+
+### 一、现象
+
+代码面板（`/api/code/*` → `backend/qweave_runner.py` → `core/qweave`）报每个因子的
+IC / 分层 / 换手。用户请求一个窗口，实际得到的是**每个因子各自的有效窗口**：
+
+实测（16 只票、窗口 `2024-01-02`~`2024-06-28` = **117 个交易日**、alpha158 全套）：
+
+| 读数 | 值 |
+|---|---|
+| IC 序列在区间头部被截短的因子 | **58 / 158** |
+| 缺头 ≥5 / ≥20 / ≥30 个交易日的因子 | 29 / 29 / 29 |
+| 最大缺头 | **33 个交易日** |
+| 合计丢失的「因子-日」 | **1010** |
+
+缺头因子在 117 天的窗里只有 84 天有值，而 KMID/KLEN/KUP 这类当日比率类因子是满 117 天
+⇒ **同一张 summary 表里，一行是 117 天口径、另一行是 84 天口径**。这不是水平偏移，
+是**分母不同**：IC 均值/胜率/分层的样本数都不一样，跨因子高低不可比，`ic_mean` 排序
+（面板默认按它降序）被系统性污染——越是长窗口因子，越吃亏。
+
+### 二、根因
+
+1. `core/qweave/__init__.py::load_panel` 把**请求的 `start` 原样**交给面板加载器；
+2. `core/data/panel.py::_load_panel_pg_parquet` 自己会往前减 `FACTOR_BUFFER_DAYS = 40`
+   **自然日**（≈27 个交易日）；
+3. alpha158 最宽的滚动窗口是 **60 个交易日**（≈87 自然日）⇒ 40 自然日的缓冲不够；
+4. `backend/qweave_runner.run` 又把 `run_backtest(..., warmup_days=0)` 写死，
+   **`QweaveRunRequest.warmup_days` 这一格从建模型起就没人读**。
+
+第 4 条是「参数有值 ≠ 生效」的第 **15** 次复现，但它是**新形态**：前 14 次都是「开关/
+列/字段没人读」，这次是「**预热窗口缺了**」——一个本该存在的入参根本不在链路上。
+
+### 三、修复
+
+| # | 位置 | 改动 |
+|---|---|---|
+| 1 | `core/qweave/__init__.py` | 新增模块常量 `QWEAVE_WARMUP_CALENDAR_DAYS = 90`（自然日；60 交易日 ≈87 日 + 假期余量；**不是** `trading_config.WARMUP_DAYS=400`，那是引擎侧标签预热，与 qweave 的滚动窗口无关）；`load_panel(..., warmup_days: int = 0)` 只扩**加载**区间，股票腿 `qfq` / ETF 腿同步 |
+| 2 | `backend/qweave_runner.py` | 读 `req.get("warmup_days")`，`None ⇒ QWEAVE_WARMUP_CALENDAR_DAYS`；新增 `_clip_to_window(labeled, start)`，在 `qweave.evaluate` **之前**把预热段裁掉；`meta.json` 增 `warmup_days` / `panel_rows` |
+| 3 | `backend/routers/code.py` | `QweaveRunRequest.warmup_days` 默认 `trading_config.WARMUP_DAYS(400)` → `None`。它原本就是死值，改成 `None` 才与 runner 的回落语义一致（`0` = 真不预热，用于复现旧读数） |
+
+关键点在**「扩加载、不扩评估」**：预热段只让滚动窗口因子在 `start` 当天就有值，
+评估区间必须裁回请求区间，否则就是拿「更长的窗口」冒充「请求的窗口」——
+那是另一个口径错误，方向相反但同样会污染读数。
+
+### 四、取证
+
+同 16 只票、同窗口、只改 `warmup_days`（面板 1.0s/次，两次共 2 秒）：
+
+| `warmup_days` | 面板行数 | 评估天数 | 缺头因子 | 最大缺头 | 丢失因子-日 |
+|---|---|---|---|---|---|
+| 0（修前口径） | 2304 | 117 | **58** | 33 | **1010** |
+| 90（修后默认） | 3232 | **117** | **0** | **0** | **0** |
+
+`eval_days` 两次都是 117 ⇒ 预热段 928 行**确实被裁掉了**（口径守卫）。
+合成面板对照（40 只票 × 200 交易日）同向：修前 145/158 个因子缺头、最大 60 个交易日、
+中位 19；修后 0。
+
+### 五、处置边界（有意不做）
+
+- **不给 `run_backtest(..., warmup_days=0)` 那处「修」**：那是**引擎侧**因子预热，
+  qweave 走的是 `external_scores`（分数由外部给定），引擎不需要自己算因子 ⇒ 0 是对的。
+  只补一行注释，防下一个人顺手改成 90。
+- **不把 `QWEAVE_WARMUP_CALENDAR_DAYS` 塞进 `trading_config`**：它是 qweave 面板的
+  加载缓冲，与引擎的 `WARMUP_DAYS=400`（标签前瞻/训练预热）语义不同，混用一个常量会产生
+  第二真源。
+- **不动 `FACTOR_BUFFER_DAYS=40`**：那是给「引擎侧因子物化」用的通用缓冲，改它会波及
+  所有 loader；qweave 有自己的显式参数，两条路各自收口。
+- **不重跑历史 qweave run**：`artifacts/qweave/run_*` 是研究快照，`meta.json` 缺
+  `warmup_days` 即「旧口径」，不反推、不覆盖。
+
+### 六、纪律
+
+- **73 「窗口」是两件事：取数窗口与评估窗口。** 凡「往前多取一段让指标在起点就有值」的
+  设计，必须在评估入口显式裁回请求区间，并把「裁过」写进产物元数据。只扩不裁 = 报出
+  比请求更长的窗口；只裁不扩 = 就是本节修前的样子。两者都要有守卫读数
+  （`eval_days` 必须等于请求区间内的交易日数）。
+- **74 「预热不足」的指纹是「各因子缺头天数不同」**，不是「整列 NaN」。整列 NaN 会被一眼
+  看到；缺头只会让同一张表里混着不同分母，而所有指标看起来都「正常」。
+  自检方法：对每个因子取 `first_valid_index` 求位置，非零即预热不足。
+- 接纪律 63：`warmup_days` 修前「有字段、有默认值、进 `model_dump()`」，但链路上没人读
+  ——**再次证明「能有值」与「被生效」必须分开验收**。
+
+### 七、回归
+
+`tests/test_qweave_warmup.py`（10 项）：
+
+1. `test_stock_path_extends_start` / `test_etf_path_extends_start`：两条 loader 都真的收到
+   `start − 90 天`，且股票腿保住 `adj="qfq"`（缺陷 EN 的前复权刻度）；
+2. `test_zero_warmup_keeps_start` / `test_negative_warmup_keeps_start` /
+   `test_default_warmup_is_backward_compatible`：`0` / 负数 / 缺省都不扩窗
+   （旧读数可逐位复现）；
+3. `test_constant_covers_widest_alpha_window`：常量必须 ≥87 自然日（60 交易日下界）；
+4. `TestClipToWindow` 两项：预热段被裁、`start=None` 原样返回；
+5. `TestRunnerWiring` 两项：runner 源码必须同时出现 `req.get("warmup_days")`、
+   `warmup_days=warmup_days`、`_clip_to_window(labeled, start)`（纪律 70 的结构守卫），
+   且 `QweaveRunRequest().warmup_days is None`。
+
+**不改变任何已有基线**：股票/基金回测、引擎门禁、§70.62 四窗表、§70.53 的净值链全部走
+`core/engine`，与 qweave 面板无关；本节只改代码面板的取数区间。
