@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**151 个缺陷编号**、**24 条复核问**。
+当前收录：**152 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -172,6 +172,7 @@
 | **FY** | 主回测/对比/quantstats 三个入口共用的请求模型只有 54 / 42 个字段，缺 13 个真实引擎旋钮（整套 vol-target、weight_mode、selection_mode/selection_pct、min/max_positions，以及 EC/EJ/「印花税拆分」三个口径的回退口）；pydantic 默认 extra="ignore" ⇒ 显式传这些键被静默丢弃，既不改净值也不告警 | 已修（两个模型各补 13 字段、默认值从引擎 dataclass 派生 ⇒ 默认口径逐位零影响；新增 ENGINE_ROUTE_EXCLUDED 12 项带理由；6 个调用点股票腿 13 / 基金腿 9 全员透传；7 臂活性实测全部改变读数；tests/test_backtest_router_engine_fields.py 9 项） | [:L20073](alphaagent_effect_diagnosis_20261203.md#L20073) |
 | **FZ** | 向量化支路（cash_mode=False / long_short=True）的成本式只扣 buy_cost/sell_cost+过户费，slippage_bps/spread_bps/min_commission/impact_coef 四项静默失效且不告警（ETF 档默认 spread=2bps/min_commission=5元 就在这四项里）⇒ 同分数同面板下改成本参数净值逐位不变（合成面板 Δ=0.000e+00），而同支路的 weight_mode/max_weight 早已有告警（FX）。已修：滑点+点差按每边线性费率进成本（_side_cost，默认 0 时逐位不变），最低佣金/冲击成本因缺「整手」「成交额/ADV」两个量退化为可见告警 | 已修（fix/vector-weights） | [:L20158](alphaagent_effect_diagnosis_20261203.md#L20158) |
 | **GA** | 向量化支路（cash_mode=False / long_short=True）两处执行约束静默失效：①多头收益按已投资毛额归一化（(rr*hold).sum()/hold.sum()）⇒ position_scale 恒等价满仓（0.5 与 1.0 逐位相同），AGENTS 红线 1「唯一有效回撤控制路径」在该支路空转；②prepare.py 的涨跌停标记只在 use_cash and limit_flags 时计算 ⇒ 该支路 limit_up/limit_down 恒为 None，limit_flags=True 与 False 净值 Δ=0.000e+00（现金支路同面板 Δ=−2.16e−01）。已修：多头收益取 Σ(w_i·r_i)（现金占比自然保留）、标记按 limit_flags 生成、涨停档留现金且已持有保持原仓、跌停卖不出保持原仓次日恢复；默认口径（limit_flags=False）np.array_equal 逐位不变 | 已修（fix/vector-weights2） | [:L20254](alphaagent_effect_diagnosis_20261203.md#L20254) |
+| **GB** | 权重向量支路把「持有」写成「卖出」（缺陷 GB） | — | [:L20256](alphaagent_effect_diagnosis_20261203.md#L20256) |
 
 ## 复核清单（§36.7）
 
