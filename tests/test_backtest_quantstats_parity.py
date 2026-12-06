@@ -147,11 +147,26 @@ def test_quantstats_forwards_exactly_the_same_kwargs_as_main_backtest():
     for name in ("backtest", "backtest_quantstats"):
         assert name in stock, f"没找到 {name} 里的股票腿引擎调用：{sorted(stock)}"
     main, report = stock["backtest"], stock["backtest_quantstats"]
-    # 55 → 68：缺陷 FY（§70.101）给两个入口同时补了 13 个引擎旋钮（选股数量 / 权重 /
-    # 波动率目标 / 记账口径），两边必须同步长；只长一边会被下面的对称差抓住。
-    assert len(main) == 68, f"主入口 kwarg 数变了（{len(main)}），先确认是否有意为之"
     missing = main ^ report
     assert not missing, f"两个入口的引擎 kwarg 不一致：{sorted(missing)}"
+
+    # 缺陷 GX 同族（`assert len(main) == 68` 那行的教训）：写死计数会红在「数字变了」而不是
+    # 「口径分叉」——55 → 68（FY）→ 69（GG 补 `exclude_st`）每一轮都要回来改这个字面量，而
+    # 真正该守的是「请求模型里所有引擎认得的旋钮都被转发」。改成从真源派生：
+    # `BacktestRequest` 的字段 ∩ `run_backtest` 的形参 = 页面能调、引擎认、因此必须传的集合。
+    import inspect
+
+    import core.engine as stock_engine
+    from backend.routers.backtest import BacktestRequest
+
+    required = set(BacktestRequest.model_fields) & set(
+        inspect.signature(stock_engine.run_backtest).parameters)
+    assert len(required) >= 50, (
+        f"派生的必传集合只有 {len(required)} 个键，先确认请求模型/引擎签名没被改名"
+        "（派生集合塌了，下面两条断言就会空转）")
+    for name, kws in (("backtest", main), ("backtest_quantstats", report)):
+        dropped = required - kws
+        assert not dropped, f"{name} 漏传引擎旋钮：{sorted(dropped)}"
 
 
 

@@ -67,6 +67,25 @@ def _tag(base: dict, **over) -> str:
 BASE = {name: 0 for name in ALL_KW_NAMES}
 
 
+def _dict_literal_before(name: str, before: int) -> set[str] | None:
+    """`<name> = dict(...)` / `<name> = {...}` 的键集合（取 `before` 之前最近一次赋值）。"""
+    assigns = [
+        a for a in ast.walk(TREE)
+        if isinstance(a, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == name for t in a.targets)
+        and a.lineno < before
+    ]
+    if not assigns:
+        return None
+    value = max(assigns, key=lambda a: a.lineno).value
+    if isinstance(value, ast.Call) and getattr(value.func, "id", None) == "dict":
+        return {kw.arg for kw in value.keywords if kw.arg}
+    if isinstance(value, ast.Dict):
+        return {k.value for k in value.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+    return None
+
+
 def test_quantstats_engine_kwargs_are_materialised_in_a_dict():
     """结构守卫：两个引擎调用点都必须是 `f(**engine_kw)`，指纹与实参同源（缺陷 FM）。"""
     assert len(KW_LITERALS) == 2, (
@@ -75,22 +94,27 @@ def test_quantstats_engine_kwargs_are_materialised_in_a_dict():
     counts = sorted(len(v) for v in KW_LITERALS.values())
     assert counts[0] >= 25 and counts[1] >= 50, f"引擎入参数量异常：{counts}"
 
-    calls = {
-        (getattr(n.func, "id", None) or getattr(n.func, "attr", None)): n
-        for n in ast.walk(TREE)
+    calls = [
+        n for n in ast.walk(TREE)
         if isinstance(n, ast.Call)
         and (getattr(n.func, "id", None) or getattr(n.func, "attr", None))
         in {"run_backtest", "run_fund_backtest"}
         and any(kw.arg is None for kw in n.keywords)
-    }
-    spread = {
-        name: [kw.value.id for kw in node.keywords
-               if kw.arg is None and isinstance(kw.value, ast.Name)]
-        for name, node in calls.items()
-    }
-    assert spread, "没有任何 `f(**engine_kw)` 形式的引擎调用（结构被改回去了？）"
-    for name, targets in spread.items():
-        assert "engine_kw" in targets, f"{name} 展开的不是 engine_kw：{targets}"
+    ]
+    assert calls, "没有任何 `f(**字典)` 形式的引擎调用（结构被改回去了？）"
+    for node in calls:
+        name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+        targets = [kw.value.id for kw in node.keywords
+                   if kw.arg is None and isinstance(kw.value, ast.Name)]
+        assert targets, f"{name} 的引擎调用没有展开具名字典：{ast.dump(node)[:120]}"
+        # 缺陷 GX 同族（原写 `assert "engine_kw" in targets`）：主回测页的基金腿叫 `fund_kw`，
+        # 只有 QuantStats 那两份叫 `engine_kw` —— 拿变量**名字**当结构判据，只要谁改个名字就
+        # 红，而真正该守的是「展开的是同一函数内、调用之前赋值的字典字面量」，这样指纹才与
+        # 真实入参同源（缺陷 FM 的要害）。
+        resolved = {t: _dict_literal_before(t, node.lineno) for t in targets}
+        assert all(v is not None for v in resolved.values()), (
+            f"{name} 展开的不是同函数内先赋值的字典字面量，口径指纹会退化成手写白名单："
+            f"{resolved}")
 
     tags = [
         n for n in ast.walk(TREE)
