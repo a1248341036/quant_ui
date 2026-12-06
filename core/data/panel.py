@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -806,6 +807,19 @@ def load_stock_detail(code: str, days: int = 250, adj: str = "qfq") -> pd.DataFr
     return sub.tail(days).reset_index(drop=True)
 
 
+def pred_code_key(code) -> str:
+    """把任意代码标签归一成 pred 文件里的 6 位数字键（缺陷 HH / §70.160）。
+
+    容忍 `'000001'` / `'000001.SZ'` / `600000.SH` / `'1'` 等写法：取第一个 6 位数字段，
+    取不到就退回原串并补齐 6 位（与 `scripts/predict_ml_composite.py` 的写入口径一致）。
+    """
+    s = str(code).strip()
+    m = re.search(r"(\d{6})", s)
+    if m:
+        return m.group(1)
+    return s.zfill(6)
+
+
 def load_pred_scores(codes: list[str] | None = None,
                      cal: pd.DatetimeIndex | None = None,
                      channel: str | None = None) -> pd.DataFrame | None:
@@ -826,14 +840,26 @@ def load_pred_scores(codes: list[str] | None = None,
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"])
     # code 规范为 6 位数字：容忍 '000001.SZ' 后缀格式（与 write_pred_parquet 同口径）
-    extracted = df["code"].astype(str).str.extract(r"(\d{6})", expand=False)
-    df["code"] = extracted.fillna(df["code"].astype(str)).str.zfill(6)
+    df["code"] = df["code"].map(pred_code_key)
     mat = df.pivot_table(index="date", columns="code", values="score",
                          aggfunc="last").sort_index()
     if cal is not None:
         mat = mat.reindex(cal)
     if codes is not None:
-        mat = mat.reindex(columns=[str(c).zfill(6) for c in codes])
+        # 缺陷 HH（§70.160）：请求侧的代码格式必须与写入侧同样归一。
+        # `str("000001.SZ").zfill(6)` 还是 `"000001.SZ"`（长度 9 > 6，zfill 是空操作）
+        # ⇒ 与 pivot 出来的 6 位列名一个都对不上 ⇒ **整份分数矩阵变全 NaN**，而上游
+        # 只看到「没有分数」（修 HG 前完全静默）。凡走
+        # `core/panel_schema.alpha_panel_to_engine_frame`（instrument 带 `.SZ/.SH`
+        # 后缀）的链路都会撞上它。归一后**列名还原成调用方传入的标签**，
+        # 否则下游按 `close.columns` 对齐会二次失配。
+        wanted: list[str] = [str(c) for c in codes]
+        labels: dict[str, str] = {}
+        for c in wanted:
+            labels.setdefault(pred_code_key(c), c)   # 同一只票两种写法只留一份
+        mat = mat.reindex(columns=pd.Index(list(labels), name=mat.columns.name))
+        if list(labels.values()) != list(labels):
+            mat.columns = pd.Index(list(labels.values()), name=mat.columns.name)
     return mat
 
 
