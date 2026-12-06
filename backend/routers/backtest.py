@@ -381,6 +381,25 @@ class CompareRequest(BaseModel):
     no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND
     sell_down_to_target: bool = trading_config.BACKTEST_SELL_DOWN_TO_TARGET
     weight_band: float = 0.15
+    # 引擎口径旋钮与 `BacktestRequest` 对齐（缺陷 FO / §70.93）：对比页是**判断「哪个
+    # 策略好」的决策面**，修前它有 12 个引擎旋钮没有入口 ⇒ 一律吃 `core/engine/config.py`
+    # 的 dataclass 默认（满仓 1.0 / 无换手上限 / 无成本冲击 / 无分数门槛 / 不做风控中性化）。
+    # 与单策略页的差别在**默认值下恰好为零**（请求默认与引擎默认逐项相同），但只要用户
+    # 在单策略页动过任何一个，对比页给出的排序就是另一套交易规则上的排序。特别是
+    # AGENTS 红线 3 的三件套（`position_scale` + `reject_fallback` + 核对实际仓位）：
+    # 修前对比页根本无法表达降仓位，等于这条研究线在对比页不可用。
+    position_scale: float = 1.0
+    max_swaps: int = 0
+    reject_fallback: bool = False
+    min_score: float | None = None
+    impact_coef: float = 0.0
+    impact_vol: float = 0.02
+    risk_neutral: bool = False
+    use_financial: bool = False
+    use_screener: bool = False
+    screener_lookback: int = 10
+    screener_min_ic: float = 0.02
+    screener_max_corr: float = 0.7
 
 
 @router.get("/strategies")
@@ -746,6 +765,10 @@ def backtest_compare(req: CompareRequest):
             strategy_name, req.universe)
         if strategy_error:
             return {"error": strategy_error}
+    # 风险中性化需要成分行业映射，ETF 没有可靠来源（缺陷 FO）：与单策略页同一条前置拒绝，
+    # 否则引擎会静默退化成市场中性（`prepare.py` 的覆盖度告警只到 stderr，页面上看不到）。
+    if _is_etf(req.universe) and req.risk_neutral:
+        return {"error": "ETF 当前没有可靠的成分行业映射，暂不支持风险中性化"}
     is_fund = _is_fund(req.universe)
     need_heavy = _is_etf(req.universe) or is_fund
     calc_start = _calc_start(req.start, req.warmup_days)
@@ -793,6 +816,11 @@ def backtest_compare(req: CompareRequest):
                 no_trade_band=req.no_trade_band,
                 sell_down_to_target=req.sell_down_to_target,
                 weight_band=req.weight_band,
+                # 风险承诺三件套（缺陷 FO / AGENTS 红线 3）：基金腿同样必须能表达，
+                # 否则「同一个策略在不同资产类别上比」也是两套规则。
+                max_swaps=req.max_swaps,
+                reject_fallback=req.reject_fallback,
+                position_scale=req.position_scale,
             )
         else:
             res = run_backtest(
@@ -811,24 +839,44 @@ def backtest_compare(req: CompareRequest):
                 lot_size=req.lot_size,
                 buy_cost=trading_config.ETF_BUY_COST if etf_cost else req.buy_cost,
                 sell_cost=trading_config.ETF_SELL_COST if etf_cost else req.sell_cost,
-                industry_map=ind_map if strat.get("industry_cap") else None,
+                # 行业约束的映射表判据与主入口同源（缺陷 FO）：`risk_neutral` 也要成分行业，
+                # 修前只看 `industry_cap` ⇒ 打开风险中性化时 ind_map 被丢成 None。
+                industry_map=ind_map
+                if (strat.get("industry_cap") or strat.get("industry_neutral")
+                    or req.risk_neutral) else None,
                 industry_cap=strat.get("industry_cap"),
                 long_short=strat.get("long_short", False),
                 short_n=strat.get("short_n"),
                 short_cost_rate=strat.get("short_cost_rate", 0.0),
                 industry_neutral=strat.get("industry_neutral", False),
                 adx_filter=req.adx_filter,
-        chandelier_mult=req.chandelier_mult,
-        chandelier_period=req.chandelier_period,
-        regime_adx=req.regime_adx,
-        regime_scale=req.regime_scale,
-        execution_profile=ETF_PROFILE if _is_etf(req.universe) else STOCK_PROFILE,
-        # 调仓规则（缺陷 FB）：对比页与单策略页同口径。
-        buffer_ratio=req.buffer_ratio,
-        no_trade_band=req.no_trade_band,
-        sell_down_to_target=req.sell_down_to_target,
-        weight_band=req.weight_band,
-    )
+                chandelier_mult=req.chandelier_mult,
+                chandelier_period=req.chandelier_period,
+                regime_adx=req.regime_adx,
+                regime_scale=req.regime_scale,
+                execution_profile=(ETF_PROFILE if _is_etf(req.universe)
+                                   else STOCK_PROFILE),
+                # 调仓规则（缺陷 FB）：对比页与单策略页同口径。
+                buffer_ratio=req.buffer_ratio,
+                no_trade_band=req.no_trade_band,
+                sell_down_to_target=req.sell_down_to_target,
+                weight_band=req.weight_band,
+                # 以下 12 个旋钮修前对比页**没有入口**（缺陷 FO / §70.93）：一律吃引擎
+                # dataclass 默认（满仓 / 无换手上限 / 无冲击成本 / 无分数门槛 / 不中性化 /
+                # 不筛因子）⇒ 与单策略页不是同一套规则。全部按请求值透传。
+                impact_coef=req.impact_coef,
+                impact_vol=req.impact_vol,
+                min_score=req.min_score,
+                use_financial=req.use_financial,
+                risk_neutral=req.risk_neutral,
+                use_screener=req.use_screener,
+                screener_lookback=req.screener_lookback,
+                screener_min_ic=req.screener_min_ic,
+                screener_max_corr=req.screener_max_corr,
+                max_swaps=req.max_swaps,
+                reject_fallback=req.reject_fallback,
+                position_scale=req.position_scale,
+            )
         holdings = res["holdings"].copy()
         holdings["name"] = [nm.get(str(c), "") for c in holdings["code"]]
         if bench_points is None:

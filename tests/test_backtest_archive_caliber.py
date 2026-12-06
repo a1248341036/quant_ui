@@ -169,13 +169,45 @@ def test_archive_params_records_effective_values_over_request_values():
 
 
 def test_absent_field_means_unsupported():
-    """字段是模型自己声明的：「端点没有」= 键不存在（不再塞哨兵字符串）。"""
+    """字段是模型自己声明的：「端点没有」= 键不存在（不再塞哨兵字符串）。
+
+    FO（§70.93）之后对比端点已补齐 12 个引擎旋钮，「缺字段」的代表只能是**结构性**
+    差异（多空 / 复合 / analyze 本来只属于单策略端点），不能再用修前那批旋钮——那样
+    断言会把缺陷当成规格固定住。
+    """
     params = bt._archive_params(bt.CompareRequest(
         start="2024-01-02", end="2024-06-28"))
-    for name in ("position_scale", "max_swaps", "reject_fallback", "impact_coef"):
+    for name in ("long_short", "short_n", "short_cost_rate",
+                 "composite_weights", "analyze"):
         assert name not in params
     # None 是合法取值，与「不支持」不是一回事
     assert params["max_weight"] is None
+
+
+def test_fo_compare_knobs_are_archived_with_real_values():
+    """FO 回归：对比端点的 12 个引擎旋钮必须进归档，且取真实值（不是默认壳）。
+
+    FN 已让 `_archive_params` 枚举 `type(req).model_fields`，所以这条守卫同时确认
+    「FO 补的是模型字段」而不是「只在调用点写死 kwarg」——后者归档不可复现。
+    """
+    req = bt.CompareRequest(
+        start="2024-01-02", end="2024-06-28",
+        position_scale=0.6, max_swaps=2, reject_fallback=True, min_score=0.7,
+        impact_coef=0.5, impact_vol=0.05, risk_neutral=True,
+        use_financial=True, use_screener=True, screener_lookback=7,
+        screener_min_ic=0.03, screener_max_corr=0.6,
+    )
+    params = bt._archive_params(req)
+    expected = {
+        "position_scale": 0.6, "max_swaps": 2, "reject_fallback": True,
+        "min_score": 0.7, "impact_coef": 0.5, "impact_vol": 0.05,
+        "risk_neutral": True, "use_financial": True, "use_screener": True,
+        "screener_lookback": 7, "screener_min_ic": 0.03,
+        "screener_max_corr": 0.6,
+    }
+    for name, value in expected.items():
+        assert name in params, f"{name} 没进对比端点归档（FO 回归）"
+        assert params[name] == value, f"{name} 归档值不是请求值（{params[name]!r}）"
 
 
 # ── 结构：每处 save_run 展开的必须是同一请求的快照 ───────────────────────

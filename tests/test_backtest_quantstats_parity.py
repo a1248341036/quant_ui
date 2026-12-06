@@ -101,21 +101,54 @@ def _stock_calls() -> dict[int, set[str]]:
     return {ln: kws for ln, (name, kws) in calls.items() if name == "run_backtest"}
 
 
+def _enclosing_funcs(tree: ast.AST) -> dict[int, str]:
+    """每个 Call 节点所在的外层函数名（按 lineno 索引）。
+
+    不能用「按序号取第 N 处调用」选站点：任何一处调用补齐参数集都会让序号漂移，
+    守卫会去比错的对象（FO 补齐对比页时正是这样把本文件弄红的）。
+    """
+    out: dict[int, str] = {}
+
+    def walk(node: ast.AST, func: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            name = func
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = child.name
+            elif isinstance(child, ast.Call):
+                out[child.lineno] = func or "<module>"
+            walk(child, name)
+
+    walk(tree, None)
+    return out
+
+
+def _stock_calls_by_func() -> dict[str, set[str]]:
+    """按外层函数名索引的股票腿调用（同名函数出现多次时合并 kwarg 集）。"""
+    src = ROUTER.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    owners = _enclosing_funcs(tree)
+    out: dict[str, set[str]] = {}
+    for ln, (name, kws) in _engine_calls(src).items():
+        if name != "run_backtest":
+            continue
+        owner = owners.get(ln, "<module>")
+        out[owner] = out.get(owner, set()) | kws
+    return out
+
+
 def test_quantstats_forwards_exactly_the_same_kwargs_as_main_backtest():
     """结构守卫：主回测入口与报告入口的引擎调用必须逐键对齐（缺陷 FL）。
 
-    `compare` 入口是另一条已知的产能缺口（`CompareRequest` 根本没有这些字段，
-    归档里标 `端点不支持`，见 §70.90 遗留项），不在本条守卫范围内。
+    `compare` 入口是第三条腿：FO（§70.93）之后它已补齐 12 个引擎旋钮，剩下的差集只应
+    是结构性参数（多空 / 复合 / analyze / external_scores 等只有单策略端点才有），
+    那一层由 `tests/test_compare_router_knobs.py` 守住，这里只比主回测与报告入口。
     """
-    stock = _stock_calls()
-    assert len(stock) == 3, f"预期 3 处股票腿引擎调用，实际 {len(stock)}"
-    full = {ln: kws for ln, kws in stock.items() if len(kws) >= 50}
-    assert len(full) == 2, (
-        f"预期主回测与 QuantStats 两处调用同为全参数集，实际 {sorted((ln, len(k)) for ln, k in stock.items())}"
-    )
-    sets = list(full.values())
-    assert len(sets[0]) == 55, f"主入口 kwarg 数变了（{len(sets[0])}），先确认是否有意为之"
-    missing = sets[0] ^ sets[1]
+    stock = _stock_calls_by_func()
+    for name in ("backtest", "backtest_quantstats"):
+        assert name in stock, f"没找到 {name} 里的股票腿引擎调用：{sorted(stock)}"
+    main, report = stock["backtest"], stock["backtest_quantstats"]
+    assert len(main) == 55, f"主入口 kwarg 数变了（{len(main)}），先确认是否有意为之"
+    missing = main ^ report
     assert not missing, f"两个入口的引擎 kwarg 不一致：{sorted(missing)}"
 
 
