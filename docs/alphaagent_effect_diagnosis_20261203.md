@@ -22095,3 +22095,85 @@ if t in exec_set:      # exec_set = 调仓日集合（core/engine/prepare.py:421
 
 | 编号 | 描述 | 最终状态 |
 | **GV** | `_pick` 只认 `is None`，而插件腿失败时显式写 NaN 占位、评估链路到处是 pandas NaN：①引擎腿不可用时规范键 `annualized_excess_return` / `annualized_return` 落成 NaN、`*_source` 仍标 engine_gate，把 topn/quantile 的有效读数整条挡掉（纪律 81 第二次命中）②`_metrics_json` 裸 `json.dumps` 默认 `allow_nan=True`，NaN/±inf 写成字面量 `NaN`/`Infinity`，严格解析器与 JS `JSON.parse` 整条记录失败（存量 5 条 `ct_*` 记录已带 `"resid_ic": NaN`） | 已修：新增 `_is_missing`（None/NaN/±inf 是缺，0.0/False/"" 不是）并铺满 `_flatten_backtest_metrics` 全部判缺点；新增 `_json_safe` 递归净化 + `_metrics_json` 改 `allow_nan=False`，非有限数落 `null`；口径优先级与净值主体零影响（§70.62 基线不重跑）；回归 `tests/test_memory_metric_nan.py`（10 项，含严格 JSON 解析与 0.0/False 两向守卫）；存量 5 条坏 JSON 只能等同 id 重写时净化，不可反算 |
+
+## §70.124 缺陷 GW：题面的「建议基础字段」有四种落库形态，消费侧只读第一种——字段门 196/196 空转
+
+> 定位 2026-12-09；修复同轮。前序：§70.109（缺陷 GG，可买集合两条链路）、§70.113/§70.116（纪律 96/102）。
+> 家族：**纪律 96**（生产者有多种形态时，消费侧必须共用一个归一函数）+ **纪律 63**（参数有值 ≠ 生效）
+> + **纪律 102**（手挑清单必然漏第 N+1 个）。
+
+### 一、病征
+
+`question_queue.py` 里「题干建议字段」被三个消费点各自直接读**顶层键**：
+
+```python
+for raw in (question or {}).get("suggested_fields") or []:   # classify_question_fields
+fields = question.get("suggested_fields") or []               # render_reproduce_task
+f"- **建议基础字段**：{', '.join(q.get('suggested_fields', []))}"  # render_question_block
+```
+
+而题库有**两个生产者、两种落库形态**（实测 196 道研报题，`artifacts/_tmp/probe_gw_qq2.py`）：
+
+| 形态 | 生产者 | 命中 |
+|---|---|---|
+| 顶层 `suggested_fields`（`close`/`turnover`） | 内置题库（`_BUILTIN_QUESTIONS`，5 道） | **0 / 196** |
+| `primary.spec_requirements.fields`（`$dv_ttm`，带 `$` 前缀） | 研报抽取侧 | **162 / 196** |
+
+于是三处同时读空，后果按严重度排：
+
+1. **字段门整道空转**。`classify_question_fields` 返回三个空列表 →
+   `_question_fields_eligible(hits=[], missing=[], 0.5)` 走到 `known == 0 → return True`
+   ⇒ **196/196 道研报题无条件放行**。这道门原本存在的理由是「派题时不看面板载入了什么 →
+   纯基本面/两融/分红题注定白跑一次」（模块注释 2026-09-28）。
+2. **「缺列告警」永远不出现**。`question_missing_fields` 走同一个函数 ⇒ 题面提示块
+   从不说「本 run 未载入 X」。前一条已经在浪费轮次，这条让人**看不见**在浪费。
+3. **复现题面少一整块物料**。`render_reproduce_task` 从不渲染「建议字段」，而其
+   `_declared`（结构硬锚用的字段集）读的正是 `primary.spec_requirements.fields` ——
+   同一个函数里两个字段来源，一份读了、一份没读。
+
+### 二、取证（`artifacts/_tmp/probe_gw_gate.py`，真实题库 × 真实面板列）
+
+| 场景 | 可用列 | 有字段题 | 判不合格 | 说明 |
+|---|---|---|---|---|
+| 修前 | 任意 | 162 | **0** | 三列表恒空，闸门走 `known==0` 分支 |
+| 修后·全量面板 | 232 | 162 | **0** | 字段都在，放行是**判定结果**而不是默认 |
+| 修后·仅行情族 | 60 | 162 | **34** | 纯基本面/分红/两融题被拦（`funda_*` / `div_cash_div` / `industry_sw_l1`） |
+
+⇒ 差别只在「行情-only / `--no-fundamentals`」档暴露：那正是这道门要救的场景
+（`focus_facets` 为空 → technical 档），而它在该场景下**一格都没拦过**。
+
+顺带查出一处同族漏项：`_COLUMN_FAMILY_PREFIXES` 手挑 13 个族，而实际面板有 40+ 个族
+（`rc_` 8 列 / `ac_` 6 / `fsi_` 11 / `ann_` 10 / `reg_` 8 / `ss_` 7 / `unlock_` 5 / `dv_` 2 / `idx_` 4 …）
+⇒ 引用这些族的题只能进「无法判定」，**同族字段缺失也照样放行**。修法不是再补一张更长的清单
+（纪律 102：补了还会漏），而是补一条**通用族确认**：token 首段 + `_` 命中已载入族即算可用；
+**未命中不回退成「缺列」**（散文词 `momentum_20d` 首段不是真实族，判缺会误杀好题）。
+
+### 三、修法
+
+1. 新增 `question_suggested_fields(question)` —— **唯一读取口**，按优先级归一四种形态：
+   `suggested_fields` → `primary.spec_requirements.fields` → `spec_requirements.fields` →
+   `primary.fields`；`_as_field_list` 去 `$` 前缀、去 `@` 后缀、去重保序、字符串按整体
+   （不按字符迭代，纪律 84）。
+2. 三个消费点全部改走它（`classify_question_fields` / `render_reproduce_task` /
+   `render_question_block`）⇒ 字段门、缺列告警、复现题面三处同时恢复。
+3. `classify_question_fields` 补通用族确认（见上）；「空即不判定」契约不变
+   （`available` 为空仍返回三空列表，不误杀）。
+4. 计数口径零影响：不碰 `run_backtest` / `run_engine_gate` / 插件 / 落库 schema
+   ⇒ §70.62 四窗基线与 §70.123 的 `memory_entries` 读数都不需要重跑。
+
+### 四、纪律
+
+- **96（第三次命中）**：生产者有 N 种落库形态时，**消费侧必须共用一个归一函数**并给它写
+  两向守卫（「每种形态都解析得出来」+「解析到之后下游判据真的会变」）。只在消费点各自
+  `.get()` 一次的写法，在新增第 N+1 个生产者时**必然静默漏读**，而且漏读表现是
+  「闸门永远放行」——比报错更难发现。
+- **106**：**「空结果」有两种含义，代码必须区分**。`classify_question_fields` 用同一个
+  空列表表达「题面没有字段」与「有字段但都没载入」，上层 `known == 0 → True`
+  于是把「没东西可判」写成「判定通过」。凡判据函数返回集合，应显式区分
+  「无输入（不判）」与「判过了（空集）」——本次以「解析侧保证非空」消除歧义，
+  并在单测里锁住 `available=None → 三空列表` 的旧契约。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GW** | 题干「建议基础字段」有两个生产者（内置题库顶层 `suggested_fields`、研报抽取 `primary.spec_requirements.fields`），三个消费点各自直接读顶层键 ⇒ 研报题字段全部读空（实测 196 题：顶层 0/196、嵌套 162/196）：①`classify_question_fields` 返回三空列表，`_question_fields_eligible` 走 `known==0 → True`，**字段门 196/196 无条件放行**（行情-only 档本应拦 34 道纯基本面题，实测 0）②缺列告警永不触发③复现题面从不渲染「建议字段」。同族漏项：`_COLUMN_FAMILY_PREFIXES` 手挑 13 族而面板有 40+ 族，`rc_`/`ac_`/`fsi_`/`ann_`/`reg_` 等未登记族的字段只能进「无法判定」 | 已修：新增 `question_suggested_fields` 唯一读取口（四形态归一 + `$`/`@` 归一 + 字符串不拆字符）并铺满三个消费点；`classify_question_fields` 补**通用族确认**（首段+`_` 命中即可用，未命中不判缺）；「空即可用列 → 不判定」契约保持不变；口径与净值主体零影响（§70.62 基线不重跑）；回归 `tests/test_question_field_resolver.py`（12 项）＋ `tests/test_question_queue.py` 改走唯一读取口 |

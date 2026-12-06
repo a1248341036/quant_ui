@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**170 个缺陷编号**、**24 条复核问**。
+当前收录：**171 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -191,6 +191,7 @@
 | **GT** | 因子层换手硬门的四个消费者（stage_one 预检 / MCP 自检 / 宿主挖掘自检 / prompt 三处文案）把每次调仓口径 avg_rebalance_side_turnover 与日频刻度门槛表 turnover_thresholds_by_freq（daily 0.50 / weekly 0.65 / monthly 0.80）直接比较，等于丢掉一个持有期：实测 144 条双口径记录比值中位 2.82、最大 14.01，周频档上 74/144（51.4%） 结论相反（monthly 66、daily 63），且 fail_reason 文案还宣称判据自洽 | 已修：delivery_criteria.daily_side_turnover() 单一口径出口（只读 avg_daily_side_turnover，返回 (value, caliber)，拒 NaN/inf，仅剩调仓口径时打一次可见告警）+ 口径常量 TURNOVER_GATE_METRIC / TURNOVER_GATE_CALIBER / TURNOVER_DIAGNOSTIC_METRIC + 三处代码消费者全部改走它（delivery_checker / mcp_server.tools._gate_fails / harness_mine._flags）+ 「不可判定」三处统一为保守拒绝 + prompt 三处文案改成日频并标注调仓口径仅诊断；enforce_turnover_gate 默认仍 False ⇒ §70.62 基线不重跑；回归 tests/test_engine_gate_buffer_band.py、tests/test_turnover_passthrough.py、tests/test_submit_metrics_cache.py、tests/test_prompt_consistency_audit.py | [:L21953](alphaagent_effect_diagnosis_20261203.md#L21953) |
 | **GU** | 基金腿「结构性不吃」登记表 FUND_STOCK_ONLY_CALIBERS 漏掉缺陷 GG 新增的 exclude_st：它既不在表里也不进 run_fund_backtest 形参，于是 ①基金 universe 上 exclude_st=False 会打通用兜底文案「基金腿入口未接这个旋钮」（把结构性不适用报成漏项，纪律 63/79）②既有完整性守卫 test_every_unextendable_knob_has_a_reason 在 main 上持续为红（['exclude_st']） | 已修：登记表增补 exclude_st 并写明理由（基金面板无 is_st 列、传下去只会触发缺陷 EQ 的掩码降级告警、基金无 ST 概念）；_FUND_KNOB_NOTES 不重复登记；回归 tests/test_fund_leg_knob_disclosure.py 新增两向守卫（test_exclude_st_is_stock_only_not_a_gap、test_stock_only_table_is_not_stale），连同既有完整性不变量 23 项全绿；零净值影响，§70.62 基线不重跑 | [:L22025](alphaagent_effect_diagnosis_20261203.md#L22025) |
 | **GV** | _pick 只认 is None，而插件腿失败时显式写 NaN 占位、评估链路到处是 pandas NaN：①引擎腿不可用时规范键 annualized_excess_return / annualized_return 落成 NaN、*_source 仍标 engine_gate，把 topn/quantile 的有效读数整条挡掉（纪律 81 第二次命中）②_metrics_json 裸 json.dumps 默认 allow_nan=True，NaN/±inf 写成字面量 NaN/Infinity，严格解析器与 JS JSON.parse 整条记录失败（存量 5 条 ct_* 记录已带 "resid_ic": NaN） | 已修：新增 _is_missing（None/NaN/±inf 是缺，0.0/False/"" 不是）并铺满 _flatten_backtest_metrics 全部判缺点；新增 _json_safe 递归净化 + _metrics_json 改 allow_nan=False，非有限数落 null；口径优先级与净值主体零影响（§70.62 基线不重跑）；回归 tests/test_memory_metric_nan.py（10 项，含严格 JSON 解析与 0.0/False 两向守卫）；存量 5 条坏 JSON 只能等同 id 重写时净化，不可反算 | [:L22097](alphaagent_effect_diagnosis_20261203.md#L22097) |
+| **GW** | 题干「建议基础字段」有两个生产者（内置题库顶层 suggested_fields、研报抽取 primary.spec_requirements.fields），三个消费点各自直接读顶层键 ⇒ 研报题字段全部读空（实测 196 题：顶层 0/196、嵌套 162/196）：①classify_question_fields 返回三空列表，_question_fields_eligible 走 known==0 → True，字段门 196/196 无条件放行（行情-only 档本应拦 34 道纯基本面题，实测 0）②缺列告警永不触发③复现题面从不渲染「建议字段」。同族漏项：_COLUMN_FAMILY_PREFIXES 手挑 13 族而面板有 40+ 族，rc_/ac_/fsi_/ann_/reg_ 等未登记族的字段只能进「无法判定」 | 已修：新增 question_suggested_fields 唯一读取口（四形态归一 + $/@ 归一 + 字符串不拆字符）并铺满三个消费点；classify_question_fields 补通用族确认（首段+_ 命中即可用，未命中不判缺）；「空即可用列 → 不判定」契约保持不变；口径与净值主体零影响（§70.62 基线不重跑）；回归 tests/test_question_field_resolver.py（12 项）＋ tests/test_question_queue.py 改走唯一读取口 | [:L22179](alphaagent_effect_diagnosis_20261203.md#L22179) |
 
 ## 复核清单（§36.7）
 
