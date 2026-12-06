@@ -19140,3 +19140,170 @@ use_screener, warmup_days, weight_band
   test_paper_position_shares.py + test_selection_industry_cap.py +
   test_attribution_ep.py + test_engine_corporate_actions.py + test_engine_st_mask.py`
   共 **63 项通过**。
+
+### §70.92 缺陷 FN：归档快照是手挑的 20 键白名单，14 个真旋钮改了净值却不进记录（2026-12-06）
+
+#### 一、现象
+
+FG 给 `save_run(params=...)` 加了一份「执行口径快照」，从此 `backtest_runs` 里能用 params 复现
+交易规则。快照由两部分拼成：调用点的**手写字面 dict**（24 键）+ `_CALIBER_FIELDS`（**手挑的
+20 名元组**）。而 `BacktestRequest` 有 **54** 个字段、`CompareRequest` 有 **30** 个。
+
+下面这些字段**都真的进了引擎、都真的改净值**，却一个都不在归档里：
+
+```text
+impact_coef, impact_vol            成本冲击项（impact_coef= 直接进引擎）
+composite_directions               多因子合成方向（factor_directions= 直接进引擎）
+adx_filter, min_score              状态门 / 分数下限（经策略表合并后进引擎）
+chandelier_mult, chandelier_period 吊灯止损
+regime_adx, regime_scale           状态缩放
+alpha_ascending                    alpha 因子排序方向
+use_screener, screener_lookback,
+screener_min_ic, screener_max_corr 因子筛选器四参数
+```
+
+⇒ 三种可直接复现的「同一 params、不同净值」：
+
+1. 同一个 alpha 因子，只把 `alpha_ascending` 从 `True` 翻成 `False`（多空反向）——
+   params **逐字相同**，净值可以整条反号；
+2. 只打开成本冲击（`impact_coef` 0.0 → 5e-4）—— params 相同，换手路径与成本全变；
+3. 只换状态门（`adx_filter` / `regime_scale`）或只换因子筛选器四参数 —— params 相同。
+
+**最坏的一条**：`composite_directions` 决定合成因子里每个分量是正向还是反向用，改它等于换
+一个因子；而参数指纹（§70.91 / FM 修好的 `_report_tag`）**会**换，**归档不会** ⇒ 两份报告
+文件名不同、`backtest_runs` 里却一模一样，事后既不能复现也不能归因。
+
+家族定位：这是「**参数有值 ≠ 生效**」与「手挑白名单必然漏第 N+1 个」的合流，第 19 次复现。
+与 FM 是同一个病根的两个落点 —— FM 漏的是**产物身份**（报告文件名），FN 漏的是**归档**
+（记录表 params）。
+
+#### 二、根因（三层）
+
+1. **白名单与真实字段集之间没有结构联系。** `_CALIBER_FIELDS` 这 20 个名字是凭记忆挑的，
+   而字段定义就在同一文件 60 行之外。`BacktestRequest` 后来长到 54 个字段（周线/alpha 库/
+   因子筛选器/吊灯止损/状态缩放都是陆续加的），**没有任何一处会因此变红**。
+2. **调用点又各自手写一份字面 dict**（`{"universe": req.universe, ...}` 24 键），
+   于是「哪些字段进归档」由 `24 + 20 − 交集` 这种组合决定，谁也说不清总数该是多少。
+   `compare` 站点更薄（11 键 + 20），`sweep` 四个分支各写 11~13 键。
+3. **「端点不支持这个字段」曾用哨兵字符串表达**（`_CALIBER_UNSUPPORTED = "端点不支持"`，
+   配 `getattr(req, k, 标记)`）。这既掩盖了上一条（缺字段被读成「该端点不支持」而不是
+   「归档漏了」），又把 `None`（合法取值：`max_weight=None` = 不设上限）与「不支持」
+   挤成同一个形状（纪律 54 的同型坑）。
+
+#### 三、修复
+
+`backend/routers/backtest.py`：
+
+- 新增 `_request_field_names(req)`（L274）：`type(req).model_fields`（pydantic 2.13.4）→
+  v1 回落 `__fields__`。字段集**由模型自己声明**，不再由人挑。
+- 新增 `_archive_params(req, **derived)`（L282）：
+  ①`{name: getattr(req, name) for name in _request_field_names(req)}`；
+  ②`params.update(derived)`。
+- 删掉 `_CALIBER_FIELDS` / `_CALIBER_UNSUPPORTED` / `_archive_caliber`。
+  **「端点没有这个字段」= 键不存在**，比哨兵字符串直接，也不会再把 `None` 与「不支持」同形。
+- 两个**单请求站点整份改用快照**，不再写字面 dict（手写就是 FG→FN 的退化路径）：
+  - `backtest`（L675）：`params=_archive_params(req, composite=…, factor=("pred" if is_alpha else
+    ("composite" if is_composite else strat["factor"])), ascending=…, alpha_library=…,
+    long_short=…, short_n=…, short_cost_rate=…, industry_neutral=…, adx_filter=adx_filter,
+    min_score=min_score)`；
+  - `compare`（L854）：`params=_archive_params(req)`。
+- `sweep` 四个分支保留 `mode` / `universe` / `warmup_days` / `exclude_kechuang` 等可读字面键，
+  再加 `**_archive_params(req)`（L1248 / 1284 / 1323 / 1361）。
+- `**derived` 只装**实际生效值**：经 `_merge_strategy_params(req, strat)` 与策略表合并后的
+  `adx_filter` / `min_score` / `long_short` / `short_n` / `short_cost_rate` / `industry_neutral`，
+  以及实际跑的 `factor` / `ascending`。理由：策略表是**版本相关**的，同一个请求在策略表改版
+  后就该在归档里看起来不同 —— 否则「按 params 复现」复现出的是另一套东西。
+- **请求值 → 引擎值的其余变换不进 derived**：ETF/基金腿把 `buy_cost` 换成 `ETF_BUY_COST`、
+  ETF 关掉 `limit_flags`、基金腿 `lot_size=1` —— 它们是（请求字段, `universe`）的**纯函数**，
+  照 params 重放会得到同一个值。写进 docstring，免得以后又有人把「派生值」理解成「全部变换」。
+
+#### 四、取证
+
+旧归档覆盖 vs 请求模型字段集（`af45fa1c` 上 AST 扫每个 `save_run(params=…)` 的字面键，
+与 `_CALIBER_FIELDS` 取并集，再与 `model_fields` 求差）：
+
+| 站点 | 模型字段数 | 旧归档覆盖 | **真旋钮漏项** | 说明 |
+|---|---|---|---|---|
+| `backtest`（L660 旧址） | **54** | 40 | **14** | 见上方名单 |
+| `compare`（L842 旧址） | **30** | 25 | **5** | `adx_filter, chandelier_mult, chandelier_period, regime_adx, regime_scale` |
+| `sweep`·split ×2 | 16 | 13 | 3 | `strategy, top_n_list, freq_list` —— 别的模式专属 |
+| `sweep`·rolling | 16 | 12 | 4 | 上列 + `long_list, short_list` |
+| `sweep`·grid | 16 | 13 | 3 | `long_list, short_list, top_n` |
+
+**`sweep` 那几格不是缺陷**：`SweepRequest` 用一个模型承载四种互斥模式，每个分支只归档本模式
+用得到的字段；四分支并集 = **16/16**，即「任何一条 sweep 都没丢本模式的字段」。它们已改为
+整份快照，此后四个分支归档同一份请求字段集（多出的键只是该模式没用到，值仍是精确的）。
+
+**这些漏项确实进引擎**（修后行号，`backend/routers/backtest.py`）：
+
+```text
+L542/593 factor_directions=req.composite_directions   L583 impact_coef=req.impact_coef
+L584      impact_vol=req.impact_vol                  L600 adx_filter=adx_filter
+L601      min_score=min_score                        L602 chandelier_mult=req.chandelier_mult
+L605      regime_scale=req.regime_scale              L608 use_screener=req.use_screener
+L611      screener_max_corr=req.screener_max_corr    L566/567 factor=… / ascending=…
+compare：L820 adx_filter=req.adx_filter  L821 chandelier_mult  L824 regime_scale
+```
+
+**读数影响边界**：
+
+- **不改变任何引擎语义**：只改「什么被记录」。净值 / 换手 / 成本 / 指标逐位不变，
+  §70.62 四窗基线与全部 A/B 探针都不经过 `save_run` 的 params。
+- **存量 `backtest_runs` 记录的 params 一律是旧口径**：缺的键**不可回填** ——
+  `_data_snapshot_hash(params)` 只读 `params["universe"]`（`core/backtest_archive.py:18-29`），
+  所以哈希仍对得上，但**「按 params 复现」对旧记录不成立**；要归因只能重跑。
+- **`_data_snapshot_hash` 不受影响**：新字段不进哈希，既有记录与档案目录不会失配。
+- 此后判定「两条 run 是不是同一套口径」只需 diff `params` 的键集 —— 这就是本节的验收判据。
+
+#### 五、处置边界
+
+- **不改 `save_run` 的存储形状**：仍是 `params` 一个 JSON 列；新增字段只是键变多。
+  （若哪天要按单个旋钮检索，再考虑拆列，不要现在动。）
+- **不给旧记录补空键**：`params` 里塞 `None` 与「当时真的传了 None」同形（纪律 54 的反面），
+  缺键本身就是历史事实。
+- **`scripts/` 里的 `save_run` 调用不动**：`etf_strategy_survey.py:135`、`ma_param_sweep.py:101`、
+  `parameter_sweep.py:107,147` 没有对应的 pydantic 请求模型，手写 params 是它们的正确形态
+  （研究脚本，不是「页面口径」）。**但**它们同样受纪律 84 约束：新增旋钮时要自己记得加，
+  或者以后统一给它们一个 dataclass。
+- **不把「策略表合并值」之外的派生量塞进 derived**：见三的最后一条。
+
+#### 六、新纪律
+
+84. **归档 / 快照 / 指纹的字段一律由模型字段集派生（`model_fields`），不许手挑。**
+    手挑清单与真实字段集之间没有结构联系，第 N+1 个字段必然漏，而且两边都不报错
+    （FB/FC/FD/FK/FL/FM/FN 同一个病根的第 19 次复现）。
+85. **「不支持」用「键不存在」表达，不要哨兵字符串。** 哨兵会和合法取值（`None`）同形，
+    并且把「归档漏了」伪装成「端点不支持」—— 一个静默缺陷换一个静默解释。
+86. **归档要记生效值，纯函数变换可以不记。** 判据：这条变换是不是 `(请求字段, universe)` 的
+    纯函数？是（ETF 成本常量、`limit_flags=False`、基金 `lot_size=1`）⇒ 重放即可，
+    记请求值；不是（经策略表、配置中心、版本相关的合并）⇒ 必须记合并后的值。
+87. **守卫要验「敏感性」，不能只验「键存在」或「有 `**` 展开」。** `**spread` 什么都算，
+    等价于恒真断言；正解是逐字段构造差异、断言归档跟着变（本节的
+    `test_every_archived_field_tracks_the_request`）。
+
+#### 七、回归
+
+- `tests/test_backtest_archive_caliber.py` 重写为结构守卫（**11 项**）：
+  - `test_archive_params_covers_every_request_field`（三模型参数化）：快照键集 == 模型字段集；
+  - `test_fn_missed_knobs_are_archived_with_real_values`：本节那 14 个名字**冻结成集合**，
+    值必须取自请求（改成 `None`/常量立刻红）；
+  - `test_every_archived_field_tracks_the_request`：**逐字段敏感性** —— 每个字段
+    `model_copy(update=…)` 之后归档必须变（这是纪律 87 的落地）；
+  - `test_archive_params_records_effective_values_over_request_values`：`**derived` 覆盖请求值；
+  - `test_absent_field_means_unsupported`：`CompareRequest` 没有 `position_scale` ⇒
+    快照里**没有这个键**（而不是哨兵）；
+  - `test_every_save_run_archives_request_snapshot`：六处 `save_run` 的 params 必须是
+    「快照调用」或「字面 dict + `**` 快照展开」；
+  - `test_full_model_sites_need_no_hand_written_dict`：`backtest` / `compare` 两站点
+    **不许**再出现手写字段（`"universe": req.universe` 之类）；
+  - `test_backtest_site_archives_merged_effective_knobs`：`adx_filter` / `min_score` /
+    `long_short` / `short_n` / `short_cost_rate` / `industry_neutral` / `ascending` /
+    `factor` / `composite` **不许**以 `f"{name}=req."` 形态出现（那是「记请求值」的指纹）；
+  - `test_sweep_save_run_archives_pool_and_warmup`：四分支仍能辨认 `mode` / 池 / 预热。
+- **守卫写法的坑（FM 的第二次命中）**：第一版 `_params_parts` 只接受 `ast.Dict`，改造后
+  `params=_archive_params(...)` 是 `ast.Call` ⇒ 断言报「params 必须是字面 dict」并**红**。
+  这次至少红了；对照 FM 那次（守卫看到空 kwargs 集、`0 ⊂ 任何集合`、**静默全绿**）——
+  纪律 87 的由来。
+- 实测回归集全绿：`test_backtest_archive_caliber.py + test_backtest_router_knobs.py +
+  test_backtest_report_tag.py + test_backtest_quantstats_parity.py + test_walkforward_knobs.py`
+  共 **36 项**；`-k "backtest or archive or sweep or walkforward"` 全选 **97 项** 通过。
