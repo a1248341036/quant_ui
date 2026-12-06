@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pandas as pd
 
@@ -21,7 +23,14 @@ def _load_st_mask_for(
     calc_start: pd.Timestamp,
     end_ts: pd.Timestamp,
 ) -> pd.DataFrame | None:
-    """读取事件回测窗口内逐日 ST 标记，失败时返回 None（降级板块近似）。"""
+    """读取事件回测窗口内逐日 ST 标记，失败时返回 None 并**打印可见告警**。
+
+    这是缺陷 ED 在事件引擎里的第二处：主引擎 `core/engine/prepare.py` 已改成
+    「面板 `is_st` 优先 → CNE 后备 → 显式告警」，而这里曾是裸
+    `except (CneUnavailable, Exception): return None`，静默退回板块 10% 涨跌停判定
+    （真实 ST 是 5%），于是 ST 涨停仍可买入、跌停仍可卖出（纪律⑭/㉚）。
+    调用方应先试 `_st_mask_from_panel`，本函数只作为后备源。
+    """
     try:
         from ..cne_reader import load_st_mask, CneUnavailable
         mask = load_st_mask(
@@ -30,9 +39,19 @@ def _load_st_mask_for(
             end=end_ts.date().isoformat(),
         )
         if mask is None or mask.empty:
+            print("[event_engine] CNE trading_status 无 ST 数据，"
+                  "涨跌停判定退回板块比例近似（ST 会被按 10% 判，缺陷 ED）",
+                  file=sys.stderr)
             return None
         return mask.reindex(index=cal, columns=codes_used)
-    except (CneUnavailable, Exception):  # noqa: BLE001 - 降级不打断回测
+    except CneUnavailable:
+        print("[event_engine] CNE trading_status 不可用，"
+              "涨跌停判定退回板块比例近似（ST 会被按 10% 判，缺陷 ED）",
+              file=sys.stderr)
+        return None
+    except Exception as exc:  # noqa: BLE001 - 降级不打断回测，但必须可见
+        print(f"[event_engine] 读取 ST 标记失败（{exc}），"
+              "涨跌停判定退回板块比例近似（缺陷 ED）", file=sys.stderr)
         return None
 
 
@@ -57,6 +76,7 @@ def run_event_backtest(
     sell_tax: float = 0.0,
     execution_profile: AssetExecutionProfile | None = None,
     bench_basis: str = "close",
+    adjust_corporate_actions: bool = True,
     progress=None,
 ) -> dict:
     """事件驱动回测。
@@ -72,6 +92,12 @@ def run_event_backtest(
         基准因此默认取 `"close"`(收盘对收盘等权池)；`"open"` 是老口径
         (开盘对开盘)，两者日内腿错开一天，混用会把超额 σ 撑大约 2.3 倍
         (缺陷 EJ 的第二处，详见 docs/alphaagent_effect_diagnosis_20261203.md §70.63)。
+    adjust_corporate_actions: 除权除息记账（缺陷 EL）。面板 `close` 是未复权价，
+        除权日跳空若不处理会被记成真实亏损且永不回补（主引擎侧 28441 个事件、
+        等权全池年化被低估 2.92%/年，§70.43/§70.52）。做法与主引擎完全一致：
+        除权日按 `r = adjfactor[t]/adjfactor[t−1]` 缩放持有股数，成交与估值仍走
+        原始价；同时基准按 `(1+ret)·r−1` 换成总回报口径、涨跌停判定改用复权价。
+        面板缺 `adjfactor` 时打印可见告警并退回旧口径（纪律⑭）。
     """
     profile = execution_profile or STOCK_PROFILE
     if profile.asset_type == "etf":
@@ -151,6 +177,37 @@ def run_event_backtest(
     # 与本文件 o2o 的约定一致；有效集合仍在循环里按 valid_close 逐日重算。
     close_ff = df_close.ffill()
     c2c = np.nan_to_num(close_ff.pct_change().values, nan=0.0)
+
+    # ── 除权除息比值矩阵（缺陷 EL，与主引擎 EC 同一套口径）──
+    # 面板 close/open 是**未复权**原始价，adjfactor 是后复权因子，
+    # r[t] = adjfactor[t]/adjfactor[t−1] 就是「企业行为带来的总回报倍数」
+    # （现金分红全额再投资 + 送转扩股合一）。除权日把持有股数乘以 r，
+    # 价值路径即等于总回报路径，成交/估值仍走原始价，全程一条记账链。
+    corp_ratio_mat = None
+    adjf_mat = None
+    code_idx = {c: k for k, c in enumerate(cols_ref)}
+    if adjust_corporate_actions:
+        if "adjfactor" not in field_mats:
+            print("[event_engine] 面板无 adjfactor，除权除息记账被跳过"
+                  "（raw 口径下净值会被低估，缺陷 EL 未生效；"
+                  "前复权 qfq 面板无需该记账）", file=sys.stderr)
+        else:
+            adjf = pd.DataFrame(field_mats["adjfactor"], index=cal, columns=cols_ref)
+            if np.isfinite(field_mats["adjfactor"]).any():
+                adjf = adjf.ffill()
+                arr = (adjf / adjf.shift(1)).to_numpy(dtype=float)
+                bad = (~np.isfinite(arr)) | (arr <= 0.0) | (arr > 10.0)
+                arr[bad] = 1.0
+                corp_ratio_mat = arr
+                # NaN（上市首日之前）按 1.0：那几天本来没有持仓可调
+                adjf_mat = adjf.fillna(1.0).to_numpy(dtype=float)
+            else:
+                print("[event_engine] adjfactor 列全为 NaN，除权除息记账被跳过",
+                      file=sys.stderr)
+    if corp_ratio_mat is not None:
+        # 基准同口径：总回报收益率 = (1+ret)·r − 1，**不是** ret·r（缺陷 EM）。
+        c2c = (1.0 + c2c) * corp_ratio_mat - 1.0
+        o2o = (1.0 + o2o) * corp_ratio_mat - 1.0
     _basis = str(bench_basis or "close").strip().lower()
     if _basis not in ("close", "open"):
         print(f"[event_engine] 未知 bench_basis={bench_basis!r}，回退 'close'（与净值同边界）")
@@ -160,8 +217,22 @@ def run_event_backtest(
 
     limit_up = limit_down = None
     if limit_flags:
-        st_mask = _load_st_mask_for(cal, codes_used, calc_start, end_ts)
-        limit_up, limit_down, _, _ = build_limit_flags(df_close, df_open, st_mask=st_mask)
+        # ST 标记：面板 is_st 优先（覆盖率满），CNE trading_status 后备，
+        # 两者都没有时打印可见告警再降级（缺陷 ED 的第二处）。
+        from ..engine.prepare import _st_mask_from_panel
+
+        st_mask = _st_mask_from_panel(sub, cal, pd.Index(cols_ref))
+        if st_mask is None:
+            st_mask = _load_st_mask_for(cal, codes_used, calc_start, end_ts)
+        if st_mask is None:
+            print("[event_engine] 无 ST 标记来源（面板无 is_st 且 CNE trading_status "
+                  "不可用），ST 涨跌停按板块比例近似 → 可成交性偏乐观", file=sys.stderr)
+        px_close, px_open = df_close, df_open
+        if adjf_mat is not None:
+            # 涨跌停判定改用复权价：除权日不再被误判跌停（§70.44 记 1478 次误判）
+            px_close = pd.DataFrame(close_mat * adjf_mat, index=cal, columns=cols_ref)
+            px_open = pd.DataFrame(open_mat * adjf_mat, index=cal, columns=cols_ref)
+        limit_up, limit_down, _, _ = build_limit_flags(px_close, px_open, st_mask=st_mask)
 
     ctx = Context(
         codes=codes_used, close_mat=close_mat, open_mat=open_mat,
@@ -231,6 +302,32 @@ def run_event_backtest(
 
         # 估值基准更新为信号日收盘后，再让策略下单
         ctx.mark_to_market(prev, close_mat[prev])
+        # ── 除权除息：除权日开盘前按 r 缩放持有股数（缺陷 EL，同主引擎 EC）──
+        # 只动股数，成交与估值继续走原始价（不换 adj_close 坐标系）。
+        # 缩放后的股数可能不是整手：向下取整到整手，零股按昨收折成现金
+        # （真实市场就是「现金分红/零股入账」），否则残股永久 <=1 手、
+        # 会一直被 `positions` 当成持仓 —— 实测把 GoldenCross 卡死、三年只成交 6 笔。
+        # 折不掉的零股价值 < 1 手，不影响口径；关键是不留下非整手残留。
+        if corp_ratio_mat is not None and ctx.positions:
+            ratio_row = corp_ratio_mat[t]
+            lot = ctx.lot_size or 1
+            for code, shares in list(ctx.positions.items()):
+                k = code_idx.get(code)
+                if k is None:
+                    continue
+                rr = float(ratio_row[k])
+                if not np.isfinite(rr) or rr <= 0.0 or abs(rr - 1.0) < 1e-12:
+                    continue
+                raw = shares * rr
+                new_sh = float(int(raw // lot) * lot)
+                dust = raw - new_sh
+                px_prev = float(ctx._last_close.get(code) or 0.0)
+                if dust > 0.0 and px_prev > 0.0:
+                    ctx.cash += dust * px_prev
+                if new_sh > 0.0:
+                    ctx.positions[code] = new_sh
+                else:
+                    del ctx.positions[code]
         try:
             strategy.on_bar(ctx, bar)
         except Exception as exc:
