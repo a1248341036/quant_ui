@@ -24112,3 +24112,100 @@ def _resolve_weight_band(cfg) -> float:
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HX** | `core/engine/simulate.py` 用 `float(getattr(cfg, "weight_band", 0.15) or 0.0)` 读减仓容差带 ⇒ `None`（最常见的「没配」）被吃成 **0.0**（一超目标就卖，最严档），与声明默认 0.15 方向相反且静默；`0.15` 只在键缺失时生效。页面/门禁/模拟盘三条链路传 float，默认口径净值未被污染，但探针/脚本/`walkforward` 透传把 `None` 传下去就会读到反向口径 | 已修：抽出 `_resolve_weight_band(cfg)` 作唯一读取入口（`None`→0.15、`0.0`→0.0、键缺失→0.15），调用点改为 helper；回归 `tests/test_engine_weight_band_default.py`（6 项，含 AST 单读路径守卫） |
+
+## §70.148 口径留痕是一张手挑清单，四个真旋钮从未进归档（缺陷 HY，2026-12-12）
+
+### 一、缺陷本体
+
+`run_engine_gate` 的返回值带 `eval_params`（「这个净值是在什么口径下算出来的」的唯一凭据，
+写进 registry 的每条记录）。修前它的真源是**手挑的十四元组** `_RESULT_AFFECTING`，
+从 `policy` 里逐键取：
+
+```python
+_RESULT_AFFECTING = ("amount_q", "capital", "min_am20_yuan", "slippage_bps",
+                     "max_participation", "buffer_ratio", "no_trade_band",
+                     "selection_mode", "selection_pct", "top_n", "freq",
+                     "min_positions", "max_positions",
+                     "enforce_nav_gates", "enforce_turnover_gate")
+for _k in _RESULT_AFFECTING:
+    _v = policy.get(_k)
+    if _v is None:
+        continue            # ← 缺键路径整条 continue：靠回落取值的口径连键都没有
+    eval_params[_k] = _v
+```
+
+而真正喂给引擎的是 `bt_kwargs`（`run_backtest(engine_frame, **bt_kwargs, ...)`）。
+两边一比就露：**`max_swaps`、`exclude_st`、`price_ceiling`、`warmup_days` 四个键在
+`bt_kwargs` 里，却不在元组里**，于是从归档里彻底消失。这四个都不是无关紧要的参数：
+
+| 键 | 改它会怎样（本文档已有实测） |
+|---|---|
+| `max_swaps` | §70.39：`=1` 等于**冻结组合**，两窗超额 −25.52 / −15.50 pp，换手 0.196→0.001 |
+| `exclude_st` | §70.109（GG）：超额差 **13.86~29.19 pp**，4/4 窗同号、最长窗 t=−2.49 |
+| `price_ceiling` | §70.143（HS）：raw top10 里 **97.8%** 的行被这条掩码剔掉，共同交易日重合度中位 **0.000** |
+| `warmup_days` | 决定前 N 天的因子可用窗口（`warmup_days=25` 是硬编码常量，改动即改样本起点） |
+
+这不是「漏了一个」的疏忽，而是**同一个元组已经补过三次**：GK 补
+`buffer_ratio`/`no_trade_band`（因为一条净值差异反推不了），GN 补
+`bench_basis_cash`/`adjust_corporate_actions`（因为「超额相对什么算」只能靠猜），
+每次都是**事后**发现归档里没有那个键才加一行。纪律 102 的原话在这里第三次命中：
+**手挑字段必然漏第 N+1 个**，而漏的代价是「这个数不可复现」，不是「少一行日志」。
+
+### 二、修复：让真源自己说话
+
+不是再补四行，而是把真源从「谁记得改的清单」换成「实际喂进引擎的那一份」：
+
+```python
+_ENGINE_NON_CALIBER_KEYS = frozenset({          # 喂数据的输入，不是口径
+    "codes", "factor", "ascending", "start", "end", "external_scores"})
+
+def build_eval_params(bt_kwargs, policy, val_start, val_end, explicit_keys=None) -> dict:
+    out = {k: _caliber_value(v) for k, v in bt_kwargs.items()
+           if k not in _ENGINE_NON_CALIBER_KEYS}
+    ...  # 判定侧键（不进引擎签名但改读数）另表补充
+    for key in list(out):                        # 来源标签
+        out[f"{key}_source"] = "policy" if key in explicit else "config_center"
+```
+
+三个要点：
+
+1. **自动覆盖**：以后往 `bt_kwargs` 加任何引擎旋钮，它自动进 `eval_params`，
+   不需要谁记得同步第二份清单（纪律 116 的「唯一真源」在留痕层的落地）。
+2. **`0`/`False`/`0.0` 是值**：`_caliber_value` 原样保留，不走 `or`（AGENTS 红线 2）。
+   修前 `max_swaps=0`（不设上限）与「没配」在归档里长得一样。
+3. **来源标签必须先取快照**：`run_engine_gate` 会把生效值**写回** policy 副本
+   （`policy["buffer_ratio"] = trading_config.BACKTEST_BUFFER_RATIO` 等 4 处），
+   所以「谁给的」必须在写回**之前**快照。第一版直接读写回后的 `policy`，
+   结果每个键都标成 `policy`——被 GK 的回归测试
+   （`test_omitted_keys_fall_back_to_config_center`）当场逮住，这是**旧测试守住新改动**
+   的一个正面例子。
+
+### 三、验收
+
+`tests/test_engine_gate_eval_params.py`（8 项）：
+
+- `max_swaps` / `exclude_st` / `price_ceiling` / `warmup_days` 缺键也留痕（HY 的正面回归）；
+- `0` / `False` / `0.0` 原样保留，`*_source` 能区分「policy 显式」与「配置中心回落」；
+- 喂数据的键（`codes`/`factor`/`start`/…）不许冒充口径；
+- `min_am20_yuan` 这类判定侧键仍在；
+- **结构守卫**：从 `engine_gate.py` 源码里 AST 取出 `bt_kwargs` 的全部键
+  （`AnnAssign` 与 `bt_kwargs["amount_q"]=...` 两条路径都要认），断言「凡不是
+  `_ENGINE_NON_CALIBER_KEYS` 的键都进了 `eval_params`」⇒ 这条守的就是纪律 102 本身；
+- `_RESULT_AFFECTING` 这个名字不许回来（AST 判，注释里提及不算）。
+
+同批回归：`test_engine_gate_caliber_defaults`（GK）、`test_engine_gate_bench_caliber`（GN）、
+以及 `-k "engine_gate or ruler or delivery or eval_params or memory_metric"` 共 **283 项全绿**。
+
+### 四、纪律
+
+- **154**：**归档的完整性不许靠清单**——凡是「我要记录哪些字段」的清单，真源必须是
+  **被记录动作本身消费的那个对象**（这里 = `run_backtest` 的入参 dict），清单只允许
+  表达「排除项」与「优先级」。判据：往数据源加一个字段，留痕是否**不需要改第二处**。
+- **155**：「同一张清单补了三次」是**该换真源**的信号，不是继续补的信号。
+  三次都是「发现某条读数反推不了才补一行」，说明发现机制晚于损失机制。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HY** | `run_engine_gate` 的 `eval_params` 真源是手挑的 `_RESULT_AFFECTING` 十四元组，从 `policy` 取键 ⇒ **`max_swaps`（§70.39 冻结组合）、`exclude_st`（GG 13.86~29.19pp）、`price_ceiling`（HS 97.8% 掩码）、`warmup_days`** 四个真旋钮从不进归档；缺键路径 `continue` 让回落口径连键都没有（GK 只补了一半）。同一张清单已补过三次（GK/GN/HY） | 已修：新增 `build_eval_params(bt_kwargs, …)` 从**实际喂给引擎的 kwargs** 派生留痕（`_ENGINE_NON_CALIBER_KEYS` 只排除喂数据的输入），`*_source` 用**写回前的 policy 快照**判定，`0`/`False` 原样保留；回归 `tests/test_engine_gate_eval_params.py`（8 项，含「bt_kwargs 新键自动留痕」的 AST 结构守卫） |
