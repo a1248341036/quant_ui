@@ -75,9 +75,46 @@ def make_golden_cross(short: int = 5, long: int = 20, top_n: int = 3,
     })
 
 
+def _cost_cols(res: dict) -> dict:
+    """折叠表里的成本 / 换手列（缺陷 HP，§70.141）。
+
+    与主回测页同键同义：`fee_annual_pct` / `turnover_annual`（单边、年化）。
+    底层结果没有 `cost` 段时**留空并标 `cost_available=False`**，不写 0.0
+    （纪律 134：结构性缺列 ≠ 该量为零）。
+    """
+    cost = res.get("cost") or {}
+    if not cost:
+        return {
+            "fee_annual_pct": None,
+            "fee_basis": None,
+            "turnover_annual": None,
+            "turnover_daily": None,
+            "turnover_available": False,
+            "cost_available": False,
+        }
+    return {
+        "fee_annual_pct": cost.get("fee_annual_pct"),
+        "fee_basis": cost.get("fee_basis"),
+        "turnover_annual": cost.get("turnover_annual"),
+        "turnover_daily": cost.get("turnover_daily"),
+        "turnover_available": bool(cost.get("turnover_available")),
+        "cost_available": True,
+    }
+
+
+def _mean_col(rows: pd.DataFrame, key: str, scale: float = 1.0) -> float | None:
+    """列均值；缺列或全 NaN ⇒ `None`（不许把「没测」印成 0.0，纪律 134）。"""
+    if rows is None or key not in rows.columns:
+        return None
+    vals = pd.to_numeric(rows[key], errors="coerce").dropna()
+    if not len(vals):
+        return None
+    return float(vals.mean() * scale)
+
+
 def _metrics_row(fold: int, ws: str, we: str, res: dict) -> dict:
     m = res["metrics"]
-    return {
+    row = {
         "fold": fold,
         "start": ws,
         "end": we,
@@ -90,6 +127,12 @@ def _metrics_row(fold: int, ws: str, we: str, res: dict) -> dict:
         "win_rate": float(m["胜率"]),
         "end_nav": float(res["nav"].iloc[-1]),
     }
+    # 缺陷 HP（§70.141）：`annual` 是**扣费后**的净额，而这张表此前不带成本/换手，
+    # 于是「哪个参数组合更好」只能看净额，看不出它是「赚得多」还是「交易得少」
+    # （§70.39 的 `max_swaps=1` 就是靠冻结组合把成本压到 0.04%）。纪律 139 的
+    # 消费者从主回测页延伸到扫描/滚动验证：成本与换手必须同屏。
+    row.update(_cost_cols(res))
+    return row
 
 
 def walk_forward_event(
@@ -176,6 +219,11 @@ def _rolling_summary(windows: pd.DataFrame) -> dict:
         "mean_total": float(windows["total"].mean()),
         "worst_total": float(windows["total"].min()),
         "best_total": float(windows["total"].max()),
+        # 缺陷 HP（§70.141）：汇总行也必须带成本与换手（纪律 139 的汇总版）
+        "mean_fee_annual_pct": _mean_col(windows, "fee_annual_pct"),
+        "mean_turnover_annual": _mean_col(windows, "turnover_annual"),
+        "cost_available": bool("cost_available" in windows
+                              and windows["cost_available"].any()),
     }
 
 
@@ -350,6 +398,8 @@ def rolling_train_test_event(
     windows = pd.DataFrame(rows)
     summary = pd.DataFrame([_rolling_summary(windows)])
     return windows, summary, pd.DataFrame(hist)
+
+
 def _aggregate(windows: pd.DataFrame, params: dict) -> dict:
     return {
         **params,
@@ -364,6 +414,12 @@ def _aggregate(windows: pd.DataFrame, params: dict) -> dict:
         "worst_total": float(windows["total"].min()),
         "best_total": float(windows["total"].max()),
         "win_rate": float((windows["total"] > 0).mean()),
+        # 缺陷 HP（§70.141）：参数网格汇总也带成本与换手，否则「均值夏普」高
+        # 到底是赚来的还是「不交易」来的，在这一页看不出来（纪律 139）。
+        "mean_fee_annual_pct": _mean_col(windows, "fee_annual_pct"),
+        "mean_turnover_annual": _mean_col(windows, "turnover_annual"),
+        "cost_available": bool("cost_available" in windows
+                              and windows["cost_available"].any()),
     }
 
 
@@ -409,9 +465,16 @@ def golden_cross_sweep(
     windows = pd.concat(windows_list, ignore_index=True) if windows_list else \
         pd.DataFrame(columns=["short", "long", "fold", "start", "end", "n_days",
                               "total", "annual", "sharpe", "mdd", "calmar",
-                              "win_rate", "end_nav"])
-    summary = pd.DataFrame(summaries).sort_values(
-        ["mean_sharpe", "mean_total"], ascending=[False, False]).reset_index(drop=True)
+                              "win_rate", "end_nav", "fee_annual_pct",
+                              "turnover_annual", "turnover_available",
+                              "cost_available"])
+    # 空网格（无 short<long 组合）时不要 sort_values——空 DataFrame 没有
+    # `mean_sharpe` 列，会抛 KeyError（缺陷 HP 顺带修的边界）
+    summary = pd.DataFrame(summaries)
+    if len(summary):
+        summary = summary.sort_values(
+            ["mean_sharpe", "mean_total"], ascending=[False, False]
+        ).reset_index(drop=True)
     heatmap = (summary.pivot_table(index="short", columns="long",
                                    values="mean_sharpe")
                if len(summary) else pd.DataFrame())

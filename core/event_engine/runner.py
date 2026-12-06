@@ -5,6 +5,7 @@ import sys
 import numpy as np
 import pandas as pd
 
+from ..cost_report import build_cost_report, label_branch
 from ..limit import build_limit_flags
 from ..metrics import compute_excess_metrics, compute_metrics, drawdown_series
 from ..assets import AssetExecutionProfile, STOCK_PROFILE
@@ -423,12 +424,32 @@ def run_event_backtest(
     metrics = compute_metrics(nav_s)
     metrics.update(compute_excess_metrics(nav_s, bench_s))
 
+    # 缺陷 HP（§70.141）：事件腿此前**没有 `cost` 段**——净值扣过佣金/印花税，读数却
+    # 一个字不提，于是同一个「参数稳健性」表里，事件格与引擎格一半带成本一半不带，
+    # 而选参依据（均值夏普/均值收益）是净额 ⇒ 无法判断某个臂是赚的、还是靠少交易。
+    # 装配与主引擎共用 `core.cost_report.build_cost_report`（纪律 116/141）。
+    # 费用明细在 `trades_detail[*]["fee"]`（逐笔成交，`date` 用于数「有费天数」，
+    # 按行数会数成笔数）；换手仍在 `trades[*]["turnover"]`（单边，口径与主引擎同键）。
+    cost = build_cost_report(
+        nav_days=len(nav_s),
+        capital=capital,
+        fees=[t.get("fee") for t in trades_detail],
+        fee_dates=[t.get("date") for t in trades_detail],
+        turnover=(trades_df["turnover"] if "turnover" in trades_df.columns else None),
+    )
+    label_branch(
+        cost, branch="cash_lots",
+        note=("事件腿（现金账本）：fee 为显性费用（佣金/印花税/最低佣金）；"
+              "滑点按 `slippage_bps` 折进成交价，不在这一列"),
+    )
+
     return {
         "nav": nav_s,
         "bench": bench_s,
         "drawdown": drawdown_series(nav_s),
         "metrics": metrics,
         "bench_metrics": compute_metrics(bench_s),
+        "cost": cost,
         "trades": trades_df,
         "trades_detail": trades_detail,
         "holdings": holdings_df,

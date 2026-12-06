@@ -2164,4 +2164,9 @@ def backtest_attribution(req: AttributionRequest):
         "summary": services.clean_records(summary.to_dict(orient="records")),
         # 口径随读数走（纪律 73）：哪些旋钮真到了引擎、哪些结构性做不到 + 原因。
         "caliber": caliber,
+        # 缺陷 HP（§70.141）：归因表此前只有毛贡献（行业/个股），成本与换手不出现在
+        # 这一页 ⇒ 「这个组合赚的钱是不是被交易成本吃掉了」在本页无法回答。
+        # 事件腿现在自带 `cost` 段（`core/cost_report.build_cost_report`），
+        # 与主回测页同键同义。
+        "cost": _cost_payload(res.get("cost")),
     }
