@@ -72,8 +72,10 @@ def test_cost_payload_keeps_zero_as_zero():
 def test_single_backtest_response_carries_cost():
     """主回测入口：`res["cost"]` 必须进响应（修前 grep 命中 0）。"""
     src = _router_src()
-    assert src.count('_cost_payload(res.get("cost"))') == 3, (
-        "三个消费点都要带成本：单策略响应 / 对比页每个策略 / QuantStats 标题"
+    # 四个消费点：单策略响应 / 对比页每个策略 / QuantStats 标题 /
+    # 归因入口（缺陷 HP / §70.141 补上的第四条腿）。
+    assert src.count('_cost_payload(res.get("cost"))') == 4, (
+        "四个消费点都要带成本：单策略响应 / 对比页每个策略 / QuantStats 标题 / 归因"
     )
     # 单策略返回体里必须出现 "cost": cost
     tree = ast.parse(src)
