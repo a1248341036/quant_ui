@@ -19560,3 +19560,162 @@ regime_scale=float(risk.get("regime_scale", 0.5) or 0.5),
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **FR** | 模拟盘 `regime_scale=0.0` 被 `or 0.5` 抹成半仓（`or` 家族第三次） | 已修（`fix/weight-mode-exposure`；新增 `allocation.resolve_regime_scale` + `DEFAULT_REGIME_SCALE` parity 守卫，`rebalance.py` 因子腿改走 resolver，同族 `slippage_bps` 两处改显式 `None` 判定；默认口径与修前逐位相同，回归 `tests/test_paper_regime_scale.py` 7 项） |
+
+### §70.95 缺陷 FS：预测分数文件被悄悄重写成 3 天区间，ML 策略「从不交易」而页面把空净值读成策略跑输（2026-12-06）
+
+#### 一、现象与取证
+
+自检脚本报 `FAIL 回测[ML 预测 Top] 指标无 NaN`；页面上「ML 预测 Top」的净值是一条水平线。
+根因不在引擎、不在分数方向，而在**输入文件被覆盖成了一段和回测窗口毫无交集的区间**：
+
+| 文件 | 行数 | 覆盖区间 | 天数 | 代码数 |
+|---|---|---|---|---|
+| `data/stock/pred_demo.parquet`（修前） | **6,461** | 2026-11-25 ~ 2026-11-27 | **3** | 2,211 |
+| `pred_demo.bak-mlpush-20261129-092739.parquet` | 1,037,018 | 2024-07-01 ~ 2026-11-24 | 583 | — |
+| `pred_long6y.parquet` | — | 2020-11-24 ~ 2026-11-24 | — | — |
+
+`scripts/train_ml_composite.py::write_pred_parquet` 是 `long.to_parquet(path)`——**整文件替换**，
+没有任何「新文件比旧文件短」的检查；而「只训练最近一段」是常态用法，于是每跑一次短窗口训练，
+历史分数就被抹掉一次。这不是第一次：目录里还躺着
+`pred_demo.bak-tuning2024-20261123-021749.parquet`（620,368 行 / 2024-07-01~2024-12-27 / 123 天）
+与 `pred_demo.bak-tuningoverwrite-20261116.parquet`（600,080 行 / 119 天）两份**同形态的残骸**。
+
+#### 二、后果链（为什么「效果太差」里有一格是空读数）
+
+`core/data/panel.py::load_pred_scores` 把分数 reindex 到交易日历 ⇒ 回测窗口
+（2025-01-02 ~ 2026-08-14）内的分数**全是 NaN** ⇒ 掩码全空 ⇒ 引擎每天选不出票 ⇒
+「无信号」⇒ `nav` 恒 1.0 ⇒ 夏普/卡玛 NaN。夏普/卡玛在 `core/metrics.py` 里对零波动净值
+返回 NaN 是**设计如此**，缺陷在上游与下游各一处：
+
+- **上游**：没有任何一行输出说「预测分数一天也没覆盖回测窗口」。`_inject_pred_factor` 只在
+  `pred is None`（文件缺失）时 `raise ValueError`，**文件存在但窗口内全空**这条更常见的路径
+  完全静默。
+- **下游**：页面把「恒 1.0」和「策略跑输」放在同一张净值图上，读者自然读成后者（纪律⑭/㊾）。
+
+#### 三、修复（写入侧 + 读取侧，缺一不可）
+
+1. **写入侧不许悄悄变短** —— `core/store.py::backup_pred_if_shrinking(path, new_dates)`：
+   读旧文件的 `date` 列，比较 min/max 与天数，新文件区间变短就**先字节复制**到
+   `<name>.bak-shrink-<yyyyMMdd-HHmmss>` 并打印告警，然后照常写（**不阻塞写入**——
+   它是数据事故的保险，不是闸门）。两个写入口都接上：
+   `scripts/train_ml_composite.py::write_pred_parquet`、
+   `scripts/predict_ml_composite.py::_write_pred`（非 `--append` 分支，告警里直接说
+   「要保留历史分数请加 `--append`」）。
+2. **读取侧全 NaN 必须可见** —— `core/engine/factors.py` 新增模块常量
+   `PRED_MIN_DAY_COVERAGE = 0.5`，`_inject_pred_factor` 在 reindex 之后算
+   `covered = int(pred.notna().any(axis=1).sum())`：全 NaN 打「这个策略在本次回测里
+   **没有任何一天有分数** ⇒ 从不交易、净值恒 1.0」；覆盖率 < 50% 打「只覆盖 N/M 个交易日，
+   有效区间 A~B」。两种情况都继续跑（可复现），但读的人不会再把它当策略结论。
+3. **数据修复**：当前文件 + `bak-mlpush` 备份按 `(date, code)` `drop_duplicates(keep="last")`
+   合并 → **1,043,479 行 / 2024-07-01 ~ 2026-11-27 / 586 天 / 2,945 代码**；
+   合并前原件另存 `pred_demo.parquet.bak-before-guard-merge-20261206-222800`。
+
+#### 四、复测与「方向对不对」的核对
+
+修后自检两臂全部 ok（`nav` 唯一值个数 **375** ⇒ 真的在交易，不是恒 1.0）：
+
+| 臂 | nav 终点 | 总收益 | 年化 | 夏普 | 最大回撤 | 超额年化 | NaN 指标 |
+|---|---|---|---|---|---|---|---|
+| ML 预测 Top | 1.0110 | +1.10% | +0.69% | 0.123 | −22.54% | −27.52% | **{}** |
+| ML 预测 Bottom | 1.7124 | +71.24% | — | **1.095** | — | +0.70% | {} |
+
+Top 与 Bottom 差 69pp 看着像「符号装反了」，所以单独核过**分数方向**（`artifacts/_tmp/probe_pred_sign.py`）：
+pred 覆盖 **522/2829** 个面板交易日（有效区间 2024-07-01 ~ 2026-08-24），日截面 IC n=517、
+**均值 +0.0644 / 中位 +0.0658 / 77.9% 为正 / HAC t=+9.95**；分年 +0.0707 / +0.0689 / +0.0517；
+十分位 **D10 +24.2bp（t=+3.71）** ⇒ **分数方向本来就是正的**，回测链路没有把符号弄反。
+那个 69pp 是 `top_n=3 / monthly / 资金 5000 / affordable=True` 下**三只票的噪声**，
+不是读数的口径错——不要拿它去改分数符号。
+
+#### 五、新纪律
+
+- **94 覆盖区间守卫：写入侧不许悄悄变短，读取侧全 NaN 必须可见。** 凡「按时间区间提供输入」
+  的文件（`pred_demo.parquet`、面板缓存、因子缓存），写入前必须比 old/new 的 `min/max`，
+  变短就**备份 + 告警**；读取后必须比「请求窗口天数」与「有值天数」，**全 NaN 要说人话**
+  （「从不交易、净值恒 1.0」），不许让 NaN 指标替它说话。这条同时覆盖纪律⑭（静默降级）
+  与纪律 54（「有值」与「覆盖」要分开报）：`n_null` 之外还要报**区间**。
+
+#### 六、回归
+
+`tests/test_pred_coverage_guard.py`（8 项）：变短备份 / 区间相同不备份 / 变长不备份 /
+文件缺失不抛错；引擎全 NaN 告警 / 低覆盖告警 / 覆盖正常时不吵；文件缺失仍 `raise`。
+
+### §70.96 缺陷 FT：`latest_signals` 的三处口径错——DataFrame 真值歧义、排序方向与取头尾不自洽（2026-12-06）
+
+#### 一、真值歧义（会被真实数据直接打崩）
+
+`core/engine/result.py:187` 原文 `if adjf is not None and not adjf.notna().any()`：`adjf.notna()`
+是 **DataFrame**，`.any()` 返回 **Series**，`not Series` 立刻
+`ValueError: The truth value of a Series is ambiguous`。真实面板**带 `adjfactor`** ⇒ 这条分支
+必然走到：实测 `load_panel(start="2026-05-01", end="2026-08-14")` + 50 只票直接
+`CRASH ValueError`。修：`.to_numpy().any()`。同一函数里另有用 `.empty` 做的守卫不受影响。
+
+#### 二、排序方向与取头尾不自洽
+
+选股块原来是「先按 `ascending` 排序，再 `head(top_n)` 取多头、`tail(short_count)` 取空头」——
+`ascending=True`（业务语义 = **买低**）时排序把低分排在前，`head` 取到最低分（对），
+但 `tail` 取到的是**最高分**（对空头也对），问题在两者**共用同一次排序**这件事本身：
+一旦有人写 `sort_values(ascending=not ascending)`（我第一版就这么写）或把 `head` 换成
+`tail` 取多头，读出来的多头就是空头那一侧，**净值照常算、指标照常出、不会报错**
+（实测把 `buy_low` 策略的多头变成 000001 这只高分票，5 个方向测试里挂 2 个）。
+修：`cand = cand[valid].sort_values(ascending=ascending)` + `top = cand.head(top_n)` +
+`bottom = cand.tail(short_count)`，并把「`ascending` 是**业务语义**（买低/买高），
+不是 pandas 参数原义」写进注释。
+
+#### 三、新纪律
+
+- **95 `not x.any()` 必须落到 `.to_numpy().any()`。** pandas 的 `DataFrame.any()` 返回
+  `Series`，它的真值永远歧义；`is not None` 这种守卫挡不住它，因为对象**存在且非空**。
+  凡是「有没有任何一天/任何一格为真」的判断，先 `to_numpy()` 或 `.values`。
+- **96 排序方向与取头尾必须自洽，并且方向要按业务语义命名，不要复用 pandas 参数名。**
+  `ascending` 在本仓库的意思是「买低」，它和「`sort_values` 的 ascending」只是碰巧同形；
+  写 `not ascending` 得到的是「看起来像修好了」的反向策略。这类错**不产生异常**，
+  只产生一条反向的净值曲线 —— 与 DT「门槛方向装反」同族，验收手段相同：
+  拿一个**手工排序的期望名单**去对，不要拿净值去对。
+
+#### 四、回归
+
+`tests/test_latest_signals_direction.py`（5 项）：带 `adjfactor` 不崩（真值歧义回归）/
+`adjfactor` 全 NaN 也不崩 / 买高取到最高分 / 买低取到最低分 / 多空两段不相交。
+另与 `tests/test_pred_coverage_guard.py` 一起跑 `tests/test_engine.py`，
+`pytest -q` 结果 **17 passed**。
+
+### §70.97 缺陷 FU：自检脚本二十几个检查段从未完整跑过——一个会崩的金丝雀等于零覆盖（2026-12-06）
+
+#### 一、三处断点
+
+1. **基金因子进股票引擎** —— `scripts/selftest.py` 的「引擎回测」「信号」两段对
+   `STRATEGIES` **全表**调 `run_backtest` / `latest_signals`，而注册表里 5 条策略是
+   **基金专属**（`mdd20` / `sharpe20` / `sortino20` / `mom_accel` / `nav_stability`，
+   `types` 不含 `stock`）⇒ 面板上没有这些因子帧，直接
+   `KeyError: 'mdd20'`（`core/engine/factor_matrix.py:82`）⇒ selftest 在「引擎回测」段第 5 个
+   策略处**中断**。修前它跑不完 ⇒ 后面 **12 个检查段**（多因子自由组合 / 多空对冲 / 事件驱动 /
+   撮合增强与归因 / walk-forward / P0P1 / 日级模拟盘 ×2 / 引擎边界 / 与旧结果一致性 / 信号 /
+   记账数学）**一次都没执行过**，API 与前端两段更是从来没到过。
+2. **后端未启动 = traceback** —— 「API」段第一句就 `api("/api/health")`，没起后端时抛
+   `URLError: [WinError 10061]` 把整份报告吞掉，前面 200 多条离线结论一起没了。
+3. **字面量断言测的是「今天的数据」** —— `check("记账首日市值=4520", ...)` 把前复权价写死，
+   面板缓存一重建历史价就被重述（实测 `601728` 在 2026-02-02 是 **5.656487**，不是 5.65），
+   断言挂在数据版本上而不是记账恒等式 `equity = cash + Σ shares·close` 上。
+
+#### 二、修复与结果
+
+- 两处循环加 `if "stock" not in (strat.get("types") or ("stock",)): continue`（并注明为什么：
+  基金因子在股票面板上没有因子帧）；
+- API 段前置 health 预检，失败打 `skip` 行并注明「API 段未跑」后再出结果（降级可见，纪律⑭）；
+- 市值断言改成 `800 × 当日面板收盘价`（派生值），细节里同时打印 close 与 market_value。
+
+修后全量离线跑：**223 通过 / 0 失败（API 段未跑）**，且「回测[ML 预测 Top]/[ML 预测 Bottom]」
+四项检查首次全部 ok。
+
+#### 三、新纪律
+
+- **97 自检/金丝雀脚本要自带「覆盖率」，先证明它能跑到底，再相信它报的数字。** 会崩的自检
+  等于零覆盖，而且它报出来的 `FAIL` 数量（本例是 1 个 ML NaN）会被当成「真缺陷只有 N 个」。
+  同理：脚本里的**字面量断言**要换成**派生值断言**（用同一份输入算期望值），否则面板重建一次
+  就会自己红一片，久而久之没人再看它。
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **FS** | 预测分数文件被重写成 3 天区间，ML 策略「从不交易」，NaN 指标被当策略跑输 | 已修（`fix/weight-mode-exposure`；`store.backup_pred_if_shrinking` 写入侧备份 + `factors._inject_pred_factor` 覆盖率告警 `PRED_MIN_DAY_COVERAGE=0.5` + 数据合并修复 1,043,479 行/586 天；回归 `tests/test_pred_coverage_guard.py` 8 项） |
+| **FT** | `latest_signals`：DataFrame 真值歧义崩 + 排序方向与取头尾不自洽（反向净值不报错） | 已修（`.to_numpy().any()`；`sort_values(ascending=ascending)` + `head/tail`；回归 `tests/test_latest_signals_direction.py` 5 项） |
+| **FU** | 自检脚本被基金因子 KeyError 打断，12 个检查段从未跑过；后端未启即 traceback；字面量市值断言 | 已修（两处 `types` 过滤 + API 段 health 预检 + 市值断言改派生值；修后 **223 通过 / 0 失败**） |

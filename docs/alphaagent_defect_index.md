@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**142 个缺陷编号**、**24 条复核问**。
+当前收录：**145 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -163,6 +163,9 @@
 | **FN** | 归档快照是手挑的 20 键白名单，14 个真旋钮改了净值却不进记录（2026-12-06） | — | [:L19144](alphaagent_effect_diagnosis_20261203.md#L19144) |
 | **FO** | 对比页缺 12 个引擎旋钮（决策面 ≠ 执行面） | 已修（fix/compare-endpoint-caliber；12 字段 + 股票腿 12 项 / 基金腿 3 项透传 + industry_map 判据补齐 + ETF risk_neutral 前置拒绝；回归 tests/test_compare_router_knobs.py 6 项，默认口径与修前逐项相同） | [:L19464](alphaagent_effect_diagnosis_20261203.md#L19464) |
 | **FR** | 模拟盘 regime_scale=0.0 被 or 0.5 抹成半仓（or 家族第三次） | 已修（fix/weight-mode-exposure；新增 allocation.resolve_regime_scale + DEFAULT_REGIME_SCALE parity 守卫，rebalance.py 因子腿改走 resolver，同族 slippage_bps 两处改显式 None 判定；默认口径与修前逐位相同，回归 tests/test_paper_regime_scale.py 7 项） | [:L19562](alphaagent_effect_diagnosis_20261203.md#L19562) |
+| **FS** | 预测分数文件被重写成 3 天区间，ML 策略「从不交易」，NaN 指标被当策略跑输 | 已修（fix/weight-mode-exposure；store.backup_pred_if_shrinking 写入侧备份 + factors._inject_pred_factor 覆盖率告警 PRED_MIN_DAY_COVERAGE=0.5 + 数据合并修复 1,043,479 行/586 天；回归 tests/test_pred_coverage_guard.py 8 项） | [:L19719](alphaagent_effect_diagnosis_20261203.md#L19719) |
+| **FT** | latest_signals：DataFrame 真值歧义崩 + 排序方向与取头尾不自洽（反向净值不报错） | 已修（.to_numpy().any()；sort_values(ascending=ascending) + head/tail；回归 tests/test_latest_signals_direction.py 5 项） | [:L19720](alphaagent_effect_diagnosis_20261203.md#L19720) |
+| **FU** | 自检脚本被基金因子 KeyError 打断，12 个检查段从未跑过；后端未启即 traceback；字面量市值断言 | 已修（两处 types 过滤 + API 段 health 预检 + 市值断言改派生值；修后 223 通过 / 0 失败） | [:L19721](alphaagent_effect_diagnosis_20261203.md#L19721) |
 
 ## 复核清单（§36.7）
 
