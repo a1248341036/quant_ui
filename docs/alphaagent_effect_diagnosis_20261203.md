@@ -21221,3 +21221,93 @@ GI 把两键登记进 `DEFAULT_RISK` 之后这条断言就过期了（GI 那轮�
 
 | 编号 | 描述 | 最终状态 |
 | **GJ** | `core/paper/` 对 `exclude_st` / `adjust_corporate_actions` / `bench_basis_cash` grep 命中 0 ⇒ 模拟盘吃引擎 dataclass 默认：`exclude_st=False` 与回测页/门禁的 `True`（GG）相反 ⇒ 模拟盘在实盘买不到的名字上建仓（GG 四窗超额差 −29.19/−12.22/−18.13/−13.86pp，4/4 同号、2/4 窗 abs(t)≥2）；另两项只是「碰巧等于引擎默认」，账户显式写 `False`/`"open"` 时被静默丢弃（纪律 63） | 已修：`DEFAULT_RISK` 登记三键（默认 = 引擎 dataclass 默认，历史重放逐位不变）+ `NEW_ACCOUNT_RISK_CALIBER` 随参照口径扩到 5 键（新账户 `exclude_st=True`）+ `risk_caliber()` 按类型比较并随读数返回 + `trading_config` 新增 `BACKTEST_ADJUST_CORPORATE_ACTIONS`/`BACKTEST_BENCH_BASIS_CASH` 作单一真源 + 因子腿三 kwarg / 事件腿两 kwarg 显式透传（事件腿 `exclude_st` 记进 `unsupported`）；取证 `artifacts/_tmp/probe_gj_paper.py` 三臂；回归 `tests/test_paper_caliber.py` 15 项 |
+
+## §70.114 GK：门禁的两个调仓旋钮，回落真源不是配置中心（2026-12-09）
+
+### 一、症状与定位
+
+`engine_gate.py` 里这两个旋钮在**修前的三份口径**：
+
+```
+policy.get("buffer_ratio", 0.0) or 0.0        # ① 字面 0.0（+ `or` 会把 0.0 当缺省）
+:309  for _f in (...): if _f not in policy:  # ② EngineGateCriteria() 的**类默认** 0.50/0.25
+          policy[_f] = getattr(_eg_default, _f)
+trading_config.BACKTEST_BUFFER_RATIO = 0.50   # ③ 配置中心常量（缺陷 FB 定的量产口径）
+trading_config.BACKTEST_NO_TRADE_BAND = 0.25
+```
+
+先纠一个假设。**原先怀疑的形态（「缺键 ⇒ 吃字面 0.0 ⇒ 评估插件/批量重采脚本跑严格
+top-N，与交付门禁差 3~14pp，同 FB」）被探针当场否掉**：`:309` 的 criteria 合并把
+`buffer_ratio` / `no_trade_band` 无条件补进 policy（`EngineGateCriteria()` 只要非 None），
+所以 `policy.get(..., 0.0)` 的那条 `0.0` 分支**不可达**，是死代码。核实读数：
+
+| 臂 | policy | 生效 `buffer_ratio` / `no_trade_band` | `excess_annual` | 换手 |
+|---|---|---|---|---|
+| A 缺键 | 无两键 | **0.50 / 0.25** | −0.07738 | 0.0823 |
+| B 显式量产 | 0.50 / 0.25 | 0.50 / 0.25 | −0.07738 | 0.0823 |
+| C 显式严格 | 0.0 / 0.0 | 0.0 / 0.0 | −0.01681 | 0.2184 |
+
+`A ≡ B` 逐位相同（超额/年化/夏普/回撤/换手 5 项全 0.0 偏差）⇒ **评估插件与交付门禁从来
+没分家**，那条猜测不成立，记在这里防止以后再拿它当「顺手改口径」的理由。
+
+**真正的缺陷是 ③ 被 ② 顶替**：缺键回落读的是 `EngineGateCriteria()` 的**类默认副本**，
+不是配置中心常量。两个数现在都是 0.50/0.25，靠「碰巧相等」维持（纪律 85 的教科书形态）。
+后果不在今天，在「下次改配置中心」那天：`trading_config.BACKTEST_NO_TRADE_BAND` 改成
+0.15（FB 明写的**回退路径**），回测页/对比页/参数扫描/模拟盘全都跟着动，只有
+`run_engine_gate` 不动——门禁继续用 0.25 判晋升，页面用 0.15 出净值，FB 刚修好的
+「页面=生产」当场破功，而且**没有任何一处会报错**。
+
+**取证（`artifacts/_tmp/probe_gk_gate_defaults.py`，合成面板 40 只 × 320 日、同分数同窗）**：
+
+| 臂 | 配置中心 | policy | 修前生效值 | 修后生效值 | 修后 `excess_annual` / 换手 |
+|---|---|---|---|---|---|
+| A | 0.50/0.25 | 缺键 | 0.50/0.25 | 0.50/0.25 | −0.07738 / 0.0823 |
+| B | 0.50/0.25 | 0.50/0.25 | 0.50/0.25 | 0.50/0.25 | −0.07738 / 0.0823 |
+| C | 0.50/0.25 | 0.0/0.0 | 0.0/0.0 | 0.0/0.0 | −0.01681 / 0.2184 |
+| D | **0.10/0.10** | 缺键 | **0.50/0.25（空转）** | **0.10/0.10** | +0.00916 / 0.1848 |
+| E | 0.10/0.10 | 0.10/0.10 | 0.10/0.10 | 0.10/0.10 | +0.00916 / 0.1848 |
+
+判据是两条**逐位相同**关系：`A ≡ B`（缺键 == 量产口径，修前修后都成立）与
+`D ≡ E`（**配置中心改了必须传到引擎**——修前不成立，修后 5 项偏差全 0.0）。`D vs A`
+（配置中心 0.10 vs 0.50/0.25）差 8.65pp 超额 / 0.1025 换手，只用来证明这个旋钮**不是
+空转**，量级来自合成面板，不作经济解读。
+
+### 二、修复（四处，缺一不可）
+
+1. **回落真源换成配置中心**（`engine_gate.py` 合并段）：`buffer_ratio` / `no_trade_band`
+   缺键时取 `trading_config.BACKTEST_BUFFER_RATIO` / `BACKTEST_NO_TRADE_BAND`；
+   `enforce_nav_gates` / `enforce_turnover_gate` 仍取 criteria（那两个是判定开关，
+   不是执行口径）。同时删掉 `policy.get("buffer_ratio", 0.0) or 0.0` 这条不可达的第三份
+   口径——**死代码也是口径**，下一个人读到这里会以为 0.0 是现实回落值。
+2. **口径随读数留痕**（`eval_params` + `ruler`）：`eval_params` 无条件写生效的
+   `buffer_ratio` / `no_trade_band` 与来源标签 `config_center` / `policy`（`None` 视为未配置，
+   与 `exclude_st` 同语义）；`ruler` 也加这两个键（与 GG 的 `exclude_st`、EJ 的
+   `bench_basis` 同框），否则 rollup 时读不到「这条超额是用哪套调仓规则跑的」。
+3. **`submit.py` 的手挑哨兵改成无条件 overlay**：原写法
+   `if not isinstance(cfg, dict) or "buffer_ratio" not in cfg:` 用**一个键在不在**代表
+   「整包齐不齐」。两个键不是同一天加的 ⇒ 旧 spec 恰好只有 `buffer_ratio` 时会一条默认值
+   都不合并（修前 `no_trade_band` 落到 criteria 之外的路径上）。改成
+   `{**criteria.engine_gate_dict(), **spec_cfg}`：底是 criteria、spec 显式值覆盖，
+   一个键都不用挑。
+4. **评估插件显式传参**（`plugins.py::topn_portfolio`）：`lenient` 里加这两个键并绑到
+   配置中心常量。修前它「不传、靠回落」，读数恰好正确——这正是纪律 85 要消灭的耦合：
+   靠对方默认值相等维持的一致性，改一处就散。
+
+**存量读数零影响**：默认值是 0.50/0.25 → 0.50/0.25，`A ≡ B` 且 `EngineGateCriteria`
+默认未动 ⇒ §70.62 四窗对账基线、§70.53 旧表都不用重跑；变的是「配置中心改了会不会生效」
+与留痕字段。引擎 dataclass（`core/engine/config.py`）默认仍 `0.0/0.0` 不动——
+那是探针复现旧口径的入口，双口径故意保留（同 FB/FC/GG/GI）。
+
+### 三、纪律
+
+- **86**：「回落值相同」不等于「同一口径」。凡见到 `X` 在两处各有默认值，先做**连通性
+  探针**——改配置中心那份，看判定侧动不动；不动就是两份真源，绝不是「它们一样所以没事」。
+  本次 `D ≡ E` 那一列就是连通性探针，`D vs A` 那一列才是效应量。
+- **87**：同一函数里有三份默认值，**先算可达性再谈危害**。本次字面 `0.0` 那条不可达
+  （被 :309 覆盖），把它当「正在发生的错」去论证会得出假结论（第一节已自证否掉）；
+  但**不可达的死代码仍要删**——它是第三个口径，会让下一个人（和下一次 grep）读错。
+
+### 四、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GK** | `run_engine_gate` 缺键回落读 `EngineGateCriteria()` 类默认（spec 渲染副本），不是配置中心常量 `BACKTEST_BUFFER_RATIO` / `BACKTEST_NO_TRADE_BAND`（FB 定的量产口径唯一真源）⇒ 改配置中心对门禁零影响（探针 D 臂空转），两处 0.50/0.25 靠碰巧相等维持（纪律 85）；同一处还有一条不可达的字面 `0.0 or 0.0` 作第三份口径；`eval_params` / `ruler` 原先只在 policy 显式带键时才留痕；`submit.py` 用单个键名当整包合并哨兵 | 已修：回落真源换配置中心 + 删死代码 + `eval_params`/`ruler` 无条件留痕并标 `config_center`/`policy` + `submit.py` 无条件 overlay + 评估插件显式传参；取证 `artifacts/_tmp/probe_gk_gate_defaults.py`（五臂，`A≡B`、`D≡E` 修前不成立/修后 0.0 偏差）；回归 `tests/test_engine_gate_caliber_defaults.py`（8 项） |
