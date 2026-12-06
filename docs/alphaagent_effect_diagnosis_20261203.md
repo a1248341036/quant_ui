@@ -24258,3 +24258,52 @@ missing = [n for n in gaps if n not in _FUND_KNOB_NOTES]     # ← 这里抓到 
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HZ** | HS 给股票腿加 `price_ceiling` 时没给基金腿披露表 `_FUND_KNOB_NOTES` 补行 ⇒ 结构推导型守卫 `test_every_unextendable_knob_has_a_reason` 在 `main` 上恒红（红的是数据不是守卫） | 已修：补 `price_ceiling` → 「单位净值语义不成立」并加回归说明；`tests/test_fund_leg_knob_disclosure.py` 23 项全绿 |
+
+## §70.150 `ruler` 的引擎旋钮也是手挑的（缺陷 IA，2026-12-12）
+
+### 一、病灶与 HY 同源
+
+HY 把 `eval_params` 的真源换成 `bt_kwargs`（实际喂给 `run_backtest` 的那一份）。
+但**归档有两个出口**：
+
+| 出口 | 消费者 | 修 HY 后谁在维护 |
+|---|---|---|
+| `gate["eval_params"]` | 一次性评估参数、复现脚本 | **结构派生**（自动） |
+| `gate["ruler"]` | rollup / 统计脚本 / 报表 | **手挑**（`_ruler["exclude_st"]` …） |
+
+`ruler` 侧共七行手写：`exclude_st`（GG）、`board` / `boards` / `n_codes_after_board`（HD）、
+`price_ceiling`（HS）、`buffer_ratio` / `no_trade_band`（GK）、`bench_basis_cash`（GN）、
+`adjust_corporate_actions`（EC）。每一行都对应一次「读数后缀缺了一个改可买集合/改读数口径的
+旋钮」的历史事故——**这就是纪律 155 说的「同一张清单补了三次就该换真源」**，而它也真的补了七次。
+
+### 二、修法
+
+`_ruler` 构造完成后追加派生：
+
+```python
+for _k, _v in eval_params.items():
+    if _k not in _ruler:
+        _ruler[_k] = _v
+```
+
+三条设计约束：
+
+1. **只补缺键**，不覆盖显式行。`bench_basis_cash` 是 `bench_basis` 的**历史别名**，直接换代
+   会让按老键读的下游静默拿 `None`（纪律 150：入口缺失 ≠ 口径分叉，改名要有迁移层）。
+2. `board` / `boards` / `n_codes_after_board` / `nav_path` / `bench_*` 是 **ruler 独有**
+   （不是引擎入参），继续显式写。
+3. 两条路径不得漂移 ⇒ 结构守卫 `test_ruler_engine_knobs_are_derived_too`（AST：函数里必须
+   存在 `for ... in eval_params.items()` 且循环体内往 `_ruler[...]` 写）。
+
+### 三、纪律
+
+- **158**：**「留痕」是一个动作、不是一张表**——只要某个出口靠人记得补行，它的完整性就等价于
+  那个人记性。凡是「同一个对象要落两处」的，第二处必须从第一处派生。
+- **159**：派生时**只补缺键、不覆盖既有键**，历史别名用显式行保活并加「别名 + 不得改名」注释；
+  想统一命名必须先做迁移与告警，否则会静默断掉下游读取。
+
+### 四、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **IA** | `gate["ruler"]` 的引擎旋钮是七行手写（GG/HD/HS/GK/GN/EC 各补一次），新增旋钮不会自动进归档，而 rollup/统计脚本读的是 ruler | 已修：从 `eval_params` 派生（只补缺键、保 `bench_basis_cash` 别名）+ AST 结构守卫；`tests/test_engine_gate_eval_params.py` 9 项、门禁相关 81 项全绿 |
