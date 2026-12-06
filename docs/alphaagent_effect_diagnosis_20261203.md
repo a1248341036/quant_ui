@@ -24956,3 +24956,168 @@ run 数 96，两两比较 4560 对
   真要统一需要一张「判定线登记表」（类似 §70.55 的 `EXCESS_CALIBERS`），属另一条线。
 - 复现：`artifacts/_tmp/probe_fq_gap.py`（96 run / 4560 对，约 30 秒）；
   回归 `tests/test_diff_run_caliber.py`（36 项）。
+
+## §70.159 pred 覆盖守卫只量总占比、只打 stderr：缺头段 281 天照样过门（缺陷 HG）
+
+**日期**：2026-12-13　**缺陷编号**：HG　**状态**：已修（先/末段缺口分别量 + 随读数返回）　
+**关联**：§70.44（ED，`st_mask` 静默降级）、纪律 78/79（结构性不支持要显式 + 随读数走）、
+纪律 116（口径唯一真源）、纪律 138（单位是读数的一部分）、纪律 161（没人记过 ≠ 两边一致）
+
+### 一、缺陷
+
+`core/engine/factors.py::_inject_pred_factor` 只有一个粗糙守卫：**整段有分数的天数占比
+< 50%** 就打一条 stderr 告警（`PRED_MIN_DAY_COVERAGE`）。三个洞：
+
+1. **只看总占比，不看两端对齐**。分数文件从 2024-07-01 才有（`pred_demo.parquet` 实测
+   1,043,479 行 / 586 个交易日 / 2024-07-01~2026-11-27），把回测起点设到 2023-05 时
+   覆盖率算出来 **63.3%**（> 50%）⇒ **一声不响通过**，而窗口开头整整 **281 个交易日**
+   没有任何分数。
+2. **占比门槛对「平线污染」没有分辨力**。前 281 天引擎不建仓、净值恒 1.0，这段时间既不
+   产生收益也不产生波动，却被当成真实交易期一起年化：同一批分数、同一段真实交易期
+   （2024-07~2026-06），窗口从 2023-05 起算 **年化 +30.67%、夏普 1.30**，从 2024-07 起算
+   **年化 +52.67%、夏普 1.64** ⇒ **一年半的平线把年化砍掉 22.00pp**。
+   反向也污染：平线段基准（池等权 c2c）是跌的，于是「净值不动」被算成**超额**——
+   A 臂超额 **+16.83%** 反而**高于** B 臂 **+14.62%**（+2.21pp 是记账赝象）。
+   ⇒ 平线段同时压低年化、抬高超额，**两个方向都错**，读者却看到「策略在 2023 年也没亏」。
+3. **告警只在 stderr**。页面/API 的 `pred_coverage` 根本不存在（修前 `grep pred_coverage
+   core/ backend/` 命中 0），报告里没有任何一处能回答「这段读数有信号吗」——纪律 79 说
+   结构性缺失必须**随读数返回**，否则「页面显示 +30.67%」就是唯一可见的事实。
+
+### 二、取证（同一份分数、同一面板、只改窗口起点）
+
+`artifacts/_tmp/probe_hg_pred_gap.py`，面板 `panel_v11_d0ce05c81aeb1493_all`（2019-10-08~
+2026-11-25，1,732 个交易日），`factor="pred"`、`warmup_days=250`、`top_n=10`、`freq=daily`、
+`band=0.25`、`buffer=0.5`、资本 10 万：
+
+| 臂 | 窗口 | 天数 | 覆盖率 | 头缺口 | 尾缺口 | 零成交日 | 年化 | 超额(c2c) | 夏普 | 回撤 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| A | 2023-05-01~2026-06-30 | 764 | **63.3%** | **281d（约 1.15 年）** | 0 | **281** | +30.67% | +16.83% | 1.30 | −22.57% |
+| B | 2024-07-01~2026-06-30 | 483 | 100.0% | 0 | 0 | 0 | **+52.67%** | **+14.62%** | **1.64** | −22.57% |
+
+- A 臂头 **282** 天净值 `min == max == 1.000000`（完全平线），B 臂无平线段 ⇒ 差别只在
+  「有没有信号」，不是选股质量。
+- 修前 A 臂**零告警**（63.3% > 50%）；修后打印：
+  `警告: pred 分数在窗口开头缺 281 个交易日（2023-05-04 ~ 2024-07-01 之前无分数，阈值 5）…`
+- 覆盖率是**相对读数起点**量的：同在 A 臂的因子矩阵上，按 `close.index` 全段（含 250 天
+  预热）量出来是「缺 446 天」，按 `start_ts` 之后量才是 281 天 —— 预热段缺分数无害
+  （`pred` 不需要历史窗口），把两段混在一起会把「窗口内缺 281 天」写成「缺 446 天」，
+  又是一次「两个窗口拼一个读数」（纪律 161）。修后 `pred_coverage(reading_start=...)`。
+
+### 三、修复
+
+1. `core/engine/factors.py` 新增 `pred_coverage(pred, reading_start=None)`：返回
+   `window_start/window_end/covered_days/total_days/ratio/first_covered/last_covered/
+   head_gap_days/tail_gap_days/warmup_excluded_days`，缺口按**交易日**数（`(idx<good[0]).sum()`），
+   不是日历天（纪律 BB）。
+2. `_warn_pred_coverage` 四条**互不替代**的告警：全反 NaN（指标无意义）/ 总占比 < 50% /
+   **头缺口 > `PRED_MAX_HEAD_GAP_DAYS`(5)** / **尾缺口 > `PRED_MAX_TAIL_GAP_DAYS`(5)**；
+   两条新告警都点名「这段不建仓、净值是平线」「分数文件最早只有 X，把起点改到该日之后」。
+3. `_inject_pred_factor(..., coverage_out=None, reading_start=None)`：就地写覆盖画像；
+   `factor_matrix` 传 `reading_start=prep["start_ts"]`；`result._finalize_result` 把
+   `pred_coverage` 放进结果；`backend/routers/backtest.py` 主回测响应与 `/signals` 响应
+   都透传（`used=False` = 本引擎版本没用 pred，`None` = 没产出，两者可区分，纪律 134）。
+4. `latest_signals(..., coverage_out=None)` 同步（推名单链路也要能回答同一句话）。
+
+### 四、纪律
+
+- **181 覆盖率是二维量（占比 × 两端对齐），一维门槛必然漏**：只看「有多少天有分数」时，
+  「中间全有、两头全无」与「均匀缺 40%」读出同一个数，而前者会把读数切成
+  「平线 + 真实」两段。凡覆盖率类守卫都要报 `head_gap` / `tail_gap` / `ratio` 三个数。
+- **182 告警的分母必须是「读者的窗口」**：预热段、缓冲段不产生读数，把它们算进缺口会让
+  告警量级翻倍且指错日期。凡「窗口类」守卫都要问「这个窗口是哪个窗口」。
+- **183 平线段进年化是双向污染**：既压低年化（无收益分母拉大），又抬高超额（基准在跌）。
+  「净值恒 1.0」的段必须单独报天数，否则同一张表里两列符号相反地一起错。
+- **184 修完遮挡物才看得见后面那颗雷**：本节的头缺口在修 `HH`（代码格式不归一，§70.160）
+  之前根本没显形——整份分数被读成全 NaN，走的是「没有任何一天有分数」那条路。
+
+### 五、残余
+
+- `PRED_MAX_HEAD_GAP_DAYS` / `PRED_MAX_TAIL_GAP_DAYS` 取 **5 个交易日**（可容忍一个长假
+  或一次推分延迟），不是标定出来的最优值；改它 = 改口径。
+- 有缺口的读数**仍然能跑**（不阻断），只是现在带 `pred_coverage` 与告警；要不要把
+  「头尾缺口 > 0」升级成硬失败，等第一批带画像的 run 攒出来再定。
+- 复现：`artifacts/_tmp/probe_hg_pred_gap.py`（两臂约 3 分钟，需
+  `QUANT_UI_DATA_DIR=D:\Quant\quant_ui\data`）；回归 `tests/test_pred_edge_coverage.py`（11 项）。
+
+## §70.160 pred 读取侧不认 `.SZ` 后缀：整份分数静默变全 NaN（缺陷 HH）
+
+**日期**：2026-12-13　**缺陷编号**：HH　**状态**：已修（读写两侧共用一套代码归一）　
+**关联**：§70.159（HG，修完才让它显形）、§70.44（ED，静默降级）、纪律 78/79、纪律 138
+
+### 一、缺陷
+
+写侧宽容、读侧不宽容。`scripts/predict_ml_composite.py:117` 用
+`(re.search(r"(\d{6})") or str(v)).zfill(6)` 把任意代码写法归一成 6 位；
+`core/data/panel.py::load_pred_scores` 读文件时也做了同一件事（第 830 行），但**请求侧
+只做 `str(c).zfill(6)`**：
+
+```python
+mat = mat.reindex(columns=[str(c).zfill(6) for c in codes])   # 修前
+```
+
+`"000001.SZ".zfill(6)` 是**空操作**（长度 9 > 6）⇒ 与 pivot 出来的 6 位列名一个都对不上
+⇒ **整份分数矩阵变全 NaN**。而 `core/panel_schema.alpha_panel_to_engine_frame` 的出口
+`instrument` 恰恰带 `.SZ/.SH` 后缀（它只把 `datetime/instrument` 改名成 `date/code`），
+凡是「直读面板缓存 → 转引擎帧 → `factor="pred"` 且不传 `external_scores`」的链路都撞上它。
+
+**这条缺陷已经被踩过一次，只是修在调用方**：`scripts/long_window_backtest.py:51-53`
+
+```python
+# pred 文件里 code 是 6 位，engine_frame 是 '000001.SZ'；不对齐会零交集
+ef["code"] = ef["code"].astype(str).str.extract(r"(\d{6})", expand=False)
+ef = ef.dropna(subset=["code"])
+```
+
+一处手工 workaround = 至少一处还没修（纪律 102 的变体：手挑字段必然漏第 N+1 个）。
+
+实测（`QUANT_UI_DATA_DIR=D:\Quant\quant_ui\data`，`pred_demo.parquet` 586 个交易日）：
+
+| 请求的代码 | 拿到的非 NaN 格数 | 结果 |
+|---|---|---|
+| `['000001', '600000']` | **269** | 正常 |
+| `['000001.SZ', '600000.SH']` | **0** | **整份变 NaN** |
+
+修 HG 之前这一路连告警都没有（老守卫在 `pred.notna().sum()==0` 时也只在特定分支打一行），
+所以「引擎按 pred 跑回测、结果净值恒 1.0」看起来像「策略不交易」，不像「读文件失败」。
+
+### 二、修复
+
+1. `core/data/panel.py` 新增模块级 `pred_code_key(code)`：正则取第一个 6 位数字段，
+   取不到就 `zfill(6)`；**写侧与读侧共用同一函数**（读文件的 `df["code"]` 归一也换成它，
+   删掉原来那段 `str.extract(...fillna...)`）。
+2. `load_pred_scores(codes=...)` 请求侧同样过 `pred_code_key`，并把**列名还原成调用方
+   传入的标签**（`['000001.SZ','600000.SH']` 进来就原样返回）——否则下游按 `close.columns`
+   对齐会二次失配；同一只票的两种写法（`'000001'` + `'000001.SZ'`）折成一列，不重复、不静默丢。
+3. 语义守卫：两种写法取到的 **269 格逐位相同**（`test_suffixed_request_codes_get_real_scores`）。
+
+### 三、影响面（修后复算过的）
+
+- 受影响的是「不传 `external_scores`」的路径：直读缓存/引擎帧的研究脚本
+  （`probe_trade_cost.py`、`probe_gate_matrix.py`、`neutralize_score_backtest.py`、
+  `breadth_combine_test.py`、`cost_capacity_sweep.py`）与任何 `factor="pred"` 且代码带后缀
+  的临时探针。
+- **不受影响**（已逐个核对，它们都显式传分数宽表）：`engine_gate.py:690`
+  （`external_scores=wide` 来自 `scores.parquet` + 6 位映射）、页面
+  `backend/routers/backtest.py:857`（`is_alpha` 走 `_eval_alpha_factor`）、
+  `qweave_runner.py:353`、`alphaagent_service.py:2736`、
+  `scripts/full_period_engine_backtest.py:90`、`engine_gate_full_pool.py`（单因子分数）。
+- ⇒ **§70.62 四窗基线与 §70.53/§70.62 各表不用重跑**；受影响的只是上面那批研究脚本的
+  历史读数（它们此前要么手工 workaround 过、要么读出来是「恒 1.0 净值」）。
+
+### 四、纪律
+
+- **185 同一个标识符在两端的归一规则必须共用一份函数**：写侧用正则、读侧用 `zfill`，
+  表面看「都归一成 6 位」，实际只对「本来就 6 位」的输入成立——这种缺陷只在
+  「一侧换了命名空间（`instrument` 带后缀）」时暴露，且表现为**空数据**而不是报错。
+- **186 见到手工 workaround 注释就当缺陷线索读**：`long_window_backtest.py` 那三行注释
+  把根因、症状、修法都写清楚了，它存在本身就说明公共读入口没修。凡在 `scripts/` 里看到
+  `str.extract(r"(\d{6})")` / `.str.replace(".SZ","")` 之类，先去 `core/` 找真源。
+- **187 「恒 1.0 净值」先怀疑数据没接上，再怀疑策略**：净值恒 1.0 + 零成交 + 指标全 0
+  是「没有信号」的指纹；配合 HG 的 `pred_coverage` 一眼可分（`used=True, ratio=0`）。
+
+### 五、残余
+
+- `pred_code_key` 只认 6 位数字段；港股/美股/期货代码体系（非 6 位）会走 `zfill(6)` 原路，
+  与写侧行为一致但不保证唯一。真要多市场需要一张「代码命名空间登记表」，属另一条线。
+- 复现：`tests/test_pred_code_norm.py`（4 项）+ 上面那张「269 vs 0」的两行对撞
+  （`load_pred_scores(['000001','600000'])` vs `load_pred_scores(['000001.SZ','600000.SH'])`）。
