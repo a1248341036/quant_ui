@@ -142,6 +142,9 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         "trades_detail": trades_detail,
         "cash_history": cash_history,
         "positions_history": positions_history,
+        # 缺陷 GC（§70.105）：单位随结果一起下发（恒为 "shares"），
+        # 前置切片（`[{}] + ...` / `[start_idx-1:]`）不改变单位。
+        "positions_unit": sim.get("positions_unit", "shares"),
         "rejections": rejections,
         "risk_attribution": risk_attribution,
         "asset_type": profile.asset_type,

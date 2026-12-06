@@ -313,6 +313,8 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
         # 缺陷 FX（§70.100）：向量化支路的名数硬门告警只打一次。
         _warned_thin_universe = False
         _warned_ignored_weights = False
+        # 缺陷 GC（§70.105）：权重→隐含股数换算时缺价（停牌）的 (票,日) 计数。
+        _px_missing = 0
         # 缺陷 FZ（§70.102）：滑点与点差是「每边线性费率」，与现金支路的定价口径同构
         # （买 (1+sl+spr)、卖 (1−sl−spr)），在权重口径下可以直接进成本；
         # 最低佣金与冲击成本依赖整手撮合/成交额占比，权重向量表达不了 ⇒ 可见告警。
@@ -577,13 +579,42 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
             bench[t] = bench[t - 1] * (1.0 + bench_ret)
             holdings_history.append(hold.copy())
             cash_history.append(float(capital * nav[t]))
-            positions_history.append({codes_used[k]: float(v)
-                                      for k, v in enumerate(hold)
-                                      if abs(v) > 1e-9})
+            # 缺陷 GC（§70.105）：`positions_history` 在现金支路落的是**股数**
+            # （`_record_holdings` 里 `float(sh)`），修前这里直接落 `hold` 的**权重**
+            # ⇒ 同一个键两种单位，且无告警。凡是「positions_history × 收盘价 = 市值」
+            # 的消费方（`core/paper/rebalance.py::_normalize_positions`，以及所有按持仓
+            # 反算权重/市值的探针，§70.34 的 EA 就是被这个键错过一次）在权重支路会拿到
+            # 「权重当股数」。等价换算：隐含股数 = w·权益/收盘价（权益 = capital·nav[t]）
+            # ⇒ Σ 股数·收盘价 = 权益·Σw，留现金的部分自然不被计入；权重支路每日连续
+            # 再平衡，隐含股数天然不是整手（这条支路本来就没有整手语义）。
+            _eq_now = float(capital) * float(nav[t])
+            _px_now = close_mat[t]
+            _pos_now: dict[str, float] = {}
+            for k, v in enumerate(hold):
+                if abs(v) <= 1e-9:
+                    continue
+                p = float(_px_now[k]) if np.isfinite(_px_now[k]) else 0.0
+                if p <= 0.0:
+                    # 停牌/缺价：没有可用的估值锚点，换算会写出 inf ⇒ 跳过并计数告警
+                    _px_missing += 1
+                    continue
+                _pos_now[codes_used[k]] = float(v) * _eq_now / p
+            positions_history.append(_pos_now)
+
+        if _px_missing:
+            print(
+                f"警告: 向量化支路的 `positions_history` 按 w·权益/收盘价 换算隐含股数时，"
+                f"有 {_px_missing} 个 (票,日) 缺收盘价（停牌/未上市），这些条目在该日"
+                f"被跳过 ⇒ 该日 Σ股数·收盘价 会小于持仓权重对应的市值（缺陷 GC）",
+                file=sys.stderr)
 
     return {
         "nav": nav, "bench": bench, "trades": trades,
         "trades_detail": trades_detail, "holdings_history": holdings_history,
         "cash_history": cash_history, "positions_history": positions_history,
+        # 缺陷 GC（§70.105）：`positions_history` 的单位从修起固定为**股数**
+        # （现金支路是成交股数、权重支路是 w·权益/收盘价的隐含股数）。
+        # 消费方（paper 回放、归因、探针）可以据此断言，别再靠猜。
+        "positions_unit": "shares",
         "rejections": rejections, "last_chosen": last_chosen, "hold": hold,
     }
