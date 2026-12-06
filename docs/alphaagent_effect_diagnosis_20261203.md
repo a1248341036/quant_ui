@@ -20583,3 +20583,109 @@ if avg_inv is None or not np.isfinite(float(avg_inv)) or float(avg_inv) < min_in
 告警正文不许手写旋钮名的结构守卫）。
 
 | **GE** | 权重向量支路上四族功能旋钮静默失效（`chandelier_mult` / `regime_adx`+`regime_scale` / `vol_target_annual` 等 / `max_swaps`）：有值、进 cfg、无告警、净值逐位不变；且 `regime_adx` 离开 `adx_filter` 时连现金支路也不生效 | 已修（`_VECTOR_DEAD_KNOBS` 单一来源 + 只报被显式请求的旋钮；`prepare.py` 补「缺 adx_filter」告警；两支路净值逐位不变为设计约束，生产默认 `cash_mode=True` 零变化；tests/test_engine_vector_dead_knobs.py 17 项） |
+
+## §70.108 场外基金腿把 25 个引擎旋钮静默丢弃，连自己那句「成本已忽略」告警都不可达（缺陷 GF）
+
+**定位**：`run_fund_backtest` 修前 **40 个形参**，而 `BacktestRequest` 暴露 **67 个字段**，
+其中 **58 个**是 `run_backtest` 真能吃下的口径旋钮。差集 **25 个**在基金 universe 上**没有位置**：
+
+| 族 | 旋钮 | 场外基金腿为什么表达不了 |
+|---|---|---|
+| 执行成本 | `spread_bps` / `min_commission` / `impact_coef` / `impact_vol` | 场外按**净值申赎**，成本只走申购费 + 赎回费阶梯 ⇒ 四项不参与定价（**但必须能传进来**，见下） |
+| ATR 止损 / ADX | `chandelier_mult` / `chandelier_period` / `adx_filter` / `regime_adx` / `regime_scale` | `FundNavAdapter.build_panel` 产出 `open == close == 净值`，**面板里没有 high/low** ⇒ TR/ATR ≡ 0、ADX 无定义 |
+| 行业 / 中性 | `industry_cap` / `industry_neutral` / `risk_neutral` | 场外基金没有申万一级映射（与 ETF 腿同一条理由，但 ETF 腿**报错**、基金腿**沉默**） |
+| 多空 | `long_short` / `short_n` / `short_cost_rate` | 场外基金不能做空 |
+| regime 筛选 | `use_screener` / `screener_lookback` / `screener_min_ic` / `screener_max_corr` | 因子筛选只在股票腿实现 |
+| 分数门槛 / 财务 | `min_score` / `use_financial` | 前者没接；后者要财务字段，基金面板里没有 |
+| 股票专用口径 | `statutory_stamp_duty` / `statutory_fee_split` / `bench_basis_cash` / `adjust_corporate_actions` | **结构性不吃**（印花税只作用于股票；`open==close` ⇒ o2o/c2c 等价；分红由 `repair_fund_nav_payouts` 在前复权里做，不需要开关） |
+
+前 21 项是**静默丢弃**：pydantic 收下、`_archive_params` 存档里也有值、**净值逐位不变、零告警**
+（纪律 63）。同一请求换成股票 universe 就真的生效 ⇒ **「同一策略换资产类别比」在基金腿上是
+静默的假比较**（纪律 62）。ETF 腿对同类请求是**直接报错**的
+（`backtest.py`「ETF 当前没有可靠的成分行业映射，暂不支持…」）——同一个页面上两种资产类别
+两种待遇，这是纪律 104「A 有告警而 B 静默 ⇒ 先假定 B 是漏项」的第三次实测命中。
+
+**更糟的一处（本轮才显形）**：缺陷 ET（§70.71）给 `FundNavExecutionAdapter` 加了一段可见告警——
+「场外基金按净值申赎，slippage_bps/spread_bps/min_commission/impact_coef 不参与定价、已忽略」
+（`core/execution.py:536-543`）。但 `run_fund_backtest` 没有这四个形参，路由按旧签名**整组不传**，
+`compare` 页那条注释甚至写着「传了会 TypeError」⇒ **那段告警代码在修前永远不可达**。
+用户设了 `spread_bps=10` 以为计了成本，实际参数连函数都没进——「参数有值 + 告警写好」两件
+看起来都做了，合起来等于零（纪律 59 的变体：告警也要有一条能到达它的路）。
+
+**取证**（`artifacts\_tmp\probe_gf_fund_knobs.py` / `probe_gf_disclose.py`；合成净值 6 只基金 ×
+150 个交易日、`factor="mom20"`、`top_n=3`、周频）：
+
+| 检查 | 修前 | 修后 |
+|---|---|---|
+| `run_fund_backtest` 形参数 | 40 | **44** |
+| 候选集里吃不到的旋钮 | **25** | 21（4 项为股票专用口径，已声明） |
+| `spread_bps=10` 调用 | **TypeError** | 接受，转交引擎 |
+| 非 0 成本四项时适配器「已忽略」告警 | **不可达** | **打出来**（1 行，指名四项） |
+| 同臂 `nav` 与默认臂 | — | **逐位相同**（0 差异：基金腿按净值申赎，改成本不该改成交路径） |
+| 默认请求的披露告警 | — | **零行**（不刷屏） |
+| 设 `chandelier_mult=2` / `min_score=0.5` / `industry_cap=2` / `long_short=True` | 零告警 | **1 行指名 4 项 + 逐项原因** |
+
+披露函数的逐项命中（`_fund_leg_unsupported`，passed = 真实 fund kwargs）：
+
+| 请求 | 报出 |
+|---|---|
+| 默认 | `[]` |
+| `chandelier_mult` / `min_score` / `industry_cap` / `long_short` | 恰好这 4 项 |
+| 成本四项 | `[]`（已传下去，由适配器负责告警） |
+| `bench_basis_cash="open"` + `statutory_stamp_duty=False` + `adjust_corporate_actions=False` | `[]`（股票专用口径） |
+| `regime_adx` + `regime_scale` + `adx_filter` | 恰好这 3 项 |
+| `use_screener` + `screener_min_ic` + `risk_neutral` | 恰好这 3 项 |
+| 请求里留空、由策略表给值（`long_short` / `min_score`） | 2 项（用 `_merge_strategy_params` 的**生效值**判断） |
+
+**修复**：
+
+1. **成本四四项接进基金腿**（`core/fund_engine.py`）：`run_fund_backtest` 补
+   `spread_bps` / `min_commission` / `impact_coef` / `impact_vol` 并转交引擎
+   ⇒ ET 那句告警从此可达。这不是「让基金腿计价差」（它按净值申赎，本来就不该计），
+   而是**让「忽略」这件事被说出来**。
+2. **声明式真源** `FUND_STOCK_ONLY_CALIBERS`（`core/fund_engine.py`）：基金腿**结构上不吃**的
+   股票专用口径只在这里写一次，路由层拿它排除；将来股票腿新增一个「只对股票有意义」的
+   口径，加一行即可，不用改告警逻辑。
+3. **披露由结构推导，不手挑清单**（`backend/routers/backtest.py`）：
+   `候选集 = 请求模型字段 ∩ run_backtest 形参`、`排除 = 真正传给基金腿的 kwargs ∪ FUND_STOCK_ONLY_CALIBERS`，
+   剩下的逐项上报（**只报「值 ≠ 默认」的**，默认值就是「没设」）。引擎侧新增旋钮而基金腿没
+   跟上，第二天它自己就会出现在告警里——这是缺陷 GE 纪律 69 的第二次落地，且这次
+   **连「哪一侧漏了」都不用人工维护**（GE 那份清单是手写的常量表）。
+4. **三处基金腿调用统一形态**（主回测 / 对比 / QuantStats）：改成 `fund_kw = dict(...)` +
+   `**fund_kw`，补传成本四项，并在**跑引擎之前**调一次 `_warn_fund_leg_unsupported`
+   （跑完再说不生效太晚）。删掉对比页那条已过时的注释（「传了会 TypeError」）。
+5. 顺手修一处真 bug：`backend/routers/backtest.py` 里有 3 处 `file=sys.stderr` 而**文件从未
+   `import sys`**（只在「流式面板加载失败」「持仓现价补查失败」两条降级分支上 NameError）；
+   本次为告警需要那个 import，一并补上。
+
+**为什么不实现那 17 项**：ATR/ADX 与行业中性在 NAV 面板上**是退化的**（无 high/low、无行业表），
+硬接会在 `ATR ≡ 0` 上做出「开盘即止损」的假读数；多空在场外基金上不存在对应业务；
+`screener_*` 是股票腿的 regime 构造。**能说清「哪个量缺了」比强行接上更接近正确**
+（纪律 105）——所以这 17 项走「披露 + 逐项原因」，不走「补实现」。
+
+**读数边界**：
+- 默认口径**零变化**：成本四项默认 0 ⇒ 适配器不打告警；披露对默认请求返回空 ⇒
+  `nav` / `turnover` / `metrics` 全部逐位不变，§70.62 四窗基线与 §70.53/§70.62 表**不用重跑**。
+- 只有「基金 universe + 显式设了上述旋钮」的请求会多一行 stderr。**存量基金腿 run 的读数全部
+  仍有效**——它们本来就没生效过这些旋钮，现在只是被指出来。
+- 若将来真给基金腿接 `min_score`（唯一一条接上就有意义的），要做的是删掉它对
+  `_FUND_KNOB_NOTES` 的那一行并补回归——上面的完整性不变量会强制这件事。
+
+**纪律**：
+- **73** 「这个入口不支持」与「这个旋钮没实现」是两种状态，基金腿此前把它们混成了**沉默**：
+  结构性不支持要**声明成常量表**并**逐项说明缺什么量**（`FUND_STOCK_ONLY_CALIBERS` +
+  `_FUND_KNOB_NOTES`），未接的要被**结构推导抓出来**，两者都不许靠「反正默认值是 0」混过去。
+- **74** 同一个旋钮在不同资产类别上**待遇必须一致且可预测**：ETF 腿对没有行业映射的请求
+  报错，基金腿就不能沉默；要么都报错、要么都披露，**不许一个炸一个哑**（纪律 62 的跨类别版）。
+- **75** 告警代码写完要问「**有没有一条路能走到它**」：ET 那次告警写对了，但入口没有形参 ⇒
+  永远不可达。凡是「适配器/下游负责告警」的设计，都要验证上游真的把参数送下来了
+  （纪律 59 的告警版：只改默认值 = 空转，只写告警 = 也可能空转）。
+
+**回归**：`tests/test_fund_leg_knob_disclosure.py`（21 项：成本四项有形参 + 真转交
+（monkeypatch 捕获）、非 0 成本时告警可达且 `nav` 逐位不变、披露函数默认空、10 个旋钮参数化
+逐项命中、成本四项不误报、股票专用口径不误报、策略表生效值参与判断、**完整性不变量**
+（候选集里吃不到的每个名字都必须有说明文案）、告警正文含旋钮名与缺陷编号、3 处调用都传成本
+四项、3 处调用都在跑引擎之前告警）。
+另外订正 `tests/test_backtest_quantstats_parity.py` 里那句已过时的 docstring。
+
+| **GF** | 场外基金腿把 25 个引擎旋钮静默丢弃（成本四项 / `chandelier_*` / `regime_*` / `adx_filter` / `min_score` / `industry_*` / `long_short` / `screener_*` …）：有值、进存档、净值逐位不变、零告警；且缺陷 ET 写的「成本已忽略」告警因入口无此形参而**永远不可达** | 已修（成本四项接进 `run_fund_backtest` 并转交 ⇒ ET 告警可达；新增 `FUND_STOCK_ONLY_CALIBERS` 声明股票专用口径；路由层 `_fund_leg_unsupported` 由**结构推导**披露，三处基金腿调用统一 `fund_kw` + 跑引擎前告警；顺手补缺失的 `import sys`；默认口径零变化；tests/test_fund_leg_knob_disclosure.py 21 项） |

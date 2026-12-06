@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **155 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **156 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（20.6k 行，§1–§70.107）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（20.7k 行，§1–§70.108）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -666,6 +666,38 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   引擎每加一个无条件透传的 kwarg，三个适配器都要有**签名回归测试**兜住（本次「补上一个又
   冒出下一个」说明缺的是护栏，不是这一次的修复）。回归 `tests/test_fund_execution_adapter.py`
   （6 项，含 `run_fund_backtest` 端到端）。
+
+- **场外基金腿把 25 个引擎旋钮静默丢弃，连 ET 那句「成本已忽略」告警都不可达（§70.108，缺陷 GF；2026-12-06 已修）**：
+  `run_fund_backtest` 修前 **40 个形参**，`BacktestRequest` 暴露 **67 个字段**、其中 **58 个**
+  是 `run_backtest` 能吃的口径旋钮 ⇒ 差集 **25 个**在基金 universe 上**没有位置**且**零告警**
+  （成本四项 / `chandelier_*` / `adx_filter` / `regime_*` / `industry_cap` / `industry_neutral` /
+  `risk_neutral` / `long_short` / `short_*` / `use_screener` / `screener_*` / `min_score` /
+  `use_financial`）。pydantic 收下、存档里有值、**净值逐位不变**（纪律 63）⇒ 同一策略换资产类别
+  在基金腿上是**静默的假比较**（纪律 62）。**ETF 腿对同类请求是直接报错的**（无成分行业映射），
+  同一页面两种资产类别一个炸一个哑 = 纪律 104 的第三次命中。
+  **更糟的一处**：ET 给 `FundNavExecutionAdapter` 写了「场外基金按净值申赎，成本四项已忽略」的
+  告警，但入口没有这四个形参、路由按旧签名**整组不传** ⇒ **那段告警修前永远不可达**
+  （参数有值 + 告警写好，合起来等于零：纪律 59 的告警版）。
+  **修复**（披露，不补实现）：①成本四项接进 `run_fund_backtest` 并转交引擎（告警由此可达，
+  `nav` 逐位不变是设计约束——基金按净值申赎，成本只走申赎费阶梯）；②新增
+  `FUND_STOCK_ONLY_CALIBERS`（印花税两档 / `bench_basis_cash` / `adjust_corporate_actions`）
+  作「基金腿结构上不吃」的唯一真源；③路由层 `_fund_leg_unsupported` 的候选集由**结构推导**
+  （请求字段 ∩ `run_backtest` 形参 − 真正传下去的 kwargs − 上述常量），不是手挑清单 ⇒
+  引擎加旋钮而基金腿没跟上，第二天就自己出现；④三处基金腿调用统一 `fund_kw = dict(...)`
+  + 跑引擎**之前**告警；顺手补文件里缺失的 `import sys`（3 处 `file=sys.stderr` 但从未 import，
+  只在两条降级分支上 NameError）。
+  **为什么那 17 项走「披露」不走「补实现」**：`FundNavAdapter.build_panel` 产出
+  `open == close == 净值`、**没有 high/low** ⇒ ATR ≡ 0、ADX 无定义；基金无申万映射、不能做空
+  ⇒ 硬接会在退化量上造出假读数（纪律 105：说清是哪个量缺了，比强行接上更接近正确）。
+  **默认口径零变化**（成本四项默认 0 ⇒ 无告警，披露对默认请求返回空）⇒ §70.62 基线与
+  §70.53 四窗表**不用重跑**；存量基金腿 run 的读数仍有效（这些旋钮本来就没生效过）。
+  **三条纪律**：73 「结构性不支持」要声明成常量表 + 逐项说明缺什么量，「未接」要被结构推导
+  抓出来，两者都不许靠「默认值是 0」混过去；74 同一旋钮在不同资产类别上待遇必须一致
+  （不许一个报错一个沉默）；75 告警写完要问「**有没有一条路能走到它**」——
+  「适配器/下游负责告警」的设计必须验证上游真的把参数送下来了。
+  复现 `artifacts\_tmp\probe_gf_fund_knobs.py` / `probe_gf_disclose.py`；
+  回归 `tests/test_fund_leg_knob_disclosure.py`（21 项，含「完整候选集里吃不到的每个名字都必须有
+  说明文案」的结构不变量）。
 
 - **前瞻收益用未复权价，因子 IC/分组价差被企业行为污染（§70.72，缺陷 EU；2026-12-06 已修）**：
   `core/performance.py::forward_returns` = `close.shift(-h)/close − 1`，而 `close` 是

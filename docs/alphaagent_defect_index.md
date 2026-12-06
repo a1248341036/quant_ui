@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**155 个缺陷编号**、**24 条复核问**。
+当前收录：**156 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -176,6 +176,7 @@
 | **GC** | positions_history 一个键两种单位：权重支路把「权重」当「股数」写出去（缺陷 GC） | — | [:L20326](alphaagent_effect_diagnosis_20261203.md#L20326) |
 | **GD** | 权重支路的 cash_history 存的是权益，不是现金（缺陷 GD） | — | [:L20412](alphaagent_effect_diagnosis_20261203.md#L20412) |
 | **GE** | 权重向量支路上四族功能旋钮静默失效（chandelier_mult / regime_adx+regime_scale / vol_target_annual 等 / max_swaps）：有值、进 cfg、无告警、净值逐位不变；且 regime_adx 离开 adx_filter 时连现金支路也不生效 | 已修（_VECTOR_DEAD_KNOBS 单一来源 + 只报被显式请求的旋钮；prepare.py 补「缺 adx_filter」告警；两支路净值逐位不变为设计约束，生产默认 cash_mode=True 零变化；tests/test_engine_vector_dead_knobs.py 17 项） | [:L20585](alphaagent_effect_diagnosis_20261203.md#L20585) |
+| **GF** | 场外基金腿把 25 个引擎旋钮静默丢弃（成本四项 / chandelier_* / regime_* / adx_filter / min_score / industry_* / long_short / screener_* …）：有值、进存档、净值逐位不变、零告警；且缺陷 ET 写的「成本已忽略」告警因入口无此形参而永远不可达 | 已修（成本四项接进 run_fund_backtest 并转交 ⇒ ET 告警可达；新增 FUND_STOCK_ONLY_CALIBERS 声明股票专用口径；路由层 _fund_leg_unsupported 由结构推导披露，三处基金腿调用统一 fund_kw + 跑引擎前告警；顺手补缺失的 import sys；默认口径零变化；tests/test_fund_leg_knob_disclosure.py 21 项） | [:L20691](alphaagent_effect_diagnosis_20261203.md#L20691) |
 
 ## 复核清单（§36.7）
 
