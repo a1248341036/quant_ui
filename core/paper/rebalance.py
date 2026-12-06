@@ -19,6 +19,7 @@ from .details import (
     _update_account_dates, _name_map,
 )
 from .. import trading_config
+from .. import boards as boards_mod
 from .allocation import resolve_position_scale, resolve_regime_scale
 
 
@@ -382,6 +383,19 @@ def _run_one_factor(
     risk = {**DEFAULT_RISK, **(acc.get("risk_config") or {})}
     # 缺陷 GI：生效调仓口径 + 与回测页默认的差异（随读数返回，见文件 `_run_one`）。
     caliber = risk_caliber(acc.get("risk_config"))
+    # 缺陷 HF（§70.133）：账户的可买板块集合此前**从未生效**——`codes` 直接来自
+    # `codes_by_universe`（全板池），而门禁自 HD 起默认只买主板。过滤放在
+    # `run_backtest` 之前，与 `engine_gate._filter_codes_by_board` 同一判据
+    # （`core.boards` 唯一真源），这样「名字在不在候选域」这件事只有一处实现。
+    _codes_all = list(codes)
+    codes = boards_mod.filter_codes(codes, caliber["board"])
+    if len(codes) != len(_codes_all):
+        print(f"[paper] 账户 {acc.get('id')} 可买板块 {caliber['board']}："
+              f"候选 {len(_codes_all)} → {len(codes)} 只（剔除 "
+              f"{len(_codes_all) - len(codes)} 只，缺陷 HF）", flush=True)
+    if not codes:
+        return {**base, "processed": "error",
+                "message": f"可买板块 {caliber['board']} 下没有可用标的"}
     if not caliber["matches_backtest_default"]:
         # 缺陷 GJ：差异可能是布尔/字符串键，不再硬编码 `:.2f` 两个键。
         _diff_txt = "、".join(
@@ -603,6 +617,8 @@ def _run_one(
             "buffer_ratio": None,
             "no_trade_band": None,
             "exclude_st": None,
+            # 缺陷 HF：事件腿候选域同样由策略决定，引擎侧没有板块过滤器。
+            "board": None,
             "adjust_corporate_actions": bool(
                 (acc.get("risk_config") or {}).get(
                     "adjust_corporate_actions",
@@ -614,6 +630,7 @@ def _run_one(
                 "buffer_ratio": "事件腿无免调带/缓冲位规则：候选域由策略决定",
                 "no_trade_band": "事件腿无免调带/缓冲位规则：候选域由策略决定",
                 "exclude_st": "事件腿候选域=传入 codes（策略自选），引擎侧无选股集合过滤器",
+                "board": "事件腿候选域=传入 codes（策略自选），引擎侧无板块过滤器（缺陷 HF）",
             },
             "note": "事件腿：可买集合/调仓规则由策略代码决定，其余记账口径按 risk_config 生效",
         }

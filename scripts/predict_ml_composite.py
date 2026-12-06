@@ -73,6 +73,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="低价池掩码：当日 close 高于该值的置 NaN（0=关闭；默认 10 与 11-08 pred 口径一致）")
     ap.add_argument("--keep-st", action="store_true",
                     help="保留 ST 股（默认剔除：处于风险警示板的 (date,code) 分数置 NaN）")
+    ap.add_argument("--board", default=None,
+                    help="可买板块集合（默认取 core.trading_config.GATE_BOARD，即交付门禁/"
+                         "回测页同一口径；all=全板池不过滤，复现 2026-12-09 之前的 pred）")
     ap.add_argument("--dry-run", action="store_true", help="只算不写")
     ap.add_argument("--json", action="store_true", help="末尾打印一行 JSON 摘要（供计划任务/监控消费）")
     return ap.parse_args(argv)
@@ -173,6 +176,31 @@ def _norm_code(v: object) -> str:
     return (m.group(1) if m else str(v)).zfill(6)
 
 
+def _apply_board_mask(frame: pd.DataFrame, board: str | None) -> tuple[pd.DataFrame, int, str, tuple[str, ...]]:
+    """可买板块集合掩码（缺陷 HF，§70.133）：非目标板块的 (date, code) 分数整行丢弃。
+
+    为什么必须在这里：这是**真正被模拟盘执行**的那条链路的入口。`trading_config`
+    的注释声称「① 每周名单只出主板、② 实盘推分只推主板」，但 `stacking_ops_service`
+    只影响展示名单，`push_pred_scores.py` 写的是**另一个**产物（`pred_demo_lowprice`）
+    ——`pred_demo.parquet`（模拟盘因子通道）由本脚本产出，修前对「板块」grep 命中 **0**，
+    实测最后一日 2,077 只里 435 只非主板（创业板 381 + 科创板 54 = 21%）。
+    门禁（`GATE_BOARD="main"`）与模拟盘因此买的不是同一个池。
+
+    判据复用 `core/boards`（唯一真源，缺陷 HC）：`in_boards` 收 6 位 code。
+    `board=None` 取 `trading_config.GATE_BOARD`；显式 `all` 不过滤（复现旧 pred）。
+    """
+    from core import boards as boards_mod
+    from core import trading_config
+
+    name = str(trading_config.GATE_BOARD if board is None else board).strip().lower()
+    allowed = boards_mod.resolve_boards(name)
+    if frame.empty:
+        return frame, 0, name, tuple(allowed)
+    keep = [boards_mod.in_boards(c, allowed) for c in frame["code"]]
+    kept = frame.loc[np.asarray(keep, dtype=bool)]
+    return kept.reset_index(drop=True), int(len(frame) - len(kept)), name, tuple(allowed)
+
+
 def _write_pred(frame: pd.DataFrame, out_path: Path, append: bool) -> tuple[int, int]:
     """写 pred；append 时按 date+code 去重（本次为准），返回 (总行数, 新增行数)。"""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,9 +266,15 @@ def main(argv: list[str] | None = None) -> int:
     n_before = len(frame)
     frame, n_blocked = _apply_low_price_floor(frame, panel, args.low_price_floor)
     frame, n_st = _apply_st_mask(frame, panel, not args.keep_st)
+    frame, n_board, board_name, board_tuple = _apply_board_mask(frame, args.board)
     print(f"分数：{len(frame)} 行 / {scored_days} 个交易日 / "
           f"{frame['code'].nunique()} 只；低价池掩码剔除 {n_blocked} 行（close>{args.low_price_floor}）"
-          f"；ST 剔除 {n_st} 行（{'关闭' if args.keep_st else '开启'}）")
+          f"；ST 剔除 {n_st} 行（{'关闭' if args.keep_st else '开启'}）"
+          f"；板块 {board_name}{list(board_tuple)} 剔除 {n_board} 行（缺陷 HF）")
+
+    if frame.empty:
+        print(f"[error] 板块掩码后分数为空（board={board_name}）：检查 --board 与 code 格式")
+        return 4
 
     written = 0
     new_rows = 0
@@ -266,6 +300,11 @@ def main(argv: list[str] | None = None) -> int:
         "n_days": int(scored_days),
         "rows": int(len(frame)),
         "rows_before_floor": int(n_before),
+        # 缺陷 HF：口径随读数走（纪律 79）——这条 pred 到底是哪个可买集合产出的。
+        "board": board_name,
+        "boards": list(board_tuple),
+        "rows_dropped_board": int(n_board),
+        "rows_dropped_st": int(n_st),
         "written_rows": int(written),
         "new_rows": int(new_rows),
         "dry_run": bool(args.dry_run),

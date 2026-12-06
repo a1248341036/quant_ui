@@ -45,6 +45,16 @@ PAPER_CALIBER_KEYS: tuple[str, ...] = (
     "exclude_st",
     "adjust_corporate_actions",
     "bench_basis_cash",
+    # 缺陷 HF（§70.133）：**可买板块集合**此前不在任何链路上。交付门禁自 §70.131（HD）
+    # 起默认 `GATE_BOARD="main"`（`core/boards.py` 是唯一真源），`trading_config` 的
+    # 注释也声称「① 每周名单只出主板、② 实盘推分只推主板」——但真正被模拟盘执行的
+    # 那条链路（`predict_ml_composite` → `pred_demo.parquet` → 本模块因子回放）**两个
+    # 环节都不过滤板块**：实测 `pred_demo.parquet` 最后一日 2,077 只里有 **435 只非主板**
+    # （创业板 381 + 科创板 54 = 21%）。⇒ 门禁买的池 ≠ 名单给的池，模拟盘会在回测从未
+    # 买过的板块上建仓（20% 涨跌停带、注册制新股规则全不同）。
+    # 登记进口径表的第二个理由同 GJ：账户想显式写 `"all"` 复现老读数时，缺登记就
+    # 连告警都没有（纪律 63「有值 ≠ 生效」的反向：没入口 = 值被丢）。
+    "board",
 )
 
 # 回测页/交付门禁的参照口径（唯一真源在 trading_config，不在这里重写字面量）。
@@ -54,6 +64,9 @@ BACKTEST_REFERENCE_CALIBER: dict[str, Any] = {
     "exclude_st": bool(trading_config.BACKTEST_EXCLUDE_ST),
     "adjust_corporate_actions": bool(trading_config.BACKTEST_ADJUST_CORPORATE_ACTIONS),
     "bench_basis_cash": str(trading_config.BACKTEST_BENCH_BASIS_CASH),
+    # 缺陷 HF：交付门禁/回测页的可买板块集合，真源只有 `trading_config.GATE_BOARD`
+    # （它自己从 `core.boards.BOARD_SETS` 取），这里不重写字面量（纪律 116）。
+    "board": str(trading_config.GATE_BOARD),
 }
 
 # 新建账户默认写入的口径 = 回测页默认（存量账户不受影响，见上面 ①）。
@@ -100,6 +113,11 @@ DEFAULT_RISK = {
     "exclude_st": False,
     "adjust_corporate_actions": True,
     "bench_basis_cash": "close",
+    # 可买板块集合（缺陷 HF）：默认 `"all"` = **历史模拟盘一直在用的口径**（不过滤），
+    # 所以登记它不改变任何存量账户的读数；新账户由 `NEW_ACCOUNT_RISK_CALIBER`
+    # 覆盖成门禁默认（`main`）⇒ 从此两边同一套可买集合。
+    # 显式写 `"all"` 可让老账户继续全板池重放，并按 `risk_caliber` 报出差异。
+    "board": "all",
 }
 
 

@@ -62,6 +62,11 @@ if str(SCRIPTS) not in sys.path:
 # 便于单测替换合成面板
 from alphaagent.data.adapters.cnequity import load_panel_from_cne  # noqa: E402
 
+# 可买板块集合的默认值只认配置中心（缺陷 HF；纪律 116：同一判据不留第二份副本）。
+from core import trading_config as _trading_config  # noqa: E402
+
+_BOARD_DEFAULT = str(_trading_config.GATE_BOARD)
+
 
 def _notify(args: argparse.Namespace, title: str, body: str, level: str = "info") -> None:
     """统一通知出口：未配置/未合并（ImportError）/发送失败一律不抛出。"""
@@ -227,7 +232,11 @@ def push_scores_to_demo(run_id: str, run_path: Path, args: argparse.Namespace) -
     end = str(pd.Timestamp.now().date())
     cmd = [sys.executable, str(SCRIPTS / "predict_ml_composite.py"),
            "--model", str(served), "--start", start, "--end", end,
-           "--channel", "demo"]
+           "--channel", "demo",
+           # 缺陷 HF（§70.133）：推分与门禁/回测页同一套可买板块集合（默认取
+           # `trading_config.GATE_BOARD`，不在这里写第二份字面量）。显式传 `all`
+           # 可复现 12-09 之前的全板池 pred。
+           "--board", str(getattr(args, "pred_board", None) or _BOARD_DEFAULT)]
     print(f"$ {' '.join(cmd[1:])}", flush=True)
     rc = subprocess.run(cmd).returncode
     if rc != 0:
@@ -244,6 +253,9 @@ def main() -> int:
                     help="跳过训练，直接用最新 stacking run 复跑名单/归因")
     ap.add_argument("--train-args", default="", help="train_ml_composite 附加参数（shlex 透传）")
     ap.add_argument("--top-n", type=int, default=20, help="名单条数（缺省 20）")
+    ap.add_argument("--pred-board", default=None,
+                    help=f"推分可买板块集合（缺省={_BOARD_DEFAULT}，与门禁/回测页同源；"
+                         "all=全板池，仅用于复现旧口径）")
     ap.add_argument("--window", type=int, default=20, help="风格暴露滚动窗口（交易日）")
     ap.add_argument("--drift-threshold", type=float, default=0.05,
                     help="风格暴露周间漂移告警阈值（截面相关差；缺省 0.05）")
