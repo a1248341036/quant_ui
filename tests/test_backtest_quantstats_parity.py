@@ -158,8 +158,10 @@ def test_quantstats_forwards_exactly_the_same_kwargs_as_main_backtest():
 def test_engine_calls_only_pass_kwargs_the_engine_accepts():
     """结构守卫：路由里传给引擎的 kwarg 必须都在函数签名里（否则运行期 TypeError）。
 
-    这条守卫是「对齐两个入口」的安全网：`run_fund_backtest` **没有** `spread_bps` /
-    `min_commission`，照着股票腿抄过来会当场炸，而且只在基金 universe 上炸。
+    这条守卫是「对齐两个入口」的安全网：照着股票腿把参数抄到基金腿，只要基金腿签名没跟上
+    就会当场炸，而且只在基金 universe 上炸。典型例子是缺陷 GF（§70.108）修前的
+    `spread_bps` / `min_commission` —— `run_fund_backtest` 那时没有这两个形参，
+    调用方因此**整组不传**，结果是参数被静默丢弃（不是这次爆炸，而是悄悄不生效）。
     """
     import inspect
 
