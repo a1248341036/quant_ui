@@ -121,6 +121,14 @@ BACKTEST_SELL_DOWN_TO_TARGET: bool = False  # 目标权重是「目标市值」�
 # 引擎 `BacktestConfig.exclude_st` 默认仍是 False（历史逐位可比），
 # 二者不同源是**故意的**：改页面口径不等于改引擎基线。
 BACKTEST_EXCLUDE_ST: bool = True
+# 回测页/门禁的选股池是否剔除科创板+创业板（`services.build_codes` 的第二个实参）。
+# 它决定的是**股票池本身**，不是选股规则：同一个因子在「主板池」与「全 A 池」上
+# 是两份完全不同的读数（HD/§70.131：门禁前 10 名里 40~60% 非主板）。
+# 2026-12-13 之前这个值在 4 个请求模型里各写一遍 `True`，而「最新名单」
+# （`/signals`、`/signals/orders`）干脆把它**写成字面量实参**、请求里没有字段
+# ⇒ 回测页取消勾选后名单仍按主板池出票（缺陷 JC，§70.163）。
+# 这里是唯一真源；请求模型的默认值必须引用它，不要再写字面量。
+BACKTEST_EXCLUDE_KECHUANG: bool = True
 # 除权除息记账与基准估值边界（缺陷 GJ，§70.113）：这两项此前**只在引擎 dataclass
 # 里**有默认（`adjust_corporate_actions=True` / `bench_basis_cash="close"`），
 # `core/paper/` 一个字都没提 ⇒ 模拟盘靠「恰好等于引擎默认」与页面保持一致。

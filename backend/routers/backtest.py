@@ -249,7 +249,7 @@ class BacktestRequest(BaseModel):
     freq: str = "monthly"
     start: str
     end: str
-    exclude_kechuang: bool = True
+    exclude_kechuang: bool = trading_config.BACKTEST_EXCLUDE_KECHUANG
     affordable: bool = True
     amount_q: float = trading_config.AMOUNT_Q
     warmup_days: int | None = trading_config.WARMUP_DAYS
@@ -552,7 +552,7 @@ class CompareRequest(BaseModel):
     freq: str = "monthly"
     start: str
     end: str
-    exclude_kechuang: bool = True
+    exclude_kechuang: bool = trading_config.BACKTEST_EXCLUDE_KECHUANG
     affordable: bool = True
     amount_q: float = trading_config.AMOUNT_Q
     warmup_days: int | None = trading_config.WARMUP_DAYS
@@ -1296,6 +1296,10 @@ class SignalsRequest(BaseModel):
     long_short: bool | None = None
     short_n: int | None = None
     use_financial: bool = False
+    # 缺陷 JC（§70.163）：股票池的板块开关此前是**字面量实参**
+    # （`build_codes(universe, True)`），请求里没有字段 ⇒ 回测页取消勾选后
+    # 最新名单仍按「只主板」出票，同一个策略在两处隔着一千多只票。
+    exclude_kechuang: bool = trading_config.BACKTEST_EXCLUDE_KECHUANG
     # 缺陷 JB（§70.162）：可买集合开关。回测页/交付门禁（`BACKTEST_EXCLUDE_ST` /
     # `AMOUNT_Q`）与生产推分链路都生效，而这条「最新名单」链路此前**一个字段都没有**
     # ⇒ 名单可能落在 ST 与 am20 最低那档上，`/signals/orders` 又直接把它变成隔夜单。
@@ -1314,7 +1318,7 @@ class SweepRequest(BaseModel):
     # 同时 `codes` 曾硬编码成 `services.build_codes("科技TMT", True)`：即便字段补齐，
     # `universe` 也只决定面板口径、不决定股票池 ⇒ 换池必然池/面板错配。
     universe: str = "科技TMT"
-    exclude_kechuang: bool = True
+    exclude_kechuang: bool = trading_config.BACKTEST_EXCLUDE_KECHUANG
     warmup_days: int | None = trading_config.WARMUP_DAYS
     capital: float = 50000.0
     folds: int = 4
@@ -1372,7 +1376,7 @@ class AttributionRequest(BaseModel):
     capital: float = trading_config.COMPARE_CAPITAL
     start: str
     end: str
-    exclude_kechuang: bool = True
+    exclude_kechuang: bool = trading_config.BACKTEST_EXCLUDE_KECHUANG
     affordable: bool = True
     amount_q: float = trading_config.AMOUNT_Q
     warmup_days: int | None = trading_config.WARMUP_DAYS
@@ -1462,7 +1466,8 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
                      composite_directions=None, long_short=None, short_n=None,
                      use_financial=False,
                      exclude_st: bool | None = None,
-                     amount_q: float | None = None):
+                     amount_q: float | None = None,
+                     exclude_kechuang: bool | None = None):
     is_composite = bool(composite_weights)
     strat = None if is_composite else _resolve_strategy(strategy)
     if not is_composite:
@@ -1477,7 +1482,13 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         long_short = strat.get("long_short", False)
     if short_n is None:
         short_n = strat.get("short_n")
-    codes = services.build_codes(universe, True)
+    # 缺陷 JC（§70.163）：股票池板块开关此前是**字面量实参** `True`——
+    # 回测页取消勾选后（`BacktestRequest.exclude_kechuang=False`）名单仍只出主板，
+    # 同一个策略在两处隔着一千多只票，而页面从不告诉用户（纪律 79）。
+    # 必须在**加载面板之前**定下来：`codes` 参与 `load_signal_panel`。
+    if exclude_kechuang is None:
+        exclude_kechuang = trading_config.BACKTEST_EXCLUDE_KECHUANG
+    codes = services.build_codes(universe, bool(exclude_kechuang))
     if _is_fund(universe) or _is_etf(universe):
         panel = _load_panel_for(universe)
     else:
@@ -1535,6 +1546,13 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         "score_coverage": sig_score_cov,
         # 缺陷 JB（§70.162）：这份名单收窄了什么（ST / am20 分位 / 剔掉几只）随名单走。
         "caliber": sig_caliber,
+        # 缺陷 JC（§70.163）：**股票池本身**也是口径（`exclude_kechuang` 决定的是池，
+        # 不是选股规则）。名单不带它，用户无法判断这份名单与回测读数的池是不是同一份。
+        "pool": {
+            "universe": universe,
+            "exclude_kechuang": bool(exclude_kechuang),
+            "n_codes": len(codes),
+        },
         "items": items,
     }, None
 
@@ -1545,12 +1563,14 @@ def signals(universe: str = "科技TMT", strategy: str = "低换手冷门", top_
             long_short: bool | None = None, short_n: int | None = None,
             use_financial: bool = False,
             exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST,
-            amount_q: float = trading_config.AMOUNT_Q):
+            amount_q: float = trading_config.AMOUNT_Q,
+            exclude_kechuang: bool = trading_config.BACKTEST_EXCLUDE_KECHUANG):
     weights = json.loads(composite_weights) if composite_weights else None
     directions = json.loads(composite_directions) if composite_directions else None
     data, err = _compute_signals(universe, strategy, top_n, weights, directions,
                                  long_short, short_n, use_financial,
-                                 exclude_st=exclude_st, amount_q=amount_q)
+                                 exclude_st=exclude_st, amount_q=amount_q,
+                                 exclude_kechuang=exclude_kechuang)
     return err if err is not None else data
 
 
@@ -1560,7 +1580,8 @@ def signals_post(req: SignalsRequest):
         req.universe, req.strategy, req.top_n,
         req.composite_weights, req.composite_directions,
         req.long_short, req.short_n, req.use_financial,
-        exclude_st=req.exclude_st, amount_q=req.amount_q)
+        exclude_st=req.exclude_st, amount_q=req.amount_q,
+        exclude_kechuang=req.exclude_kechuang)
     return err if err is not None else data
 
 
@@ -1587,6 +1608,8 @@ class SignalOrderRequest(BaseModel):
     stoploss_pct: float = 0.07       # 止损条件单触发价: avg_cost*(1-该值)
     account_id: int | None = None
     holdings: list[dict] | None = None
+    # 缺陷 JC（§70.163）：股票池板块开关（真下单链路必须与回测页同池）。
+    exclude_kechuang: bool = trading_config.BACKTEST_EXCLUDE_KECHUANG
     # 缺陷 JB（§70.162）：这条链路把名单变成**真隔夜单**，可买集合必须与回测/门禁同口径。
     exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
     amount_q: float = trading_config.AMOUNT_Q
@@ -1602,7 +1625,8 @@ def signal_orders(req: SignalOrderRequest):
     data, err = _compute_signals(
         req.universe, req.strategy, req.top_n, req.composite_weights,
         req.composite_directions, req.long_short, req.short_n, req.use_financial,
-        exclude_st=req.exclude_st, amount_q=req.amount_q)
+        exclude_st=req.exclude_st, amount_q=req.amount_q,
+        exclude_kechuang=req.exclude_kechuang)
     if err:
         return {"error": err}
     # 订单单只做纯多头（空头腿不适合散户隔夜单场景）

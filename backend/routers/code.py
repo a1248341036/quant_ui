@@ -55,7 +55,7 @@ class QweaveRunRequest(BaseModel):
     quantiles: int = 10
     min_cs_count: int = 30
     cost_bps: float = 8.0
-    exclude_kechuang: bool = True
+    exclude_kechuang: bool = trading_config.BACKTEST_EXCLUDE_KECHUANG
     run_backtest: bool = False
     score_factor: str = ""
     top_n: int = 10
