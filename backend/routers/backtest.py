@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import pandas as pd
@@ -20,6 +21,7 @@ from core.composites import (FACTOR_OPTIONS, delete_composite,
                              load_composites, save_composite)
 from core.data import load_signal_panel
 from core.engine import latest_signals, run_backtest
+from core.engine.config import BacktestConfig
 from core import trading_config
 from core.event_engine import run_event_backtest
 from core.fund_engine import run_fund_backtest
@@ -33,6 +35,52 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 router = APIRouter()
+
+
+# ── 引擎旋钮入口的派生式守卫（缺陷 FY / §70.101）────────────────────────────
+#
+# 修前 `BacktestRequest` 是一份**手挑的 54 字段清单**，而 `BacktestConfig` 有 70 个
+# 字段 ⇒ 13 个真实用户旋钮在 API 上**根本没有入口**（`selection_mode` /
+# `selection_pct` / `min_positions` / `max_positions` / `weight_mode` /
+# `vol_target_*` ×4 / `adjust_corporate_actions` / `bench_basis_cash` /
+# `statutory_stamp_duty` / `statutory_fee_split`）。更要紧的是 pydantic 的默认
+# `extra="ignore"`：显式传 `weight_mode="score"` **不报错、不落字段、不告警**，
+# 静默按 `equal` 跑完 —— 以为自己验的是别的口径，实际跑了默认口径。
+#
+# `vol_target_*` 那四个尤其刺眼：整个功能在引擎与 `SelectionPolicy` 里都实现了，
+# 只有页面/API 表达不出来；`bench_basis_cash` / `statutory_*` 是 2026-12-06 新建的
+# **回退口**（配置注释明写「显式传 open/False 复现历史读数」），而页面上传不了。
+#
+# 现在：请求模型的默认值**直接从引擎 dataclass 取**（下面 `_engine_default`），
+# 默认口径因此逐位零影响；`ENGINE_ROUTE_EXCLUDED` 只列「结构上不可能来自 JSON」的
+# 字段并写明理由，`tests/test_backtest_router_engine_fields.py` 断言
+# 「引擎字段 − 请求字段 == 这份清单」—— 以后给引擎加字段忘了加路由，测试直接红。
+_ENGINE_FIELDS = {f.name: f for f in dataclasses.fields(BacktestConfig)}
+
+
+def _engine_default(name: str):
+    """引擎 dataclass 的默认值（请求模型的默认值与引擎同源，避免口径漂移）。"""
+    value = _ENGINE_FIELDS[name].default
+    if value is dataclasses.MISSING:
+        raise KeyError(f"{name} 是必填字段，不能作为请求默认值")
+    return value
+
+
+# 结构上不可能从 JSON 请求体传进来的引擎字段（键 = 字段名，值 = 由谁提供）。
+ENGINE_ROUTE_EXCLUDED: dict[str, str] = {
+    "panel": "DataFrame，由 _load_panel_for(universe) 物化",
+    "codes": "由 services.build_codes(universe, exclude_kechuang) 生成",
+    "external_scores": "DataFrame，AlphaAgent 因子模式下 _eval_alpha_factor 求值",
+    "factor_builder": "Callable，仅脚本可注入",
+    "factor": "由 strategy / alpha_factor_id / composite_weights 三选一解析",
+    "ascending": "由策略定义（+ alpha_ascending）决定，不是页面旋钮",
+    "factor_weights": "别名：请求字段是 composite_weights",
+    "factor_directions": "别名：请求字段是 composite_directions",
+    "industry_map": "查表，由 services.get_industry_map() 提供",
+    "execution_profile": "按资产类别取 STOCK_PROFILE / ETF_PROFILE / FUND_NAV_PROFILE",
+    "screener_factors": "由 composite_weights 的键派生",
+    "share_classes": "查表，基金腿由 fund_names 识别 A/C 类",
+}
 
 
 def _resolve_strategy(name: str) -> dict | None:
@@ -251,6 +299,23 @@ class BacktestRequest(BaseModel):
     max_swaps: int = 0
     reject_fallback: bool = False
     position_scale: float = 1.0
+    # ── 选股数量 / 权重 / 波动率目标 / 记账口径（缺陷 FY / §70.101）──
+    # 默认值全部取自 `BacktestConfig` 的 dataclass 默认 ⇒ 默认口径逐位零影响；
+    # 修前这 13 个旋钮在此模型里**一个都没有**，且 pydantic 默认 ignore 会把它们
+    # 静默丢掉（传了不生效、也不告警）。
+    selection_mode: str = _engine_default("selection_mode")
+    selection_pct: float = _engine_default("selection_pct")
+    min_positions: int = _engine_default("min_positions")
+    max_positions: int | None = _engine_default("max_positions")
+    weight_mode: str = _engine_default("weight_mode")
+    vol_target_annual: float | None = _engine_default("vol_target_annual")
+    vol_target_lo: float = _engine_default("vol_target_lo")
+    vol_target_hi: float = _engine_default("vol_target_hi")
+    vol_target_window: int = _engine_default("vol_target_window")
+    adjust_corporate_actions: bool = _engine_default("adjust_corporate_actions")
+    bench_basis_cash: str = _engine_default("bench_basis_cash")
+    statutory_stamp_duty: bool = _engine_default("statutory_stamp_duty")
+    statutory_fee_split: bool = _engine_default("statutory_fee_split")
 
 
 # 归档字段**由请求模型自己的字段集派生**（缺陷 FN / §70.92，FG 的加强版）。
@@ -401,6 +466,21 @@ class CompareRequest(BaseModel):
     screener_lookback: int = 10
     screener_min_ic: float = 0.02
     screener_max_corr: float = 0.7
+    # 与 `BacktestRequest` 同源（缺陷 FY / §70.101）：对比页是「哪个策略好」的决策面，
+    # 它缺旋钮 = 在另一套选股/权重/记账口径上比出来一个排序。
+    selection_mode: str = _engine_default("selection_mode")
+    selection_pct: float = _engine_default("selection_pct")
+    min_positions: int = _engine_default("min_positions")
+    max_positions: int | None = _engine_default("max_positions")
+    weight_mode: str = _engine_default("weight_mode")
+    vol_target_annual: float | None = _engine_default("vol_target_annual")
+    vol_target_lo: float = _engine_default("vol_target_lo")
+    vol_target_hi: float = _engine_default("vol_target_hi")
+    vol_target_window: int = _engine_default("vol_target_window")
+    adjust_corporate_actions: bool = _engine_default("adjust_corporate_actions")
+    bench_basis_cash: str = _engine_default("bench_basis_cash")
+    statutory_stamp_duty: bool = _engine_default("statutory_stamp_duty")
+    statutory_fee_split: bool = _engine_default("statutory_fee_split")
 
 
 @router.get("/strategies")
@@ -569,6 +649,17 @@ def backtest(req: BacktestRequest):
             max_swaps=req.max_swaps,
             reject_fallback=req.reject_fallback,
             position_scale=req.position_scale,
+            # 选股数量 / 权重 / 波动率目标（缺陷 FY / §70.101）：基金腿与股票腿同源，
+            # 否则「同一策略换资产类别比」比的是另一套选股与加权规则。
+            selection_mode=req.selection_mode,
+            selection_pct=req.selection_pct,
+            min_positions=req.min_positions,
+            max_positions=req.max_positions,
+            weight_mode=req.weight_mode,
+            vol_target_annual=req.vol_target_annual,
+            vol_target_lo=req.vol_target_lo,
+            vol_target_hi=req.vol_target_hi,
+            vol_target_window=req.vol_target_window,
         )
     else:
         # AlphaAgent 因子模式：从 DSL 求值注入 external_scores
@@ -640,6 +731,24 @@ def backtest(req: BacktestRequest):
         max_swaps=req.max_swaps,
         reject_fallback=req.reject_fallback,
         position_scale=req.position_scale,
+        # 选股数量 / 权重 / 波动率目标 / 记账口径（缺陷 FY / §70.101）：这 13 个都是
+        # `BacktestConfig` 的真旋钮，但请求模型里一个都没有 ⇒ pydantic 默认 ignore 把
+        # 它们静默丢掉。股票腿能吃全部 13 个（`statutory_*` 是印花税/费用拆分、
+        # `adjust_corporate_actions` 走 adjfactor 股数缩放、`bench_basis_cash` 决定基准
+        # 用开盘还是收盘对齐）⇒ 全部透传。
+        selection_mode=req.selection_mode,
+        selection_pct=req.selection_pct,
+        min_positions=req.min_positions,
+        max_positions=req.max_positions,
+        weight_mode=req.weight_mode,
+        vol_target_annual=req.vol_target_annual,
+        vol_target_lo=req.vol_target_lo,
+        vol_target_hi=req.vol_target_hi,
+        vol_target_window=req.vol_target_window,
+        adjust_corporate_actions=req.adjust_corporate_actions,
+        bench_basis_cash=req.bench_basis_cash,
+        statutory_stamp_duty=req.statutory_stamp_duty,
+        statutory_fee_split=req.statutory_fee_split,
     )
     brinson = None
     if (not is_fund and not _is_etf(req.universe)
@@ -822,6 +931,16 @@ def backtest_compare(req: CompareRequest):
                 max_swaps=req.max_swaps,
                 reject_fallback=req.reject_fallback,
                 position_scale=req.position_scale,
+                # 选股数量 / 权重 / 波动率目标（缺陷 FY / §70.101）。
+                selection_mode=req.selection_mode,
+                selection_pct=req.selection_pct,
+                min_positions=req.min_positions,
+                max_positions=req.max_positions,
+                weight_mode=req.weight_mode,
+                vol_target_annual=req.vol_target_annual,
+                vol_target_lo=req.vol_target_lo,
+                vol_target_hi=req.vol_target_hi,
+                vol_target_window=req.vol_target_window,
             )
         else:
             res = run_backtest(
@@ -877,6 +996,21 @@ def backtest_compare(req: CompareRequest):
                 max_swaps=req.max_swaps,
                 reject_fallback=req.reject_fallback,
                 position_scale=req.position_scale,
+                # 选股数量 / 权重 / 波动率目标 / 记账口径（缺陷 FY / §70.101）：
+                # 对比页要在同一套口径下比排序，13 个全传。
+                selection_mode=req.selection_mode,
+                selection_pct=req.selection_pct,
+                min_positions=req.min_positions,
+                max_positions=req.max_positions,
+                weight_mode=req.weight_mode,
+                vol_target_annual=req.vol_target_annual,
+                vol_target_lo=req.vol_target_lo,
+                vol_target_hi=req.vol_target_hi,
+                vol_target_window=req.vol_target_window,
+                adjust_corporate_actions=req.adjust_corporate_actions,
+                bench_basis_cash=req.bench_basis_cash,
+                statutory_stamp_duty=req.statutory_stamp_duty,
+                statutory_fee_split=req.statutory_fee_split,
             )
         holdings = res["holdings"].copy()
         holdings["name"] = [nm.get(str(c), "") for c in holdings["code"]]
@@ -1528,6 +1662,16 @@ def backtest_quantstats(req: BacktestRequest):
             max_swaps=req.max_swaps,
             reject_fallback=req.reject_fallback,
             position_scale=req.position_scale,
+            # 选股数量 / 权重 / 波动率目标（缺陷 FY / §70.101）：报告页与回测页同一套口径。
+            selection_mode=req.selection_mode,
+            selection_pct=req.selection_pct,
+            min_positions=req.min_positions,
+            max_positions=req.max_positions,
+            weight_mode=req.weight_mode,
+            vol_target_annual=req.vol_target_annual,
+            vol_target_lo=req.vol_target_lo,
+            vol_target_hi=req.vol_target_hi,
+            vol_target_window=req.vol_target_window,
         )
         res = run_fund_backtest(**engine_kw)
     else:
@@ -1600,6 +1744,20 @@ def backtest_quantstats(req: BacktestRequest):
             max_swaps=req.max_swaps,
             reject_fallback=req.reject_fallback,
             position_scale=req.position_scale,
+            # 选股数量 / 权重 / 波动率目标 / 记账口径（缺陷 FY / §70.101）。
+            selection_mode=req.selection_mode,
+            selection_pct=req.selection_pct,
+            min_positions=req.min_positions,
+            max_positions=req.max_positions,
+            weight_mode=req.weight_mode,
+            vol_target_annual=req.vol_target_annual,
+            vol_target_lo=req.vol_target_lo,
+            vol_target_hi=req.vol_target_hi,
+            vol_target_window=req.vol_target_window,
+            adjust_corporate_actions=req.adjust_corporate_actions,
+            bench_basis_cash=req.bench_basis_cash,
+            statutory_stamp_duty=req.statutory_stamp_duty,
+            statutory_fee_split=req.statutory_fee_split,
         )
         res = run_backtest(**engine_kw)
     # 文件名/标题必须带信号来源与口径（缺陷 FL / §70.90）：修前只有

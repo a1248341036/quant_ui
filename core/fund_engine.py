@@ -64,6 +64,15 @@ def run_fund_backtest(
     reject_fallback: bool = False,
     sell_down_to_target: bool = False,
     weight_band: float = 0.15,
+    selection_mode: str = "top_n",
+    selection_pct: float = 0.10,
+    min_positions: int = 1,
+    max_positions: int | None = None,
+    weight_mode: str = "equal",
+    vol_target_annual: float | None = None,
+    vol_target_lo: float = 0.3,
+    vol_target_hi: float = 1.5,
+    vol_target_window: int = 60,
 ) -> dict:
     """场外基金回测。
 
@@ -121,4 +130,18 @@ def run_fund_backtest(
         reject_fallback=reject_fallback,
         sell_down_to_target=sell_down_to_target,
         weight_band=weight_band,
+        # 选股数量 / 权重 / 波动率目标（缺陷 FY / §70.101）：这三组旋钮此前在**所有**入口
+        # 都没有参数位置，基金腿同理。`statutory_*` / `adjust_corporate_actions` /
+        # `bench_basis_cash` 不在此列——它们是股票腿专用口径（印花税只作用于股票，
+        # 场外基金走申赎费阶梯，且 `FUND_NAV_PROFILE` 无涨跌停、无 adjfactor 记账），
+        # 传进来只会是「接了不用」的假入口。
+        selection_mode=selection_mode,
+        selection_pct=selection_pct,
+        min_positions=min_positions,
+        max_positions=max_positions,
+        weight_mode=weight_mode,
+        vol_target_annual=vol_target_annual,
+        vol_target_lo=vol_target_lo,
+        vol_target_hi=vol_target_hi,
+        vol_target_window=vol_target_window,
     )
