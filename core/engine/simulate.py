@@ -40,6 +40,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     valid_close = prep["valid_close"]
     valid_open = prep["valid_open"]
     o2o = prep["o2o"]
+    c2c = prep["c2c"]
     T = prep["T"]
     K = prep["K"]
     start_idx = prep["start_idx"]
@@ -47,6 +48,9 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     limit_up = prep["limit_up"]
     limit_down = prep["limit_down"]
     use_cash = prep["use_cash"]
+    # 基准口径（缺陷 EJ）：现金/整手支路的净值按 close 估值 ⇒ 基准默认收盘对收盘。
+    # 权重连续支路按 o2o 复利，那里继续用 o2o 基准（同口径），不受本开关影响。
+    _bench_close = str(getattr(cfg, "bench_basis_cash", "close") or "close").strip().lower() == "close"
     stop_mat = prep["stop_mat"]
     adx_mat = prep["adx_mat"]
     selection_policy = prep["selection_policy"]
@@ -162,7 +166,14 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 cash = float(capital)
                 bench[t] = 1.0
             elig = valid_close[prev] & valid_open[prev] & valid_open[t]
-            bench_ret = float(np.nanmean(np.where(elig, o2o[t], np.nan))) if elig.any() else 0.0
+            # 基准估值边界必须与净值一致（缺陷 EJ）：本支路 `nav[t]` 用 close 估值
+            # ⇒ 基准取收盘对收盘 c2c。旧口径取 o2o，两者日内腿错开一天，
+            # 超额 σ 被撑大 2.27 倍、z 被压到不足一半（§70.61）。
+            if _bench_close:
+                elig_c = valid_close[prev] & valid_close[t]
+                bench_ret = float(np.nanmean(np.where(elig_c, c2c[t], np.nan))) if elig_c.any() else 0.0
+            else:
+                bench_ret = float(np.nanmean(np.where(elig, o2o[t], np.nan))) if elig.any() else 0.0
 
             if t in exec_set:
                 sig = prev

@@ -168,6 +168,20 @@ class BacktestConfig:
     #   最长 3.1 年窗日差 HAC t=+2.17（绝对）/ +2.59（超额）⇒ 走纪律⑨
     #   「三个以上窗口同向」+ 纪律⑪（记账错误的机制确定，不靠 t 检验）。
     adjust_corporate_actions: bool = True
+    # ── 基准估值边界（缺陷 EJ 正解，2026-12-06 新增，默认 "close"）──
+    # 现金/整手路径的净值是**收盘对收盘**（`nav[t] = (cash + Σ shares·close[t]) / capital`），
+    # 而基准一直取 `o2o = open_ff.pct_change()`（**开盘对开盘**）。两者跨的区间不同：
+    #   o2o(t) = 日内(t−1) + 隔夜(t)，c2c(t) = 隔夜(t) + 日内(t)
+    # 只共用隔夜腿，日内腿错开一天 ⇒ 超额 = c2c 组合 − o2o 基准里混进一段纯调度噪声。
+    # 实测（主力模型、2023-05~2026-06、748 天）：`corr(bench, 自算 o2o 池)=+1.000`、
+    # `corr(nav, 自算 c2c 池)=+0.851`、而同标签 `corr(nav, bench)` 只有 **+0.208**；
+    # 超额 σ 被撑到 **37.47%**，换成 c2c 基准立刻降到 **16.51%**（2.27 倍），
+    # 同一分子的 z 从 **+0.95 → +2.07**。⇒ 全项目「超额 / 超额夏普 / z」都被这段
+    # 噪声压掉一半分辨力（§70.61，纪律㉞「分子分母必须同一条序列」的直接命中）。
+    # 只作用于现金路径；权重连续路径的净值本来就是按 o2o 复利（`raw = Σ rr·hold`），
+    # 那里 o2o 基准是同口径的，不能一起改。
+    # 回退：显式传 bench_basis_cash="open"（旧口径，仅供复现历史读数）。
+    bench_basis_cash: str = "close"
 
 
 def run_backtest_config(cfg: BacktestConfig) -> dict:
@@ -251,6 +265,7 @@ def run_backtest(
     sell_down_to_target: bool = False,
     weight_band: float = 0.15,
     adjust_corporate_actions: bool = True,
+    bench_basis_cash: str = "close",
 ) -> dict:
     """事件驱动回测：T+1、一手 100 股、费用、可承载性过滤。
 
@@ -337,5 +352,6 @@ def run_backtest(
         sell_down_to_target=sell_down_to_target,
         weight_band=weight_band,
         adjust_corporate_actions=bool(adjust_corporate_actions),
+        bench_basis_cash=str(bench_basis_cash or "close"),
     )
     return run_backtest_config(cfg)
