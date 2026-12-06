@@ -45,6 +45,8 @@ def test_reference_caliber_comes_from_config_center():
         "amount_q": float(trading_config.AMOUNT_Q),
         # 缺陷 HU：选股池价格上界，页面/门禁默认 = `trading_config.GATE_PRICE_CEILING`
         "price_ceiling": float(trading_config.GATE_PRICE_CEILING),
+        # 缺陷 HV：硬换手上限，页面/门禁默认 = `trading_config.GATE_MAX_SWAPS`
+        "max_swaps": int(trading_config.GATE_MAX_SWAPS),
     }
     assert storage.NEW_ACCOUNT_RISK_CALIBER == storage.BACKTEST_REFERENCE_CALIBER
 
