@@ -256,20 +256,22 @@ def test_nav_identity(panel):
 
 # ── 验证 4：基准计算 ─────────────────────────────────────
 def test_benchmark_calculation(panel):
-    """验证基准 = 持仓池等权 open-to-open 收益。
+    """验证基准 = 持仓池等权 **close-to-close** 收益（缺陷 EJ 修复后的默认口径）。
 
-    基准逻辑（engine.py 593行）：
-    elig = valid_close[prev] & valid_open[prev] & valid_open[t]
-    bench_ret = nanmean(o2o[t][elig])
+    基准逻辑（`core/engine/simulate.py` 现金/整手支路）：
+    elig = valid_close[prev] & valid_close[t]
+    bench_ret = nanmean(c2c[t][elig])
     bench[t] = bench[t-1] * (1 + bench_ret)
 
-    o2o[t] = open[t] / open[t-1] - 1
+    c2c[t] = close[t] / close[t-1] - 1
 
-    在合成数据中，open[t] = close[t-1]，因此：
-    o2o[t] = close[t-1] / close[t-2] - 1
+    为什么不是 open-to-open：本支路的净值 `nav[t]` 是用 close 估值的，基准必须同一
+    估值边界，否则「超额」里混进一天错位的日内腿噪声（实测 σ 37.47%→16.51%）。
+    旧口径（`bench_basis_cash="open"`）的公式在 `tests/test_engine_bench_basis.py`
+    里单独钉住。
 
     Day 1 (start_idx): bench = 1.0
-    Day 2: bench = 1.0 * (1 + mean(o2o[2]))
+    Day 2: bench = 1.0 * (1 + mean(c2c[2]))
     ...
     """
     dates30 = pd.bdate_range("2024-01-02", periods=30)
@@ -309,16 +311,16 @@ def test_benchmark_calculation(panel):
     # 手算基准
     # start_idx = 1 (dates30[1] 是 start)
     # bench[start_idx] = 1.0
-    # o2o[t] = open[t]/open[t-1] - 1 = close[t-1]/close[t-2] - 1
-    open_df = panel30.pivot_table(index="date", columns="code", values="open")
-    open_arr = open_df.values  # (30, 3)
-    o2o = np.zeros_like(open_arr)
-    o2o[1:] = open_arr[1:] / open_arr[:-1] - 1.0
-    o2o = np.nan_to_num(o2o, nan=0.0)
+    # c2c[t] = close[t]/close[t-1] - 1
+    close_df = panel30.pivot_table(index="date", columns="code", values="close")
+    close_arr = close_df.values  # (30, 3)
+    c2c = np.zeros_like(close_arr)
+    c2c[1:] = close_arr[1:] / close_arr[:-1] - 1.0
+    c2c = np.nan_to_num(c2c, nan=0.0)
 
     expected_bench = np.ones(n)
     for t in range(2, n):
-        rets = o2o[t]  # 3只股票的 o2o
+        rets = c2c[t]  # 3只股票的 c2c
         bench_ret = np.mean(rets)  # 全部有效
         expected_bench[t] = expected_bench[t - 1] * (1.0 + bench_ret)
 

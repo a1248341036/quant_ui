@@ -250,6 +250,19 @@ def _prepare_backtest(cfg) -> dict:
         # prepare 里已按 ffill 累计，与 o2o 跨越停牌的区间一致，不会错位。
         o2o = o2o * corp_ratio_mat
 
+    # 收盘对收盘基准（缺陷 EJ）：现金/整手路径的净值按 `close_fill_mat` 收盘估值，
+    # 基准必须用同一估值边界，否则「超额」里混进一天错位的日内腿噪声
+    # （实测 σ 37.47% → 16.51%，§70.61）。停牌日按 ffill 价，收益记 0。
+    c2c = np.zeros_like(close_mat, dtype=float)
+    prev_px = close_fill_mat[:-1]
+    cur_px = close_fill_mat[1:]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where((prev_px > 0) & (cur_px > 0), cur_px / prev_px - 1.0, 0.0)
+    c2c[1:] = np.nan_to_num(ratio, nan=0.0, posinf=0.0, neginf=0.0)
+    if corp_ratio_mat is not None:
+        # 与 o2o 同一套总回报处理：除权日跳空按 adjfactor 比值回补
+        c2c = c2c * corp_ratio_mat
+
     start_idx = int(np.argmax(dates >= start_ts)) if (dates >= start_ts).any() else 0
     if freq == "daily":
         signal_idx = list(range(max(1, start_idx)))
@@ -336,7 +349,7 @@ def _prepare_backtest(cfg) -> dict:
         "corp_ratio_mat": corp_ratio_mat,
         "open_mat": open_mat, "turn_mat": turn_mat, "am20_mat": am20_mat,
         "valid_close": valid_close, "valid_open": valid_open,
-        "dates": dates, "T": T, "K": K, "o2o": o2o, "start_idx": start_idx,
+        "dates": dates, "T": T, "K": K, "o2o": o2o, "c2c": c2c, "start_idx": start_idx,
         "exec_dates": exec_dates, "use_cash": use_cash,
         "limit_up": limit_up, "limit_down": limit_down, "exec_set": exec_set,
         "portfolio_builder": portfolio_builder,
