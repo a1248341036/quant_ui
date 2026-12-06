@@ -62,8 +62,15 @@ def test_ortho_reports_top_similar_factors(tmp_path, monkeypatch):
     panel = _make_panel()
     tools = _make_tools(panel)
 
-    # 库内因子 = panel.close 的秩（与新因子"RANK($close)"完全相关 → 拦截 + top1）
-    close_vals = panel["close"].to_numpy(dtype=np.float64)
+    # 库内因子 = panel.close 的**逐日截面秩**（与新因子 "RANK($close)" 同一个量）。
+    # 不能直接存裸 close：`_orthogonality_check` 的尺子是**跨全部抽样行汇总**的
+    # Spearman（`factor/metrics/_core.py::spearman_ic`，与交付侧
+    # `zoo/similarity.py::_sampled_pearson_vs_rows` 同为汇总口径，不是逐日截面再平均），
+    # 于是「裸价格水平」与「逐日秩」在汇总口径下几乎不相关（实测 0.043）——
+    # 那是**量纲不同**，不是召回失灵。存秩才能验「同一个信号 ⇒ 被召回」。
+    close_vals = (
+        panel["close"].groupby(level="datetime").rank(pct=True).to_numpy(dtype=np.float64)
+    )
     fp = tmp_path / "cand"
     _zoo_with_factor(fp, panel, "rank_close_v1", close_vals)
     # registry 同样放一个高相关 DSL
