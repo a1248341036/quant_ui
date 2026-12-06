@@ -138,6 +138,71 @@ TECHNICAL_ERROR_PATTERNS = frozenset({
     "MemoryAdvisoryBlock",
 })
 
+# ── 「年化收益 / 年化超额」口径登记表（缺陷 DH，2026-12-09）──
+# 研究总结（recent 列表）的「年化超额」一列此前由 `_flatten_backtest_metrics` 的
+# `setdefault` 决定胜者，而 setdefault 是「谁先写谁赢」：quantile_portfolio（十分位
+# 组内口径）排第一，engine_backtest / topn_portfolio 永远轮不到；值为 None 时也会
+# 占位把后来源挡掉。结果是**同一列混着三个互不相同的量、且没有任何来源标记**。
+# 实测（artifacts/alphaagent/research_memory.db，68,584 行）：带扁平
+# `annualized_excess_return` 1,817 条、带 `long_group_annual_excess_return` 861 条、
+# 两者并存 375 条且前者**恒高于**后者（均值 +8.99pp、中位 +2.65pp）；候选库同一批
+# 131 条里 engine_gate 与十分位口径差值均值 −14.49pp、符号不一致 89/131。
+#
+# 每项：(落库键名, 来源标签, 语义说明)。**顺序即优先级**，越靠前越接近
+# 「可交易组合净值」——交付门禁与实盘名单用的是 engine_gate 那一档。
+# 新增来源必须同时进这张表（消费方 `_flatten_backtest_metrics` 与
+# `advisory._RECENT_SORT_EXPRS` 都从它派生，手挑白名单必漏第 N+1 个来源）。
+EXCESS_CALIBERS: tuple[tuple[str, str, str], ...] = (
+    (
+        "excess_annual_engine_gate",
+        "engine_gate",
+        "引擎组合净值超额（含成本/拒单/整手，与交付门禁同口径；freq 见 headline_freq）",
+    ),
+    (
+        "excess_annual_topn_portfolio",
+        "topn_portfolio",
+        "top-N 组合超额（含成本；名数与 freq 由 profile 决定）",
+    ),
+    (
+        "excess_annual_quantile_top_group",
+        "quantile_top_group",
+        "十分位组内超额（十分位等权宽截面，无整手/拒单；不能当组合净值读）",
+    ),
+    (
+        "long_group_annual_excess_return",
+        "long_group",
+        "毛值十分组多头组超额（无成本，最乐观；仅 submit 的 ingest 指标提供）",
+    ),
+)
+
+# 绝对年化收益的同族登记表（同一处 setdefault 病）：无 long_group 对应物。
+RETURN_CALIBERS: tuple[tuple[str, str, str], ...] = (
+    (
+        "annualized_return_engine_gate",
+        "engine_gate",
+        "引擎组合净值年化（含成本/拒单/整手，总回报口径）",
+    ),
+    (
+        "annualized_return_topn_portfolio",
+        "topn_portfolio",
+        "top-N 组合年化（含成本）",
+    ),
+    (
+        "annualized_return_quantile_top_group",
+        "quantile_top_group",
+        "十分位组内年化（宽截面，无整手/拒单）",
+    ),
+)
+
+# 年化收益/超额的「口径可疑」界限：|值| > 300%/年 即标记，**只标记不裁剪**。
+# 取证（缺陷 DH 二）：存量 1817 条带 `annualized_excess_return` 的记录里有 17 条
+# |值| > 300%（最大 2400%），同记录 `long_group` 同量级（24.00 vs 36.36）、
+# `annualized_return` 185%~253%、`max_drawdown` 0.99、`sharpe` 4.3~5.5
+# ⇒ 不是「小数/百分数单位混用」，是**短窗口年化把几天的极端涨幅放大**的退化读数。
+# 这类格子继续参与排序就会霸榜（研究总结按超额降序时第一屏全是它），
+# 但年度化本身没有数学错误，所以不做裁剪、只随读数返回一个 flag。
+METRIC_SANITY_ABS_MAX = 3.0
+
 # Verdict 权重（用于统计聚合）
 # 注：legacy "promising" 与 "train_passed" 同权（同一判定的两代字面量）——
 # 缺了旧键会让历史行的证据权重从 0.6 掉到默认 0.2。

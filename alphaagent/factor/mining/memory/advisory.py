@@ -10,7 +10,7 @@ from collections import OrderedDict
 from typing import Any
 
 from .calibration import _apv_gate, _eq7_confidence
-from .constants import POSITIVE_VERDICTS_READ, VERDICT_ORDER
+from .constants import EXCESS_CALIBERS, POSITIVE_VERDICTS_READ, VERDICT_ORDER
 from .diagnostics import _parse_args
 from .expressions import _structure_fingerprint, classify_family, motif_from_note
 
@@ -65,7 +65,7 @@ def _phase_tag() -> str:
         return ""
 
 # recent() 服务端排序白名单：前端排序列 → SQL 表达式（metrics 为 JSON 字段）。
-# 覆盖率/年化超额存在双键（新键缺失时回退旧键），其余直接取单键。
+# 覆盖率存在双键（新键缺失时回退旧键）；年化超额的排序链从 EXCESS_CALIBERS 派生。其余直接取单键。
 _RECENT_SORT_EXPRS: dict[str, str] = {
     "updated_at": "updated_at",
     "factor_name": "factor_name",
@@ -87,10 +87,17 @@ _RECENT_SORT_EXPRS: dict[str, str] = {
     "sharpe": "CAST(json_extract(metrics_json, '$.sharpe') AS REAL)",
     "excess_sharpe": "CAST(json_extract(metrics_json, '$.excess_sharpe') AS REAL)",
     "annualized_return": "CAST(json_extract(metrics_json, '$.annualized_return') AS REAL)",
-    "annualized_excess_return": (
-        "COALESCE(CAST(json_extract(metrics_json, '$.annualized_excess_return') AS REAL), "
-        "CAST(json_extract(metrics_json, '$.long_group_annual_excess_return') AS REAL))"
-    ),
+    # 缺陷 DH：年化超额有多个来源口径。排序链**从 EXCESS_CALIBERS 派生**（与落库侧
+    # `_flatten_backtest_metrics` 同一张表、同一顺序），不再手写第二份 COALESCE——
+    # 手写的第二份会漏掉后来新增的来源（纪律：手挑白名单必漏第 N+1 个）。
+    # 规范键排第一（落库时已按「可交易组合净值优先」定过），显式键兜住「规范键缺、
+    # 但某个来源有值」的记录。
+    "annualized_excess_return": "COALESCE("
+    + ", ".join(
+        [f"CAST(json_extract(metrics_json, '$.annualized_excess_return') AS REAL)"]
+        + [f"CAST(json_extract(metrics_json, '$.{key}') AS REAL)" for key, _label, _note in EXCESS_CALIBERS]
+    )
+    + ")",
     "max_drawdown": "CAST(json_extract(metrics_json, '$.max_drawdown') AS REAL)",
     "annual_turnover": "CAST(json_extract(metrics_json, '$.annual_turnover') AS REAL)",
     "daily_overlap": "CAST(json_extract(metrics_json, '$.daily_overlap') AS REAL)",

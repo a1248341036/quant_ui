@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -17,6 +18,9 @@ from .constants import (
     EDIT_PRIOR_HARD_CONF_DEFAULT,
     EDIT_PRIOR_RECOMMEND_CONF_DEFAULT,
     EDIT_PRIOR_VETO_CONF_DEFAULT,
+    EXCESS_CALIBERS,
+    METRIC_SANITY_ABS_MAX,
+    RETURN_CALIBERS,
 )
 from .diagnostics import _failure_code, _now, _safe_float
 from .expressions import (
@@ -27,6 +31,10 @@ from .expressions import (
     is_cross_group_fusion,
 )
 
+logger = logging.getLogger(__name__)
+
+_LOGGED_OUTLIERS: set[str] = set()
+
 
 def _compute_motif(parent_expr: str, child_expr: str) -> str:
     """从父本→子本表达式对提取 motif（迁移用）。"""
@@ -34,6 +42,19 @@ def _compute_motif(parent_expr: str, child_expr: str) -> str:
         return extract_edit_motif(parent_expr or "", child_expr or "")
     except Exception:
         return "other"
+
+
+def _pick(*values: Any) -> Any:
+    """返回第一个非 None 的值。
+
+    缺陷 DH 的落库侧工具：三个来源都可能给 0.0（超额正好为 0 是合法读数），
+    只有 None 才代表「这个来源没给」——所以只能用 `is None` 判缺，**不用 `or`**
+    （`or` 会把 0.0 当缺值吃掉，AGENTS 红线 2）。
+    """
+    for value in values:
+        if value is not None:
+            return value
+    return None
 
 
 class SchemaMixin:
@@ -739,7 +760,7 @@ class SchemaMixin:
         return output
 
     @staticmethod
-    def _compact_metrics(metrics: dict[str, Any]) -> dict[str, float]:
+    def _compact_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
         from .cold_track import COLD_TRACK_METRIC_KEYS  # noqa: PLC0415 - cold-track evidence keys single source
         keys = (
             "ic", "icir", "rank_ic", "factor_coverage", "coverage",
@@ -748,43 +769,100 @@ class SchemaMixin:
             "annualized_return", "annualized_excess_return", "sharpe",
             "max_drawdown", "annual_turnover", "daily_overlap",
             "excess_sharpe", "monotonicity",
+            # 缺陷 DH：年化收益/超额的分源显式键（口径互不相同，规范键只保留优先级最高的那个）
+            *(key for key, _label, _note in EXCESS_CALIBERS),
+            *(key for key, _label, _note in RETURN_CALIBERS),
             # 分窗口 IC（submit reported 指标）：供研究总结按阶段展示
             "train_ic", "train_icir", "train_rank_ic",
             "val_ic", "val_icir", "val_rank_ic", "val_ic_retention",
             "test_ic", "test_icir", "test_rank_ic", "test_ic_retention",
         ) + tuple(COLD_TRACK_METRIC_KEYS)
-        return {key: value for key in keys if (value := _safe_float(metrics.get(key))) is not None}
+        out: dict[str, Any] = {key: value for key in keys if (value := _safe_float(metrics.get(key))) is not None}
+        # 缺陷 DH：来源标签/可疑标记是字符串，`_safe_float` 会把它们全过滤掉 ⇒ 单独透传，
+        # 否则「这一格的年化超额量的是什么」永远读不回来（与 freq 元数据同一条通路）。
+        for canonical in ("annualized_excess_return", "annualized_return"):
+            for suffix in ("_source", "_flag"):
+                text = metrics.get(f"{canonical}{suffix}")
+                if isinstance(text, str) and text:
+                    out[f"{canonical}{suffix}"] = text
+        return out
 
     @staticmethod
     def _flatten_backtest_metrics(metrics: dict[str, Any], profile_metrics: dict[str, Any]) -> dict[str, Any]:
         """把 quantile_portfolio / topn_portfolio / engine_backtest 的嵌套回测指标
-        提取到扁平 metrics，供 _compact_metrics 统一捕获。"""
+        提取到扁平 metrics，供 _compact_metrics 统一捕获。
+
+        缺陷 DH（2026-12-09）：年化收益/年化超额来自三个**口径互不相同**的插件，
+        此前用 `setdefault` 让「第一个出现的胜出」——quantile（十分位组内）排第一，
+        engine_backtest / topn 永远轮不到；且来源给 None 时也会占位把后来源挡掉。
+        后果是研究总结同一列混着「十分位组内超额」「组合净值超额」「毛值十分组超额」
+        三个量、零来源标记，跨记录比较与按它排序都没有含义。
+        现在：① 每个来源各写显式键（EXCESS_CALIBERS / RETURN_CALIBERS，单一真源）；
+        ② 规范键按「可交易组合净值优先」落一次，并用 `*_source` 记来源；
+        ③ 其余派生指标（sharpe/回撤/换手…）保持原优先级，只修 None 占位 bug。
+        """
         flat = dict(metrics)
         qp = profile_metrics.get("quantile_portfolio") if isinstance(profile_metrics, dict) else None
-        if isinstance(qp, dict):
-            flat.setdefault("annualized_return", qp.get("top_group_annualized_return"))
-            flat.setdefault("annualized_excess_return", qp.get("top_group_annualized_excess_return"))
-            flat.setdefault("sharpe", qp.get("top_group_sharpe"))
-            flat.setdefault("excess_sharpe", qp.get("top_group_excess_sharpe"))
-            flat.setdefault("max_drawdown", qp.get("top_group_max_drawdown"))
-            flat.setdefault("annual_turnover", qp.get("avg_daily_side_turnover"))
-            flat.setdefault("monotonicity", qp.get("monotonicity"))
         tp = profile_metrics.get("topn_portfolio") if isinstance(profile_metrics, dict) else None
-        if isinstance(tp, dict):
-            flat.setdefault("annualized_return", tp.get("annualized_return"))
-            flat.setdefault("annualized_excess_return", tp.get("annualized_excess_return"))
-            flat.setdefault("sharpe", tp.get("sharpe"))
-            flat.setdefault("max_drawdown", tp.get("max_drawdown"))
-            flat.setdefault("daily_overlap", tp.get("daily_overlap"))
-            flat.setdefault("excess_sharpe", tp.get("excess_sharpe"))
         eb = profile_metrics.get("engine_backtest") if isinstance(profile_metrics, dict) else None
-        if isinstance(eb, dict):
-            m = eb.get("metrics") if isinstance(eb.get("metrics"), dict) else eb
-            flat.setdefault("annualized_return", m.get("annual_return"))
-            flat.setdefault("annualized_excess_return", m.get("excess_annual"))
-            flat.setdefault("sharpe", m.get("sharpe"))
-            flat.setdefault("max_drawdown", m.get("max_drawdown"))
-            flat.setdefault("daily_overlap", m.get("daily_overlap"))
+        qp = qp if isinstance(qp, dict) else {}
+        tp = tp if isinstance(tp, dict) else {}
+        eb = eb if isinstance(eb, dict) else {}
+        eb_m = eb.get("metrics") if isinstance(eb.get("metrics"), dict) else eb
+
+        # ① 各来源各写显式键（None = 该来源没给，允许后面来源补；0.0 是真值）
+        explicit = {
+            "excess_annual_engine_gate": _pick(
+                flat.get("excess_annual"), eb_m.get("excess_annual"), eb_m.get("annualized_excess_return")
+            ),
+            "annualized_return_engine_gate": _pick(eb_m.get("annual_return"), eb_m.get("annualized_return")),
+            "excess_annual_topn_portfolio": tp.get("annualized_excess_return"),
+            "annualized_return_topn_portfolio": tp.get("annualized_return"),
+            "excess_annual_quantile_top_group": qp.get("top_group_annualized_excess_return"),
+            "annualized_return_quantile_top_group": qp.get("top_group_annualized_return"),
+            "long_group_annual_excess_return": flat.get("long_group_annual_excess_return"),
+        }
+        for key, value in explicit.items():
+            if value is not None and flat.get(key) is None:
+                flat[key] = value
+
+        # ② 规范键：按登记表顺序落一次，并标注来源（payload 自带的不覆盖，只补标签）
+        for canonical, table in (
+            ("annualized_excess_return", EXCESS_CALIBERS),
+            ("annualized_return", RETURN_CALIBERS),
+        ):
+            if flat.get(canonical) is None:
+                for key, label, _note in table:
+                    if flat.get(key) is not None:
+                        flat[canonical] = flat[key]
+                        flat[f"{canonical}_source"] = label
+                        break
+            elif not flat.get(f"{canonical}_source"):
+                flat[f"{canonical}_source"] = "payload"
+            # 口径可疑的退化读数（短窗口年化把几天涨幅放大）：只标记、不裁剪、不排序屏蔽
+            value = flat.get(canonical)
+            if value is not None and abs(float(value)) > METRIC_SANITY_ABS_MAX:
+                flat[f"{canonical}_flag"] = "outlier"
+                if canonical not in _LOGGED_OUTLIERS:  # 每个进程只喊一次，避免回放刷屏
+                    _LOGGED_OUTLIERS.add(canonical)
+                    logger.warning(
+                        "缺陷 DH：%s=%s 超出 ±%.1f（口径可疑，多半是短窗口年化放大），"
+                        "已标记 `%s_flag=outlier` 并照常落库；研究总结里这类格子不能当超额读。",
+                        canonical, value, METRIC_SANITY_ABS_MAX, canonical,
+                    )
+
+        # ③ 其余派生指标：保持原优先级（qp → tp → eb），仅把 setdefault 换成
+        #    「缺值或 None 才填」——原写法会被 None 占位挡住后面的来源。
+        for key, value in (
+            ("sharpe", _pick(qp.get("top_group_sharpe"), tp.get("sharpe"), eb_m.get("sharpe"))),
+            ("excess_sharpe", _pick(qp.get("top_group_excess_sharpe"), tp.get("excess_sharpe"))),
+            ("max_drawdown", _pick(qp.get("top_group_max_drawdown"), tp.get("max_drawdown"), eb_m.get("max_drawdown"))),
+            ("annual_turnover", qp.get("avg_daily_side_turnover")),
+            ("monotonicity", qp.get("monotonicity")),
+            ("daily_overlap", _pick(tp.get("daily_overlap"), eb_m.get("daily_overlap"))),
+        ):
+            if value is not None and flat.get(key) is None:
+                flat[key] = value
         return flat
 
     @staticmethod
