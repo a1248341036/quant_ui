@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**185 个缺陷编号**、**24 条复核问**。
+当前收录：**186 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -206,6 +206,7 @@
 | **HK** | HJ 的 bench_candidates 判据只有 elig_c & ~isnan(fmat[prev])，漏了引擎自己的流动性收窄（~isnan(am20)、am20 >= nanquantile(am20, amount_q)、turn > 0），而 amount_q 引擎默认 0.2 ⇒ 「分母」只收到分数那一半。四窗实测两个分量符号相反：am20/turn 一档 +0.15~+6.94pp（8/8 正），amount_q 一档 −3.48~−6.93pp（8/8 负）；生产口径（q=0）下候选基准高于全池 ⇒ §70.135 表的「候选基准 / 候选超额」两列作废（nav、全池基准、全池超额不受影响） | 已修：simulate.py 新增 _liquidity_buyable() 单一实现（判据 116），两条支路的 bench_candidates 与选股块共用同一 am_thr（np.nanquantile( 全文件只剩 1 处）；刻意不含 同日执行约束与择时门（写进 docstring）；bench/nav/metrics 一行未动；bench_scope_diag() 与 ruler 增 candidates_scope 标签（纪律 79）；回归 tests/test_engine_candidate_bench_liquidity.py（7 项）；复现 artifacts\_tmp\probe_hk_candidate_bench.py（4 窗 × 2 臂 × amount_q {0, 0.2}） | [:L23086](alphaagent_effect_diagnosis_20261203.md#L23086) |
 | **HL** | 现金支路的成本只在 trades_detail（按日表缺列），权重支路（cash_mode=False / long_short=True）按权重向量撮合、不产逐笔成交 ⇒ 下游一切 Σ trades_detail.fee 事后分账在该支路恒为 0：净值已扣佣金/印花税/滑点/点差，读数却报年成本 0.00%（实测 B 臂 5.86% → 0.00%，净值比零成本臂低 4.4pp）。融券费另需单列，否则与成交费汇总时双算 | 已修：simulate.py 两支路统一发 trades[*]["fee"]（元；权重支路乘当期权益，另留 fee_pct 比例列）+ _fee_since() 单一取数实现（纪律 116）+ borrow_fee_total 单列；result.py 新增 result["cost"]（fee_total/fee_annual_pct/fee_annual_pct_incl_borrow/fee_days/branch/fee_basis + 口径说明，纪律 79）；nav/metrics 逐位不变（四臂末净值与修前完全相同）；回归 tests/test_engine_cost_reporting.py（6 项）；复现 artifacts\_tmp\probe_hl_cost.py | [:L23179](alphaagent_effect_diagnosis_20261203.md#L23179) |
 | **HM** | §70.137 落地的 result["cost"]（两支路成本读数）没有任何消费者：/api/backtest/backtest、/api/backtest/compare、backtest_archive.save_run(summary)、QuantStats 报告全部不带 ⇒ 页面与历史 run 都读不到年成本/融券费，只能靠「再跑一遍零成本对照相减」；对比页缺成本列 ⇒ 高换手策略被系统性高估。修前 grep -c 'res\["cost"\]' backend/routers/backtest.py = 0 | 已修：新增 _cost_payload（NaN/inf→None + 口径标签原样 + 缺列显式 available=False），单策略响应/对比 items/QuantStats 标题三处接上，归档 summary 落 fee_annual_pct/fee_basis/cost_available（历史 run 可区分「没测」与「为零」）；回归 tests/test_backtest_router_cost.py（7 项）；复现 artifacts\_tmp\probe_hm_payload.py | [:L23270](alphaagent_effect_diagnosis_20261203.md#L23270) |
+| **HN** | HM 落地的 cost 仍无前端消费者（修前 grep -c 'fee_annual_pct' static/src/ = 0）；且前端指标单位表是手抄件：超额年化/夏普/超额夏普 漏登记（头条超额印成 0.32）、卡玛 误当百分比（1.23 印成 123.00%）、历史详情用 num() 全量渲染（43.21% 印成 0.4321） | 已修：format.js 收口成 classifyKey 单一判据 + 显式登记补齐 + 后缀兜底；History 详情改 metricText、列表新增「年成本」列（缺列显示「未测」）；Backtest 新增成本卡（含支路口径与 available 说明）；回归 tests/test_frontend_metric_format.py（7 项，键集由真实函数调用生成）；复现 artifacts\_tmp\probe_hn_format.mjs / probe_hn_vue.cjs | [:L23360](alphaagent_effect_diagnosis_20261203.md#L23360) |
 
 ## 复核清单（§36.7）
 
