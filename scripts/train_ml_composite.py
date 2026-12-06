@@ -1729,6 +1729,20 @@ def main() -> None:
             print(f"[warn] served model 固化失败（训练产物不受影响）：{type(exc).__name__}: {exc}")
 
     report["scores_scope"] = _scores_scope(stacked, panel, folds, args.label_days)
+    # 自报隔离口径 × 产物实际覆盖（§70.157 / 缺陷 FP）：`eval_mode`/`panel_end` 是
+    # 标签，fold 的 OOS 与分数区间是产物；两者不一致时下游会把已消费的盲测段当成
+    # 从未看过的证据。这里交叉校验并落盘，越界一律打可见告警（纪律 ①）。
+    report["isolation_check"] = _isolation_check(panel, stacked, folds, end, args.eval_mode)
+    _iso = report["isolation_check"]
+    if _iso.get("ok") is False:
+        _detail = "；".join(
+            f"{k} 到 {v['max']}（越界 {v['over_days']} 天）" for k, v in _iso["violations"].items()
+        )
+        print(
+            f"[warn] 隔离口径与产物不一致：eval_mode={_iso['eval_mode']} "
+            f"声明右端 {_iso['panel_end']}，实际 {_detail} ⇒ 本 run 的「盲测段未加载」不成立，"
+            f"其 OOS 读数覆盖了隔离线之后的数据（缺陷 FP）"
+        )
     (out_dir / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=1, default=str), encoding="utf-8"
     )
@@ -1874,6 +1888,69 @@ def main() -> None:
     )
 
 
+def _finite_score_dates(values: np.ndarray, panel: pd.DataFrame) -> np.ndarray:
+    """有值分数的交易日集合（升序、居中到日）。单一实现，`_scores_scope` 与
+    `_isolation_check` 共用（纪律 141：一份实现两条链路共用）。"""
+    dates = pd.to_datetime(pd.Series(panel.index.get_level_values(0))).dt.normalize()
+    ok = np.isfinite(np.asarray(values, dtype=np.float64))
+    return np.unique(dates.to_numpy()[ok])
+
+
+def _isolation_check(
+    panel: pd.DataFrame,
+    values: np.ndarray,
+    folds,
+    panel_end,
+    eval_mode: str,
+) -> dict:
+    """校验「自报的隔离口径」与「产物实际覆盖」是否一致（§70.157 / 缺陷 FP）。
+
+    `report["eval_mode"]` 与 `report["panel_end"]` 都是**自报标签**：脚本自己声明
+    「tuning ⇒ 数据右端物理封顶 2024-12-31、2025+ 盲测段完全不加载」。此前没有任何
+    交叉校验，于是「标签」与「产物」可以各说各话。实测存量 run `20260914_123346`：
+    `panel_end=2024-12-31`、`eval_mode=tuning`，而 `fold_metrics` 的 OOS 终点
+    **2026-09-11**、`scores.parquet` 终点 **2026-09-03**、末折 `n_train` 576 万行
+    ——它的盲测段根本没有被隔离，报告却标称已隔离。
+
+    纪律 172 的推论：**自报标签必须与产物交叉校验**，否则「读起来是隔离的」比
+    「没隔离」更危险——下游会据此把一段已消费的数据当成从未看过的证据。
+
+    返回 `{ok, panel_end, panel_max, scores_max, folds_max, violations, eval_mode}`；
+    `violations` 逐项写明「谁越界到哪天」，便于直接指出是哪一份产物在说谎。
+    """
+    def _d(x) -> str | None:
+        return None if x is None or pd.isna(x) else str(pd.Timestamp(x).date())
+
+    _end = pd.Timestamp(panel_end).normalize() if panel_end is not None else None
+    _pdates = pd.to_datetime(pd.Series(panel.index.get_level_values(0))).dt.normalize()
+    _panel_max = _pdates.max() if len(_pdates) else None
+    _have = _finite_score_dates(values, panel)
+    _scores_max = pd.Timestamp(_have.max()) if len(_have) else None
+    _fmax = None
+    for f in (folds or []):
+        _cand = pd.Timestamp(pd.DatetimeIndex(f.oos_dates).max()).normalize()
+        _fmax = _cand if _fmax is None or _cand > _fmax else _fmax
+    out = {
+        "eval_mode": str(eval_mode),
+        "panel_end": _d(_end),
+        "panel_max": _d(_panel_max),
+        "scores_max": _d(_scores_max),
+        "folds_max": _d(_fmax),
+        "violations": {},
+    }
+    if _end is None:
+        out["ok"] = None
+        return out
+    for name, val in (("panel", _panel_max), ("scores", _scores_max), ("folds", _fmax)):
+        if val is not None and pd.Timestamp(val) > _end:
+            out["violations"][name] = {
+                "max": _d(val),
+                "over_days": int((pd.Timestamp(val) - _end).days),
+            }
+    out["ok"] = not out["violations"]
+    return out
+
+
 def _scores_scope(values: np.ndarray, panel: pd.DataFrame, folds, label_days: int) -> dict:
     """落 `scores.parquet` 的口径：这份分数是**折外 OOS 池**还是**全面板预测**。
 
@@ -1887,9 +1964,8 @@ def _scores_scope(values: np.ndarray, panel: pd.DataFrame, folds, label_days: in
     存量 run 无此字段 ⇒ 口径未知（按纪律 163 不回填、不猜）。
     """
     idx = panel.index
-    dates = pd.to_datetime(pd.Series(idx.get_level_values(0))).dt.normalize()
     ok = np.isfinite(np.asarray(values, dtype=np.float64))
-    have = np.unique(dates.to_numpy()[ok])
+    have = _finite_score_dates(values, panel)
     scope = {
         "label_days": int(label_days),
         "n_folds": int(len(folds) or 0),
