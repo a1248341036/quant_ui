@@ -1,6 +1,8 @@
 """阶段 3 主循环：现金/整手模型与旧权重连续模型（含多空）。"""
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pandas as pd
 
@@ -308,6 +310,9 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
             px = float(close_fill_mat[-1, k]) if np.isfinite(close_fill_mat[-1, k]) else 0.0
             hold[k] = sh * px / final_eq if final_eq > 0 else 0.0
     else:
+        # 缺陷 FX（§70.100）：向量化支路的名数硬门告警只打一次。
+        _warned_thin_universe = False
+        _warned_ignored_weights = False
         for t in range(1, T):
             prev = t - 1
             if t == start_idx and warmup_days:
@@ -402,8 +407,44 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                             1, None, limit_count=min_cand,
                         )
                         ordered_sel = np.asarray(ordered, dtype=int)
-                        if len(ordered_sel) >= min_cand:
-                            chosen = ordered_sel[:long_n]
+                        # 缺陷 FX（§70.100）：修前判据是 `len(ordered_sel) >= min_cand`，
+                        # 而 `industry_cap` 与 `SelectionPolicy.gate` 都会缩短可选队列
+                        # ⇒ 可投名数一旦小于请求名数，整条腿**静默空仓**（nav 恒 1.0、
+                        # 无成交、无拒单、无告警），与现金支路「有几只持几只」的语义相反。
+                        # 合成面板实测：6 只票 / top_n=4 / industry_cap=1（两个行业）
+                        # ⇒ 现金支路持 2 只（nav 0.9888），向量化支路 nav 恒 1.0000。
+                        n_avail = int(len(ordered_sel))
+                        long_take = min(long_n, n_avail)
+                        if (long_short and n_avail > 0 and n_avail < min_cand
+                                and not _warned_thin_universe):
+                            # 多空腿凑不齐（可投名数 < 长腿 + 空腿）时只能跳过本次调仓，
+                            # 但必须留痕：修前这种情形与「当天没有候选」长得一模一样。
+                            _warned_thin_universe = True
+                            print(
+                                f"警告: 多空腿可投名数 {n_avail} 不足以同时建 "
+                                f"长腿 {long_n} + 空腿 {short_count}，本次调仓跳过"
+                                f"（缺陷 FX）", file=sys.stderr)
+                        if long_take > 0 and (not long_short or n_avail >= min_cand):
+                            if n_avail < min_cand and not _warned_thin_universe:
+                                _warned_thin_universe = True
+                                print(
+                                    f"警告: 向量化支路可投名数 {n_avail} < 请求名数 "
+                                    f"{min_cand}（industry_cap/gate 收缩），按实际名数"
+                                    f"{long_take} 建仓，不再整条腿空仓（缺陷 FX）",
+                                    file=sys.stderr)
+                            _mw = max_weight
+                            _mw_active = (_mw is not None
+                                          and 0.0 < float(_mw) < 1.0)
+                            _wm_live = str(getattr(cfg, "weight_mode", "equal")
+                                           or "equal") != "equal"
+                            if (not _warned_ignored_weights
+                                    and (_wm_live or _mw_active)):
+                                _warned_ignored_weights = True
+                                print(
+                                    "警告: 向量化支路（long_short 或 cash_mode=False）"
+                                    "只做等权，weight_mode / max_weight 在此支路不生效"
+                                    "（缺陷 FX）", file=sys.stderr)
+                            chosen = ordered_sel[:long_take]
                             # ── P1-1 Buffer Zone：老持仓在 top-(N+M) 内则保留 ──
                             buf_ratio = float(getattr(cfg, "buffer_ratio", 0.0) or 0.0)
                             if buf_ratio > 0.0 and not long_short:
