@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **117 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **118 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16k 行，§1–§70.68）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16k 行，§1–§70.69）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -521,6 +521,21 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   （两个序列长度相等是必要条件不是充分条件，中间夹 `isin/dropna/unique` 就是静默错位）；
   51 归因类派生报表必须与净值同口径，否则「三效应加总 ≈ 超额」这个唯一的可信度检查在除权月自动破掉。
   复现 `artifacts\_tmp\probe_ep_attr.py`；回归 `tests/test_attribution_ep.py`（8 项）。
+- **模拟盘持仓股数不含企业行为，与净值口径互斥（§70.69，缺陷 ER；2026-12-06 已修）**：
+  模拟盘账户是「每次从起始日整体重放引擎」——净值取自引擎 `nav`（总回报口径、含企业行为），
+  持仓却从 `trades_detail` 逐笔还原（`_replay_event_positions`）。而除权除息/送转是引擎在
+  除权日**开盘前直接缩放 `positions` 股数**（`core/engine/simulate.py:147`），**不产生成交记录**
+  ⇒ 回放股数在除权后系统性偏小。合成面板实测（10 转 10、资本 10 万）：成交只有 **5000 股**、
+  引擎最终 **10000 股** ⇒ 持仓表乘期末价得 **5.0 万**，而同一账户净值是 **10.0 万**，
+  `Σ shares·close` 与 `market_value = equity − cash` 差一半，**全程无异常无告警**。
+  **修复**：`_align_shares_with_engine()` —— 因子腿与事件腿两处在落库前用
+  `positions_history[-1]` 校正股数，`avg_cost` 按同比例反缩放（保持持股总成本），
+  修正只数打可见告警。**不给 `trades_detail` 补虚拟成交**（会污染笔数/换手/费用分账）。
+  顺带删掉 `core/paper/rebalance.py` 的 `_compute_targets` / `_execute_rebalance`
+  （213 行独立原始价撮合实现、`build_limit_flags` 还漏 `st_mask`、全仓零调用方的死代码）。
+  **纪律**：51 的延伸——派生状态（持仓/明细/归因）必须能由 `equity = cash + Σ shares·close`
+  反查净值；凡「重放成交量」得到持仓的地方，先问「这条链路上有没有**不产生成交**的状态变更」。
+  回归 `tests/test_paper_position_shares.py`（7 项）。
 
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/

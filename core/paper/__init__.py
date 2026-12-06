@@ -61,9 +61,6 @@ from .details import (
 
 # ---------- rebalance.py ----------
 from .rebalance import (
-    _rebalance_due,
-    _compute_targets,
-    _execute_rebalance,
     run_paper_trade,
     _event_bt_start,
     _replay_event_positions,

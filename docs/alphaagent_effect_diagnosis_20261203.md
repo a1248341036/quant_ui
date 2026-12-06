@@ -16384,3 +16384,57 @@ for month_start, idxs in _month_edges(dates):
 **复现**：`artifacts\_tmp\probe_ep_attr.py`。**未做**：归因的权重漂移（月内调仓用月初
 权重近似）与现金残差（`Σcw < 1` 时配置效应的基准归一）仍是既有近似，本次不动——
 它们量级小于上述两处，且属于方法论选择而非实现缺陷。
+## §70.69 缺陷 ER：模拟盘持仓股数不含企业行为，与净值口径互斥（2026-12-06）
+
+**症状**：模拟盘账户**净值曲线是对的、持仓页是错的**。除权（送转 / 现金分红）之后
+`paper_positions.shares` 仍是老股数，而 `close` 已除权 ⇒ 持仓明细的市值 / 盈亏按比例偏小
+（10 转 10 恰好一半），与同一账户的快照 `market_value = equity − cash` 直接矛盾；
+账户汇总返回的 `mv_display` 同步错。两条输出本该满足 `equity = cash + Σ shares·close`。
+
+### 一、根因：企业行为不产生成交记录
+
+`core/paper/rebalance.py` 的账户状态是「每次从起始日整体重放引擎结果」：净值取自引擎
+`nav`（总回报口径，含企业行为，缺陷 EC/EL 已修），持仓则从 `trades_detail` 逐笔还原
+（`_replay_event_positions`）。但除权除息 / 送转是引擎在除权日**开盘前直接缩放
+`positions` 股数**（`core/engine/simulate.py:147`，`r = adjfactor[t]/adjfactor[t−1]`），
+**不进入 `trades_detail`** ⇒ 回放侧看不见这次状态变更。
+
+这与缺陷 EJ 同型：同一个账户的两条输出（净值 vs 持仓）落在两套坐标里。
+
+### 二、取证（合成面板，唯一变量 = 有没有企业行为）
+
+`600000.SH` 价 20 → 10、`adjfactor` 1 → 2（10 转 10），资本 10 万、`top_n=1`、费用全 0：
+引擎 `trades_detail` 只有一笔 **5000 股** 买入，`positions_history[-1]` 却是 **10000 股**，
+`nav` 期末 **1.0**（送转不改持有人财富）。按回放股数乘期末价得 **5.0 万**，引擎持仓乘
+同一价得 **10.0 万** ⇒ 持仓表比净值少一半，且**全程无异常、无告警**。
+
+### 三、修复：股数真源交给引擎，成本按同比例反缩放
+
+`_align_shares_with_engine()`：两处落库前（`_run_one_factor` / `_run_one_event`）用引擎
+`positions_history[-1]`（含企业行为缩放）校正回放持仓——`shares = 引擎股数`、
+`avg_cost /= (引擎股数 / 回放股数)`，保持「持股总成本」不变；修正只数打**可见告警**
+（纪律⑭）；引擎侧缺该票（已清仓 / 窗口边界）一律不动；代码带不带交易所后缀都配得上
+（`600000` vs `600000.SH`）。
+
+**不采用的写法**：①给 `trades_detail` 补「虚拟成交」——会污染成交笔数 / 换手 / 费用分账
+（`probe_trade_cost.py` 一类事后分账直接按 `fee` 加总）；②改 `nav`——它本来就是对的。
+
+### 四、纪律
+
+- **51 的延伸**：派生状态（持仓 / 明细 / 归因）必须能由 `equity = cash + Σ shares·close`
+  反查净值；凡「重放成交量」得到持仓的地方，先问「这条链路上有没有**不产生成交**的
+  状态变更」（企业行为、拆并股、基金分红再投）。
+- **㊻ 横扫**：EC/EL 只改了引擎的 `positions`，凡**复制引擎持仓语义**的地方都要扫。
+  本次扫到的第二处是 `core/paper/rebalance.py` 的 `_compute_targets` / `_execute_rebalance`
+  ——一套独立的原始价撮合实现，`build_limit_flags` 还**不传 `st_mask`**（缺陷 ED 同型），
+  全仓**零调用方**（只有 `core/paper/__init__.py` 仍导出），属死代码，随本缺陷一并删除，
+  避免它被当成第二条记账链复用。
+
+### 五、回归
+
+`tests/test_paper_position_shares.py`（7 项）：引擎持仓含企业行为而成交和不含（root cause）/
+对齐后股数 = 引擎值且持股总成本不变 / 现金分红按 `r=1/0.95` 扩股 / 已一致时不告警不动 /
+代码后缀不一致仍能配 / 引擎持仓缺失（`None`、`{}`、`[]`）不抛错 / 引擎里没有的票不改。
+
+**未做**：`paper_equity_snapshots` 与 `paper_positions` 的存量行不回填——历史持仓股数
+不可反推，只能重跑账户（`reset_account` + 重放）。

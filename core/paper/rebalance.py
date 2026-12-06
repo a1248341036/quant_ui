@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 import numpy as np
 import pandas as pd
@@ -17,239 +18,8 @@ from .details import (
     _add_order, _add_trade, _set_position, _add_snapshot, _add_event,
     _update_account_dates, _name_map,
 )
-from ..limit import build_limit_flags
 from .. import trading_config
 from .allocation import resolve_position_scale
-
-
-def _rebalance_due(acc: dict, exec_ts: pd.Timestamp) -> bool:
-    last = acc.get("last_rebalance_date")
-    if not last:
-        return True
-    last_ts = pd.Timestamp(last)
-    freq = str(acc.get("freq", "monthly"))
-    if freq == "daily":
-        return exec_ts.date() != last_ts.date()
-    if freq == "weekly":
-        return exec_ts.isocalendar()[:2] != last_ts.isocalendar()[:2]
-    if freq == "semiannual":
-        return ((exec_ts.year, exec_ts.month) != (last_ts.year, last_ts.month)
-                and exec_ts.month in (3, 9))
-    return (exec_ts.year, exec_ts.month) != (last_ts.year, last_ts.month)
-
-
-def _compute_targets(acc: dict, panel: pd.DataFrame, codes: list[str],
-                     exec_ts: pd.Timestamp):
-    """信号日收盘生成目标权重 {code: pct}。返回 (targets, signal_date, error)。"""
-    try:
-        from ..engine import latest_signals
-        sub = panel[panel["date"] < exec_ts].copy()
-        if sub.empty:
-            return None, None, "信号日无数据"
-        risk = {**DEFAULT_RISK, **(acc.get("risk_config") or {})}
-        sig, sig_date = latest_signals(
-            sub, codes, acc["factor"], acc["ascending"],
-            top_n=acc["top_n"],
-            long_short=False,  # 日级模拟盘先做纯多头
-            adx_filter=risk.get("adx_filter"),
-        )
-        if sig is None or len(sig) == 0:
-            return None, sig_date, "信号为空"
-        if "side" in sig.columns:
-            sig = sig[sig["side"] != "空"]
-        targets: dict[str, float] = {}
-        n = int(min(len(sig), acc["top_n"]))
-        if n <= 0:
-            return None, sig_date, "目标持仓为空"
-        # 策略仓位：满仓时每票 1/n；配了 equity_weight 时每票 w/n，差额留作现金。
-        # 这是本系统唯一被实证有效的回撤控制手段（见 DEFAULT_RISK 注释）。
-        eq_w = resolve_position_scale(risk)
-        if eq_w <= 0.0:
-            return {}, sig_date, None  # 空仓：清掉全部持仓，全额留现金
-        for code in sig["code"].head(n):
-            targets[str(code).zfill(6)] = eq_w / n
-        return targets, sig_date, None
-    except Exception as exc:
-        return None, None, f"信号计算失败: {type(exc).__name__}: {exc}"
-
-
-def _execute_rebalance(
-    acc: dict,
-    panel: pd.DataFrame,
-    exec_ts: pd.Timestamp,
-    signal_date: pd.Timestamp,
-    targets: dict[str, float],
-    positions: dict[str, dict],
-    cash: float,
-) -> dict:
-    """在 exec_ts 开盘执行目标权重，返回 {positions, cash, orders, events}。"""
-    risk = {**DEFAULT_RISK, **(acc.get("risk_config") or {})}
-    buy_cost = float(risk.get("buy_cost", trading_config.BUY_COST))
-    sell_cost = float(risk.get("sell_cost", trading_config.SELL_COST))
-    lot = int(risk.get("lot_size", 100))
-    amount_q = float(risk.get("amount_q", trading_config.AMOUNT_Q))
-    max_weight = float(risk.get("max_weight", 0.5))
-
-    dates = pd.DatetimeIndex(sorted(panel["date"].unique()))
-    if exec_ts not in dates:
-        return {"positions": positions, "cash": cash, "orders": [], "events": []}
-    t = dates.get_loc(exec_ts)
-    sig = t - 1
-    if t == 0:
-        return {"positions": positions, "cash": cash, "orders": [], "events": []}
-
-    close = panel.pivot_table(index="date", columns="code", values="close",
-                              aggfunc="last", observed=True).reindex(dates).sort_index()
-    open_ = panel.pivot_table(index="date", columns="code", values="open",
-                              aggfunc="last", observed=True).reindex(dates).sort_index()
-    am20 = panel.pivot_table(index="date", columns="code", values="am20",
-                             aggfunc="last", observed=True).reindex(dates).sort_index()
-    turn = panel.pivot_table(index="date", columns="code", values="turnover",
-                             aggfunc="last", observed=True).reindex(dates).sort_index()
-    limit_up, limit_down, _, _ = build_limit_flags(close, open_)
-
-    close_row = close.iloc[sig]
-    open_row = open_.iloc[t]
-    am20_row = am20.iloc[sig]
-    turn_row = turn.iloc[sig]
-    limit_up_row = limit_up[t]
-    limit_down_row = limit_down[t]
-
-    am_vals = am20_row.values
-    finite = am_vals[np.isfinite(am_vals)]
-    am_thr = np.nanquantile(finite, amount_q) if finite.size else np.nan
-
-    pv = cash
-    for code, pos in positions.items():
-        px = close_row.get(code, np.nan) if code in close.columns else np.nan
-        if np.isfinite(px):
-            pv += pos["shares"] * float(px)
-
-    orders: list[dict] = []
-    events: list[str] = []
-    signal_d = signal_date.date().isoformat()
-    exec_d = exec_ts.date().isoformat()
-
-    # ---- 第一步：卖出（先） ----
-    for code, pos in list(positions.items()):
-        code = str(code).zfill(6)
-        if targets.get(code, 0.0) > 0:
-            continue
-        if code not in close.columns or not np.isfinite(open_row.get(code, np.nan)):
-            _add_order(acc["id"], {"code": code, "side": "sell", "target_pct": 0.0,
-                                   "signal_date": signal_d, "exec_date": exec_d,
-                                   "shares": float(pos["shares"]),
-                                   "status": "rejected", "reject_reason": "停牌/无开盘价"})
-            orders.append({"code": code, "side": "sell", "status": "rejected",
-                           "reason": "停牌/无开盘价"})
-            continue
-        if limit_down_row[close.columns.get_loc(code)]:
-            _add_order(acc["id"], {"code": code, "side": "sell", "target_pct": 0.0,
-                                   "signal_date": signal_d, "exec_date": exec_d,
-                                   "shares": float(pos["shares"]),
-                                   "status": "rejected", "reject_reason": "跌停卖不出"})
-            orders.append({"code": code, "side": "sell", "status": "rejected",
-                           "reason": "跌停卖不出"})
-            continue
-        px = float(open_row[code])
-        shares = float(pos["shares"])
-        amt = shares * px
-        fee = amt * sell_cost
-        cash += amt - fee
-        oid = _add_order(acc["id"], {"code": code, "side": "sell", "target_pct": 0.0,
-                                     "signal_date": signal_d, "exec_date": exec_d,
-                                     "shares": shares,
-                                     "status": "filled", "fill_price": px, "fee": fee})
-        _add_trade(acc["id"], {"order_id": oid or None, "exec_date": exec_d,
-                               "code": code, "side": "sell", "shares": shares,
-                               "price": px, "fee": fee})
-        _set_position(acc["id"], code, 0.0, pos["avg_cost"], exec_d)
-        positions.pop(code, None)
-        orders.append({"code": code, "side": "sell", "status": "filled"})
-
-    # ---- 第二步：买入（后） ----
-    for code, pct in targets.items():
-        code = str(code).zfill(6)
-        pct = max(min(float(pct), max_weight), 0.0)
-        if pct <= 0 or code not in close.columns:
-            continue
-        k = close.columns.get_loc(code)
-        if not np.isfinite(open_row.get(code, np.nan)):
-            _add_order(acc["id"], {"code": code, "side": "buy", "target_pct": pct,
-                                   "signal_date": signal_d, "exec_date": exec_d,
-                                   "shares": 0,
-                                   "status": "rejected", "reject_reason": "停牌/无开盘价"})
-            orders.append({"code": code, "side": "buy", "status": "rejected",
-                           "reason": "停牌/无开盘价"})
-            continue
-        if limit_up_row[k]:
-            _add_order(acc["id"], {"code": code, "side": "buy", "target_pct": pct,
-                                   "signal_date": signal_d, "exec_date": exec_d,
-                                   "shares": 0,
-                                   "status": "rejected", "reject_reason": "涨停买不进"})
-            orders.append({"code": code, "side": "buy", "status": "rejected",
-                           "reason": "涨停买不进"})
-            continue
-        am = am20_row.get(code, np.nan)
-        if not np.isfinite(am) or (np.isfinite(am_thr) and am < am_thr):
-            _add_order(acc["id"], {"code": code, "side": "buy", "target_pct": pct,
-                                   "signal_date": signal_d, "exec_date": exec_d,
-                                   "shares": 0,
-                                   "status": "rejected", "reject_reason": "流动性不足(am20分位)"})
-            orders.append({"code": code, "side": "buy", "status": "rejected",
-                           "reason": "流动性不足(am20分位)"})
-            continue
-        tv = turn_row.get(code, np.nan)
-        if not np.isfinite(tv) or tv <= 0:
-            _add_order(acc["id"], {"code": code, "side": "buy", "target_pct": pct,
-                                   "signal_date": signal_d, "exec_date": exec_d,
-                                   "shares": 0,
-                                   "status": "rejected", "reject_reason": "无成交量"})
-            orders.append({"code": code, "side": "buy", "status": "rejected",
-                           "reason": "无成交量"})
-            continue
-        px = float(open_row[code])
-        # 预算按「目标市值 − 当前市值」补足（2026-12-06，§70.31）：targets 是目标
-        # 权重而非「每天按 pv·pct 再买一次」。旧版不扣已持市值，名单内的老持仓被
-        # 逐日重复加仓、新入选被现金挤掉（引擎侧实测单票权重达目标的 6.2 倍）。
-        held_sh = float(positions[code]["shares"]) if code in positions else 0.0
-        budget = pv * pct - held_sh * px
-        if budget <= 0:
-            continue
-        gross = px * (1.0 + buy_cost)
-        want_lots = int(budget // gross // lot)
-        cash_lots = int(cash // gross // lot)
-        lots = min(want_lots, cash_lots)
-        if lots <= 0:
-            _add_order(acc["id"], {"code": code, "side": "buy", "target_pct": pct,
-                                   "signal_date": signal_d, "exec_date": exec_d,
-                                   "shares": 0,
-                                   "status": "rejected", "reject_reason": "现金不足/预算过小"})
-            orders.append({"code": code, "side": "buy", "status": "rejected",
-                           "reason": "现金不足/预算过小"})
-            continue
-        shares = lots * lot
-        fee = shares * px * buy_cost
-        cost = shares * px + fee
-        cash -= cost
-        old = positions.get(code)
-        old_sh = old["shares"] if old else 0.0
-        old_cost = old["avg_cost"] if old else 0.0
-        new_sh = old_sh + shares
-        new_cost = (old_sh * old_cost + cost) / new_sh if new_sh > 0 else 0.0
-        oid = _add_order(acc["id"], {"code": code, "side": "buy", "target_pct": pct,
-                                     "signal_date": signal_d, "exec_date": exec_d,
-                                     "shares": shares,
-                                     "status": "filled", "fill_price": px, "fee": fee})
-        _add_trade(acc["id"], {"order_id": oid or None, "exec_date": exec_d,
-                               "code": code, "side": "buy", "shares": shares,
-                               "price": px, "fee": fee})
-        _set_position(acc["id"], code, new_sh, new_cost, exec_d)
-        positions[code] = {"account_id": acc["id"], "code": code, "shares": new_sh,
-                           "avg_cost": new_cost, "updated_date": exec_d}
-        orders.append({"code": code, "side": "buy", "status": "filled"})
-
-    return {"positions": positions, "cash": cash, "orders": orders, "events": events}
 
 
 # ---------- 日结主流程 ----------
@@ -361,6 +131,61 @@ def _replay_event_positions(
     return positions
 
 
+def _engine_pos_lookup(engine_positions: dict | None) -> dict[str, float]:
+    """把引擎 `positions_history` 的一项归一成 {代码: 股数}，兼容带/不带交易所后缀。"""
+    if not engine_positions:
+        return {}
+    out: dict[str, float] = {}
+    for code, shares in engine_positions.items():
+        key = str(code)
+        out[key] = float(shares)
+        out.setdefault(key.zfill(6), float(shares))
+        out.setdefault(key[:6], float(shares))
+    return out
+
+
+def _align_shares_with_engine(
+    positions: dict[str, dict],
+    engine_positions: dict | None,
+    exec_d: str,
+) -> int:
+    """把回放持仓的股数对齐到引擎最终持仓（缺陷 ER，纪律 51）。
+
+    `_replay_event_positions` 只能从 `trades_detail` 逐笔还原股数，而**企业行为
+    不产生成交记录**：除权除息/送转是引擎在除权日开盘前按 `r = adjfactor[t]/adjfactor[t−1]`
+    直接缩放 `positions` 股数（`core/engine/simulate.py:147`，缺陷 EC/EL）。
+
+    于是回放股数在除权日之后系统性偏小（10 转 10 差一倍），而净值来自 `nav` 是对的
+    ⇒ 持仓表 `shares·close` 与 `market_value = equity − cash` 互相矛盾（缺陷 EJ 的同型
+    错位：同一个账户的两条口径不在同一坐标里），持仓页市值/盈亏同时错。
+
+    这里用引擎的 `positions_history[-1]`（含企业行为缩放）作股数真源，
+    `avg_cost` 按同一比例反缩放，保持「持股总成本」不变；返回被修正的只数。
+    """
+    lookup = _engine_pos_lookup(engine_positions)
+    if not lookup:
+        return 0
+    fixed = 0
+    for code, pos in positions.items():
+        eng_sh = lookup.get(str(code))
+        if eng_sh is None or eng_sh <= 0:
+            continue
+        old_sh = float(pos["shares"])
+        if old_sh <= 0:
+            continue
+        factor = eng_sh / old_sh
+        if abs(factor - 1.0) <= 1e-9:
+            continue
+        pos["shares"] = eng_sh
+        pos["avg_cost"] = float(pos["avg_cost"]) / factor
+        pos["updated_date"] = exec_d
+        fixed += 1
+    if fixed:
+        print(f"[paper] 持仓股数按引擎对齐 {fixed} 只（企业行为缩放，缺陷 ER）",
+              file=sys.stderr)
+    return fixed
+
+
 def _run_one_event(
     acc: dict,
     panel: pd.DataFrame,
@@ -467,6 +292,11 @@ def _run_one_event(
 
     exec_dates = {pd.Timestamp(t["date"]).date().isoformat() for t in trades}
     positions = _replay_event_positions(aid, trades, exec_dates)
+    _align_shares_with_engine(
+        positions,
+        (res.get("positions_history") or [{}])[-1],
+        exec_ts.date().isoformat(),
+    )
 
     capital = float(acc["capital"])
     n_snaps = 0
@@ -638,6 +468,11 @@ def _run_one_factor(
 
     exec_dates = {pd.Timestamp(t["date"]).date().isoformat() for t in trades}
     positions = _replay_event_positions(aid, trades, exec_dates, note="因子策略")
+    _align_shares_with_engine(
+        positions,
+        (res.get("positions_history") or [{}])[-1],
+        exec_ts.date().isoformat(),
+    )
 
     # 拒单也写入订单表，保持与引擎口径可见
     for r in rejects:
