@@ -85,3 +85,72 @@ def test_format_line_never_hides_z() -> None:
 def test_threshold_is_documented_constant() -> None:
     assert R.MIN_ABS_Z == 2.0
     assert R.TRADING_DAYS_PER_YEAR == 244.0
+
+
+# ── §70.57 / 缺陷 EH：σ 必须来自超额净值序列，不能由 ann/sharpe 反解 ──────────
+
+
+def test_derived_sigma_mixes_geometric_and_arithmetic() -> None:
+    """回归：旧法 σ=ann/sharpe 在「几何年化与算术夏普不同号量级」时严重失真。
+
+    实测样本（run `20261206_130000`）：几何年化 +1.82%、算术夏普 +0.212 ⇒ 反解 8.57%，
+    而净值真实波动 30.3%。这里锁住两个数都被复现，并且 z 差 3 倍以上——
+    谁把退回分支当默认，就会把「超额 +3.2% 判不动」读成「z=+0.52」。
+    """
+    derived = R.resolution_stats(annual_return=0.0182, sharpe=0.212, n_days=469, excess_annual=0.0323)
+    assert math.isclose(derived["sigma_ann"], 0.0182 / 0.212, rel_tol=1e-12)
+    assert derived["sigma_source"] == "derived"
+
+    real = R.resolution_stats(
+        annual_return=0.0182, sharpe=0.212, n_days=469, excess_annual=0.0323, sigma_ann=0.3032
+    )
+    assert real["sigma_source"] == "excess_series"
+    assert math.isclose(real["sigma_ann"], 0.3032, rel_tol=1e-12)
+    assert math.isclose(real["se_excess"], 0.3032 / math.sqrt(469 / 244), rel_tol=1e-12)
+    # 反解的 σ 只有真值的 1/3.5 ⇒ |z| 被放大 3.5 倍
+    assert derived["sigma_ann"] * 3.0 < real["sigma_ann"]
+    assert abs(derived["z"]) > 3.0 * abs(real["z"])
+    assert real["judged"] is False
+
+
+def test_explicit_sigma_beats_bad_sharpe() -> None:
+    """给了 σ 就不该再看 sharpe：sharpe=0（原本会直接退化）也要能算出 SE/z。"""
+    s = R.resolution_stats(
+        annual_return=0.10, sharpe=0.0, n_days=244, excess_annual=0.05, sigma_ann=0.20
+    )
+    assert s["sigma_ann"] == 0.20
+    assert math.isclose(s["z"], 0.05 / 0.20, rel_tol=1e-12)
+    assert s["sigma_source"] == "excess_series"
+    # 非法 σ（NaN/0/负）不接管，仍退回旧法
+    for bad in (float("nan"), 0.0, -0.3):
+        s2 = R.resolution_stats(
+            annual_return=0.20, sharpe=1.0, n_days=244, excess_annual=0.05, sigma_ann=bad
+        )
+        assert s2["sigma_source"] == "derived"
+        assert math.isclose(s2["sigma_ann"], 0.20, rel_tol=1e-12)
+
+
+def test_excess_sigma_ann_from_series() -> None:
+    """超额波动从 nav/bench 的日变化算：交替 ±1% 的已知答案可手算。"""
+    n = 101
+    bench = [100.0] * n                     # 基准恒定 ⇒ 超额就是组合收益
+    nav = [100.0]
+    for i in range(1, n):
+        nav.append(nav[-1] * (1.0 + (0.01 if i % 2 else -0.01)))
+    got = R.excess_sigma_ann(nav, bench)
+    rets = [(0.01 if i % 2 else -0.01) for i in range(1, n)]
+    mean = sum(rets) / len(rets)
+    var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+    assert got is not None
+    assert math.isclose(got, math.sqrt(var) * math.sqrt(244.0), rel_tol=1e-9)
+
+
+def test_excess_sigma_ann_degrades_safely() -> None:
+    """反方向：长度不等、点太少、基准含 0/负值（未复权 0 价）都必须给 None 而不是 inf。"""
+    assert R.excess_sigma_ann([1.0, 1.1], [1.0]) is None
+    assert R.excess_sigma_ann([1.0, 1.1, 1.2], [1.0, 1.0, 1.0]) is None       # 只有 2 个收益点
+    assert R.excess_sigma_ann([1.0, 0.0, 1.1, 1.2], [1.0, 1.0, 0.0, 1.0]) is None
+    assert R.excess_sigma_ann([1.0, 1.1, 1.2, 1.3], [1.0, -1.0, 1.0, 1.0]) is None
+    # 零波动（恒定超额）⇒ None，避免 se=0 造出 z=inf
+    assert R.excess_sigma_ann([1.0, 1.1, 1.21, 1.331], [1.0, 1.0, 1.0, 1.0]) is None
+

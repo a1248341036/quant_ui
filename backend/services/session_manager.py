@@ -14,6 +14,18 @@ if TYPE_CHECKING:
     from alphaagent.factor.mining.session import StockEvalSession
 
 
+def _resolved_test_end(req: SessionCreateRequest) -> str:
+    """解析请求的测试段右端（``None`` → 数据源最新交易日）。
+
+    解析方法在 ``StockEvalContext`` 上而不是在请求上（``eval/schemas.py`` 的
+    ``SessionCreateRequest`` 没有 ``resolved_test_end``），早先直接
+    ``req.resolved_test_end()`` 会在建会话/算缓存键时抛 ``AttributeError``。
+    """
+    from alphaagent.factor.mining.eval.context import _test_end_default
+
+    return req.test_end or _test_end_default(getattr(req, "asset_type", "stock"))
+
+
 class LRUSessionCache:
     """LRU 缓存池，管理多个评估会话。"""
 
@@ -117,6 +129,11 @@ class SessionManager:
 
         Returns:
             SHA256 哈希值的前 16 位字符
+
+        缓存键必须覆盖**所有会改变会话内容的字段**，否则不同请求会命中同一会话
+        （早先漏了 asset_type / focus_facets / columns / universe / engine_gate_policy：
+        「同 panel 同区间但股票 vs ETF」「同区间不同字段裁剪」「不同评估池」会静默复用
+        第一个建起来的会话，IC/覆盖率全按错的池与口径算）。
         """
         params = {
             "panel_path": str(req.panel_path),
@@ -125,9 +142,14 @@ class SessionManager:
             "val_start": req.val_start,
             "val_end": req.val_end,
             "test_start": req.test_start,
-            "test_end": req.resolved_test_end(),
+            "test_end": _resolved_test_end(req),
             "label_col": req.label_col,
             "include_fundamentals": req.include_fundamentals,
+            "asset_type": getattr(req, "asset_type", "stock"),
+            "focus_facets": list(getattr(req, "focus_facets", ()) or ()),
+            "columns": list(getattr(req, "columns", ()) or ()),
+            "universe": getattr(req, "universe", "all"),
+            "engine_gate_policy": getattr(req, "engine_gate_policy", None),
         }
         # 生成 SHA256 指纹
         param_str = json.dumps(params, sort_keys=True, default=str)
@@ -166,9 +188,14 @@ class SessionManager:
             val_start=req.val_start,
             val_end=req.val_end,
             test_start=req.test_start,
-            test_end=req.resolved_test_end(),
+            test_end=_resolved_test_end(req),
             label_col=req.label_col,
             include_fundamentals=req.include_fundamentals,
+            asset_type=getattr(req, "asset_type", "stock"),
+            focus_facets=tuple(getattr(req, "focus_facets", ()) or ()),
+            columns=tuple(getattr(req, "columns", ()) or ()),
+            engine_gate_policy=getattr(req, "engine_gate_policy", None),
+            universe=getattr(req, "universe", "all"),
         )
         session = SessionStore().create(ctx)
 
