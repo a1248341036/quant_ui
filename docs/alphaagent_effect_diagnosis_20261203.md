@@ -23177,3 +23177,94 @@ UI 成交明细、以及 `docs` 里所有以 `Σ trades_detail.fee` 定义成本
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HL** | 现金支路的成本只在 `trades_detail`（按日表缺列），权重支路（`cash_mode=False` / `long_short=True`）按权重向量撮合、**不产逐笔成交** ⇒ 下游一切 `Σ trades_detail.fee` 事后分账在该支路**恒为 0**：净值已扣佣金/印花税/滑点/点差，读数却报年成本 0.00%（实测 B 臂 5.86% → 0.00%，净值比零成本臂低 4.4pp）。融券费另需单列，否则与成交费汇总时双算 | 已修：`simulate.py` 两支路统一发 `trades[*]["fee"]`（元；权重支路乘当期权益，另留 `fee_pct` 比例列）+ `_fee_since()` 单一取数实现（纪律 116）+ `borrow_fee_total` 单列；`result.py` 新增 `result["cost"]`（`fee_total`/`fee_annual_pct`/`fee_annual_pct_incl_borrow`/`fee_days`/`branch`/`fee_basis` + 口径说明，纪律 79）；`nav`/`metrics` 逐位不变（四臂末净值与修前完全相同）；回归 `tests/test_engine_cost_reporting.py`（6 项）；复现 `artifacts\_tmp\probe_hl_cost.py` |
+---
+
+## §70.138 成本读数到了引擎就断了：API 与归档都不带（缺陷 HM，2026-12-12）
+
+### 一、现象
+
+§70.137（缺陷 HL）让 `run_backtest` 在两个撮合支路都下发 `result["cost"]`。但这条读数
+**没有消费者**：
+
+| 消费点 | 修前 | 后果 |
+|---|---|---|
+| `POST /api/backtest/backtest` 响应 | 只有 `metrics` / `bench_metrics` / `nav` / `bench` / `drawdown` / `holdings` / `trades` | 页面看不到年成本 |
+| `POST /api/backtest/compare` 每个 item | 同上，且对比页是「哪个策略好」的决策面 | **高换手策略的优势被系统性高估** |
+| `backtest_archive.save_run(summary=...)` | 只有 `total_return` / `annual` / `sharpe` / `excess_*` / `max_drawdown` | 历史 run **无法区分「当年没测成本」与「成本为零」** |
+| `POST /api/backtest/quantstats` 报告 | 只有净值曲线，标题只有 strategy/池/日期/top_n/资本/频率/band | 打开报告的人把净额当毛额读 |
+
+修前 `grep -c '_cost_payload\|res\["cost"\]' backend/routers/backtest.py` = **0**。
+
+这不是「新功能」，是纪律 79/130 的同一条：**成本是唯一符号已知的量**（§70.32/DZ），
+也是唯一只能靠「再跑一遍零成本对照相减」才能读到的量。HL 把数算出来了，HM 是让它到得了
+读数侧 —— 缺这半截，HL 对用户仍是不可见的。
+
+### 二、机制
+
+一段 `result["cost"]` 的旅程：
+
+```
+simulate.py  ── cost 变量 ──▶  result.py   ── result["cost"] ──▶  【断：修前到此为止】
+                                                                    │
+                     ┌──────────────────────────────────────────────┤
+                     ▼                    ▼                          ▼
+            /backtest 响应        /compare items[]         save_run(summary)
+                     │                    │                          │
+                     ▼                    ▼                          ▼
+                  页面读数表          策略排序                run 详情 / 历史对账
+```
+
+断点的成因是**返回体是手挑字段**（与缺陷 FM/FL 同型）：`metrics` / `bench_metrics` 在
+`run_backtest` 返回字典里是平铺的顶层键，`cost` 也是顶层键，却没人加进响应 —— 没有报错、
+没有告警、没有测试覆盖。同族形态在 `_CALIBER_FIELDS`（修前手挑 20 名 / 实际 54 字段）、
+`_report_tag`（手挑 18 键 / 实际 50 kwarg）出现过两次，都是「手挑必然漏第 N+1 个」。
+
+### 三、修复
+
+1. **单一入口 `_cost_payload(cost)`**（`backend/routers/backtest.py`）：数值统一过
+   `services._to_float`（NaN/inf → None，前端不会画炸），`branch` / `fee_basis` /
+   `fee_basis_note` **原样保留** —— 现金支路的 `fee` 不含滑点（折进成交价）、权重支路含
+   点差与滑点，两列绝对量级不可比，口径必须随读数走（纪律 79/131）。
+2. **三个消费点全部接上**：单策略响应新增 `"cost"`；对比页每个 item 新增 `"cost"`；
+   QuantStats 标题追加「年成本 X.XX%（含融券 Y.YY%）· 仅显式费用（滑点已折进成交价）」。
+3. **归档 summary 落成本口径**：单策略 6 键（`fee_total` / `fee_annual_pct` /
+   `fee_annual_pct_incl_borrow` / `fee_basis` / `cost_branch` / `cost_available`）、
+   对比页逐策略 2 键（`fee_annual_pct` / `fee_basis`）。
+   **`cost_available` 是关键**：历史 run 里它缺失 = 「当年没测成本」，不能读成 0。
+4. **缺列显式**：`cost` 不存在时返回 `{"available": False, "note": "该引擎未上报成本读数
+   （结构性缺列，不代表成本为零）"}`，而不是空 dict —— 空 dict 会被前端 `?? 0` 读成零成本。
+
+### 四、取证（`artifacts\_tmp\probe_hm_payload.py`）
+
+合成面板（4 票 12 日）走 `run_backtest`，再用 router 的 `_cost_payload` 过一遍：
+
+| 臂 | 响应里 `fee_total` | `fee_annual_pct` | `borrow_fee_total` | `branch` | `fee_basis` | Σ `trades_detail.fee` | 末净值 |
+|---|---|---|---|---|---|---|---|
+| 现金支路 | 64.5722 | 65.65% | 0 | `cash_lots` | `explicit_fees_only` | 64.5722 | 1.082216 |
+| 权重支路 | 63.2904 | 64.35% | 0 | `vector_weight` | `explicit_fees_plus_spread_and_slippage` | **0.0000** | 1.082600 |
+| 多空支路 | 323.3414 | 328.73% / 含融券 | **668.2849** | `vector_weight` | 同上 | **0.0000** | 1.121348 |
+
+三条语义都在读数里看得见了：
+- 现金/权重两支路的 `fee_total` 同量级（64.57 / 63.29）⇒ 量纲一致（元）；
+- 权重/多空支路 `Σ trades_detail.fee = 0` 而 `fee_total > 0` ⇒ **`trades_detail` 为空是
+  结构性无值，不是零成本**，这条差异现在由 `branch` 字段自己说明；
+- 多空支路融券 668.28 元单列、成交费 323.34 元未被污染 ⇒ 无 `fee_total + borrow_total` 双算。
+
+### 五、纪律
+
+- **133**：**算出来的读数必须有消费者，否则等于没修。** 引擎侧新增顶层键时，必须同时回答
+  「哪个 API 返回它 / 哪个归档字段记它 / 哪张表显示它」；只写进 `result` 字典是把缺陷从
+  「算错」搬到「看不见」，而看不见的那部分会被当成零（本仓库已发生：`bench_metrics`
+  未落盘，缺陷 BU/GN；`cost` 未出引擎，本条）。
+- **134**：**结构性缺列与「值为零」必须是两个可区分的状态，且区分要写进读数。**
+  机械判据：凡新增读数字段，同时给一个 `available` 布尔或来源标签，缺列时返回说明而不是
+  空容器 —— 空容器在 `dict.get(k) or 0` / `?? 0` 两种写法下都会变成零。
+- **135**：**决策面（compare / 排序 / 榜单）缺成本列 = 排序口径分叉。**
+  与 FB/FC 同族：同一页面族的两条链路给出的净值/排序不是同一套口径即为缺陷，
+  不管哪个读数更好。
+
+### 六、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HM** | §70.137 落地的 `result["cost"]`（两支路成本读数）**没有任何消费者**：`/api/backtest/backtest`、`/api/backtest/compare`、`backtest_archive.save_run(summary)`、QuantStats 报告**全部不带** ⇒ 页面与历史 run 都读不到年成本/融券费，只能靠「再跑一遍零成本对照相减」；对比页缺成本列 ⇒ 高换手策略被系统性高估。修前 `grep -c 'res\["cost"\]' backend/routers/backtest.py` = 0 | 已修：新增 `_cost_payload`（NaN/inf→None + 口径标签原样 + 缺列显式 `available=False`），单策略响应/对比 items/QuantStats 标题三处接上，归档 summary 落 `fee_annual_pct`/`fee_basis`/`cost_available`（历史 run 可区分「没测」与「为零」）；回归 `tests/test_backtest_router_cost.py`（7 项）；复现 `artifacts\_tmp\probe_hm_payload.py` |
