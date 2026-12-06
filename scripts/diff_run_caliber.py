@@ -125,6 +125,9 @@ IGNORED_TOP_KEYS = frozenset({
     "scheme_label", "dropped", "multi_path", "screening", "coverage",
     "judgement_resolution", "judgement_significance", "isolation",
     "llm_recommendation", "llm_summary", "llm_summary_error", "gate",
+    # `scores_scope` 描述的是产物（scores.parquet 覆盖哪段、是否折外 OOS），跨 run 必然不同；
+    # 它本身不是旋钮，但读数能不能同表要先看它 ⇒ 记录在案、不进口径位次（§70.156）
+    "scores_scope",
 })
 IGNORED_GATE_KEYS = frozenset({
     "enabled", "passed", "fail_reasons", "diagnostics", "metrics", "bench_metrics",

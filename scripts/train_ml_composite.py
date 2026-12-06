@@ -1728,6 +1728,7 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001 — 固化失败不阻断训练主流程
             print(f"[warn] served model 固化失败（训练产物不受影响）：{type(exc).__name__}: {exc}")
 
+    report["scores_scope"] = _scores_scope(stacked, panel, folds, args.label_days)
     (out_dir / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=1, default=str), encoding="utf-8"
     )
@@ -1871,6 +1872,46 @@ def main() -> None:
         # 事件文件本身就在 out_dir 下，路径冗余。
         artifact_dir=str(out_dir),
     )
+
+
+def _scores_scope(values: np.ndarray, panel: pd.DataFrame, folds, label_days: int) -> dict:
+    """落 `scores.parquet` 的口径：这份分数是**折外 OOS 池**还是**全面板预测**。
+
+    为什么要落（§70.156 / 缺陷 GM）：同一个文件名有两种可能的语义——`values` 在折内
+    是否为 NaN 决定它是「每一条都来自没见过该日的模型」还是「served-model 对全样本打分」。
+    读的人（引擎、探针、门禁、下次的自己）无法分辨，于是「3.3 年诚实样本外」与「全面板
+    in-sample」长得完全一样，净值差异会被错误归因到策略上。纪律 161「生效值才算口径」的
+    文件版：**写下来的范围才是口径，能推出来的不算**。
+
+    判据：折外日期集合（各折 `oos_dates` 的并集）覆盖 `values` 有限处的全部日期 ⇒ True。
+    存量 run 无此字段 ⇒ 口径未知（按纪律 163 不回填、不猜）。
+    """
+    idx = panel.index
+    dates = pd.to_datetime(pd.Series(idx.get_level_values(0))).dt.normalize()
+    ok = np.isfinite(np.asarray(values, dtype=np.float64))
+    have = np.unique(dates.to_numpy()[ok])
+    scope = {
+        "label_days": int(label_days),
+        "n_folds": int(len(folds) or 0),
+        "n_days": int(len(have)),
+        "n_codes": int(pd.Series(idx.get_level_values(1)[ok]).nunique()),
+        "start": str(pd.Timestamp(have.min()).date()) if len(have) else None,
+        "end": str(pd.Timestamp(have.max()).date()) if len(have) else None,
+    }
+    oos: np.ndarray = np.array([], dtype="datetime64[ns]")
+    if folds:
+        oos = np.unique(np.concatenate([
+            np.asarray(pd.DatetimeIndex(f.oos_dates).normalize(), dtype="datetime64[ns]")
+            for f in folds
+        ]))
+    outside = np.setdiff1d(have, oos) if len(oos) else have
+    # 一份分数都没有时不能声称「折外」——空集与「全部在折外」在集合运算上是同一个结果，
+    # 语义上不是（纪律 163：「没记」≠「记了且是」）。
+    scope["fold_oos_only"] = bool(len(oos)) and len(have) > 0 and len(outside) == 0
+    scope["n_days_outside_folds"] = int(len(outside))
+    if len(outside):
+        scope["outside_sample"] = [str(pd.Timestamp(d).date()) for d in outside[:5]]
+    return scope
 
 
 def write_pred_parquet(values: np.ndarray, panel: pd.DataFrame, path: Path) -> None:
