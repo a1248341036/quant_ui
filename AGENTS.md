@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **128 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **129 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.7k 行，§1–§70.79）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.8k 行，§1–§70.80）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -545,6 +545,26 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   59 **只改默认值不传参 = 空转**（验收看调用点有没有带 kwarg，本条的 AST 结构守卫就是它）；
   60 「页面 = 生产」是断言，要能被 grep 证伪（修前命中数是 0）。
   回归 `tests/test_backtest_router_knobs.py`（6 项）。
+- **同一回测页面的「参数扫描」分页跑的是另一套交易规则（§70.80，缺陷 FC；2026-12-06 已修）**：
+  FB 只修了主回测/对比两个入口；`/api/backtest/sweep` 的 `factor` / `rolling` 两个模式走
+  `core/walkforward.py`，而 `walk_forward_factor` / `rolling_train_test_factor` **连参数都没有**
+  ⇒ 恒吃引擎默认 **0.0 / 0.0**，`grep no_trade_band core/walkforward.py` 修前命中 **0**。
+  **两折实测（`probe_fc_wf.py`，2024 年切成上下半场，每折从零回测）**：band 0.25 vs 0.00 年化
+  **−4.31pp / +14.17pp**（超额 −4.15pp / +17.56pp），**1/2 折为正、`|t|≥2` 0/2** ⇒ 量级不可裁决，
+  但**方向随折翻**正说明「两套规则不可互换」；换手 0.196→0.175 / 0.217→0.209、拒单 565→266 /
+  717→295、名数几乎不变（9.70→9.73、10.23→9.91）⇒ 差别全在「换不换」。
+  **修复**：两个函数各加 `buffer_ratio` / `no_trade_band`，默认取配置中心常量，**三处引擎调用
+  全部透传**（`rolling` 的**训练网格段与测试段都传**，只改测试段会变成「用 A 规则挑参数、
+  用 B 规则报指标」）；`SweepRequest` 补两个字段并把值写进 `save_run(params=...)`（归档带口径标签）；
+  `core/paper/rebalance.py` 因子回放补 `risk_config.buffer_ratio` / `no_trade_band` 两个入口但
+  **默认仍 0.0**（`DEFAULT_RISK` 不加键，历史账户重放逐位不变）。
+  **有意不统一**（不是缺陷）：`lab_runner.py` / `qweave_runner.py` /
+  `alphaagent_service.py::backtest_factor` 是单因子探索沙箱（默认 `top_n=3`，0.5 缓冲位在小 N 下
+  语义不同），保持引擎默认；`scripts/` 历史脚本靠 0.0 复现旧读数。
+  **两条纪律**：61 「页面族」比「页面」大——修完一个入口的口径缺陷要把**同一路由族的所有入口**
+  列出来逐一 grep 对齐；62 同一页面内相邻分页给出不同净值 = 缺陷，**不管哪个读数更好**
+  （差值符号会翻，正因如此不能用「取高的那个」来选）。
+  回归 `tests/test_walkforward_knobs.py`（6 项）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；

@@ -17711,3 +17711,131 @@ ST 占比 **98.4%/100%/100%**。
 4. `test_fund_engine_signature_accepts_all_knobs`：基金腿签名（ET 教训）；
 5. `test_fund_engine_forwards_band_and_buffer`：基金腿真的把旋钮交给引擎；
 6. `test_engine_dataclass_default_untouched`：引擎 dataclass 默认仍是 0.0/0.0。
+
+## §70.80 缺陷 FC：walk-forward / 参数扫描分页跑的是另一套交易规则（2026-12-06）
+
+FB 修完「主回测页」才看清单：**同一个「回测」页面族里，主回测分页已对齐量产口径，
+而相邻的「参数稳健性扫描 / 滚动训练」分页没有**。`/api/backtest/sweep` 四个模式里的
+`factor` 与 `rolling` 两个走 `core/walkforward.py`，而那两个函数**连参数都没有**。
+
+### 一、口径对照（修前）
+
+| 入口 | 走的函数 | `buffer_ratio` | `no_trade_band` | 结果 |
+|---|---|---|---|---|
+| `/api/backtest/run`（主回测） | `run_backtest` | 修前 0.0 ／ 修后 0.50 | 修前 0.0 ／ 修后 0.25 | FB 已修 |
+| `/api/backtest/compare`（对比） | `run_backtest` | 同上 | 同上 | FB 已修 |
+| `/api/backtest/sweep` mode=factor | `walk_forward_factor` | **无此参数**（恒 0.0） | **无此参数**（恒 0.0） | 本条 |
+| `/api/backtest/sweep` mode=rolling | `rolling_train_test_factor` | **无此参数**（恒 0.0） | **无此参数**（恒 0.0） | 本条 |
+| `/api/backtest/sweep` mode=event / rolling_event | `run_event_backtest` | 不适用 | 不适用 | 事件引擎，另一条链 |
+| 交付门禁 `EngineGateCriteria` | `run_backtest` | 0.50 | 0.25 | 权威口径 |
+
+`grep no_trade_band core/walkforward.py` 修前命中 **0**；`SweepRequest` 里命中 **0**。
+`rolling_train_test_factor` 里三条引擎调用（训练网格 / 测试段）全部吃引擎 dataclass
+默认 0.0 ／ 0.0 = 「严格 top-N、每次重排」。
+
+### 二、影响面
+
+- **同页两套规则**：用户在「参数稳健性扫描」里选一个策略，看到的逐折净值来自 band 0.0；
+  切回主回测看同一策略，是 band 0.25。**两处分页不打架、都"正常返回"，差额 4~18pp**。
+  这类读数没有任何异常、告警或参数痕迹，是本条最危险的地方。
+- **滚动的参数选择同样被污染**：`rolling_train_test_factor` 先用训练段在
+  `top_n × freq` 网格上按夏普选最优、再用选中的参数跑测试段。两段都在 0.0 上跑，
+  所以「选出来的 top_n / freq」是**旧规则下的最优**。修的时候必须**两段同改**，
+  只改测试段会变成「用 A 规则挑参数、用 B 规则报指标」，比不修更难归因。
+- **扫描结论带规则偏差**：`_rolling_summary` / `_aggregate` 汇总的
+  `mean_sharpe` / `win_rate` / `worst_total` 全是 0.0 口径的分布。
+- **模拟盘同族（只补入口、不改默认）**：`core/paper/rebalance.py` 的因子回放也没有
+  这两个旋钮，只能吃 0.0。它的默认值为零是**故意的**（`DEFAULT_RISK` 注释写着「历史账户
+  行为不变」，改默认会让存量模拟盘账户的净值轨迹整体重写），所以本条只补
+  `risk_config.buffer_ratio` / `no_trade_band` 两个入口，默认仍取 0.0。
+- **有意不统一（不是缺陷，写在这里防止下一轮重复发现）**：
+  - `backend/lab_runner.py`（因子实验室）、`backend/qweave_runner.py`（QWeave 单因子
+    回测）、`backend/alphaagent_service.py::backtest_factor`（AlphaAgent 单因子回测）：
+    三个都是**单因子探索沙箱**，自带参数面板、默认 `top_n=3`，且不声称「页面 = 生产」。
+    `buffer_ratio=0.5` 在 `top_n=3` 上是 `M=round(3×0.5)=2` 的缓冲位，语义与 top10 的
+    0.5 完全不同（小 N 下缓冲位相当于放宽一半名单），强行对齐会静默改写这些页面的
+    全部历史读数。**保持引擎默认，不做统一。**
+  - `scripts/` 下的历史分析脚本（`long_window_backtest.py` / `engine_baseline.py` /
+    `probe_trade_cost.py` 等）：靠引擎默认 0.0 逐位复现 2026-12-06 之前的旧读数，
+    改默认就等于让这些脚本的对照关系失效。
+
+### 三、取证（`artifacts/_tmp/probe_fc_wf.py`，日志 `probe_fc_wf.log`）
+
+按 walk-forward 的语义——把 `2024-01-01~2024-12-31` 切成两折，**每折从零独立回测**
+（`split_windows(n_folds=2)` 切出 `2024-01-01~2024-07-01` / `2024-07-01~2024-12-31`），
+同一份主力模型分数、同一面板（1,233,444 行 / 5,171 只）、`slippage=0`、资本 10 万、
+top10 日频，只改 `no_trade_band`：
+
+| 折 | 臂 | band | 天数 | 名数 | 换手 | 年成本 | 年化 | 超额 | z | 回撤 | 拒单 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 扫描旧口径 | 0.00 | 118 | 9.70 | 0.196 | 8.56% | −38.77% | −1.46% | −0.02 | −36.30% | 565 |
+| 1 | 量产口径 | 0.25 | 118 | 9.73 | 0.175 | 7.27% | −41.35% | −5.61% | −0.08 | −37.03% | 266 |
+| 2 | 扫描旧口径 | 0.00 | 125 | 10.23 | 0.217 | 11.77% | +99.85% | +16.36% | +0.27 | −9.35% | 717 |
+| 2 | 量产口径 | 0.25 | 125 | 9.91 | 0.209 | 10.95% | +130.01% | +33.92% | +0.50 | −9.25% | 295 |
+
+差值序列（`0.25 − 0.00`，纪律㊽ 只看差值）：
+
+| 折窗口 | 日均 | 年化 | HAC t | n |
+|---|---|---|---|---|
+| 2024-01-01~2024-07-01 | −0.0177% | −4.31% | −0.24 | 117 |
+| 2024-07-01~2024-12-31 | +0.0581% | +14.17% | +1.62 | 124 |
+
+四个读数要点：
+
+1. **量级 4.31pp / 14.17pp（年化），超额侧 4.15pp / 17.56pp**。这不是「小幅抖动」，
+   是足以把一折从「跑输」翻成「跑赢」的量级：折 2 的绝对年化 +99.85% → +130.01%。
+2. **方向随折翻（1/2 为正），`|t|≥2` 0/2 折** —— 所以这条**不是**「改了就更好」的读数，
+   而是「两套规则下的读数不可互换」的读数。判据落点是**口径一致性**，与 FB 同性质：
+   量级不可裁决，走纪律⑨「多窗同向」那条通路都走不通，只走「同一入口必须同一套规则」。
+3. **方向翻转的解释**：折 1 是 2024 上半年（行情弱、−38.77%），band 0.25 少换手的收益
+   抵不过「该换没换」的损失；折 2 是下半年（+99.85%），少换手直接省下 0.82pp 年成本
+   且没丢 alpha。**这正是「不能换算、只能重跑」的样本证据**：差值符号依赖窗口内的行情
+   与信号衰减速度，不是常数偏移。
+4. **拒单数 565→266 / 717→295，名数几乎不变（9.70→9.73、10.23→9.91）** ⇒ 差别全在
+   「换不换」不在「买不买得起」，与 FB 的观察一致（换手 0.196→0.175、0.217→0.209）。
+   探针面板缺 `adjfactor`（EC 未生效，日志有可见警告），对高换手臂更不利，所以量级对
+   0.25 臂**偏保守**。
+
+### 四、修复
+
+1. `core/walkforward.py`：`walk_forward_factor` 与 `rolling_train_test_factor` 各加
+   `buffer_ratio` / `no_trade_band` 两个参数，**默认值直接取配置中心常量**
+   `trading_config.BACKTEST_BUFFER_RATIO` / `BACKTEST_NO_TRADE_BAND`（不写字面量，
+   纪律 58），并在 `run_backtest` 的**三处调用点**全部透传——`walk_forward_factor` 1 处、
+   `rolling_train_test_factor` 的**训练网格段与测试段各 1 处**。
+2. `backend/routers/backtest.py::SweepRequest` 补两个字段（默认取配置中心），
+   `factor` 与 `rolling` 两个分支把 `req.buffer_ratio` / `req.no_trade_band` 转交，
+   并把两个值写进 `backtest_archive.save_run(params=...)`——**归档带口径标签**，
+   否则半年后回看分不清某次扫描跑的是哪套规则。
+3. `core/paper/rebalance.py`：因子回放补 `risk_config.buffer_ratio` /
+   `no_trade_band` 两个入口，**默认仍 0.0**（`DEFAULT_RISK` 不加键，历史账户逐位不变）。
+   代码里留注释说明为什么默认不动。
+4. 引擎 dataclass 默认仍然 0.0 / 0.0 不动（与 FB 一致：探针、`scripts/` 历史脚本、
+   §70.62 基线靠它逐位复现）。**双口径是故意的**。
+5. 前端仍未暴露这些输入（扫描分页的参数面板只有 folds / top_n / freq）——本次只让
+   默认值对齐量产口径。
+
+### 五、纪律
+
+- **61 「页面族」比「页面」大**：修完一个入口的口径缺陷，必须把**同一页面/同一路由族
+  里的所有入口**列出来逐一对齐（FB 修了 run/compare，本条补 sweep 的两个因子模式）。
+  验收动作是 `grep <参数名> <入口文件>`，不是「我以为只有主回测那个按钮」。
+- **62 同一页面内相邻分页给出不同净值 = 缺陷，不管哪个"更好"**：本条两折的差值方向
+  都翻了，正因为方向不稳，才不能用「哪个读数高就用哪个」来选，只能统一成一套。
+  凡「两个 tab 都能跑同一个策略」，两个 tab 的交易规则必须同源。
+
+### 六、回归
+
+`tests/test_walkforward_knobs.py`（6 项）：
+
+1. `test_walkforward_defaults_are_production_knobs`：两个函数的默认值等于配置中心，
+   且与 `EngineGateCriteria()` 同值；
+2. `test_every_walkforward_engine_call_forwards_the_knobs`（AST 结构守卫）：
+   `core/walkforward.py` 里 3 处 `run_backtest` 全部带 `buffer_ratio` / `no_trade_band`；
+3. `test_rolling_train_and_test_share_the_same_rules`：monkeypatch 引擎后核对
+   **训练段与测试段拿到的旋钮相同**（防止「用 A 规则挑参数、用 B 规则报指标」）；
+4. `test_walk_forward_factor_forwards_knobs`：单折扫描也真的透传；
+5. `test_sweep_request_has_entry_and_router_forwards`：请求模型有入口且默认对齐，
+   路由两个分支都写 `buffer_ratio=req.buffer_ratio` / `no_trade_band=req.no_trade_band`；
+6. `test_paper_rebalance_exposes_knobs_without_changing_default`：模拟盘透传两个旋钮，
+   同时 `DEFAULT_RISK` 里**不许**出现这两个键（默认不变的结构保证）。
