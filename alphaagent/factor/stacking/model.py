@@ -18,6 +18,34 @@ ModelKind = Literal["ridge", "lgbm"]
 
 _MODEL_KINDS = ("ridge", "lgbm")
 
+RIDGE_MIN_FEATURE_COVERAGE = 0.80
+"""ridge 腿的缺失填充门槛（2026-12-06）。
+
+背景：特征已按日截面 zscore，NaN 的语义是「该票当日没有这个特征」。旧口径要求
+**全部特征有限**才参与 ridge 拟合/预测，56 个特征时联合覆盖率掉到 4% 量级
+（实测 1 例：`both` 模式 ridge 折内 n_train=76,975 / lgbm=1,827,112）⇒ 名义上是
+Ridge+LGBM 集成，实际 96% 的票只有 LGBM 打分，ridge 的强正则那一半等于不存在。
+
+新口径：缺失填 **0**（截面 zscore 下 0 = 当日截面中位，是有序数意义的填充，
+不是凭空造值），只按**覆盖率**剔除样本——单行有限特征占比低于该门限的行不参与
+拟合也不出预测。调大 ⇒ 更接近旧行为（更干净但样本更少）；调小 ⇒ 覆盖更广但
+填充噪声变多。改这个值 = 改口径，训练与推理（serve._predict_group）必须同值。
+"""
+
+
+def ridge_fill(feature_matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """ridge 的缺失处理：返回 (可用行掩码, 缺失填 0 的特征矩阵)。
+
+    特征矩阵列为 0（无特征）时视为全部可用，原样返回。
+    """
+    if feature_matrix.ndim != 2 or feature_matrix.shape[1] == 0:
+        return np.ones(feature_matrix.shape[0], dtype=bool), feature_matrix
+    finite = np.isfinite(feature_matrix)
+    mask = finite.mean(axis=1) >= RIDGE_MIN_FEATURE_COVERAGE
+    if finite.all():
+        return mask, feature_matrix
+    return mask, np.where(finite, feature_matrix, 0.0).astype(feature_matrix.dtype, copy=False)
+
 
 class _LgbmBag:
     """多 seed LightGBM bagging：N 个不同种子模型的预测均值（2026-11-28）。
@@ -254,7 +282,6 @@ def fit_predict_walkforward(
     oos_pred = np.full(n_rows, np.nan, dtype=np.float32)
     date_np = pd.to_datetime(pd.Series(dates)).to_numpy()
     report: list[dict] = []
-    require_finite = kind == "ridge"
     weight_acc: list[np.ndarray] = []
     contrib_acc: list[dict] = []
     for fold in folds:
@@ -262,12 +289,18 @@ def fit_predict_walkforward(
         if train_day_mask is not None:
             train_mask = train_mask & train_day_mask
         valid = train_mask & np.isfinite(label)
-        if require_finite and feature_matrix.shape[1]:
-            valid &= np.isfinite(feature_matrix).all(axis=1)
+        ridge_rows = None
+        if kind == "ridge":
+            # 缺失填 0（截面中位）+ 覆盖率门限，见 ridge_fill 的 docstring。
+            ridge_rows, X_use = ridge_fill(feature_matrix)
+        else:
+            X_use = feature_matrix
+        if ridge_rows is not None:
+            valid &= ridge_rows
         oos_mask = np.isin(date_np, fold.oos_dates.to_numpy())
         oos_ok = oos_mask & np.isfinite(label)
-        if require_finite and feature_matrix.shape[1]:
-            oos_ok &= np.isfinite(feature_matrix).all(axis=1)
+        if ridge_rows is not None:
+            oos_ok &= ridge_rows
         if valid.sum() < 100 or oos_ok.sum() == 0:
             report.append({
                 "oos_start": str(fold.oos_dates.min().date()),
@@ -277,7 +310,7 @@ def fit_predict_walkforward(
             })
             continue
         model = make_model(kind, n_seeds=n_seeds)
-        model.fit(feature_matrix[valid], label[valid])
+        model.fit(X_use[valid], label[valid])
         if collect_diagnostics and feature_names and feature_matrix.shape[1]:
             try:
                 if kind == "ridge":
@@ -291,7 +324,7 @@ def fit_predict_walkforward(
                     weight_acc.append(raw_w / total)
             except Exception:  # noqa: BLE001 — 权重采集失败不影响训练主流程
                 pass
-        pred = np.asarray(model.predict(feature_matrix[oos_ok]), dtype=np.float32)
+        pred = np.asarray(model.predict(X_use[oos_ok]), dtype=np.float32)
         oos_pred[oos_ok] = pred
         metrics = _fold_metrics(
             pred, label[oos_ok], pd.Series(date_np[oos_ok])
@@ -307,7 +340,7 @@ def fit_predict_walkforward(
         # ── 置换贡献：逐特征打乱 OOS 行后重预测，IC / Sharpe / 回撤 三口径下降量 ──
         if collect_diagnostics and feature_names and feature_matrix.shape[1] and metrics.get("ic_mean") is not None:
             rng = np.random.default_rng(20260907)
-            Xo = feature_matrix[oos_ok]
+            Xo = X_use[oos_ok]
             yo = label[oos_ok]
             do = pd.Series(date_np[oos_ok])
             base_ic = float(metrics["ic_mean"])
