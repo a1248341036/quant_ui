@@ -12,38 +12,33 @@ import pytest
 from alphaagent.data.adapters import cnequity
 
 
+# 缺列场景固定用这两列（`funda_` 家族，用于触发「有 funda_ 列但残缺」的旧语义）
+_DEFICIENT_COLUMNS = ("funda_ocf", "funda_netprofit_yoy")
+
+
 def _make_panel(*, complete: bool, with_funda: bool = True) -> pd.DataFrame:
+    """哨兵夹具：列集合**从真源派生**，不再手挑。
+
+    手挑清单必然漏第 N+1 个（纪律 102）：`rc_eps_y` 加进
+    `_FUNDAMENTAL_SENTINEL_COLUMNS` 之后，本夹具仍只给 13 列，于是「完整面板」
+    被判定缺 `rc_eps_y`、四项哨兵测试集体变红，而它们本该守护的正是「新增哨兵
+    立刻被校验到」这件事。⇒ 完整夹具 = 真源集合本身。
+    """
     idx = pd.MultiIndex.from_product(
         [pd.to_datetime(["2024-01-02", "2024-01-03"]), ["000001.SZ", "000002.SZ", "000003.SZ"]],
         names=["datetime", "instrument"],
     )
-    cols = {
-        "close": 1.0,
-        "holder_count_chg_pct": 0.1,
-        "dt_net_buy_90d": 2.0,
-        # v4 新增插件哨兵列（fundamental 家族开关关闭时同样存在）
-        "mgn_balance": 1.0,
-        "inst_count": 1.0,
-        "th_top10_pct": 1.0,
-        "exp_net_profit": 1.0,
-        "ds_days_since_actual": 1.0,
-        "div_cash_div": 1.0,
-    }
+    sentinels = set(cnequity._FUNDAMENTAL_SENTINEL_COLUMNS)
     if with_funda:
-        base = {
-            "funda_total_assets": 1.0,
-            "funda_net_profit": 1.0,
-            "funda_ocf": 1.0,
-            "funda_netprofit_yoy": 1.0,
-            # v9 新增（fina_indicator）：同时是哨兵列，缺它即视为残缺面板
-            "funda_ebitda": 1.0,
-        }
+        cols = set(sentinels)
         if not complete:
-            base.pop("funda_ocf")
-            base.pop("funda_netprofit_yoy")
-        cols.update(base)
+            cols -= set(_DEFICIENT_COLUMNS)
+    else:
+        # 基本面开关关闭：没有任何 funda_ 列（非 funda_ 哨兵列照旧存在）
+        cols = {c for c in sentinels if not c.startswith("funda_")}
+    cols.add("close")
     n = len(idx)
-    return pd.DataFrame({c: [v] * n for c, v in cols.items()}, index=idx)
+    return pd.DataFrame({c: [1.0] * n for c in sorted(cols)}, index=idx)
 
 
 def test_missing_funda_sentinels_complete_panel() -> None:
@@ -64,6 +59,18 @@ def test_missing_funda_sentinels_requires_ebitda() -> None:
     """v9 新增列 funda_ebitda 必须是哨兵：只缺它也算残缺（否则缺列面板会被静默命中）。"""
     panel = _make_panel(complete=True).drop(columns=["funda_ebitda"])
     assert cnequity._missing_funda_sentinels(panel) == frozenset({"funda_ebitda"})
+
+
+def test_fixture_covers_every_declared_sentinel() -> None:
+    """夹具必须覆盖真源声明的每一列（否则下面那条守卫会静默失效）。"""
+    assert set(_make_panel(complete=True).columns) >= set(cnequity._FUNDAMENTAL_SENTINEL_COLUMNS)
+
+
+@pytest.mark.parametrize("column", sorted(cnequity._FUNDAMENTAL_SENTINEL_COLUMNS))
+def test_every_declared_sentinel_is_enforced(column: str) -> None:
+    """逐个哨兵单独抽掉都必须被报出——新增哨兵无需再改测试（纪律 102）。"""
+    panel = _make_panel(complete=True).drop(columns=[column])
+    assert cnequity._missing_funda_sentinels(panel) == frozenset({column})
 
 
 @pytest.fixture()
