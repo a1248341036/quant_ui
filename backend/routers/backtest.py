@@ -251,6 +251,40 @@ class BacktestRequest(BaseModel):
     position_scale: float = 1.0
 
 
+# 归档用的「执行口径」字段（缺陷 FG）。列进来的唯一理由：它们**真的进了引擎、
+# 会改净值**，而修前 `save_run(params=...)` 只记选股输入（universe/top_n/freq…）
+# ⇒ 两条净值不同的 run 在记录表里带同一个 params，历史读数事后无法复现、
+# 更无法判断某条旧记录是「哪套交易规则」跑出来的（CQ/CY/DL 的同型问题）。
+_CALIBER_FIELDS = (
+    # 调仓规则（FB/FC）
+    "buffer_ratio", "no_trade_band", "sell_down_to_target", "weight_band",
+    "max_swaps", "reject_fallback", "position_scale",
+    # 成交与限价（EQ/ED 判定依赖它）
+    "limit_flags", "slippage_bps", "max_participation", "lot_size",
+    # 成本
+    "buy_cost", "sell_cost", "spread_bps", "min_commission",
+    # 其他会影响净值的选股/资金约束
+    "cash_mode", "max_weight", "industry_cap", "industry_neutral",
+    "risk_neutral",
+)
+
+# `None` 在多个字段上本身是合法取值（`max_weight=None` = 不设上限、
+# `spread_bps=None` = 用成本默认）⇒「端点没暴露这个字段」必须用**另一个标记**，
+# 否则归档里两件事同形（纪律 54 的同型坑）。
+_CALIBER_UNSUPPORTED = "端点不支持"
+
+
+def _archive_caliber(req) -> dict:
+    """执行口径快照，供 `save_run(params=...)` 展开（缺陷 FG）。
+
+    四个请求模型的字段集不同（`CompareRequest` 没有 `position_scale`/
+    `max_swaps`/`reject_fallback`，`SweepRequest` 只有两个调仓旋钮），
+    所以统一走 `getattr(req, k, 标记)`，不要在调用点逐个写 `req.xxx`
+    —— 那正是 FB/FC/FF 反复出错的形态。
+    """
+    return {k: getattr(req, k, _CALIBER_UNSUPPORTED) for k in _CALIBER_FIELDS}
+
+
 class CompareRequest(BaseModel):
     universe: str = "科技TMT"
     strategies: list[str] = ["低换手冷门", "反转 20 日", "低波动"]
@@ -591,6 +625,8 @@ def backtest(req: BacktestRequest):
             "industry_neutral": industry_neutral,
             "use_financial": req.use_financial,
             "risk_neutral": req.risk_neutral,
+            # 执行口径（缺陷 FG）：不记下来，这条记录事后无法复现。
+            **_archive_caliber(req),
         },
         metrics=metrics,
         bench_metrics=bench_metrics,
@@ -752,6 +788,9 @@ def backtest_compare(req: CompareRequest):
             "exclude_kechuang": req.exclude_kechuang,
             "affordable": req.affordable, "amount_q": req.amount_q,
             "warmup_days": req.warmup_days,
+            # 执行口径（缺陷 FG）：对比页同样必须记，否则「哪个策略好」
+            # 是在一套不可追溯的交易规则上比出来的。
+            **_archive_caliber(req),
         },
         bench_metrics=bench_metrics,
         nav=[{"name": it["name"], "points": it["nav"]} for it in items],
@@ -1143,6 +1182,10 @@ def sweep(req: SweepRequest):
                 "capital": req.capital, "folds": req.folds,
                 "short_list": req.short_list, "long_list": req.long_list,
                 "top_n": req.top_n,
+                # 池与预热天数（缺陷 FF 新增字段）+ 执行口径（缺陷 FG）
+                "universe": req.universe, "warmup_days": req.warmup_days,
+                "exclude_kechuang": req.exclude_kechuang,
+                **_archive_caliber(req),
             },
             summary={
                 "mode": "event", "n_combos": len(summary),
@@ -1176,6 +1219,9 @@ def sweep(req: SweepRequest):
                 "capital": req.capital, "folds": req.folds,
                 "short_list": req.short_list, "long_list": req.long_list,
                 "top_n": req.top_n,
+                "universe": req.universe, "warmup_days": req.warmup_days,
+                "exclude_kechuang": req.exclude_kechuang,
+                **_archive_caliber(req),
             },
             summary={
                 "mode": "rolling_event", "n_windows": len(windows),
@@ -1212,6 +1258,9 @@ def sweep(req: SweepRequest):
                 "top_n_list": req.top_n_list, "freq_list": req.freq_list,
                 "buffer_ratio": req.buffer_ratio,
                 "no_trade_band": req.no_trade_band,
+                "universe": req.universe, "warmup_days": req.warmup_days,
+                "exclude_kechuang": req.exclude_kechuang,
+                **_archive_caliber(req),
             },
             summary={
                 "mode": "rolling", "strategy": req.strategy,
@@ -1247,6 +1296,9 @@ def sweep(req: SweepRequest):
             "top_n": req.top_n,
             "buffer_ratio": req.buffer_ratio,
             "no_trade_band": req.no_trade_band,
+            "universe": req.universe, "warmup_days": req.warmup_days,
+            "exclude_kechuang": req.exclude_kechuang,
+            **_archive_caliber(req),
         },
         summary={
             "mode": "factor", "strategy": req.strategy,
