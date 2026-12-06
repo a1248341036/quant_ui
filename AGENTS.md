@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **122 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **123 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16.6k 行，§1–§70.73）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.0k 行，§1–§70.74）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -637,6 +637,34 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **未做**：`composite` 的成分权重（`am20.rank + vol20.rank`）不变，只改 `vol20` 的坐标。
   复现 `artifacts\_tmp\probe_ev_factor_adj.py`（因子值层）、`probe_ev_engine.py`（两窗 A/B）；
   回归 `tests/test_engine_factor_adjfactor.py`（8 项）。
+
+- **风险模型的截面 z 多除一次「名数」，风格暴露退化成三值变量（§70.74，缺陷 EW；2026-12-06 已修）**：
+  `core/risk_model.py::_standardize` 原写 `sd = sqrt(sq/(cnt−1)) / cnt`（**标准差又除了一次名数**）
+  ⇒ z 被放大 **cnt 倍**，紧随的 `_winsorize(±3)` 把 **99.9%** 的格子压成 ±3 ⇒ 暴露矩阵变成
+  `{−3,0,+3}` 三值符号表，而 `neutralize`（风险中性化选股）、`factor_returns`（逐日截面 OLS）、
+  `covariance_from_exposures`+`portfolio_risk_attribution`（风险归因）、面板 `style_state` 列
+  （`state_conditional_ic` 分组键）**全部建在这个残骸上**。本项目第一处**纯数学实现错误**：
+  下游全不报错、读数看着正常、被消费的量已无信息量。
+  **取证**（α 缓存 864 日 × 5,370 票）：截尾占比 **99.93%~99.96% → 0.47%~2.11%**、单日截面
+  取值数 **4~10 → 1,264~5,050**、`factor_returns` β 尺度差 **3.4~5.4 倍**（逐日相关仅
+  0.75~0.95）、`neutralize(mom20)` 残差 **std 0.0874→0.0330、IC 均值 −0.0134→+0.0766（方向翻转）**、
+  归因旧读数 `specific 0.963`+风格加总 <4%（新 `0.772` + 波动 0.098/换手 0.069/流动性 0.048）、
+  `style_state` 驱动量 std **×3.65**、canonical 状态码 **10.09% 的交易日换码**（`2→1` 56 天）。
+  **修复**：ddof=1 且不再除名数（`cnt≤1` 给 NaN、`sd<1e-12` 归一 1.0），`_winsorize` 不动
+  （修好分母后它才是设计里的 3σ 剔除）；同链路顺手修收益坐标——归因原先硬取 `prep["o2o"]`
+  而净值走 c2c（EJ 之后的同型漏项），新增 `result._risk_return_matrix(cfg, prep)`（现金支路 +
+  close 基准 → c2c，权重连续支路仍 o2o）。**默认回测读数不变**（`risk_neutral` 默认 False，
+  `_X_risk` 只在 `risk_neutral and industry_map` 时构建）；受影响的是风险中性化选股、风险归因、
+  面板 `style_state`、三个分析脚本。**三条纪律**：①标准化写完立刻查 `std(z)≈1` 与「截尾后
+  不同取值数」，比任何净值 A/B 都快；②`_winsorize` 这类压制器把上游错误变成静默错误
+  （「99% 落在阈值上」是上游尺度错了，不是特征没区分度）；③派生状态列被跨模块消费时，
+  它的定义错误=多处口径错误，按「全库重交付」对待。
+  **未做**：面板缓存 `style_state` 仍是旧代码算的（需下一轮重建才生效）；
+  `covariance_from_exposures` 的 `X_mean` 时序均值近似；`style_state.py` 的 `mom20`/`vol20`
+  仍建在原始价上（EC 家族）。
+  复现 `artifacts\_tmp\probe_ew_risk_std.py`（暴露/β/中性化/归因/`style_state` 五段）、
+  `probe_ew_entry.py`（引擎入口，`risk_neutral=True` ⇒ 归因 9 项求和 1.000000）；
+  回归 `tests/test_risk_model_standardize.py`（9 项）。
 
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/

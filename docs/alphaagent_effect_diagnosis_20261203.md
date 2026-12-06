@@ -16825,3 +16825,132 @@ raw 臂 = 现在实现，corp 臂 = `close × adjfactor`。
 10 转 10 在 `mom20` 里不再是 −50% / `vol20` 不再被跳空抬高 / `brk20` 不再假破位 /
 参数化 `ma_cross5_10` 与内置因子同一坐标 / 引擎入口真的把 adjfactor 传进 `build_factor_frames` /
 引擎内抓到的 `mom20` 在送转日为 0 / 面板缺 adjfactor 时退回原始价且跑得完。
+
+## §70.74 缺陷 EW：风险模型的截面 z 多除一次「名数」，风格暴露退化成三值变量（2026-12-06）
+
+### 一、定位
+
+`core/risk_model.py::_standardize` 是轻量 Barra 暴露链路的最后一步：逐日截面
+`z = (x − mean) / std`。原实现写成
+
+```python
+sd = np.sqrt(sq / np.maximum(cnt - 1.0, 1.0)) / cnt      # ← 末尾又除了一次 cnt
+```
+
+即**把已经算好的样本标准差再除以名数**，`z` 被放大 **cnt 倍**。紧随其后的
+`_winsorize(z, ±3)` 于是把几乎全部格子压成 ±3：暴露矩阵不是「风格暴露」，而是
+**{−3, 0, +3} 的三值符号表**。而 `neutralize`（风险中性化）、
+`factor_returns`（逐日截面 OLS 的回归元）、`covariance_from_exposures` +
+`portfolio_risk_attribution`（风险归因）、面板 `style_state` 列（`state_conditional_ic`
+的分组依据）**全部建在这个残骸上**。
+
+这是本项目第一处**纯数学实现错误**（前面的 EC/EQ/EP/ES/EU/EV 都是口径选错），
+特征是「下游全都不报错、读数看着正常、但被消费的量已经没有信息量」。
+
+### 二、机制
+
+1. 截面 z 的量纲是「多少个标准差」，被乘上名数后与任何阈值都不再可比；
+   `_winsorize(±3)` 的设计意图是剔除 3σ 离群，实际变成「保留符号」。
+2. 三值化之后，`neutralize` 的回归元只有三个取值 ⇒ 回归矩阵近乎秩亏，
+   残差被压得远比应有值小（下面实测 std 只有修复后的 1/2.6），
+   **看起来「中性化很有效」其实是把信息一起删掉**。
+3. 逐日 OLS 的 β 变成「三值变量的拟合系数」，`factor_returns` 的 β 尺度错位
+   ⇒ 因子协方差矩阵、因子收益序列、归因占比全部失真。
+4. 由于 `neutralize` 用 `rank` 之外还吃暴露，三值化还会让**并列名次**大量增加
+   （单日截面只有 4~10 个不同取值），任何「按暴露分位」的下游都退化成粗分组。
+
+### 三、取证
+
+数据：α 面板缓存 `panel_v11_3af83473db603745_all`，2023-04-03~2026-11-20、
+**864 个交易日 × 5,370 只票**；「buggy 臂」用 monkeypatch 换回旧 `_standardize`，
+其余全部同源（口径守卫：同一份 `close`/`amount`/`turn20`/`mom20`/`vol20`）。
+
+| 风格 | 截尾占比（abs(X) 恰为 3）旧 → 新 | 单日截面不同取值数 旧 → 新 |
+|---|---|---|
+| liquidity | 99.96% → 0.47% | 4~10 → 1,264~5,050 |
+| momentum | 99.93% → 1.50% | 同上 |
+| volatility | 99.95% → 1.62% | 同上 |
+| turnover | 99.95% → 2.11% | 同上 |
+| value | 99.95% → 1.47% | 同上 |
+| quality | 99.36% → 2.05% | 同上 |
+
+修复后各风格 `std` 落在 **0.70~0.99**（旧值 2.78~2.99，且是被 ±3 截顶后的残值）。
+
+`factor_returns` 的 β 波动尺度（新/旧，逐日截面 std）：**volatility ×5.41、
+turnover ×4.62、momentum ×4.59、liquidity ×4.11、quality ×3.71、value ×3.40**；
+逐日 β 序列新旧相关只有 **0.7525（turnover）~0.9458（momentum）**；
+特异方差均值比 0.93（⇒ 特异项本来就与暴露无关，变的是因子项）。
+
+`neutralize(mom20)`（可比格 1,390,329 个）：残差 std **0.0874 → 0.0330**、
+`corr(原始, 残差)` **0.6114 → 0.2307**、残差 IC 均值 **−0.0134 → +0.0766**
+（原始 `mom20` IC 均值 −0.0795）⇒ **中性化残差的预测方向整体翻转**。
+这是本次最直接的后果读数：`risk_neutral=True` 买入的是「反向动量」，
+而且它看起来「中性化得特别干净」。
+
+风险归因（末日按 `mom20` 取 top10 等权，9 项风格 + 行业 + specific）：
+旧 `specific 0.963 / liquidity 0.027 / momentum 0.010 / turnover −0.002`；
+新 `specific 0.772 / volatility 0.098 / turnover 0.069 / liquidity 0.048`
+⇒ 旧读数把**几乎全部风险都记在特质项、风格项加总不到 4%**，
+新读数给出可解释的风格结构（小盘 / 高换手 / 高波动）。
+
+`style_state` 驱动量（`value − growth` 暴露差）：std **0.000922 → 0.003364（×3.65）**、
+新旧相关 **+0.8791**、符号一致率 0.8409；canonical 状态码逐日同码率 **0.8991**
+（743 个可比交易日里 **75 天不同码**：`2→1` 56 天、`4→3` 11 天、`1→2` 8 天）
+⇒ **面板 `style_state` 列约 10% 的交易日换了状态**，而它是
+`state_conditional_ic` 的分组键。
+
+### 四、影响面
+
+- **默认回测读数不变**：`risk_neutral` 默认 **False**（`core/engine/config.py:64`），
+  `_X_risk` 只在 `risk_neutral and industry_map` 时才构建（`factor_matrix.py:173`）
+  ⇒ 四窗口基线（§70.62）、换手/成本、超额的净值层读数**逐位不受影响**。
+- **受影响的四处**：①`risk_neutral=True` 的选股（上面那条 IC 翻转）；
+  ②`risk_attribution`（风格占比被 specific 吞掉）；③面板 `style_state` 列
+  （→ `state_conditional_ic`、rotation 分析）；④分析脚本
+  （`scripts/analyze_ml_score_exposure.py`、`scripts/rotation_phase1_validation.py`、
+  `scripts/ml_weekly_ops.py` 的暴露画像段）。
+- **存量读数不可换算**：三值化是**非线性**变换，β 与占比都无法反推，只能重跑。
+
+### 五、修复
+
+1. `core/risk_model.py::_standardize`：`sd = sqrt(sq / max(cnt−1, 1))`（ddof=1，不再除名数），
+   `cnt ≤ 1` 的行返回 NaN、`sd < 1e-12` 归一为 1.0（常数行不放大）。
+   `_winsorize(±3)` **不动**——修好分母后它才是设计意图里的 3σ 剔除（截尾占比 0.5%~2%）。
+2. `core/engine/result.py`：顺手修同链路的**收益坐标**——风险归因的输入原先硬取
+   `prep["o2o"]`，而净值走 c2c（`bench_basis_cash` 默认 `"close"`，缺陷 EJ）⇒
+   归因与净值两个边界。新增 `_risk_return_matrix(cfg, prep)`：
+   现金支路 + close 基准 → `prep["c2c"]`，否则 `prep["o2o"]`（权重连续支路本来就是 o2o，
+   `simulate.py:53/:172-176`）。`_finalize_result` 里那行未使用的 `o2o = prep["o2o"]` 删除。
+
+入口取证（`artifacts\_tmp\probe_ew_entry.py`，合成面板 200 天 × 120 票 × 5 行业）：
+`risk_neutral=True` ⇒ `risk_attribution` 9 项、求和 **1.000000**、
+`specific 0.606`、最大风格 `ind_IND2 +0.291`；`risk_neutral=False` ⇒ `None`（与旧一致）。
+
+### 六、纪律
+
+1. **标准化 / 截面变换写完立刻查两条量**：`std(z) ≈ 1`、截尾后不同取值数 ≥ 名数的一个可观比例。
+   任一条不成立就说明下游吃的是残骸——这两个检查比任何净值 A/B 都快。
+2. **`_winsorize` 这类「压制器」会把上游错误变成静默错误**：它不报错、只削峰；
+   看到「某特征 99% 落在阈值上」就是上游尺度错了，不是特征本身没有区分度。
+3. **一列「派生状态」被跨模块消费时，它的定义错误 = 多处口径错误**：
+   `style_state` 一列同时喂 `state_conditional_ic`、rotation、ML 周报，
+   改它要按「全库重交付」对待（缓存列必须重建）。
+4. 与 ㉞ 同族：**归因的收益坐标必须与净值同边界**，否则「各项占比加总 = 1」这个
+   唯一可信度检查在口径错位下仍然成立（因为它是归一到自身的），查不出问题。
+
+### 七、未做
+
+- `covariance_from_exposures` 仍用**时序均值** `X_mean` 近似（`Σ = X̄ ΣF X̄' + diag(specific)`），
+  严格 Barra 是逐期 `X_t ΣF X_t'`；这是建模近似，不是本次的实现错误，量级待单独评。
+- 面板缓存的 `style_state` 列**仍是旧代码算出来的**，需要在下一轮面板重建时再生，
+  否则 `state_conditional_ic` / rotation 仍读旧分组。
+- `alphaagent/data/adapters/plugins/style_state.py:118-119` 的 `mom20`/`vol20`
+  仍建在原始 `close` 上（该适配器拿不到 `adjfactor`，属 EC 家族未做项）。
+
+### 八、回归
+
+`tests/test_risk_model_standardize.py`（9 项）：ddof=1 单位方差（旧实现给出 std = 名数）/
+截尾占比 < 1%（旧 99.85%）/ 名次保序 / 全 NaN 行与单名行不炸 /
+`build_exposures` 连续性（截尾占比 < 5%、不同取值 > 0.5×名数）/
+`neutralize` 残差与暴露正交（atol 1e-8）/ `factor_returns` 形状与归因求和 = 1 /
+`_risk_return_matrix` 在现金支路 + close 基准返回 c2c、权重连续支路返回 o2o。
