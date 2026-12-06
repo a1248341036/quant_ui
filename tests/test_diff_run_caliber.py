@@ -286,3 +286,98 @@ def test_matrix_cli_exit_zero_and_prints_cluster(tmp_path: Path, capsys) -> None
     out = capsys.readouterr().out
     assert "口径登记覆盖率" in out
     assert "同口径簇 1 个" in out
+
+
+# ---------------------------------------------------------------- 口径清点表（§70.155） ----------
+def _ml_report(**over) -> dict:
+    """ML 报告的形态：口径在顶层与 `gate` 标量里，**没有** `gate.ruler`。"""
+    gate = {"top_n": 10, "freq": "daily", "selection_mode": "pct",
+            "selection_pct": 0.1, "metrics": {"超额年化": 0.05},
+            "fee_caliber": {"sell_cost_basis": "statutory_schedule"}}
+    rep = {
+        "run_id": "ml1",
+        "folds": [{"train": "2023-01-01", "val": "2024-01-01"}],
+        "feature_names": ["a", "b", "c"],
+        "include_factors": ["f1", "f2"],
+        "scheme": "ml",
+        "eval_mode": "tuning",
+        "label_days": 5,
+        "panel_start": "2019-10-01",
+        "panel_end": "2026-11-30",
+        "mining_end": "2025-12-31",
+        "oos_ic_blended": 0.074,
+        "gate": gate,
+    }
+    rep.update(over)
+    return rep
+
+
+def test_train_section_gives_ml_reports_a_caliber() -> None:
+    """只读 `gate.ruler` 的版本会把 ML 报告判成「没有口径」（96 份里只有 8 份有 ruler）。"""
+    flat = D._flat(_ml_report())
+    assert flat["train"]["scheme"] == "ml"
+    assert flat["gate"]["top_n"] == 10
+    assert flat["train"]                       # 非空 ⇒ coverage 计到
+
+
+def test_ml_reports_with_same_top_level_knobs_are_comparable() -> None:
+    a = _ml_report()
+    b = _ml_report(run_id="ml2", oos_ic_blended=0.061)   # 只有读数不同
+    assert D.build_diff(a, b)["verdict"] == "same_caliber"
+
+
+def test_ml_reports_with_different_factor_sets_are_not_comparable() -> None:
+    """换因子集 = 换模型，读数不可同表；长度相同也必须能看出来（摘要而不是「3 项」）。"""
+    a = _ml_report()
+    b = _ml_report(feature_names=["a", "b", "d"])
+    diff = D.build_diff(a, b)
+    assert diff["verdict"] == "different_caliber"
+    assert any("feature_names" in n for n in diff["notes"])
+
+
+def test_digest_of_list_differs_even_when_length_matches() -> None:
+    assert D._digest([1, 2, 3]) != D._digest([1, 2, 4])
+    assert D._digest([1, 2, 3]) == D._digest([1, 2, 3])
+    assert D._digest("x") == "x"
+
+
+def test_missing_ruler_alone_is_not_unknown_caliber() -> None:
+    """`ruler` 两侧都缺而 `train` 都在 ⇒ 不是「口径未知」（旧版会判 unknown）。"""
+    a = _ml_report()
+    b = _ml_report(run_id="ml2")
+    diff = D.build_diff(a, b)
+    assert diff["verdict"] == "same_caliber"
+    assert not diff["absent"]
+
+
+def test_missing_fee_caliber_still_blocks_comparison() -> None:
+    """必记段不受上面那条影响：`fee_caliber` 缺 ⇒ 口径未知（决定净值、无替代来源）。"""
+    a = _ml_report()
+    b = _ml_report(run_id="ml2")
+    a["gate"].pop("fee_caliber")
+    b["gate"].pop("fee_caliber")
+    assert D.build_diff(a, b)["verdict"] == "unknown_caliber"
+
+
+def test_unknown_caliber_keys_flags_unclassified_top_level_key() -> None:
+    """清点表的守卫：上游新增一个决定读数的字段必须报出来，不能被静默当读数忽略。"""
+    rep = _ml_report()
+    assert D.unknown_caliber_keys(rep) == []
+    rep["brand_new_knob"] = 0.3
+    rep["gate"]["another_knob"] = 1
+    assert D.unknown_caliber_keys(rep) == ["brand_new_knob", "gate.another_knob"]
+
+
+def test_matrix_near_miss_points_at_the_closest_pair() -> None:
+    """差异键最少的那一对是「下一步该重跑哪两条」的答案，必须出现在输出里。"""
+    a = _ml_report()
+    b = _ml_report(run_id="ml2")
+    c = _ml_report(run_id="ml3", freq_hint=None)
+    c["gate"] = dict(c["gate"], freq="weekly", top_n=20)
+    flats = [(n, D._flat(r)) for n, r in (("a", a), ("b", b), ("c", c))]
+    matrix = D.comparability_matrix(flats)
+    count, left, right, keys = matrix["near_miss"][0]
+    assert {left, right} == {"a", "c"}
+    assert count == 2 and set(keys) == {"gate.freq", "gate.top_n"}
+    text = D.format_matrix(matrix)
+    assert "最接近可同表" in text

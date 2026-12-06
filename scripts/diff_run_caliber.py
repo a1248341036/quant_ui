@@ -11,7 +11,12 @@
     到底能不能比**。
 
 判读规则（唯一真源，别在别处再写一份）
-    · `ruler` / `eval_params` / `fee_caliber` 有差 ⇒ **口径不同**：读数可记录、
+    · **口径段由清点表驱动**（`TRAIN_KEYS` / `WINDOW_FROM_TOP` / `GATE_SCALAR_KEYS`，§70.155）：
+      ML 报告的口径在**顶层**（`folds`/`feature_names`/`scheme`/`time_isolation` …）与
+      `gate` 的标量里，`gate.ruler` 只有 8/96 份有。手挑字段会把「工具自己没读」当成
+      「语料没记」（纪律 102），`unknown_caliber_keys()` 就是那条守卫：出现既非口径、
+      又没被显式忽略的键，就把键名打到 stderr。
+    · `ruler` / `eval_params` / `fee_caliber` / `train` / `gate` 有差 ⇒ **口径不同**：读数可记录、
       不可同表、不可换算。
     · 某个口径段**两侧都缺** ⇒ **口径未知**（不是「相同」）：存量 run 不回填，
       只能重跑；判未知时同样禁止同表（纪律 163）。
@@ -42,6 +47,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from collections import Counter
@@ -51,8 +57,6 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ROOT = ROOT / "artifacts" / "alphaagent" / "stacking"
 
-# 口径段：这些键有差 ⇒ 读数不可比（§70.62 / 纪律 116「口径唯一真源」）
-CALIBER_SECTIONS = ("ruler", "eval_params", "fee_caliber")
 # 判定线段：口径相同但门槛不同 ⇒ `passed` 不可直接比
 THRESHOLD_SECTION = "thresholds"
 # 窗口段：裁决窗口不同 ⇒ 读数不可同表，但成因是「不同的窗口」不是「口径漂移」。
@@ -88,6 +92,48 @@ DERIVED_READING_KEYS = frozenset({
 })
 # 机器路径：跨 run 永远不同，参与比较只会制造噪声
 PATH_KEYS = frozenset({"nav_path"})
+
+# ---------------------------------------------------------------- 口径清点表（纪律 102） ----------
+# 为什么要有这张表：第一版 `_flat` 只读 `gate.ruler` / `gate.eval_params` / `gate.fee_caliber`
+# 三段，于是 96 份存量 report 里只有 8 份「有口径」、结论是「4560 对没有一对能同表」——
+# 那个结论有一半是**工具自己手挑字段**造成的：ML 报告的口径根本不在 `gate.ruler` 里，
+# 而在顶层（`folds` / `feature_names` / `include_factors` / `scheme` / `split_models` …）
+# 与 `gate` 的标量（`top_n` / `freq` / `selection_mode` / `selection_pct` / `capital`）。
+# 凡是「口径在哪」靠手挑字段回答的，必然漏第 N+1 个；正确形态是清点表 + 未分类告警。
+TRAIN_SECTION = "train"
+GATE_SCALAR_SECTION = "gate"
+# 只有这两段缺了才算「口径未知」：费用口径决定净值，`fee_caliber` 没有任何替代来源
+# （§70.152）。其余段按「至少一侧记了就比」处理，否则 ML run 之间永远判不了。
+REQUIRED_SECTIONS = ("fee_caliber",)
+
+# 顶层训练口径：96/96 份 report 都有其中一部分（实测见 §70.154 的 key 清点）
+TRAIN_KEYS = frozenset({
+    "scheme", "split_models", "blend_weight", "per_frequency", "served_model",
+    "folds", "feature_names", "include_factors", "n_features",
+    "sample_step_days", "time_isolation", "eval_mode", "blind_test_isolated",
+})
+# 顶层窗口描述：它们定义「这次实验在问哪个问题」，与 `ruler.window_*` 同类（纪律 164）
+WINDOW_FROM_TOP = ("panel_start", "panel_end", "mining_end", "label_days")
+# `gate` 里的标量口径：只在 `gate.ruler` 缺失时作后备（纪律 116：口径唯一真源）
+GATE_SCALAR_KEYS = frozenset({
+    "top_n", "freq", "selection_mode", "selection_pct", "capital", "n_folds",
+})
+# 读数／明细／LLM 文本：跨 run 有差是正常的，**不参与口径判定**
+IGNORED_TOP_KEYS = frozenset({
+    "run_id", "oos_ic_blended", "fold_metrics", "decay_table", "feature_weights",
+    "feature_contribution", "subset_curve", "score_smooth", "scheme_compare",
+    "scheme_label", "dropped", "multi_path", "screening", "coverage",
+    "judgement_resolution", "judgement_significance", "isolation",
+    "llm_recommendation", "llm_summary", "llm_summary_error", "gate",
+})
+IGNORED_GATE_KEYS = frozenset({
+    "enabled", "passed", "fail_reasons", "diagnostics", "metrics", "bench_metrics",
+    "capital", "thresholds", "ruler", "eval_params", "window",
+    "top_n", "freq", "selection_mode", "selection_pct", "n_folds",
+})
+
+# 口径段（由上面的清点表派生，不再手挑）：任一键有差 ⇒ 读数不可比
+CALIBER_SECTIONS = ("ruler", "eval_params", "fee_caliber", TRAIN_SECTION, GATE_SCALAR_SECTION)
 
 _MISSING = object()
 
@@ -152,6 +198,18 @@ def _split_mixed(sec: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], d
     return knobs, window, derived
 
 
+def _digest(value: Any) -> Any:
+    """列表/字典型口径压成「长度#摘要」：`[384 项]` 做差只能看出长度变了。
+
+    `feature_names` / `include_factors` / `folds` / `time_isolation` 都是这种形态，
+    只比长度会漏「换了两个因子、名数不变」这一类真实口径漂移。
+    """
+    if not isinstance(value, (list, tuple, dict)):
+        return value
+    blob = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return f"{len(value)}#{hashlib.sha1(blob.encode('utf-8')).hexdigest()[:12]}"
+
+
 def _flat(rep: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """把两份 report 压成同一层：段名 -> {键: 值}。
 
@@ -162,13 +220,22 @@ def _flat(rep: dict[str, Any]) -> dict[str, dict[str, Any]]:
     `ruler` / `eval_params` 里的窗口描述与派生读数被拆到 `window` / `ruler_derived`
     两段（§70.153，纪律 164）：前者的差异是「不同裁决窗口」，后者的差异是「读数」，
     两者都不是口径旋钮，混在 `ruler` 里会让工具的结论失真。
+
+    顶层训练口径进 `train` 段、`gate` 标量口径进 `gate` 段（见口径清点表）：
+    只读 `gate.ruler` 会让 ML 报告被判成「没有口径」，那是工具的手挑字段缺陷。
     """
     gate = _gate(rep)
     out: dict[str, dict[str, Any]] = {}
     for name in (*CALIBER_SECTIONS, THRESHOLD_SECTION, *READING_SECTIONS):
         sec = gate.get(name)
         out[name] = dict(sec) if isinstance(sec, dict) else {}
-    window: dict[str, Any] = {}
+    out[TRAIN_SECTION] = {k: _digest(rep[k]) for k in TRAIN_KEYS if k in rep}
+    # `gate` 标量只在 `ruler` 缺失时作后备：两处都记会有同一个旋钮的两行差（纪律 116）
+    out[GATE_SCALAR_SECTION] = ({} if out["ruler"] else
+                                {k: gate[k] for k in GATE_SCALAR_KEYS if k in gate})
+    window: dict[str, Any] = {k: rep[k] for k in WINDOW_FROM_TOP if k in rep}
+    if isinstance(gate.get("window"), dict):
+        window.update(gate["window"])
     derived: dict[str, Any] = {}
     for name in ("ruler", "eval_params"):
         knobs, win, der = _split_mixed(out[name])
@@ -179,6 +246,19 @@ def _flat(rep: dict[str, Any]) -> dict[str, dict[str, Any]]:
     out[DERIVED_SECTION] = derived
     out["meta"] = {k: rep[k] for k in META_KEYS if k in rep}
     return out
+
+
+def unknown_caliber_keys(rep: dict[str, Any]) -> list[str]:
+    """清点表的守卫（纪律 102）：report 里出现「既不是口径、也没被显式忽略」的键就报出来。
+
+    没有这条守卫，下次上游给 report 加一个决定读数的字段（比如新的样本切法），
+    工具会**静默**把它当读数忽略掉，然后照旧给出 `same_caliber`。
+    """
+    top = set(rep) - IGNORED_TOP_KEYS - TRAIN_KEYS - set(WINDOW_FROM_TOP) \
+        - set(META_KEYS) - {"gate"}
+    gate = set(_gate(rep)) - IGNORED_GATE_KEYS - set(CALIBER_SECTIONS) \
+        - {THRESHOLD_SECTION, *READING_SECTIONS, GATE_SCALAR_SECTION}
+    return sorted(top) + [f"gate.{k}" for k in sorted(gate)]
 
 
 def diff_section(a: dict[str, Any], b: dict[str, Any]) -> list[tuple[str, Any, Any]]:
@@ -214,8 +294,11 @@ def unknown_sections(flat_a: dict[str, dict[str, Any]],
     为什么必须单独一条：存量 96 份 report 里 `fee_caliber` 恒缺（§70.152 之前没落过），
     两侧都是 `{}` ⇒ 逐键做差得到「无差异」⇒ 判成 `same_caliber`，
     把「没人记过」读成「两边一致」。这正是本工具存在的那个病（纪律 161）。
+
+    只对 `REQUIRED_SECTIONS` 判：`fee_caliber` 决定净值且无替代来源，缺它就是不知道；
+    而 `ruler` 缺 + `train` 有是**正常形态**（ML 报告的口径在顶层），不能据此判未知。
     """
-    return [s for s in CALIBER_SECTIONS if not flat_a.get(s) and not flat_b.get(s)]
+    return [s for s in REQUIRED_SECTIONS if not flat_a.get(s) and not flat_b.get(s)]
 
 
 def one_side_absent(flat_a: dict[str, dict[str, Any]],
@@ -257,6 +340,14 @@ def verdict(diffs: dict[str, list[tuple[str, Any, Any]]],
             "（§70.62 纪律；换算会把窗口内送转/ST/基准边界混成常数偏移）")
         return "different_caliber", notes
     if one_side:
+        absent = unknown_sections(flat_a or {}, flat_b or {})
+        if absent:
+            notes.append(f"必记口径段两侧都缺：{', '.join(absent)} ⇒ **口径未知**，"
+                         "既不能判同口径也不能判不同口径")
+            notes.append(
+                "结论：**口径未知** ⇒ 不得同表、也不得下「哪个更好」的结论；"
+                "存量 run 不回填（§70.152 / 纪律 163），要判只能重跑并落全口径段")
+            return "unknown_caliber", notes
         notes.append(f"口径段只有一侧有：{', '.join(one_side)}"
                      "（另一侧整段没落盘）⇒ **不是「口径不同」，是「无从比较」**")
         notes.append(
@@ -340,11 +431,14 @@ def comparability_matrix(flat_list: list[tuple[str, dict[str, dict[str, Any]]]])
     跨簇的读数不是「差不多」，是**不可换算**（§70.62）。
 
     `key_counts` 是行动项：口径不同时最常差的那几个键，就是「要对齐什么才能比」。
+    `near_miss` 是同一件事的个体版：差异键最少的那几对，只要把那两三个键对齐，
+    就能凑出第一个可同表的簇（存量语料里这个列表是「下一步该重跑哪两条」的答案）。
     """
     codes: dict[tuple[str, str], str] = {}
     key_counts: Counter[str] = Counter()
     absent_counts: Counter[str] = Counter()
     coverage: Counter[str] = Counter()
+    near_miss: list[tuple[int, str, str, tuple[str, ...]]] = []
     for _name, flat in flat_list:
         for section in CALIBER_SECTIONS:
             if flat.get(section):
@@ -360,14 +454,19 @@ def comparability_matrix(flat_list: list[tuple[str, dict[str, dict[str, Any]]]])
             code, _notes = verdict(diffs, flat_a, flat_b)
             codes[(name_a, name_b)] = code
             if code == "different_caliber":
+                blocking: list[str] = []
                 for section in CALIBER_SECTIONS:
                     for key, _va, _vb in diffs.get(section) or []:
                         key_counts[f"{section}.{key}"] += 1
+                        blocking.append(f"{section}.{key}")
+                near_miss.append((len(blocking), name_a, name_b, tuple(blocking[:6])))
             elif code == "unknown_caliber":
                 for section in unknown_sections(flat_a, flat_b):
                     absent_counts[section] += 1
+    near_miss.sort(key=lambda row: (row[0], row[1], row[2]))
     return {"n": n, "codes": codes, "key_counts": key_counts,
             "absent_counts": absent_counts, "coverage": coverage,
+            "near_miss": near_miss[:12],
             "clusters": _clusters([name for name, _ in flat_list], codes)}
 
 
@@ -415,6 +514,13 @@ def format_matrix(matrix: dict[str, Any], top_keys: int = 12) -> str:
         lines.append(f"  #{idx}（{len(group)} 个）{', '.join(group)}")
     if not multi:
         lines.append("  ——（没有任何两个 run 口径相同：所有跨 run 读数都不可同表）")
+    closest = matrix.get("near_miss") or []
+    if closest:
+        lines.append("")
+        lines.append("最接近可同表的几对（差异键最少 ⇒ 重跑对齐它们就能得到第一个簇）：")
+        for count, a, b, keys in closest[:6]:
+            lines.append(f"  {count:2d} 处  {a}  ×  {b}")
+            lines.append(f"        {', '.join(keys)}")
     keys = matrix["key_counts"].most_common(top_keys)
     if keys:
         lines.append("")
@@ -449,9 +555,17 @@ def main(argv: list[str] | None = None) -> int:
         if len(names) < 2:
             print(f"{root} 下不足 2 个 run（report.json）", file=sys.stderr)
             return 1
-        flat_list = [(name, _flat(load_report(resolve_report(name, root))))
-                     for name in names]
+        unknown: Counter[str] = Counter()
+        flat_list = []
+        for name in names:
+            rep = load_report(resolve_report(name, root))
+            unknown.update(unknown_caliber_keys(rep))
+            flat_list.append((name, _flat(rep)))
         matrix = comparability_matrix(flat_list)
+        if unknown:
+            print("警告: report 里有既非口径也未被显式忽略的键（清点表要补，纪律 102）："
+                  + ", ".join(f"{k}×{v}" for k, v in unknown.most_common(12)),
+                  file=sys.stderr)
         if args.json:
             print(json.dumps({
                 "n": matrix["n"],
@@ -481,10 +595,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         path_a = resolve_report(args.run_a, root)
         path_b = resolve_report(args.run_b, root)
-        diff = build_diff(load_report(path_a), load_report(path_b))
+        rep_a, rep_b = load_report(path_a), load_report(path_b)
+        diff = build_diff(rep_a, rep_b)
     except (FileNotFoundError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+
+    unknown = unknown_caliber_keys(rep_a) + unknown_caliber_keys(rep_b)
+    if unknown:
+        print("警告: report 里有既非口径也未被显式忽略的键（清点表要补，纪律 102）："
+              + ", ".join(sorted(set(unknown))), file=sys.stderr)
 
     if args.json:
         payload = {

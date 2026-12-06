@@ -24611,3 +24611,93 @@ run 数 96，两两比较 4560 对
   只是**键名换代**。这一档目前全库 0 例（因为口径段先拦下了），等口径补齐后要单独清点。
 - `--matrix` 的复杂度是 O(N²)：96 个 run 秒级，500 个 run 约 2.5 万对仍在分钟级；
   超过千个 run 要先按 `isolation`/`amount_q` 分桶再算。
+
+## §70.155 `--matrix` 的头条结论有一半是工具自己手挑字段：口径清点表（2026-12-09）
+
+§70.154 记的读数是「96 个 run、4560 对，`ruler` 只有 8/96、`fee_caliber` 0/96，
+没有一对能同表」。**结论对，成因记错了**：ML 报告的口径根本不在 `gate.ruler` 里，
+而在**顶层**与 `gate` 的标量里。工具只读三段（`ruler` / `eval_params` / `fee_caliber`）
+⇒ 把自己的手挑字段读数当成了语料的属性。这是纪律 102「手挑字段必然漏第 N+1 个」
+第 N 次复发，这次复发在**做诊断的工具自己身上**。
+
+### 一、先清点再读
+
+96 份 `report.json` 的实际形态（键 → 出现份数）：
+
+- 顶层 37 个键。其中口径类：`folds` 96、`feature_names` 96、`time_isolation` 94、
+  `include_factors` 86、`scheme` 75、`eval_mode` 61、`blind_test_isolated` 59、
+  `split_models` 21、`blend_weight` 21、`per_frequency` 21、`served_model` 21、
+  `sample_step_days` 15、`n_features` 2；窗口类：`panel_start`/`panel_end` 96、
+  `mining_end` 96、`label_days` 96。
+- `gate` 16 个键。口径类：`top_n`/`freq`/`selection_mode`/`selection_pct` 各 94、
+  `capital` 2、`n_folds` 8、`ruler` 8、`eval_params` 8；判定线 `thresholds` 92；
+  其余是读数与状态（`metrics`/`bench_metrics`/`passed`/`fail_reasons`/`diagnostics`）。
+
+于是 `_flat` 改由**清点表**驱动：`TRAIN_KEYS`（顶层训练口径）+ `WINDOW_FROM_TOP`
+（顶层窗口描述）+ `GATE_SCALAR_KEYS`（`gate` 标量，仅在 `ruler` 缺失时作后备，
+避免同一个旋钮记两行）+ `IGNORED_TOP_KEYS` / `IGNORED_GATE_KEYS`（读数、明细、LLM
+文本，**逐项给出忽略理由**）。列表/字典型口径（`folds`/`feature_names`/`include_factors`/
+`time_isolation`）压成 `长度#摘要`——只比长度会漏「换了两个因子、名数不变」这类漂移。
+
+配一条守卫 `unknown_caliber_keys()`：report 里出现**既不是口径、也没被显式忽略**的键，
+`--matrix` 与单对比都把键名打到 stderr。没有它，上游下次加一个决定读数的字段，
+工具会静默当读数忽略、照旧给出 `same_caliber`。
+
+### 二、同一份语料，修完之后的读数
+
+```
+run 数 96，两两比较 4560 对
+口径登记覆盖率：ruler 8/96、eval_params 8/96、fee_caliber 0/96、train 96/96、gate 86/96
+结论分布：same_caliber 0 / different_threshold 0 / different_window 0 /
+          different_caliber 4542 / incomplete_caliber 0 / unknown_caliber 18
+同口径簇 0 个
+最常不同的键：train.feature_names 4446、gate.selection_pct 3062、train.folds 3035、
+              train.eval_mode 2825、train.blind_test_isolated 2781、gate.freq 2690、
+              train.time_isolation 2459、gate.top_n 2327、gate.selection_mode 2031、
+              train.scheme 2000、train.served_model 1785、train.per_frequency 1782
+「口径未知」成因：fee_caliber 18 对（那 2 份没有 `gate` 的 run 参与的对）
+```
+
+`unknown_caliber` 从 3834 对掉到 **18 对**，`different_caliber` 从 22 对涨到 **4542 对**
+——**这个方向是修对了**：过去那 3834 对不是「口径未知」，是「工具没去读」；
+现在它们被如实判成「确实不同」，而不同在哪也说得出来。
+
+**结论「没有一对能同表」仍然成立，但真实成因换成了一个更硬的事实**：
+`train.feature_names` 在 **4446/4560 对**里不同 ⇒ **每个 run 都是不同的模型**。
+跨 run 比较 `excess_annual` 是在比「不同因子集 × 不同折法 × 不同窗口」的组合，
+那本来就不是同一把尺子。§70.25 的「86 run 超额中位 −4.4%」、§70.26 的 `n_trials=86`
+在这条读数下依旧不成立，但理由从「没记口径」变成「记了，而且每一条都不同」。
+
+### 三、差异键最少的几对（行动项）
+
+```
+1 处  train.feature_names   20260905_173343 × 20260907_212353 / 20260907_221540 / 20260908_070252
+1 处  gate.freq             20260909_clean12_gate_monthly × 20260909_clean12_blindoos
+```
+
+第一组是「同一套设计（同窗口、同折法、同 `top_n`、同 freq）、换了因子集」的 run
+——它们之间的读数差**就是换因子集的效应**，但仍不可同表（模型不同）。第二组是
+`monthly` 与 `blind oos` 两条，只在 `gate.freq` 上不同（月频 vs 日频的裁决口径），
+单对比输出里可以直接看到 `excess_annual` +17.26% vs −31.11%——**同一批因子、
+只换裁决频率就翻符号**，这正是 §70.29 说的「频率效应不可当作结论」的又一个现场样本。
+`--matrix` 的 `near_miss` 就是「下一步该把哪两三个键钉死，才能得到第一个可同表的簇」。
+
+### 四、纪律
+
+- **168**：**诊断工具本身要过纪律 102**。凡「哪个字段算口径」靠手挑的读数，
+  先写清点表 + 未分类告警，再报数；工具说「没有可比的」，先问「它读了几段」。
+- **169**：**「两侧都没记」只对「必记段」成立**。`fee_caliber` 决定净值且没有替代来源
+  （`REQUIRED_SECTIONS`）；`ruler` 缺 + `train` 有是**正常形态**（ML 报告的口径在顶层）
+  ⇒ 把「段缺」一律判成「口径未知」，等于把正常形态判成缺陷，比漏判更糟（它会让人
+  去修不需要修的东西）。
+- **170**：**列表型口径要比内容不能比长度**。`feature_names` / `folds` /
+  `include_factors` 只比长度时，「换了一个因子」与「没换」在读数上完全一样。
+
+### 五、残余
+
+- `fee_caliber` 仍 0/96（§70.152 之前没落过）⇒ 存量 run 的**费用口径永久未知**，
+  单这一条就足以否决任何「同表」主张；新实验必须在 `gate` 里落全口径段。
+- `gate` 缺 2 份（`20260909_hrp_2023rolling`、`20260909_scheme_multi`）⇒ 与其他 run
+  同表时需要走 `unknown_caliber`（本次 18 对全部来自它们）。
+- `train` 段只在 ML 报告里有；将来若加别的 run 族（事件腿、因子库回放），
+  要往清点表里补对应段，否则它们又会退化成「没有口径」。
