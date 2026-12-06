@@ -166,7 +166,7 @@ class BacktestConfig:
     #   本参数在现役口径下**从未被触及**，减仓段开关与否逐位相同。
     sell_down_to_target: bool = False
     weight_band: float = 0.15
-    # ── 除权除息记账（缺陷 EC 正解，2026-12-06 新增，默认 False=旧口径）──
+    # ── 除权除息记账（缺陷 EC 正解，2026-12-06 新增；默认 True，见下方定调行）──
     # adjust_corporate_actions：True 时在除权日按 adjfactor 比值缩放持有股数，
     #   等价于「现金分红全额再投资 + 送转按比例扩股」，净值口径从此是**总回报**。
     #   旧口径把 ex-date 跳空当成真实亏损且永不回补：全样本 28441 个调整事件
@@ -357,8 +357,11 @@ def run_backtest(
     max_participation: 流动性约束，单笔买入金额 <= 20日均成交额 × 该比例。
     max_weight: 单票权重上限（占组合市值比例），None 表示不限制。
 
-    adjust_corporate_actions: 除权除息记账（默认 False=旧口径）。True 时除权日
-    按面板 adjfactor 比值缩放持有股数，净值变为总回报口径（缺陷 EC 正解）。
+    adjust_corporate_actions: 除权除息记账。**默认 True（总回报口径，缺陷 EC 正解）**：
+    除权日按面板 adjfactor 比值缩放持有股数。显式传 False 恢复旧口径（未复权，
+    除权跳空被当成真实亏损，绝对年化被系统性低估 ~+2.9pp/年）。
+    注：本 docstring 曾写「默认 False=旧口径」而字段默认早已改成 True——
+    声明默认与实参默认不一致时，声明默认往往是死的（纪律 153），此处按代码改正。
     """
 
     cfg = BacktestConfig(
