@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **162 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **163 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.4k 行，§1–§70.115）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.5k 行，§1–§70.116）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -731,6 +731,24 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   键表必须是显式登记表——DL 加 `ruler`、CY 加 `eval_params`、GN 加 `bench_metrics`，同一张表
   漏了三次，每次都表现成「数字都在、尺子丢了一半」。
   回归 `tests/test_engine_gate_bench_caliber.py`（10 项，含 kwargs 捕获与 `close` vs `open` 非空转）。
+- **口径登记表只接了「落库 + 排序」，读侧仍跑手写回落链（§70.116，缺陷 GO；2026-12-10 已修）**：
+  DH 把年化超额收口成 `EXCESS_CALIBERS` 登记表，接了两处——落库（每来源写显式键 + `*_source`）
+  与**服务端排序**（`_RECENT_SORT_EXPRS` 从登记表派生 COALESCE）。**读侧没接**：研究总结的单元格
+  和 CSV 导出各带一份 `entry.metrics?.annualized_excess_return ?? entry.metrics?.long_group_annual_excess_return`
+  ⇒ 缺规范键就落到**最乐观那一档**（毛值十分组），界面从不显示来源。**同一列排序按一把尺子、
+  显示按另一把**。存量（68,584 行）：`*_source` 覆盖 **0**、能显示但规范键为空 **486**、
+  `long_group` 861、`excess_annual` 0、显式键组合只有 `{"long_group": 486}`。
+  **修复**：`schema.annotate_metric_calibers`（按同一张登记表补规范键 + `_source`；`None` 才是缺值、
+  `0.0` 是读数；规范键有值无标签标 `unknown`**不反推**；`|值|>3.0` 只打 `_flag=outlier` 不裁剪）
+  接在 `_hydrate_entries` 的两个出口；前端 `metricCaliber` **只读规范键**（不再写第二条回落链，
+  未登记标签原样透出）+ 常驻 `.summary-caliber-tag`（门禁/组合/组内/毛值/上游/未标）+ CSV 增
+  「年化超额口径」列。**净值主体零影响 ⇒ §70.62 基线不重跑**；存量 1,817 条来源不可反推，
+  只能标「未标」，**要真标签只能重跑**。
+  **两条纪律**：**90** 一张口径登记表有**四个**消费者——落库、排序、**显示**、**导出**，四处
+  接线同时写、各留一条回归（DH 只接了两处，最难发现的「排序≠显示」就活下来了）；
+  **91** `?? <另一个口径的键>` 是口径混装的最小形态，回落链只允许在**同一口径内部**表达缺失。
+  回归 `tests/test_memory_excess_caliber_read.py`（21 项，含白名单覆盖登记表、`0.0` 不吃、
+  `unknown` 不冒充 `engine_gate`）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；

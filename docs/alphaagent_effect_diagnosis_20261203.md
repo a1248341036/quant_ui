@@ -21379,3 +21379,79 @@ top-N，与交付门禁差 3~14pp，同 FB」）被探针当场否掉**：`:309`
 
 | 编号 | 描述 | 最终状态 |
 | **GN** | `run_engine_gate` 不传 `bench_basis_cash` / `adjust_corporate_actions`（靠引擎形参默认「碰巧一致」，GK 同族），`eval_params` / `ruler` 也没有基准口径标签 ⇒ 改配置中心对门禁零影响、归档答不上「超额相对哪个估值边界」；`submit._gate_caliber_patch` 不打包 `bench_metrics` ⇒ 注册表 133 条 `engine_gate` 记录的基准指标覆盖 **0**、`ruler.bench_basis_cash` 覆盖 **0**（缺陷 BU 的另一半：只挂了年化） | 已修：两口径显式传参 + 配置中心回落 + `eval_params`/`ruler` 留痕并标来源 + `_gate_caliber_patch` 加 `bench_metrics`（前缀变体自动带 test 段）；默认值未变 ⇒ 基线不重跑；回归 `tests/test_engine_gate_bench_caliber.py`（10 项，含 kwargs 捕获与 `close` vs `open` 非空转） |
+## §70.116 GO：口径登记表只接了「落库」和「排序」，读侧仍在跑一条手写回落链（2026-12-10 已修）
+
+### 一、症状与定位
+
+DH（§70.111）把「同名列有多个生产者」这件事收口成一张口径登记表
+（`constants.EXCESS_CALIBERS` / `RETURN_CALIBERS`，顺序即优先级），并接了两处：
+**落库**（`_flatten_backtest_metrics` 每个来源各写显式键 + 规范键 + `*_source`）与
+**排序**（`advisory._RECENT_SORT_EXPRS` 从登记表派生 COALESCE 链）。**读侧没接**：
+
+| 消费者 | 修前 | 口径 |
+|---|---|---|
+| 服务端排序 | `_RECENT_SORT_EXPRS` 从登记表派生 | engine_gate → topn → 十分位 → 毛值（「可交易组合净值优先」） |
+| 研究总结表格单元格 | `entry.metrics?.annualized_excess_return ?? entry.metrics?.long_group_annual_excess_return` | 缺规范键就落到**最乐观那一档**（毛值十分组） |
+| CSV 导出 | 同一条手写链的**第二份副本**（`'年化超额'` 列） | 同上 |
+| 界面上的来源标签 | 没有这个位置 | 用户无法知道这一格是谁 |
+
+⇒ 同一列里「引擎组合净值超额」和「毛值十分组超额」渲染成同样的小数，且**排序按一张表、
+显示按另一张表**。手挑回落链必漏第 N+1 个来源，这次漏的是「标签」本身。
+
+**存量签名**（只读 SQLite 探针 `artifacts/_tmp/probe_go_db.py`，`memory_entries` 68,584 行）：
+
+| 项 | 修前 |
+|---|---|
+| 规范键 `annualized_excess_return` 有值 | 1,817 |
+| 只有毛值 `long_group_annual_excess_return` | 861 |
+| 带 `*_source` 标签 | **0** |
+| **能显示但规范键为空**（靠手写链才渲染出来） | **486** |
+| 显式键组合分布 | 仅 `{"long_group": 486}` |
+| `excess_annual`（DH 记的那个恒 None 的键） | 0 |
+
+486 条就是这个缺口的直接读数：不修的话它们永远以「毛值十分组」冒充「组合净值超额」，
+而修了之后必须诚实地只说「这一格是毛值」——**包括承认 1,817 条老记录谁都不是**。
+
+### 二、修复（读侧单一落点 + 前端只读规范键）
+
+1. **后端读侧单一落点**：`schema.annotate_metric_calibers(metrics)` —— 按同一张登记表
+   补齐「规范键 + `*_source`」，`None` 才代表该来源没给（`0.0` 是读数，红线 2）；
+   规范键有值却无标签的存量行标 `unknown`（不反推、不猜成 `engine_gate`）；
+   `|值| > METRIC_SANITY_ABS_MAX`（3.0）只打 `*_flag = outlier`（`setdefault`，不裁剪）。
+   接在 `_hydrate_entries` 的**两个出口**上（observations / entry item），`stage_metrics`
+   不动——它是原始落库视图。
+2. **前端只读规范键**：`utils/alphaagent.js` 新增 `CALIBER_SHORT` / `CALIBER_HINT` /
+   `caliberShort` / `caliberHint` / `metricCaliber`（`{value, source, short, hint, suspect}`）。
+   `metricCaliber` **不再写第二条回落链**，未登记的来源标签**原样透出**（后端加口径不用改前端）。
+3. **让标签常驻**：研究总结「年化超额」列渲染一个 `.summary-caliber-tag`
+   （门禁 / 组合 / 组内 / 毛值 / 上游 / 未标），悬停给出完整语义；`outlier` 走
+   `.summary-caliber-tag.suspect` 变色。CSV 增**独立一列「年化超额口径」**，值列只写规范键。
+
+**净值主体零影响**：不碰 `run_backtest` / `run_engine_gate` / 任何落库路径 ⇒
+§70.62 四窗对账基线不需要重跑；变的只有「同一格数字现在带口径标签」。
+
+### 三、诚实边界
+
+- **1,817 条老记录只能说「未标」**。`_source` 缺失时其真实来源不可反推（DH 修前是
+  `setdefault` 让十分位口径胜出，但存量里也有 `payload` 自带值与补活引擎腿之后的记录混在
+  一起），所以给 `unknown` 而不是挑一个最像的标签。**要真标签只能重跑**。
+- **486 条只有毛值**的不再被静默升级成「年化超额」：它们现在显示同一个数字，但标签写着
+  「毛值」——这是修复的全部目的（读数主语显式化），不是「让数字变好看」。
+- `outlier` 只是标记：17 条 `|值| > 300%`（最大 2400%）仍是短窗口年化放大的退化读数，
+  **不裁剪、不排序屏蔽**；能不能读要靠人。
+- 前端 `static/dist` 不进 git ⇒ 本条的 UI 部分**只能静态核对**（grep 标签与回落链），
+  没有构建产物可比对。
+
+### 四、纪律
+
+- **90**：一张口径登记表有**四个**消费者——落库、排序、**显示**、**导出**。DH 只接了前两个，
+  于是「排序按一把尺子、显示按另一把」这种最难发现的口径分叉活了下来。以后加登记表，
+  四处的接线**同时**写，并在回归里各留一条。
+- **91**：`?? <另一个口径的键>` 是口径混装的最小形态。回落链只允许在**同一口径内部**
+  表达「缺失」，跨口径的回落必须带标签（或干脆不回落）。看到前端字段串里出现两个
+  `*_excess*` 键用 `??` 连起来，先问它们是不是同一个量。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GO** | DH 修了年化超额的落库与排序，但**读侧**（研究总结单元格 + CSV 导出两份手写回落链 `?? long_group_annual_excess_return`）仍把「毛值十分组」渲染成「年化超额」，且界面从不显示来源 ⇒ 排序（登记表 COALESCE）与显示（手写链）是两套口径；存量 68,584 行里 `*_source` 覆盖 **0**、能显示但规范键为空 **486** 条、`long_group` 861 条 | 已修：`annotate_metric_calibers` 接在两个 hydrate 出口（补齐规范键 + 来源 + `unknown` + `outlier` flag，只读不改库）+ 前端 `metricCaliber` 只读规范键并常驻口径标签 + CSV 增「年化超额口径」列；净值主体零影响 ⇒ 基线不重跑，存量来源不可反推只能重跑；回归 `tests/test_memory_excess_caliber_read.py`（21 项） |
