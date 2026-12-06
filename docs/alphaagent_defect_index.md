@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**148 个缺陷编号**、**24 条复核问**。
+当前收录：**149 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -169,6 +169,7 @@
 | **FV** | short_n or top_n/long_n 把「不要空腿」抹成满额对冲；ordered_sel[-0:] 取整条全序；buy_cost/sell_cost/slippage_bps or 默认 让零成本 A/B 空转；warmup_days or 400 让「不预热」失效 | 已修（4 处 is None 判定 + short_count > 0 切片守卫；默认口径逐位不变；回归 tests/test_zero_semantic_fallbacks.py 10 项含 6 项结构守卫） | [:L19776](alphaagent_effect_diagnosis_20261203.md#L19776) |
 | **FW** | 参数扫描请求模型 16 个字段 vs 引擎 70 个：position_scale/max_swaps/industry_cap/weight_mode 等 44 个旋钮在扫描与页面上不可达，「唯一有效回撤控制」做不了 A/B | 已修（fix/weight-mode-exposure；engine_passthrough 从 dataclasses.fields(BacktestConfig) 派生白名单，未知/冲突键显式抛错；SweepRequest.engine_overrides + 3 处引擎调用点全部透传 + 归档写入口径；tests/test_engine_override_passthrough.py 10 项，含 3 个调用点的 AST 结构守卫；默认 {} ⇒ 净值逐位不变） | [:L19866](alphaagent_effect_diagnosis_20261203.md#L19866) |
 | **FX** | 向量化支路（cash_mode=False / long_short=True）用「收缩后可投名数 ≥ 请求名数」当硬门：industry_cap / gate 一收缩就整条腿静默空仓（nav 恒 1.0、无成交、无拒单、无告警），与现金支路「有几只持几只」语义相反；同时该支路丢弃 weight_mode / max_weight 且无任何提示 | 已修（默认路径逐位不变；vec/cap1 由恒 1.0 → 79.082 并持 2 只，cash/* 四臂与 ls/equal/vec/equal 全部逐位复现；多空腿凑不齐保留跳过但告警；两个丢弃的旋钮改打每进程一次告警；tests/test_engine_vector_thin_universe.py 8 项） | [:L19977](alphaagent_effect_diagnosis_20261203.md#L19977) |
+| **FY** | 主回测/对比/quantstats 三个入口共用的请求模型只有 54 / 42 个字段，缺 13 个真实引擎旋钮（整套 vol-target、weight_mode、selection_mode/selection_pct、min/max_positions，以及 EC/EJ/「印花税拆分」三个口径的回退口）；pydantic 默认 extra="ignore" ⇒ 显式传这些键被静默丢弃，既不改净值也不告警 | 已修（两个模型各补 13 字段、默认值从引擎 dataclass 派生 ⇒ 默认口径逐位零影响；新增 ENGINE_ROUTE_EXCLUDED 12 项带理由；6 个调用点股票腿 13 / 基金腿 9 全员透传；7 臂活性实测全部改变读数；tests/test_backtest_router_engine_fields.py 9 项） | [:L20073](alphaagent_effect_diagnosis_20261203.md#L20073) |
 
 ## 复核清单（§36.7）
 

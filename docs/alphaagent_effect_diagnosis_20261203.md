@@ -19975,3 +19975,99 @@ new_hold[chosen] = remain_long / len(chosen)
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **FX** | 向量化支路（`cash_mode=False` / `long_short=True`）用「收缩后可投名数 ≥ 请求名数」当硬门：`industry_cap` / `gate` 一收缩就**整条腿静默空仓**（`nav` 恒 1.0、无成交、无拒单、无告警），与现金支路「有几只持几只」语义相反；同时该支路丢弃 `weight_mode` / `max_weight` 且无任何提示 | 已修（默认路径逐位不变；`vec/cap1` 由恒 1.0 → 79.082 并持 2 只，`cash/*` 四臂与 `ls/equal`/`vec/equal` 全部逐位复现；多空腿凑不齐保留跳过但告警；两个丢弃的旋钮改打每进程一次告警；`tests/test_engine_vector_thin_universe.py` 8 项） |
+
+## §70.101 页面/API 的三个回测入口共同缺 13 个引擎旋钮（缺陷 FY）
+
+### 一、定位：请求模型是一份手挑的白名单，而 pydantic 默认 `extra="ignore"`
+
+`core/engine/config.py::BacktestConfig` 有 **70 个字段**，`backend/routers/backtest.py` 的
+`BacktestRequest` 只有 **54**、`CompareRequest` 只有 **42**。逐字段对差集后，25 个缺失里
+有 12 个结构上不可能来自 JSON（`panel` / `codes` / `external_scores` / `factor_builder` /
+`factor` / `ascending` / `factor_weights` / `factor_directions` / `industry_map` /
+`execution_profile` / `screener_factors` / `share_classes`），**剩下 13 个是真正的用户旋钮**：
+
+| 旋钮 | 引擎默认 | 修前 API | 语义 |
+|---|---|---|---|
+| `selection_mode` | `"top_n"` | 无 | 选股口径（`top_n` / `top_pct`） |
+| `selection_pct` | `0.10` | 无 | `top_pct` 模式的截取比例 |
+| `min_positions` / `max_positions` | `1` / `None` | 无 | 名数下/上限 |
+| `weight_mode` | `"equal"` | 无 | 等权 / 按分数加权 |
+| `vol_target_annual` | `None` | 无 | 年化波动率目标（`None` = 关闭） |
+| `vol_target_lo` / `vol_target_hi` | `0.3` / `1.5` | 无 | 目标波动的缩放区间 |
+| `vol_target_window` | `60` | 无 | 波动率估计窗口 |
+| `adjust_corporate_actions` | `True` | 无 | EC 的企业行为股数修复（回退口） |
+| `bench_basis_cash` | `"close"` | 无 | EJ 的基准对齐口径（`open` 是旧口径回退口） |
+| `statutory_stamp_duty` / `statutory_fee_split` | `True` | 无 | 印花税 / 费用拆分口径（回退口） |
+
+要紧的不是「少几个输入框」，而是**三个入口共用这两个模型 + pydantic 默认 `extra="ignore"`**：
+显式传 `weight_mode="score"` / `vol_target_annual=0.10` 时**不报错、不落字段、不告警**，
+按默认值跑完（探针实测：显式传 6 个旋钮后 `hasattr` 全 `False`，`model_config["extra"]` 为
+`None`）。⇒ 页面与脚本以为自己验的是另一套选股/加权口径，**读数是默认口径的**。
+
+整个 **vol-target 功能**（`core/selection.py::vol_target_scale` + `prepare.py` 都在用）此前
+只有脚本能用；`bench_basis_cash` / `statutory_*` 是 2026-12-06 新建的**回退口**（配置注释
+明写「显式传 `open` / `False` 复现历史读数」），页面表达不了 ⇒ **旧读数不可复现**（纪律 63：
+参数必须生效或必须可见告警）。
+
+### 二、活性实测：13 个旋钮没有一个是死参数
+
+α 面板（5208 只 / 281 交易日 / 分数覆盖 97.14%）、主力模型 `20260914_123346`、窗口
+2024-07-01~2025-06-30、资本 10 万、`top_n=10`、`band=0.25`。基线 = 页面现行口径（年化
++151.83%，算术年化超额 +39.42%）；每臂只改一个旋钮：
+
+| 臂 | 年化 | Δ年化 | Δnav(最大) | 平均名数 | Δ超额 | 差值 t |
+|---|---|---|---|---|---|---|
+| base（页面现行口径） | +151.83% | +0.00% | 0.0000% | 9.95 | +0.00% | +0.00 |
+| `weight_mode="score"` | +62.42% | **−89.41pp** | 6.0690% | 8.62 | +1.11% | +0.12 |
+| `vol_target_annual=0.10` | −22.60% | **−174.43pp** | **42.4704%** | 9.14 | −60.75% | −2.73 |
+| `selection_mode="top_pct"`, `pct=0.05` | −78.70% | **−230.52pp** | **54.9674%** | 46.50 | −85.94% | −2.96 |
+| `min_positions=20` | +330.71% | **+178.88pp** | 18.4741% | 19.95 | −20.16% | −1.97 |
+| `bench_basis_cash="open"` | +151.83% | +0.00% | 0.0000% | 9.95 | −1.94% | −0.12 |
+| `statutory_fee_split=False` | +148.46% | −3.37pp | 0.5974% | 9.95 | +0.50% | +1.75 |
+| `adjust_corporate_actions=False` | +151.11% | −0.72pp | 7.0839% | 9.95 | −4.23% | −0.75 |
+
+**7/7 臂都改变了读数**（Δnav > 1e-9 或 Δ超额 ≠ 0）⇒ 缺的是**路由**，不是实现。
+读数注意两点：①`bench_basis_cash` **只动基准不动净值**（它只改超额的对齐口径），
+净值列 Δ 为 0 是对的；②这张表的 Δ 量级说明「以为自己开了 vol-target 而其实没开」不是
+小偏差——`vol_target=10%` 与 `top_pct 5%` 把年化从 +151.83% 打到 −22.60% / −78.70%。
+
+### 三、修复
+
+1. `BacktestRequest`（54→**67**）/ `CompareRequest`（42→**55**）各补 13 个字段，
+   默认值**从引擎 dataclass 取**（`_engine_default(name)` 读
+   `dataclasses.fields(BacktestConfig)`）⇒ 默认口径**逐位零影响**，§70.62 基线与
+   §70.53 四窗表不用重跑，探针/脚本靠引擎默认复现旧读数的通路不受影响。
+2. 新增 `ENGINE_ROUTE_EXCLUDED`：把 12 个结构上不可 JSON 化的引擎字段连同**提供方**
+   （`panel` ← `_load_panel_for`、`codes` ← `services.build_codes`、`industry_map` ←
+   `services.get_industry_map` …）写在一处，于是「手挑白名单」变成
+   「**派生清单 + 显式例外**」。
+3. **6 个引擎调用点全部透传**（backtest / compare / quantstats × 股票/基金）：
+   股票腿 13 个、基金腿 9 个。基金腿少 4 个是**故意的**：`statutory_*` 是股票印花税/费用拆分、
+   `adjust_corporate_actions` 走 `adjfactor` 股数缩放、`bench_basis_cash` 是 `o2o`/`c2c` 选择，
+   场外基金腿（`FUND_NAV_PROFILE`：`lot_size=1`、无涨跌停、无 `adjfactor`、申赎费阶梯）
+   三项都没有实现，传进来只会是「接了不用」的假入口。
+4. `core/fund_engine.py::run_fund_backtest` 补 9 个参数并转交给 `run_backtest`。
+   `_request_field_names()` / `_archive_params()` 是从 `model_fields` 派生的，因此
+   **新字段自动进归档**，不需要另改；`_report_tag()` 的口径指纹也随之带上这 13 个（文件不再撞名）。
+
+`tests/test_backtest_router_engine_fields.py`（9 项）：`引擎字段 − 请求字段 == ENGINE_ROUTE_EXCLUDED`
+（双向守卫：漏加路由会红、清单过期也会红）、清单每项必须写理由、13 个旋钮两个模型都有、
+显式传值必须真的落地、请求默认 == 引擎默认、AST 结构守卫（3 处股票腿 13 个 kwarg /
+3 处基金腿 9 个）、基金腿签名 + 行为守卫（接住就转交）、引擎 dataclass 默认保持历史口径。
+
+**有意不改**：`extra="forbid"`。改成 forbid 会让存量前端/脚本带上旧字段时直接 422，
+而缺陷的正确落点是「字段存在且默认同源」；结构守卫已经能拦住「引擎加字段忘了加路由」。
+
+### 四、新纪律
+
+- **102 请求模型的字段清单必须从引擎 dataclass 派生，禁止手抄。** 手抄的清单在引擎加第
+  N+1 个字段时必然漏，而 pydantic 的 `extra="ignore"` 让这种漏**静默**——它不报错，只是
+  按默认值跑完。正确形状：`set(fields(EngineConfig)) - set(Request.model_fields) == EXCLUDED`
+  写进测试，`EXCLUDED` 的每一项必须写「由谁提供」。
+- **103 「参数有值」要分三层查：模型有字段 → 调用点有 kwargs → 引擎支路真的消费。**
+  FB/FC/FD/FY 分别命中前两层与支路分叉，ET 命中「签名收不下」，FX 命中「支路丢弃」。
+  只做第一层（加字段）等于空转，验收必须看第二、第三层。
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **FY** | 主回测/对比/quantstats 三个入口共用的请求模型只有 54 / 42 个字段，缺 13 个真实引擎旋钮（整套 vol-target、`weight_mode`、`selection_mode`/`selection_pct`、`min/max_positions`，以及 EC/EJ/「印花税拆分」三个口径的回退口）；pydantic 默认 `extra="ignore"` ⇒ 显式传这些键被静默丢弃，既不改净值也不告警 | 已修（两个模型各补 13 字段、默认值从引擎 dataclass 派生 ⇒ 默认口径逐位零影响；新增 `ENGINE_ROUTE_EXCLUDED` 12 项带理由；6 个调用点股票腿 13 / 基金腿 9 全员透传；7 臂活性实测全部改变读数；`tests/test_backtest_router_engine_fields.py` 9 项） |
