@@ -24209,3 +24209,52 @@ def build_eval_params(bt_kwargs, policy, val_start, val_end, explicit_keys=None)
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HY** | `run_engine_gate` 的 `eval_params` 真源是手挑的 `_RESULT_AFFECTING` 十四元组，从 `policy` 取键 ⇒ **`max_swaps`（§70.39 冻结组合）、`exclude_st`（GG 13.86~29.19pp）、`price_ceiling`（HS 97.8% 掩码）、`warmup_days`** 四个真旋钮从不进归档；缺键路径 `continue` 让回落口径连键都没有（GK 只补了一半）。同一张清单已补过三次（GK/GN/HY） | 已修：新增 `build_eval_params(bt_kwargs, …)` 从**实际喂给引擎的 kwargs** 派生留痕（`_ENGINE_NON_CALIBER_KEYS` 只排除喂数据的输入），`*_source` 用**写回前的 policy 快照**判定，`0`/`False` 原样保留；回归 `tests/test_engine_gate_eval_params.py`（8 项，含「bt_kwargs 新键自动留痕」的 AST 结构守卫） |
+
+## §70.149 基金腿披露表漏了一条，守卫在 main 上是红的（缺陷 HZ，2026-12-12）
+
+### 一、现象
+
+跑 `-k "gate or knob or caliber or alignment or submit or promote"` 这一批（283+ 项）时
+`tests/test_fund_leg_knob_disclosure.py::test_every_unextendable_knob_has_a_reason` 红：
+
+```
+这些旋钮基金腿吃不到、也没有说明文案：['price_ceiling']
+```
+
+不是新改动引入的——HY 只碰 `engine_gate.py` + 测试 + 文档；病因在 HS（§70.143）：
+给股票腿加「选股池价格上界」时，请求模型（`BacktestRequest.price_ceiling`，L266/L562）
+与 `run_backtest` 形参都加上了，**唯独没给基金腿的披露表 `_FUND_KNOB_NOTES` 补一行**。
+而那条守卫是**结构推导**的（毛病与 HY 相反、做法正确）：
+
+```python
+candidates = set(_request_field_names(BacktestRequest)) & set(_engine_param_names(run_backtest)) \
+             - FUND_STOCK_ONLY_CALIBERS
+gaps = candidates - set(inspect.signature(run_fund_backtest).parameters)
+missing = [n for n in gaps if n not in _FUND_KNOB_NOTES]     # ← 这里抓到 price_ceiling
+```
+
+⇒ 引擎侧加一个旋钮、基金腿没跟上，第二天自己出现在告警里——这条守卫**正常工作**，
+红的是数据（披露表缺项），不是守卫。
+
+### 二、修法与判据
+
+`price_ceiling` 落进「结构性做不到」，并写明原因（纪律 73/79：结构性不支持必须
+**显式 + 逐项原因**，否则用户会得出「这个旋钮没用」并据此改研究路线）：
+
+> 价格上界是股票低价池口径（`close ≤ 10 元`，与实盘推分 `_apply_low_price_floor` 同源），
+> 基金腿的 `close` 是**单位净值**（0.5~5 元极常见）⇒ 套上去不是「筛低价股」，是随机踢池。
+
+### 三、纪律
+
+- **156**：**「结构性不支持」的登记表也是一份真源**——新增能力时要同时问
+  「另一条腿吃不吃得到」，吃不到就必须在同一次改动里补披露文案。这次漏项的载体是
+  一份**守卫已经建好**的表，说明守卫能发现「表缺项」却不能替人写原因（没有守卫能
+  从代码里推出「为什么基金不适用」）。
+- **157**：一跑就红的守卫要**当场修到绿并记缺陷**，不许「反正是既有问题」跳过——
+  一条长期红的守卫等于没有守卫（下一个人会把它当噪声）。
+
+### 四、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HZ** | HS 给股票腿加 `price_ceiling` 时没给基金腿披露表 `_FUND_KNOB_NOTES` 补行 ⇒ 结构推导型守卫 `test_every_unextendable_knob_has_a_reason` 在 `main` 上恒红（红的是数据不是守卫） | 已修：补 `price_ceiling` → 「单位净值语义不成立」并加回归说明；`tests/test_fund_leg_knob_disclosure.py` 23 项全绿 |
