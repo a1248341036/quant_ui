@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **115 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **116 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16k 行，§1–§70.66）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16k 行，§1–§70.67）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -485,6 +485,26 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   复现 `artifacts\_tmp\probe_ed_windows.py`（四窗 A/C + 差值 HAC，~55 秒）、
   `probe_st_ab.py`、`probe_st_contrib.py`、`probe_stmask_limit.py`、`probe_ed_after.py`；
   回归 `tests/test_engine_st_mask.py`。
+- **ED 在 UI 链路上曾是空转：面板 `is_st` 在 2018–2024 全为 0（§70.67，缺陷 EQ；2026-12-06 已修）**：
+  「列覆盖 100%」不等于「值覆盖」——`data/quant_dataset/<Y>/<Y>/day/stock_daily.parquet` 的 `is_st`
+  在 **2018–2024 每年 `is_st=1` 行数为 0**（另有 5.2~7.8 万 NULL/年），`up_limit`/`down_limit`
+  **同区间 100% NULL**（反推 ST 的路也堵死）⇒ `_st_mask_from_panel` 判据是「列存在且非 NaN」
+  ⇒ **全 0 通过**、返回全 False 掩码、同时挡住 CNE 后备源 ⇒ 引擎对所有票按板块 **10%** 判限。
+  ED 的四窗量级（6.0~14.5pp）是**直接读 α 面板缓存**（`panel_v11_3af83473db603745_all`，
+  `is_st` 来自 Tushare `stock_st`）量出来的，**UI 页面链路拿不到那份标记**。
+  **修复两处**：①`core/data/panel.py` 新增 `_backfill_is_st`（duckdb 列投影按 `(date,code)` 取
+  `max(is_st)`，缓存目录 `QUANT_PANEL_CACHE_DIR` → 仓库根 → **上一层仓库根**），**接进
+  `_load_panel_pg_parquet` 与 `cne_reader.load_stock_daily` 两条 loader**（纪律㊻ 横扫）；
+  ②`prepare._st_mask_from_panel` 的退化判据从「有列」改成「**掩码里有 True**」，全 0 按缺值处理并
+  打可见告警。**取证**：2023-06 / 2024-06 / 2025-06 的 ST 占比 **0→2.69% / 0→2.88% / 0→3.35%**
+  （ST 名数 177/183/212），与 α 缓存逐点一致率 **1.000000**（配对 9.96w/9.68w/10.27w 行）；
+  引擎入口 spy 实测 `is_st 分布 = {0: 408,741, 1: 8,694}`、掩码非退化、无告警。
+  **覆盖边界**：α 缓存最早已到 **2019-10-08** ⇒ **2018-01~2019-10 仍无替代源**（会走告警 + 板块近似）。
+  **三条新纪律**：㊼ 跨探针借参数前先对齐「换手 / 池等权 / 年化」三个指纹，**两臂逐位相同就是探针
+  没接上变量的指纹**（本次 `probe_eq_ab.py` 因此作废，不得引用）；㊽ 「列覆盖」必须与「值覆盖」
+  分开清点，`n_null` 与 `sum(x>0)` 同时报；㊾ 修完口径缺陷要问「**这条链路拿的是哪份素材**」，
+  引擎拿不到本地表时会去求远端源，而远端源失败是静默的。
+  复现 `artifacts\_tmp\probe_eq_verify.py` / `probe_eq_spy.py`；回归 `tests/test_panel_st_backfill.py`（5 项）。
 
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/

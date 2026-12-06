@@ -230,6 +230,140 @@ def _finalize_stock_df(df: pd.DataFrame, last_adj: pd.DataFrame | None = None,
     return df[out_cols]
 
 
+_st_cache_span: dict[str, tuple[pd.Timestamp, pd.Timestamp] | None] = {}
+
+
+def _st_cache_files() -> list[Path]:
+    """α 面板缓存文件（真实 ST 标记的唯一本地来源）。
+
+    目录按序尝试：``QUANT_PANEL_CACHE_DIR`` → 仓库根 → 上一层仓库根
+    （worktree 里本地没有 ``artifacts/``，真正缓存留在主工作区）。
+    """
+    from ..store import PROJECT_ROOT
+    env = os.getenv("QUANT_PANEL_CACHE_DIR", "").strip()
+    cands = [Path(env)] if env else []
+    cands.append(PROJECT_ROOT / "artifacts" / "panel" / "cache")
+    cands.append(PROJECT_ROOT.parents[1] / "artifacts" / "panel" / "cache")
+    for cache_dir in cands:
+        if cache_dir.is_dir():
+            files = sorted(cache_dir.glob("panel_v*_all.parquet"))
+            if files:
+                return files
+    return []
+
+
+def _st_cache_span_of(path: Path) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """单个缓存文件的日期覆盖（进程内缓存，避免重复扫描）。"""
+    key = path.name
+    if key in _st_cache_span:
+        return _st_cache_span[key]
+    span: tuple[pd.Timestamp, pd.Timestamp] | None = None
+    try:
+        import duckdb
+        con = duckdb.connect()
+        try:
+            row = con.execute(
+                f"SELECT min(datetime), max(datetime) FROM read_parquet(['{path.as_posix()}'])"
+            ).fetchone()
+        finally:
+            con.close()
+        if row and row[0] is not None:
+            span = (pd.Timestamp(row[0]).normalize(), pd.Timestamp(row[1]).normalize())
+    except Exception:  # noqa: BLE001 - 读不到就当无覆盖
+        span = None
+    _st_cache_span[key] = span
+    return span
+
+
+def _load_is_st_from_cache(lo: pd.Timestamp, hi: pd.Timestamp) -> pd.DataFrame | None:
+    """从 α 面板缓存取 ``date/code/is_st``（缺陷 EQ，§70.67）。
+
+    ``quant_dataset`` 年度 ``stock_daily.parquet`` 的 ``is_st`` 在 2018–2024 **全为 0**
+    （另有 5~8 万行 NULL），2025 年也只从 2025-04-03 起才有值 ⇒ 引擎在这些区间拿不到
+    ST 标记，缺陷 ED 的「ST 按 5% 判涨跌停」整体空转（面板列看着存在、值全是 0，
+    ``_st_mask_from_panel`` 又只按「有没有非 NaN」判断，于是把全 0 当「全市场无 ST」）。
+
+    α 面板缓存（``artifacts/panel/cache/panel_v*_all.parquet``）的 ``is_st`` 是建缓存时
+    按 Tushare ``stock_st`` 落的，逐年有值（2019-10 起，占比 2.9~3.9%）⇒ 用它补。
+
+    返回 None 表示没有可用缓存；否则返回只覆盖 ``[lo, hi]`` 的长表。
+    """
+    files = _st_cache_files()
+    if not files:
+        return None
+    # 取覆盖最宽的单个文件即可（不需要跨文件 union，重叠段同源）
+    best: tuple[pd.Timestamp, pd.Timestamp] | None = None
+    best_path: Path | None = None
+    for f in files:
+        span = _st_cache_span_of(f)
+        if span is None or span[0] > lo or span[1] < hi:
+            continue
+        if best is None or (span[1] - span[0]) < (best[1] - best[0]):
+            best, best_path = span, f
+    if best_path is None:
+        # 没有完整覆盖的文件：退一步用重叠最多的那个
+        overlap_best = 0.0
+        for f in files:
+            span = _st_cache_span_of(f)
+            if span is None:
+                continue
+            a, b = max(span[0], lo), min(span[1], hi)
+            if b <= a:
+                continue
+            if (b - a).days > overlap_best:
+                overlap_best = float((b - a).days)
+                best_path, best = f, span
+    if best_path is None or best is None:
+        return None
+    try:
+        import duckdb
+        con = duckdb.connect()
+        try:
+            df = con.execute(
+                "SELECT CAST(datetime AS DATE) AS date, instrument AS ts_code, "
+                "max(CASE WHEN is_st > 0.5 THEN 1 ELSE 0 END) AS is_st "
+                f"FROM read_parquet(['{best_path.as_posix()}']) "
+                "WHERE datetime >= ? AND datetime <= ? GROUP BY 1, 2",
+                [lo, hi],
+            ).df()
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 - 缓存不可读时退回旧口径
+        return None
+    if df is None or df.empty:
+        return None
+    df["date"] = pd.to_datetime(df["date"])
+    df["code"] = df["ts_code"].astype(str).str[:6]
+    df["is_st"] = df["is_st"].astype("int8")
+    return df[["date", "code", "is_st"]]
+
+
+def _backfill_is_st(panel: pd.DataFrame) -> pd.DataFrame:
+    """用 α 面板缓存补齐 ``is_st``（缺陷 EQ）；缓存不可用时打可见告警后原样返回。"""
+    if panel is None or panel.empty or "date" not in panel.columns:
+        return panel
+    d = pd.to_datetime(panel["date"])
+    lo, hi = d.min().normalize(), d.max().normalize()
+    st = _load_is_st_from_cache(lo, hi)
+    if st is None:
+        print(
+            "警告: 面板 is_st 缺本地替代来源（artifacts/panel/cache 不可用或未覆盖 "
+            f"{lo.date()}~{hi.date()}），ST 涨跌停按板块比例近似（缺陷 EQ）",
+            file=sys.stderr,
+        )
+        return panel
+    base = panel.copy()
+    base["code"] = base["code"].astype(str).str.zfill(6)
+    base["date"] = pd.to_datetime(base["date"])
+    base = base.drop(columns=[c for c in ("is_st",) if c in base.columns])
+    merged = base.merge(st, on=["date", "code"], how="left")
+    merged["is_st"] = merged["is_st"].fillna(0).astype("int8")
+    merged["code"] = merged["code"].astype("category")
+    # 列序稳定：is_st 追加在末尾（与 _finalize_stock_df 的契约一致）
+    ordered = [c for c in panel.columns if c != "is_st"]
+    return merged[ordered + ["is_st"]]
+
+
 def _finalize_panel_df(df: pd.DataFrame) -> pd.DataFrame:
     """把 DuckDB 查询结果整理成引擎面板口径（与 _finalize_stock_df 输出一致）。"""
     df["code"] = df["code"].astype(str).str.zfill(6)
@@ -406,7 +540,7 @@ def _load_panel_pg_parquet(start: str | None = None, end: str | None = None,
         raise RuntimeError("cne 面板为空")
     df = df.rename(columns={"trade_date": "date", "vol": "volume",
                             "turnover_rate": "turnover"})
-    return _finalize_stock_df(df, adj=adj)
+    return _backfill_is_st(_finalize_stock_df(df, adj=adj))
 
 
 def _load_panel_precomputed(start: str | None = None, end: str | None = None,

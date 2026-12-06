@@ -44,6 +44,7 @@ from .panel import (
     reset_last_adj_cache,
     _finalize_stock_df,
     _finalize_panel_df,
+    _backfill_is_st,
     _duck_query,
     _panel_sql_where,
     _duck_panel_slice,

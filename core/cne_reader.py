@@ -232,8 +232,10 @@ def load_stock_daily(
 
     pdf["turnover"] = pd.to_numeric(pdf.get("turnover", 0.0), errors="coerce").fillna(0.0)
     pdf["adj_factor"] = pd.to_numeric(pdf.get("adj_factor", 1.0), errors="coerce").fillna(1.0)
-    from .data import _finalize_stock_df
-    return _finalize_stock_df(pdf, adj=adjust)
+    from .data import _backfill_is_st, _finalize_stock_df
+    # 宽表桥的 is_st 与 quant_dataset 年度文件同源，2018–2024 全为 0
+    # ⇒ 再用 α 面板缓存补一次（缺陷 EQ，§70.67）。
+    return _backfill_is_st(_finalize_stock_df(pdf, adj=adjust))
 
 
 def load_stock_daily_single(code: str, days: int = 250, adjust: str = "qfq") -> pd.DataFrame:

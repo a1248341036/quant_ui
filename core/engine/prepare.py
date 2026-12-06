@@ -32,7 +32,19 @@ def _st_mask_from_panel(
     if wide.empty:
         return None
     wide = wide.reindex(index=cal, columns=cols).fillna(0.0)
-    return pd.DataFrame(wide.to_numpy() > 0.5, index=cal, columns=cols)
+    mask = pd.DataFrame(wide.to_numpy() > 0.5, index=cal, columns=cols)
+    if not bool(mask.to_numpy().any()):
+        # 全 0 的掩码不是「全市场无 ST」，而是面板缺这一列的值（缺陷 EQ，§70.67）：
+        # quant_dataset 年度 stock_daily 的 is_st 在 2018–2024 全为 0。
+        # 静默返回全 False 会让 build_limit_flags 对所有票按 10% 判涨跌停
+        # （真实 ST 是 5%），且挡住 CNE 后备源——必须留可见告警并按缺失处理。
+        print(
+            f"警告: 面板 is_st 在 {cal[0].date()}~{cal[-1].date()} 全为 0（疑似缺值），"
+            "按缺失处理，ST 涨跌停退回板块比例近似（缺陷 EQ）",
+            file=sys.stderr,
+        )
+        return None
+    return mask
 
 
 def _load_st_mask_for(
