@@ -23872,3 +23872,96 @@ git show HEAD:core/paper/rebalance.py | grep price_ceiling → 0
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HU** | 模拟盘因子回放没有选股池价格上界（`git grep price_ceiling HEAD -- core/paper` = 0），而页面/门禁/实盘推分默认 10.0 元 ⇒ 同一份因子表达式，页面买不到的票模拟盘照买；`PAPER_CALIBER_KEYS` 缺登记 ⇒ 差异永远报不出来（纪律 123/145/148） | 已修：口径表登记 + 参照真源 `GATE_PRICE_CEILING` + `DEFAULT_RISK` 保持 0.0（存量逐位不变）+ 新账户 10.0 + rebalance 从 `caliber` 透传 + ETF 例外 0.0 + 3 处老断言同步；回归 `tests/test_paper_price_ceiling.py`（13 项） |
+
+## §70.145 页面旋钮有入口、模拟盘没有：`max_swaps` 静默失效，顺带做一把机械化的三路对表（缺陷 HV，2026-12-12）
+
+### 一、怎么发现的：不再人眼清点，改成 AST 求交
+
+§70.144（HU）修完之后的自然问题是「还有第几条腿没接上」。手挑字段必然漏第 N+1 个
+（纪律 102），所以这次先写审计再改代码：`artifacts/_tmp/audit_knob_parity.py` +
+`audit_knob_defaults.py` 用 AST 把四路求交——
+
+| 链路 | 入口形态 | `run_backtest` 69 个形参里能传进去几个 |
+|---|---|---|
+| A 回测页 `backend/routers/backtest.py` | 请求模型字段 + 6 条调用点 | 70 个 kwarg（含 `**dict`），其中与 `BacktestRequest` 交集 **60 个** |
+| B 交付门禁 `engine_gate.py::bt_kwargs` | `dict(...)` 字面量 + 1 处条件写 | 19 个（`amount_q` 条件写） |
+| C 模拟盘回放 `core/paper/rebalance.py` | 单个 `run_backtest(...)` 调用 | **41 个** |
+| D 滚动/扫描 `core/walkforward.py` | `engine_passthrough` 由 `fields()` 派生 | 自动跟随 A |
+
+`A − C = 24 个`。逐个查默认值（`audit_knob_defaults.py`）：**21 个页面默认与引擎默认逐位相同**
+（`weight_mode="equal"`、`min_positions=1`、`statutory_*=True`、`affordable=True`…），
+**3 个页面写 `None` 而引擎写 `False/0.0`**（`long_short` / `industry_neutral` / `short_cost_rate`，
+`None` 与 `False` 在引擎里同义）⇒ **没有第二处「默认值本身就是两套规则」的 HU 型分叉**。
+但这不意味着 24 个都可以不管：**`max_swaps` 是唯一一个「有 A/B 实证会改读数、页面有输入框、
+门禁有透传」却连键都不在模拟盘里的**——它不在「默认不同」那一格，所以任何按默认值做的
+审计都会把它漏掉，这正是纪律 63「有值 ≠ 生效」的形状。
+
+### 二、`max_swaps` 的坑不是「省钱」
+
+`§70.39` 已经用两窗实测把它钉住：`max_swaps=1` **不是「只省钱」的旋钮，等于冻结组合**
+——两窗 484/467 天，换手 0.196/0.097 → **0.001/0.004**、年成本 9.45%/6.93% → 0.04%/0.29%，
+但超额 **−25.52pp / −15.50pp 两窗同向为负**（机制在 `core/selection.py:282-283`：`max_swaps>0`
+的保留分支不看当期全序名次 ⇒ 稳态「9 只陈票 + 每天试 1 只」）。
+
+也就是说：账户存档里写 `max_swaps=1`（想复现「冻住组合」的对比臂）修前**完全无效**，
+回放出来的是满换手的那条曲线，而 `risk_caliber()` 也**不会报**——因为键不在
+`PAPER_CALIBER_KEYS` 里（纪律 123：缺登记 = 这条差异永远不可能被报出来）。
+读数会看起来「更差」或「更好」，取决于想复现的是哪一臂，且没有任何标记。
+
+### 三、诚实划界：这次是「入口缺失」，不是「口径分叉」
+
+`trading_config.GATE_MAX_SWAPS` 当前是 **0**（不限换手），与引擎 dataclass 默认一致
+⇒ `DEFAULT_RISK["max_swaps"] = 0` 让**存量账户全量重放逐位不变**，`risk_caliber(None)`
+的差异表里也**不会**多出 `max_swaps`（`tests/test_paper_caliber.py` 的两处精确集合断言
+保持原样就是证据）。这条修的是「账户能不能表达」，不是「读数错了」——与 HU 不同，
+HU 是页面默认 10.0 / 模拟盘 0.0 的**真分叉**。两类必须分开写，混在一起会让人以为
+存量净值要重跑。
+
+### 四、修复三处（HU 的同一套键注册纪律）
+
+| 处 | 改动 |
+|---|---|
+| `core/paper/storage.py` | `PAPER_CALIBER_KEYS` 增 `max_swaps`；`BACKTEST_REFERENCE_CALIBER["max_swaps"] = int(trading_config.GATE_MAX_SWAPS)`（真源，不写第二份字面量）；`DEFAULT_RISK["max_swaps"] = 0`（= 引擎默认，存量逐位不变）；`NEW_ACCOUNT_RISK_CALIBER` 自动继承 |
+| `core/paper/rebalance.py` | `max_swaps=int(caliber["max_swaps"])`，与 `price_ceiling` / `buffer_ratio` / `no_trade_band` 同一份 `caliber` |
+| `tests/test_paper_caliber.py` | 参照口径的字典字面量补一行（`GATE_MAX_SWAPS`），精确集合断言不动（因为默认相等，不产生差异） |
+
+### 五、验收：把「下一处遗漏」变成测试失败
+
+新文件 `tests/test_paper_knob_parity.py`（9 项）把三路对表固化：
+
+- `test_every_page_knob_is_wired_or_documented`：`(BacktestRequest ∩ run_backtest) −
+  rebalance 的 kwarg` 必须**全部**在 `PAGE_ONLY` 登记表里，否则列出名字报错；
+- `test_registry_has_no_stale_entries`：已接进模拟盘的旋钮不许继续留在登记表（防陈旧）；
+- `test_registry_entries_are_page_knobs` / `test_registry_reasons_are_specific`：
+  拼错名字、或只写「同上」这类空理由都会炸；
+- `test_result_affecting_knobs_are_wired`：`max_swaps` / `price_ceiling` / `exclude_st` /
+  `buffer_ratio` / `no_trade_band` 五个**有 A/B 实证**的旋钮必须都在模拟盘入口里。
+
+`PAGE_ONLY` 的 23 条按三类理由登记（每条都写具体原因，不写「同上」）：
+①**结构性没有对应物**（`long_short`/`short_n`/`short_cost_rate` 无券源；
+`selection_mode`/`selection_pct`/`min_positions`/`max_positions`/`min_score` 模拟盘固定
+`top_n` 等权；`industry_cap`/`industry_neutral`/`risk_neutral`/`use_financial` 缺
+`industry_map` 与暴露矩阵）；②**研究侧开关**（`use_screener` 及三个 `screener_*`、`analyze`）；
+③**只影响展示/会计**（`statutory_stamp_duty`/`statutory_fee_split`/`impact_coef`/`impact_vol`/
+`affordable`——后者恒 True，模拟盘只有现金账本一条撮合路）。
+
+回归：`tests/test_paper_max_swaps.py`（10 项）+ `tests/test_paper_knob_parity.py`（9 项）；
+连同 `test_paper_caliber.py` / `test_paper_price_ceiling.py` / `test_paper_amount_q_caliber.py` /
+`test_paper_regime_scale.py` / `test_paper_position_shares.py` 共 **82 项全绿**。
+
+### 六、纪律
+
+- **149**：**「页面旋钮有没有落到每条链路」必须由测试守，不能由人清点。**
+  纪律 102 说的是「手挑字段必然漏第 N+1 个」，这里补上另一半：漏掉的字段**不会报错**，
+  它只是安静地用默认值跑。把对表写成测试后，新增一个页面旋钮而不给模拟盘入口 ⇒
+  测试失败并点出名字；这也顺带把「为什么这个旋钮不接」变成代码里的注释（登记表的理由列）。
+- **150**：**「入口缺失」与「口径分叉」要分开报告。** 前者不产生任何读数差异（默认相同），
+  后者会产生（默认不同）。混写会让读者以为存量净值要全部重跑，也让真正的分叉
+  （HU：0.0 vs 10.0）失去重量。判据很简单：`DEFAULT_RISK[k] == 引擎 dataclass 默认?`
+  ——相等就是入口缺失，不等就是分叉。
+
+### 七、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HV** | 硬换手上限 `max_swaps` 在页面（`BacktestRequest`）、门禁（`bt_kwargs`）都有入口，模拟盘因子回放**连键都没有**（`DEFAULT_RISK` 无此键、`run_backtest` 不传）⇒ 账户存档写 `max_swaps` 静默无效；而 `max_swaps=1` 等于冻结组合（§70.39 两窗超额 −25.52/−15.50pp），是「有 A/B 实证会改读数」的旋钮（纪律 63/123） | 已修：口径表登记 + 参照真源 `GATE_MAX_SWAPS` + `DEFAULT_RISK` 保持 0（存量为入口缺失，非分叉）+ rebalance 从 `caliber` 透传；同时新增 `tests/test_paper_knob_parity.py` 把三路对表固化成结构守卫，23 个刻意不接的旋钮逐条写理由；回归 `test_paper_max_swaps.py`（10 项）+ `test_paper_knob_parity.py`（9 项） |
