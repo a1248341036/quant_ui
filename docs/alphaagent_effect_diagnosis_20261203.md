@@ -22273,3 +22273,179 @@ AssertionError: assert frozenset({'rc_eps_y'}) == frozenset()
 
 | 编号 | 描述 | 最终状态 |
 | **GY** | `st_mask.dataset_dir()` 的 `ALPHA_ST_MASK_PATH` 白名单写死 `<repo>/CNEquity`，而仓库内合法 ST 数据位置不止该目录（另一路回填 `_backfill_is_st` 的搜索顺序含仓库根与上層仓库根）⇒ 落在仓库内其它位置的路径被**静默拒绝**、`st_row_mask` fail-open、引擎退回板块 10% 判涨跌停（即 ED 的乐观偏差通道），而环境变量明明设置了；`tests/test_cne_trade_flags.py` 4 项红（夹具数据集在 `tmp_path` 下） | 已修：白名单边界改为仓库根（含等号），越界仍返回 `None` + 可见告警（「不在仓库目录 %s 内」）；夹具显式 monkeypatch `_repo_root` 去掉环境偶然性；新增三态回归（仓库内非 CNEquity 放行 / 仓库外拒绝 / 等于根放行）；默认部署与 §70.62 四窗基线逐位不变 |
+
+## §70.127 缺陷 GZ：结构守卫钉住的是「写法的样子」——计数常量、变量名、源码子串一改就红
+
+> 定位 2026-12-09；修复同轮。前序：§70.125（缺陷 GX，同一家族在夹具侧的形态）。
+
+### 一、病征
+
+三条守卫红的方式全部是「实现写法变了」，而不是「口径分叉了」：
+
+1. `tests/test_backtest_quantstats_parity.py::test_quantstats_forwards_exactly_the_same_kwargs_as_main_backtest`
+   里 `assert len(main) == 68`。这个字面量的历史是 **55（FK）→ 68（FY 补 13 个旋钮）→
+   69（GG 补 `exclude_st`）**——每加一个旋钮都要回来改测试，而它想守的是「请求模型里所有
+   引擎认得的旋钮都被转发」。**文字量是写法的影子，不是口径本身**。
+2. `tests/test_backtest_report_tag.py::test_quantstats_engine_kwargs_are_materialised_in_a_dict`
+   里 `assert "engine_kw" in targets`——拿**变量名**当结构判据。主回测页的基金腿本来就叫
+   `fund_kw`（`backend/routers/backtest.py:741/1044`），只有 QuantStats 那两份叫 `engine_kw`
+   （`:1872/:1930`）；改个名字就红，而「展开的是同一函数内、调用之前赋值的字典字面量」
+   这件事一位没变（那才是缺陷 FM「口径指纹必须由真实入参生成」的要害）。
+3. `tests/test_engine_override_passthrough.py::test_sweep_request_exposes_overrides_and_router_forwards`
+   在源码里抠字符串 `engine_overrides=req.engine_overrides`。GG 之后调用点变成
+   `engine_overrides={"exclude_st": req.exclude_st, **req.engine_overrides}` 的合并字面量
+   （`backend/routers/backtest.py:1739/1781`）⇒ 抠不到就红，**转发其实还在**。
+
+三条的共同点：**守卫的红/绿由「源码字符」决定，而它宣称守的是「结构/语义」**。这类守卫的
+失效方向与 GX 相反——GX 是「守卫空转」（该红的没红），GZ 是「守卫误报」（不该红的红了）；
+共同后果一样：**红绿灯不再携带口径信息**，于是真出问题时没人当回事，只能靠人肉复核。
+
+### 二、修法
+
+1. 计数常量 → **从真源派生**：
+   `set(BacktestRequest.model_fields) & set(inspect.signature(run_backtest).parameters)`
+   （本次 59 个键）必须同时被 `backtest` / `backtest_quantstats` 两个调用点转发；并在派生集合
+   自身塌缩（<50）时先红，避免守卫因为真源读错而空转。实测两入口当前都是 69 键、
+   对称差为空、缺失集合为空 ⇒ **现状本无口径问题，只是守卫在误报**。
+2. 变量名 → **AST 结构判据**：`_dict_literal_before(name, lineno)` 解析赋值，断言
+   「`**name` 展开的是同一函数内、调用之前赋值的字典字面量或 `{...}` 字面量」，名字随便叫
+   什么都行。真删掉转发/改成非字典时它才红。
+3. 源码子串 → **AST 关键字判据**：`engine_overrides` 关键字的值必须是字典字面量，且其中带
+   `**req.engine_overrides` 的展开——既接受合并写法，真删掉转发时仍红。
+
+验证：`pytest tests/test_backtest_quantstats_parity.py tests/test_backtest_report_tag.py
+tests/test_engine_override_passthrough.py` → 15 + 9 passed（原 2 + 2 failed）。
+
+### 三、纪律
+
+- **109**：**结构守卫的判据必须从真源派生（`model_fields` / `signature` / AST），不许钉住
+  计数、变量名、源码子串**。判据的「文字量」只能出现在**被派生量**里，不能出现在断言里；
+  派生量本身要有一条下限守卫（塌缩即红），否则真源变化会让守卫静默空转（GX 的镜像）。
+- **110**：守卫红时先问「**红的理由是不是它宣称的那个理由**」——本条的 4 项红全部是写法变了，
+  而口径一位没动；这类红若被当成「口径坏了」去修生产代码，就会把正确的实现改坏。
+
+### 四、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GZ** | 三条结构守卫钉住写法的影子而非结构：`len(main)==68`（旋钮计数字面量，55→68→69 每轮手改）、`assert "engine_kw" in targets`（拿变量名当判据，基金腿本来叫 `fund_kw`）、源码抠串 `engine_overrides=req.engine_overrides`（GG 后是 `{...}` 合并字面量）⇒ 4 项红在「写法变了」而不是「口径分叉」，红绿灯不再携带口径信息 | 已修：改为真源派生（`BacktestRequest.model_fields ∩ run_backtest 形参`，含 <50 塌缩自检）、AST 字典字面量判据（`_dict_literal_before`，覆盖 `{...}` 形状）、AST 关键字+`**` 展开判据；口径零影响（纯测试），实测两入口 69 键、对称差空 |
+
+## §70.128 缺陷 HA：一批测试量的是夹具/环境，不是被测逻辑——四种形态同一病根
+
+> 定位 2026-12-09；修复同轮。前序：§70.125（GX，派生）、§70.127（GZ，误报）、
+> §70.88（EQ/FA，同一家族在数据侧的形态）。
+
+### 一、病征（四种形态）
+
+整份套件里残存的红全部落在「夹具/环境」而不是「逻辑」，但形态各不相同，所以先归类再修：
+
+1. **量纲不同**（`tests/test_depth_curve.py`）：`amount` 是**元/日**，`am20` 是 20 日均值
+   （不是累计）。夹具给 100 万元/日、注释却写「am20 = 1e9 元」，量级差 1000 倍 ⇒ 可交易掩码
+   恒 `False`、`depth_curve_tradable` 返回 `None`，红在断言上，看起来像深度模型坏了。
+2. **缺未入库产物**（`tests/test_engine_override_passthrough.py::test_position_scale_through_channel_changes_nav`
+   与 `tests/test_qweave_runner.py`）：前者用 `factor="pred"` 但不传分数 ⇒ 引擎去读
+   `data/pred_demo.parquet`（未入库产物，本机是悬空链接，`core/engine/factors.py:200` 直接
+   `ValueError`）；后者 `_requires_market_data` 只查 CNE 行情 parquet，而 `universe="科技TMT"`
+   另需行业池 CSV（`quant_data/panel/tech_universe_sw.csv`，同样不进版本库）⇒ 干净 worktree 上
+   `load_tech()` 抛「行业数据不存在」，看起来像功能坏了。
+3. **量纲/口径不同（第二种）**（`tests/test_similar_factor_recall.py::test_ortho_reports_top_similar_factors`）：
+   注释写「库内因子 = `panel.close` 的**秩**」，代码存了**裸 close**。而
+   `_orthogonality_check` 的尺子是 `factor/metrics/_core.py::spearman_ic`——**对全部有效抽样行
+   一次汇总**求秩相关（交付侧 `zoo/similarity.py::_sampled_pearson_vs_rows` 同为汇总口径）。
+   汇总口径下「裸价格水平」（含全样本时间趋势）与「逐日截面秩」（每日 [0,1] 均匀）几乎不相关
+   （实测 `max_abs_corr=0.043`，断言要 >0.9）——**不是召回失灵，是量纲不同**。
+4. **跨用例污染**（`tests/test_cold_track.py` → `tests/test_engine_preview.py`）：前者在
+   `_make_tools` 里直接给模块属性赋值（`dsl.eval_factor = fake_eval`、两参数的桩）且从不还原；
+   同一 pytest 进程里这个桩活到进程结束 ⇒ 后续模块走
+   `_maybe_engine_preview` 时生产侧早已多传 `aux_cache=`（`alphaagent/dsl/eval.py:454/519`）
+   ⇒ 3 项红成 `fake_eval() got an unexpected keyword argument 'aux_cache'`。
+   **单跑两个模块都绿、按字母序一起跑才红**——这是「红的理由不是被测逻辑」的最纯粹形态。
+
+### 二、修法
+
+1. 从**被测入参/配置中心**派生数值：`liquidity = float(trading_config.GATE_MIN_AM20_YUAN) * 2`，
+   `amount = liquidity*2 / liquidity/50`（A/B 两档），不写第二位魔法数。
+2. 需要未入库产物的用例**自己造数据**（`position_scale` 用例改用面板自造 `external_scores`，
+   待验变量「`position_scale` 是否改变净值」一位不变）；需要外部数据集的模块**改成跳过**，
+   且守卫去问**加载器自己的真源**（`core.data.assets.TECH_FILE / TECH_PATH`），不另抄一份路径。
+3. 夹具存**同一个量**：`close_vals = panel["close"].groupby(level="datetime").rank(pct=True)`
+   —— 与 DSL `RANK` 的语义一致（实测 `RANK($close)` 输出 0.9333/1.0/0.9667 = 30 名的 pct rank）。
+4. 桩改成 **module 作用域 autouse fixture 保存-还原**：本模块内部语义零变化，泄漏关在本模块里。
+
+### 三、口径影响
+
+四条全部是测试侧，`run_backtest` / `run_engine_gate` 语义零改动 ⇒ §70.62 四窗基线不重跑。
+整份套件修前 12 项红（散在 6 个模块、且**只有整份一起跑才出现 3 项**），修后 **exit 0**。
+
+### 四、纪律
+
+- **111**：**测试红了先判「红的是逻辑还是夹具」**——判据是「单独跑 / 整份跑是否同色」与
+  「报错里出现的是哪个对象」。整份跑才红 ⇒ 先怀疑跨用例共享状态（模块属性、全局缓存、
+  `sys.modules` 里的桩）；报错带文件路径/链接 ⇒ 先怀疑未入库产物。
+- **112**：**夹具的数值必须与它声称的量在同一个量纲/口径上，且从真源派生**。量纲错与
+  「口径汇总方式不同」是同一类错：它们都让**断言在正确实现上必红**，从而把「测试坏了」
+  伪装成「功能坏了」。
+- **113**：测试里打补丁必须**成对（设置 + 还原）**，且还原范围最小（module 作用域 autouse
+  fixture）；直接在用例里赋值模块属性 = 把补丁泄漏给未来所有用例，表现是「按字母序变红」。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **HA** | 一批测试量的是夹具/环境而非被测逻辑，四种形态：①`test_depth_curve` 的 `amount`（元/日）被当 am20（20 日均值）用，量级差 1000 倍 ⇒ 掩码恒 False、`depth_curve_tradable` 返回 None；②用例依赖未入库产物（`data/pred_demo.parquet` 悬空链接、`tech_universe_sw.csv` 缺）⇒ 红在「本机没这个文件」；③`test_ortho_reports_top_similar_factors` 注释写「存秩」而代码存裸 close，与汇总口径的 `spearman_ic`/`_sampled_pearson_vs_rows` 不同量纲 ⇒ `max_abs_corr=0.043` vs 断言 >0.9；④`test_cold_track` 直接给 `dsl.eval_factor` 赋两参数桩且不还原 ⇒ 跨模块污染 `test_engine_preview` 3 项（单跑皆绿） | 已修：①从 `GATE_MIN_AM20_YUAN` 派生；②自造 `external_scores` / 按加载器真源判跳过；③夹具改 `groupby(level="datetime").rank(pct=True)`（与 DSL `RANK` 同量纲）；④改 module 作用域 autouse fixture 保存-还原。口径零影响（纯测试），整份套件 exit 0 |
+
+## §70.129 缺陷 HB：`params.get(x) or 默认值` 把合法的 0.0 吃成默认值——`max_corr=0.0` 静默变成 0.6
+
+> 定位 2026-12-09；修复同轮。前序：AGENTS 红线 2（`position_scale` 的 `or 1.0` 吃掉清仓）、
+> §70.81（FD，纪律 63「参数有值 ≠ 生效」）、§70.111（DH，`setdefault` 把「没给」与「给了 None」压成同一状态）。
+
+### 一、病征
+
+`backend/stacking_service.py` 有三处从请求 dict 数值参数拼命令行：
+
+```python
+# 修前
+cmd += ["--max-corr", str(float(params.get("max_corr") or 0.6))]
+```
+
+`--max-corr` 是跨库因子冗余剔除阈值（`alphaagent/factor/stacking/dataset.py:779` 的
+`abs(corr) > max_corr` 判据）：**0.0 是合法且含义明确的取值**（几乎全部互斥、只留约 1 个因子；
+1.0 = 不做剔除）。`or` 把 `0.0` 当「没给」⇒ 用户请求 0.0 时 `params.json` 落 **0.0**、
+子进程收到 **0.6**，两处口径不一致，且**事后无法从产物复盘**（产物说 0.0、实际跑的 0.6）。
+同形态还有 `--purge-days`（0 = 不做 purge）与 `--warmup-days`（0 = 不吃前置历史）。
+
+这是「参数有值 ≠ 生效」（纪律 63）的**前置失败模式**：参数连子进程都没到，A/B 会读出
+「这个旋钮没用」，并据此改研究路线（纪律 79 同构）。
+
+### 二、修法
+
+新增模块级助手，**只在「没给」时回落**：
+
+```python
+def _num(params: dict[str, Any], key: str, default: float) -> float:
+    raw = params.get(key)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return float(default)
+    return float(raw)
+```
+
+落点三处（`start_training` 命令行、`run_mrmr_recommendation`、`recommend` 的 CLI 构造）×
+三个键（`--max-corr` / `--purge-days` / `--warmup-days`）。`k` **保持原样**
+（`params.get("k") or 8`）：0 无意义且下游已有 `max(1, min(k, 30))` 钳制，改成透传只会把
+非法值喂进钳制。
+
+### 三、口径影响
+
+**默认部署逐位不变**：`max_corr` 默认 0.6 与 `scripts/train_ml_composite.py --max-corr`
+默认 0.6 一致，只有「显式请求 0.0」这一条路径改变行为 ⇒ §70.62 四窗基线不重跑。
+
+### 四、纪律
+
+- **114**：**数值参数一律不用 `or` 回落**（`x or default` 把 `0` / `0.0` / `False` / `""` 四种
+  「给了」全部折叠成「没给」）。判「没给」只看 `None` 与（数值字段的）空串，别无他法。
+  这条是 AGENTS 红线 2 的**通用形式**：红线 2 管的是 `position_scale` 这一处，本条管所有数值旋钮。
+- **115**：**「写进产物」与「真正执行」必须是同一个值**。凡出现「落库 A、子进程收 B」，
+  该参数的所有 A/B 读数一律作废（你测的不是你以为的那个旋钮）。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **HB** | `backend/stacking_service.py` 三处用 `float(params.get("max_corr") or 0.6)` 拼命令行，`--max-corr` 的合法值 0.0（`abs(corr) > max_corr` 判据下 = 只留约 1 个因子）被当「没给」吃掉 ⇒ `params.json` 记 0.0、子进程收 0.6，口径不一致且无法从产物复盘；同形态含 `--purge-days`（0 = 不做 purge）与 `--warmup-days`（0 = 不吃前置历史） | 已修：新增 `_num(params, key, default)`，只在 `None` / 空串（含全空白）回落，0.0 与 `"0"` 原样透传；三处调用点 × 三键全改；`k` 保持原样（0 无意义且下游已钳制）；回归 `tests/test_stacking_service_params.py`（3 项，含 monkeypatch `Popen` 截获命令行）；默认部署逐位不变 |

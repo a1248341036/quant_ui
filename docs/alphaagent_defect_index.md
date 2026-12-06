@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**173 个缺陷编号**、**24 条复核问**。
+当前收录：**176 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -194,6 +194,9 @@
 | **GW** | 题干「建议基础字段」有两个生产者（内置题库顶层 suggested_fields、研报抽取 primary.spec_requirements.fields），三个消费点各自直接读顶层键 ⇒ 研报题字段全部读空（实测 196 题：顶层 0/196、嵌套 162/196）：①classify_question_fields 返回三空列表，_question_fields_eligible 走 known==0 → True，字段门 196/196 无条件放行（行情-only 档本应拦 34 道纯基本面题，实测 0）②缺列告警永不触发③复现题面从不渲染「建议字段」。同族漏项：_COLUMN_FAMILY_PREFIXES 手挑 13 族而面板有 40+ 族，rc_/ac_/fsi_/ann_/reg_ 等未登记族的字段只能进「无法判定」 | 已修：新增 question_suggested_fields 唯一读取口（四形态归一 + $/@ 归一 + 字符串不拆字符）并铺满三个消费点；classify_question_fields 补通用族确认（首段+_ 命中即可用，未命中不判缺）；「空即可用列 → 不判定」契约保持不变；口径与净值主体零影响（§70.62 基线不重跑）；回归 tests/test_question_field_resolver.py（12 项）＋ tests/test_question_queue.py 改走唯一读取口 | [:L22179](alphaagent_effect_diagnosis_20261203.md#L22179) |
 | **GX** | tests/test_panel_cache_sentinels.py 的「完整面板」夹具手写 13 列，真源 _FUNDAMENTAL_SENTINEL_COLUMNS 已 14 列（rc_eps_y）⇒ 完整面板被判残缺、四项哨兵测试红，且「新增哨兵立刻被校验」的契约在 rc_eps_y 入源时没有任何测试变红（守卫已失效而无人知） | 已修：夹具列集合从真源派生；新增 test_fixture_covers_every_declared_sentinel + 按真源参数化的 test_every_declared_sentinel_is_enforced（新增哨兵免改测试）；口径零影响（纯测试）；回归 tests/test_panel_cache_sentinels.py（24 项绿） | [:L22223](alphaagent_effect_diagnosis_20261203.md#L22223) |
 | **GY** | st_mask.dataset_dir() 的 ALPHA_ST_MASK_PATH 白名单写死 <repo>/CNEquity，而仓库内合法 ST 数据位置不止该目录（另一路回填 _backfill_is_st 的搜索顺序含仓库根与上層仓库根）⇒ 落在仓库内其它位置的路径被静默拒绝、st_row_mask fail-open、引擎退回板块 10% 判涨跌停（即 ED 的乐观偏差通道），而环境变量明明设置了；tests/test_cne_trade_flags.py 4 项红（夹具数据集在 tmp_path 下） | 已修：白名单边界改为仓库根（含等号），越界仍返回 None + 可见告警（「不在仓库目录 %s 内」）；夹具显式 monkeypatch _repo_root 去掉环境偶然性；新增三态回归（仓库内非 CNEquity 放行 / 仓库外拒绝 / 等于根放行）；默认部署与 §70.62 四窗基线逐位不变 | [:L22275](alphaagent_effect_diagnosis_20261203.md#L22275) |
+| **GZ** | 三条结构守卫钉住写法的影子而非结构：len(main)==68（旋钮计数字面量，55→68→69 每轮手改）、assert "engine_kw" in targets（拿变量名当判据，基金腿本来叫 fund_kw）、源码抠串 engine_overrides=req.engine_overrides（GG 后是 {...} 合并字面量）⇒ 4 项红在「写法变了」而不是「口径分叉」，红绿灯不再携带口径信息 | 已修：改为真源派生（BacktestRequest.model_fields ∩ run_backtest 形参，含 <50 塌缩自检）、AST 字典字面量判据（_dict_literal_before，覆盖 {...} 形状）、AST 关键字+ 展开判据；口径零影响（纯测试），实测两入口 69 键、对称差空 | [:L22330](alphaagent_effect_diagnosis_20261203.md#L22330) |
+| **HA** | 一批测试量的是夹具/环境而非被测逻辑，四种形态：①test_depth_curve 的 amount（元/日）被当 am20（20 日均值）用，量级差 1000 倍 ⇒ 掩码恒 False、depth_curve_tradable 返回 None；②用例依赖未入库产物（data/pred_demo.parquet 悬空链接、tech_universe_sw.csv 缺）⇒ 红在「本机没这个文件」；③test_ortho_reports_top_similar_factors 注释写「存秩」而代码存裸 close，与汇总口径的 spearman_ic/_sampled_pearson_vs_rows 不同量纲 ⇒ max_abs_corr=0.043 vs 断言 >0.9；④test_cold_track 直接给 dsl.eval_factor 赋两参数桩且不还原 ⇒ 跨模块污染 test_engine_preview 3 项（单跑皆绿） | 已修：①从 GATE_MIN_AM20_YUAN 派生；②自造 external_scores / 按加载器真源判跳过；③夹具改 groupby(level="datetime").rank(pct=True)（与 DSL RANK 同量纲）；④改 module 作用域 autouse fixture 保存-还原。口径零影响（纯测试），整份套件 exit 0 | [:L22393](alphaagent_effect_diagnosis_20261203.md#L22393) |
+| **HB** | backend/stacking_service.py 三处用 float(params.get("max_corr") or 0.6) 拼命令行，--max-corr 的合法值 0.0（abs(corr) > max_corr 判据下 = 只留约 1 个因子）被当「没给」吃掉 ⇒ params.json 记 0.0、子进程收 0.6，口径不一致且无法从产物复盘；同形态含 --purge-days（0 = 不做 purge）与 --warmup-days（0 = 不吃前置历史） | 已修：新增 _num(params, key, default)，只在 None / 空串（含全空白）回落，0.0 与 "0" 原样透传；三处调用点 × 三键全改；k 保持原样（0 无意义且下游已钳制）；回归 tests/test_stacking_service_params.py（3 项，含 monkeypatch Popen 截获命令行）；默认部署逐位不变 | [:L22451](alphaagent_effect_diagnosis_20261203.md#L22451) |
 
 ## 复核清单（§36.7）
 
