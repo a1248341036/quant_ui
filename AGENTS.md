@@ -418,6 +418,19 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   不要换算（两个偏差量级都随窗口内送转/ST 分布摆动）；换面板或换模型必须重跑。
   默认路径已验（`probe_ec_default.py`）：默认 == 显式 True（nav 偏差 0.00e+00）、
   默认 != 显式 False（6.82e-02）。复现 `artifacts\_tmp\probe_postfix.py`。
+- **`resolution_stats` 的 σ 曾是「几何年化 ÷ 算术夏普」，z 被放大 3.5 倍（§70.57，缺陷 EH；2026-12-06 已修）**：
+  `gate.metrics["annual_return"]` 是几何、`["sharpe"]` 是算术，反解出的 σ 只在低波动时近似
+  （实测同一批四臂 **24.0%/40.0%/73.6%/8.6%**，真值恒在 ~30%）⇒ **`report.json → judgement_resolution`
+  里所有 z 一律作废**（§70.25 的 86 run 统计、§70.30 十臂矩阵、§70.39/§70.46 各表 z 列）；
+  存量 run 无 `nav.parquet` 不能回算，只能重跑。**§70.25 里那两条过线读数（z=−6.81 / −3.49）
+  不得再当「显著为负」引用**。**§70.53 的四窗表不受影响**（那张表走
+  `probe_postfix.py::zscore()`，σ 与分子本来就同源于超额序列）。修复：`resolution.py` 新增
+  `excess_sigma_ann(nav, bench)` + `resolution_stats(sigma_ann=...)`，`train_ml_composite` 读
+  gate 落盘的净值算真 σ（读不到打可见告警再回退），`format_line` 标注 σ 来源。
+  **新纪律㉞：分子与分母必须来自同一条序列**——凡要落「显著/不显著」，σ 必须从被检验的那条
+  序列直接算，output 里标来源；报 z 前先与 `nav.parquet` 自算 σ 对账（纪律㉝的第一次实际命中）。
+  副作用读数：`label_days` 扫描（ld 1/3/5/10）真实 z = **−1.84 / −0.50 / −0.23 / +0.11**，
+  **整张表判不动**（原以为是 ld1 z=−2.19 显著有害）。复现 `artifacts\_tmp\recal_z.py`。
 - **ST 免于 5% 涨跌停判定：`st_mask` 静默失效，超额被高估 6.0~14.5pp（§70.44，缺陷 ED；2026-12-06）**：
   `core/engine/prepare.py` 的 `st_mask` **只有一个来源**（CNE `trading_status`），而
   `_load_st_mask_for` 里 `except (CneUnavailable, Exception): return None` 把失败静默吞掉
