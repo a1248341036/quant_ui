@@ -137,27 +137,54 @@ def test_sweep_request_exposes_overrides_and_router_forwards():
     req = SweepRequest(start="2024-01-01", end="2024-12-31")
     assert req.engine_overrides == {}
 
+    # 缺陷 GX 同族（原写法是字符串抠 `engine_overrides=req.engine_overrides`）：缺陷 GG 之后
+    # 调用点变成「`{"exclude_st": req.exclude_st, **req.engine_overrides}`」的合并字面量，
+    # 抠字符串就红在「写法变了」而不是「丢了转发」。改成结构判据：`engine_overrides` 这个
+    # 关键字的值必须是字典字面量，且其中带 `**req.engine_overrides` 的展开。
     src = ROUTER.read_text(encoding="utf-8")
-    for func in ("walk_forward_factor(", "rolling_train_test_factor("):
-        idx = src.index(func)
-        tail = src[idx: idx + 700]
-        assert "engine_overrides=req.engine_overrides" in tail, (
-            f"{func} 调用点没转交 engine_overrides")
+    tree = ast.parse(src)
+    found: dict[str, ast.AST] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+        if name not in {"walk_forward_factor", "rolling_train_test_factor"}:
+            continue
+        for kw in node.keywords:
+            if kw.arg == "engine_overrides":
+                found[name] = kw.value
+    for name in ("walk_forward_factor", "rolling_train_test_factor"):
+        assert name in found, f"{name} 调用点没转交 engine_overrides"
+        value = found[name]
+        keys = getattr(value, "keys", None) or []
+        spreads = [
+            v for k, v in zip(keys, getattr(value, "values", []))
+            if k is None and isinstance(v, ast.Attribute) and v.attr == "engine_overrides"
+        ]
+        assert spreads, (
+            f"{name} 的 engine_overrides 没把请求里的覆盖项展开进去：{ast.dump(value)[:160]}")
     # 口径要进归档，否则事后无法回答「这个扫描跑的是哪套规则」
     assert src.count('"engine_overrides": req.engine_overrides') >= 2
 
 
 def test_position_scale_through_channel_changes_nav(panel):
-    """纪律 63：参数有值 ≠ 生效。通道必须真的改变净值，否则等于没接线。"""
+    """纪律 63：参数有值 ≠ 生效。通道必须真的改变净值，否则等于没接线。
+
+    分数在测试内自造（`external_scores`）：`factor="pred"` 不给分数时引擎会去读
+    `data/pred_demo.parquet`，那是**未入库的产物**，测试依赖它等于依赖某台机器的本地状态
+    （本次实测该文件在工作区是个悬空链接 ⇒ 整条用例红）。
+    """
     from core.engine import run_backtest
 
     codes = ["000001", "000002", "000003", "000004"]
+    scores = panel.pivot_table(index="date", columns="code", values="close")
 
     def run(**overrides):
         return run_backtest(
             panel, codes, "pred", False, "2024-06-03", "2024-12-31",
             100_000.0, top_n=2, freq="monthly", warmup_days=0, amount_q=0.0,
-            affordable=False, buffer_ratio=0.0, no_trade_band=0.0, **overrides)
+            affordable=False, buffer_ratio=0.0, no_trade_band=0.0,
+            external_scores=scores, **overrides)
 
     full = run()
     half = run(**wf.engine_passthrough({"position_scale": 0.5}))
