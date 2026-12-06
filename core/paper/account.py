@@ -8,7 +8,7 @@ import pandas as pd
 
 from .storage import (
     _q, _ex, _ex_id, _json_state, _json_save, _acc_row,
-    _ensure_columns, DEFAULT_RISK, PAPER_DIR,
+    _ensure_columns, DEFAULT_RISK, NEW_ACCOUNT_RISK_CALIBER, PAPER_DIR,
 )
 from ..store import normalize_universe
 from .. import sqldb as pg
@@ -41,7 +41,10 @@ def create_account(
     if start_date:
         pd.Timestamp(start_date)  # 校验格式
     _ensure_columns()
-    risk = {**DEFAULT_RISK, **(risk_config or {})}
+    # 缺陷 GI：新账户写入量产调仓口径（buffer_ratio / no_trade_band = 回测页默认），
+    # 存量账户的 risk_config 里没有这两个键 ⇒ 仍走 0.0/0.0 重放，历史成交逐位不变。
+    # 顺序不能反：调用方显式给了值就以显式值为准。
+    risk = {**DEFAULT_RISK, **NEW_ACCOUNT_RISK_CALIBER, **(risk_config or {})}
     if universe == "ETF":
         from ..assets import ETF_PROFILE
         supplied = risk_config or {}

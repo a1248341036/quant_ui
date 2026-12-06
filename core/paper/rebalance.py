@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from .storage import (
-    DEFAULT_RISK, _load_module, _ensure_columns,
+    DEFAULT_RISK, _load_module, _ensure_columns, risk_caliber,
 )
 from .account import (
     list_accounts, get_account, _clear_account_state, _update_account_start,
@@ -371,6 +371,15 @@ def _run_one_factor(
         return {**base, "processed": "error", "message": f"未知股票池: {acc['universe']}"}
 
     risk = {**DEFAULT_RISK, **(acc.get("risk_config") or {})}
+    # 缺陷 GI：生效调仓口径 + 与回测页默认的差异（随读数返回，见文件 `_run_one`）。
+    caliber = risk_caliber(acc.get("risk_config"))
+    if not caliber["matches_backtest_default"]:
+        print(f"[paper] 账户 {acc.get('id')}「{acc.get('name')}」调仓口径与回测页默认不一致"
+              f"（buffer_ratio {caliber['buffer_ratio']:.2f} vs "
+              f"{caliber['backtest_default']['buffer_ratio']:.2f}、"
+              f"no_trade_band {caliber['no_trade_band']:.2f} vs "
+              f"{caliber['backtest_default']['no_trade_band']:.2f}，缺陷 GI）"
+              f"——该账户净值与同参数回测不可同表", flush=True)
     # 缺陷 FV：`int(risk.get("warmup_days", 400) or 400)` 把显式 warmup_days=0
     # （不预热、直接按起始日取数）抹成 400 天 ⇒ 账户重放的起点被静默前移。
     warmup_days = 400 if risk.get("warmup_days") is None else max(0, int(risk["warmup_days"]))
@@ -440,8 +449,10 @@ def _run_one_factor(
             # = 严格 top-N 每次重排，而交付口径是 0.50/0.25。这里**只补入口不改默认**
             # （默认仍 0.0，历史账户重放逐位不变），需要量产口径的账户在
             # risk_config 里显式写 no_trade_band / buffer_ratio。
-            buffer_ratio=float(risk.get("buffer_ratio", 0.0) or 0.0),
-            no_trade_band=float(risk.get("no_trade_band", 0.0) or 0.0),
+            # 缺陷 GI：口径不再就地 `.get(k, 0.0)` 猜，统一走 `storage.risk_caliber()`
+            # ——同一份合并顺序、同一份参照值，且下面把它随读数返回 + 不一致时告警。
+            buffer_ratio=caliber["buffer_ratio"],
+            no_trade_band=caliber["no_trade_band"],
             weight_band=(float(risk["weight_band"])
                          if risk.get("weight_band") is not None else 0.15),
             position_scale=resolve_position_scale(risk),
@@ -560,10 +571,20 @@ def _run_one(
     dry_run: bool,
 ) -> dict:
     aid = acc["id"]
-    base = {"account_id": aid, "name": acc["name"], "status": acc["status"]}
+    is_event = str(acc.get("strategy_type") or "factor") == "event"
+    # 缺陷 GI：口径随读数走——每一条返回（含 error / dry-run）都带「这个账户跑的是哪套规则」。
+    # 事件腿没有 buffer_ratio / no_trade_band 这两条规则（候选域由策略决定），显式说明而不是留空。
+    base = {
+        "account_id": aid, "name": acc["name"], "status": acc["status"],
+        "caliber": (
+            {"engine": "event_replay", "buffer_ratio": None, "no_trade_band": None,
+             "note": "事件腿无免调带/缓冲位规则：候选域由策略决定"}
+            if is_event else risk_caliber(acc.get("risk_config"))
+        ),
+    }
     if acc["status"] != "active":
         return {**base, "processed": "skipped", "message": "账户已暂停"}
-    if str(acc.get("strategy_type") or "factor") == "event":
+    if is_event:
         return _run_one_event(acc, panel, codes_by_universe, exec_ts,
                               dry_run, base)
     return _run_one_factor(acc, panel, codes_by_universe, exec_ts,

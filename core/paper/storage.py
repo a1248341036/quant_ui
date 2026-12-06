@@ -19,6 +19,30 @@ from .. import trading_config
 PAPER_DIR = DATA_DIR / "paper"
 PAPER_FILE = PAPER_DIR / "paper_store.json"
 
+# 调仓规则口径（缺陷 GI）：模拟盘此前 **没有** `buffer_ratio` / `no_trade_band` 两个键，
+# `{**DEFAULT_RISK, **risk_config}` 合并后恒为缺 ⇒ `rebalance._run_one_factor` 回落
+# 0.0/0.0 = 严格 top-N、每次重排；而回测页与交付门禁（缺陷 FB / §70.62 头条 A/B）
+# 默认是 0.50 / 0.25。**同一份参数、两套规则，读数还不带这条信息** ⇒ 模拟盘净值与
+# 回测净值不可比，且谁都看不出来。
+#
+# 处置三条（缺一不可）：
+#   ① `DEFAULT_RISK` 的默认**仍是 0.0**：模拟盘每次执行都「从起始日全量重放并整体重写
+#      状态」，改默认会**重写已发出的历史成交**，那是改历史不是修缺陷。
+#   ② **新账户**创建时写入量产口径（`NEW_ACCOUNT_RISK_CALIBER`）：新账户没有历史，
+#      写入即对齐回测页默认，从此两边可比。
+#   ③ `risk_caliber()` 把**生效口径 + 与回测页默认的差异**随读数返回（纪律 79：
+#      结构性差异只能「显式 + 随读数走」，静默回落的后果是用户以为两个页面在讲同一件事）。
+PAPER_CALIBER_KEYS: tuple[str, ...] = ("buffer_ratio", "no_trade_band")
+
+# 回测页/交付门禁的参照口径（唯一真源在 trading_config，不在这里重写字面量）。
+BACKTEST_REFERENCE_CALIBER: dict[str, float] = {
+    "buffer_ratio": float(trading_config.BACKTEST_BUFFER_RATIO),
+    "no_trade_band": float(trading_config.BACKTEST_NO_TRADE_BAND),
+}
+
+# 新建账户默认写入的口径 = 回测页默认（存量账户不受影响，见上面 ①）。
+NEW_ACCOUNT_RISK_CALIBER: dict[str, float] = dict(BACKTEST_REFERENCE_CALIBER)
+
 DEFAULT_RISK = {
     "buy_cost": trading_config.BUY_COST,
     "sell_cost": trading_config.SELL_COST,
@@ -47,7 +71,35 @@ DEFAULT_RISK = {
     # 满仓时几乎无影响（30.02% vs 29.98%），所以对满仓账户开它也是安全的。
     # 模拟盘默认开启；引擎默认仍为 False 以保持历史回测逐位可比。
     "reject_fallback": True,
+    # 调仓规则口径：**默认 0.0 = 历史账户重放口径**，新账户由
+    # NEW_ACCOUNT_RISK_CALIBER 覆盖成量产口径（缺陷 GI，见文件顶部注释）。
+    "buffer_ratio": 0.0,
+    "no_trade_band": 0.0,
 }
+
+
+def risk_caliber(risk_config: dict | None, engine: str = "paper_replay") -> dict:
+    """返回账户**生效**的调仓口径，以及与回测页默认的差异（缺陷 GI）。
+
+    读的合并顺序与 `rebalance` 完全一致（`DEFAULT_RISK` 兜底 + 账户存档覆盖），
+    所以这里的数字就是撮合时真正用的数字；`matches_backtest_default=False` 表示
+    该账户的净值曲线与同参数回测**不是同一套规则**，不可同表。
+    """
+    risk = {**DEFAULT_RISK, **(risk_config or {})}
+    effective = {k: float(risk.get(k) if risk.get(k) is not None else 0.0)
+                 for k in PAPER_CALIBER_KEYS}
+    differences = {
+        k: {"account": effective[k], "backtest_default": BACKTEST_REFERENCE_CALIBER[k]}
+        for k in PAPER_CALIBER_KEYS
+        if abs(effective[k] - BACKTEST_REFERENCE_CALIBER[k]) > 1e-12
+    }
+    return {
+        "engine": engine,
+        **effective,
+        "backtest_default": dict(BACKTEST_REFERENCE_CALIBER),
+        "matches_backtest_default": not differences,
+        "differences": differences,
+    }
 
 
 def _q(sql: str, params: tuple | None = None) -> pd.DataFrame:
@@ -116,6 +168,8 @@ def _acc_row(r: Any) -> dict:
             d["risk_config"] = {}
     if "universe" in d:
         d["universe"] = normalize_universe(d["universe"])
+    # 缺陷 GI：口径随读数返回——账户列表/详情/重放结果都能看到「这个账户跑的是哪套规则」。
+    d["risk_caliber"] = risk_caliber(d.get("risk_config"))
     return d
 
 
