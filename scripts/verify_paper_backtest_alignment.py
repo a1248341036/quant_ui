@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 from backend import services  # noqa: E402
 from core import paper  # noqa: E402
 from core.engine import run_backtest  # noqa: E402
+from core.paper import storage as paper_storage  # noqa: E402
 from strategies.registry import STRATEGIES  # noqa: E402
 
 
@@ -54,10 +55,19 @@ def run_case(panel, codes_by_universe, codes, strat_name, freq, start, end) -> d
         n_orders = len(paper.account_orders(acc["id"]))
         n_pos = len(paper.account_positions(acc["id"]))
 
+        # 对照臂的口径必须**从模拟盘自己的口径表派生**（缺陷 HW / §70.146）。
+        # 修前这里手挑 5 个 kwarg，而模拟盘链路按 `PAPER_CALIBER_KEYS` 传 8 个口径键
+        # ⇒ 守卫自己不带口径：DEFAULT_RISK 一旦与引擎默认分叉（buffer_ratio 0.0/0.5、
+        # no_trade_band 0.0/0.25、exclude_st False/True、price_ceiling 0.0/10.0），
+        # 对照臂就是「拿 A 规则跑、用 B 规则比」，PASS/FAIL 与真实对齐状态无关。
+        caliber_kw = paper_storage.engine_caliber_kwargs(risk)
         res = run_backtest(
             panel, codes, s["factor"], s["ascending"], start, end,
-            50000, 3, freq, amount_q=0.2, warmup_days=400,
+            # `amount_q` 由 `caliber_kw` 提供（口径表里就有），这里不能再写一遍
+            # ——重复关键字会直接 TypeError，而且那正是「手挑第二份」的老毛病。
+            50000, 3, freq, warmup_days=400,
             cash_mode=True, limit_flags=True, max_weight=0.5,
+            **caliber_kw,
         )
         nav = res["nav"]
         mismatches: list[tuple] = []
@@ -80,6 +90,10 @@ def run_case(panel, codes_by_universe, codes, strat_name, freq, start, end) -> d
                   if res["positions_history"] else 0)
         return {
             "策略": strat_name, "频率": freq, "区间": f"{start}~{end}",
+            # 口径随读数走（纪律 79）：PASS 必须写明是**在哪套口径上**对齐的，
+            # 否则下一个人看到 PASS 会以为所有旋钮都比过了。
+            "对照口径键数": len(caliber_kw),
+            "与回测页默认一致": paper_storage.risk_caliber(risk)["matches_backtest_default"],
             "执行状态": ar["processed"], "订单/成交/拒单": f"{n_orders}/{n_trades}/{ar['rejected']}",
             "回测成交/拒单": f"{len(res['trades_detail'])}/{len(res['rejections'])}",
             "持仓只数(模拟盘/回测)": f"{n_pos}/{bt_pos}",

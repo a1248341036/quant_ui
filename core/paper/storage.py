@@ -217,6 +217,32 @@ def risk_caliber(risk_config: dict | None, engine: str = "paper_replay") -> dict
     }
 
 
+def engine_caliber_kwargs(risk_config: dict | None,
+                          engine: str = "paper_replay") -> dict:
+    """把**生效口径**翻译成 `run_backtest` 的 kwarg（缺陷 HW）。
+
+    为什么需要它：`scripts/verify_paper_backtest_alignment.py` 是「模拟盘 == 回测」的
+    守卫，修前它手挑 5 个 kwarg（`amount_q` / `warmup_days` / `max_weight` /
+    `cash_mode` / `limit_flags`）去跑对照臂，而模拟盘那条链路实际按 `PAPER_CALIBER_KEYS`
+    传了 8 个口径键 ⇒ **守卫自己不带口径**：`DEFAULT_RISK` 一旦与引擎默认分叉
+    （`buffer_ratio` 0.0/0.5、`no_trade_band` 0.0/0.25、`exclude_st` False/True、
+    `price_ceiling` 0.0/10.0、`max_swaps`、`amount_q`、`bench_basis_cash`…），
+    对照臂就变成「拿 A 规则跑、用 B 规则比」，报出来的 PASS/FAIL 与真实对齐状态无关。
+    这与纪律 102 是同一个病：手挑字段必然漏第 N+1 个，而守卫漏字段的后果比业务漏字段
+    更糟——它会把不成立的对齐报成成立。
+
+    键集合自动从 `PAPER_CALIBER_KEYS ∩ run_backtest 形参` 派生（`board` 之类非引擎
+    形参的键自动跳过），所以新增口径键**不需要**回来改这里。
+    """
+    import inspect
+
+    from ..engine.config import run_backtest
+
+    params = inspect.signature(run_backtest).parameters
+    cal = risk_caliber(risk_config, engine=engine)
+    return {k: cal[k] for k in PAPER_CALIBER_KEYS if k in params}
+
+
 def _q(sql: str, params: tuple | None = None) -> pd.DataFrame:
     return pg.query_df(sql, params)
 
