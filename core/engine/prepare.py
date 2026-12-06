@@ -187,14 +187,22 @@ def _prepare_backtest(cfg) -> dict:
     # 停牌会让该票某些交易日没有行：先沿时间 ffill 再相邻相除，累积比值不丢。
     # 越界值（r≤0 或 >10，数据异常）与 NaN 一律归 1.0 = 不做调整。
     # 同一开关还负责两处配套口径（否则只修一半会引入新偏差）：
-    #   * 基准 o2o 也乘 r ⇒ 组合与基准同为总回报口径，超额不被除权读数污染；
+    #   * 基准 o2o / c2c 也按 (1+ret)·r−1 换算 ⇒ 组合与基准同为总回报口径，
+    #     超额不被除权读数污染（注意不是 ret·r，见缺陷 EM）；
     #   * 涨跌停判定改用复权价 ⇒ 除权日不再被误判跌停（§70.44 记录 1478 次误判，
     #     占全部跌停标记 24.4%）。
     corp_ratio_mat = None
     adjf_mat = None
     if adjust_corporate_actions:
         if "adjfactor" not in sub.columns:
-            print("警告: 面板无 adjfactor，除权除息记账被跳过（净值仍是未复权口径）",
+            # 面板没有 adjfactor 有两种完全不同的情形，警告必须同时交代：
+            #   ① raw 口径（alphaagent CNE 适配器面板）⇒ 除权跳空被当真实亏损，
+            #      绝对收益被系统性低估（缺陷 EC 的原始症状）；
+            #   ② qfq 口径（`core.data.load_panel` → `_finalize_stock_df(adj="qfq")`，
+            #      UI 回测走的就是这条路）⇒ 价格本身已含企业行为，无需再记账。
+            # 两种情况都不需要/不应该在此报错退出，但读数不能互比（见 §70.65）。
+            print("警告: 面板无 adjfactor，除权除息记账被跳过"
+                  "（raw 口径下净值会被低估，前复权 qfq 面板无需该记账）",
                   file=sys.stderr)
         else:
             adjf = pivot("adjfactor").reindex(columns=close.columns)
@@ -246,9 +254,11 @@ def _prepare_backtest(cfg) -> dict:
     # 停牌/缺失日 open 为 0 时 pct_change 会产生 inf，与 NaN 一起归零，避免污染等权基准
     o2o = np.nan_to_num(o2o, nan=0.0, posinf=0.0, neginf=0.0)
     if corp_ratio_mat is not None:
-        # 基准同口径（总回报）：原始 o2o × 当日调整倍数。停牌跨越的比值在
-        # prepare 里已按 ffill 累计，与 o2o 跨越停牌的区间一致，不会错位。
-        o2o = o2o * corp_ratio_mat
+        # 基准同口径（总回报）：总回报收益率 = (1+ret)·r − 1，**不是** ret·r（缺陷 EM）。
+        # r 是比值（adjfactor[t]/adjfactor[t−1]），o2o 是收益率，量纲不同不能直接相乘：
+        # 写成 ret·r 时事件日误差恒为 1−r，10 转 10（r=2、ret=−50%）会算成 −100%。
+        # 停牌跨越的比值在 prepare 里已按 ffill 累计，与 o2o 跨越停牌的区间一致，不会错位。
+        o2o = (1.0 + o2o) * corp_ratio_mat - 1.0
 
     # 收盘对收盘基准（缺陷 EJ）：现金/整手路径的净值按 `close_fill_mat` 收盘估值，
     # 基准必须用同一估值边界，否则「超额」里混进一天错位的日内腿噪声
@@ -260,8 +270,9 @@ def _prepare_backtest(cfg) -> dict:
         ratio = np.where((prev_px > 0) & (cur_px > 0), cur_px / prev_px - 1.0, 0.0)
     c2c[1:] = np.nan_to_num(ratio, nan=0.0, posinf=0.0, neginf=0.0)
     if corp_ratio_mat is not None:
-        # 与 o2o 同一套总回报处理：除权日跳空按 adjfactor 比值回补
-        c2c = c2c * corp_ratio_mat
+        # 与 o2o 同一套总回报处理：除权日跳空按 adjfactor 比值回补，
+        # 同样是 (1+ret)·r − 1（缺陷 EM），不是 ret·r。
+        c2c = (1.0 + c2c) * corp_ratio_mat - 1.0
 
     start_idx = int(np.argmax(dates >= start_ts)) if (dates >= start_ts).any() else 0
     if freq == "daily":

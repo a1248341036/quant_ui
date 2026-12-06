@@ -126,3 +126,50 @@ def test_missing_adjfactor_degrades_silently(capsys) -> None:
     assert float(nav.iloc[-1] / nav.iloc[1]) == pytest.approx(0.5, abs=0.02)
     err = capsys.readouterr().err
     assert "adjfactor" in err
+
+
+def _run_bench(frame: pd.DataFrame, adjust: bool) -> pd.Series:
+    dates = pd.DatetimeIndex(sorted(frame["date"].unique()))
+    scores = pd.DataFrame(1.0, index=dates, columns=["600000.SH"])
+    res = run_backtest(
+        frame,
+        codes=["600000.SH"],
+        factor="pred",
+        ascending=False,
+        start=dates[0].date().isoformat(),
+        end=dates[-1].date().isoformat(),
+        capital=100_000.0,
+        top_n=1,
+        freq="daily",
+        warmup_days=0,
+        external_scores=scores,
+        slippage_bps=0.0,
+        buy_cost=0.0,
+        sell_cost=0.0,
+        min_commission=0.0,
+        amount_q=0.0,
+        selection_mode="top_n",
+        sell_down_to_target=False,
+        reject_fallback=False,
+        adjust_corporate_actions=adjust,
+    )
+    bench = res["bench"]
+    return bench if isinstance(bench, pd.Series) else pd.Series(np.asarray(bench, dtype=float))
+
+
+def test_bench_total_return_on_event_day() -> None:
+    """基准与组合同口径（缺陷 EM）：收益率要按 (1+ret)·r−1 换算，不是 ret·r。
+
+    10 转 10（r=2、原始收益 −50%）下，写成 ret·r 会把基准单日算成 −100%，
+    写成 (1+ret)·r−1 才是 0%（送转不改持有人财富）。用单票等权池钉住这一格。
+    """
+    frame = _frame([20.0] * 6 + [10.0] * 4, [1.0] * 6 + [2.0] * 4)
+
+    bench_off = _run_bench(frame, adjust=False)
+    bench_on = _run_bench(frame, adjust=True)
+
+    # 未复权：基准读成 −50%（旧口径，与缺陷 EC 一致）
+    assert float(bench_off.iloc[-1]) == pytest.approx(0.5, abs=0.02), float(bench_off.iloc[-1])
+    # 复权：基准全程持平（既不是 −100%，也不是 −50%）
+    assert float(bench_on.iloc[-1]) == pytest.approx(1.0, abs=1e-9), float(bench_on.iloc[-1])
+    assert float(bench_on.min()) == pytest.approx(1.0, abs=1e-9), float(bench_on.min())
