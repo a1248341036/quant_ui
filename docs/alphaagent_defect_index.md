@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**180 个缺陷编号**、**24 条复核问**。
+当前收录：**181 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -201,6 +201,7 @@
 | **HD** | run_engine_gate 的候选域是 scores.unstack() 的全部列，没有任何板块过滤，而生产侧（周名单 _is_mainboard / 推分 --board main / 回测页 exclude_kechuang）全是主板口径 ⇒ 门禁量的是「交付不出去的组合」：同分数四窗前 10 名里 40~60% 非主板，换成主板池后超额四窗同向变动 4.17~5.53pp（HAC t +0.22~+0.72，量级判不动，名数/换手几乎不变） | 已修：trading_config.GATE_BOARD="main"（三件套之一）+ EngineGateCriteria.board 由 fields() 派生 + research_spec 取值校验（合法值从 boards.BOARD_SETS 派生）+ engine_gate._filter_codes_by_board 唯一落点（空池报错）+ ruler{board,boards,n_codes_after_board} 随读数落盘 + train_ml_composite --gate-board（同时落 gate_board_arg 与生效值）；--gate-board all 逐位复现旧口径；回归 tests/test_boards.py（含「设 vs 不设必须不同」与口径进 ruler 的结构守卫） | [:L22588](alphaagent_effect_diagnosis_20261203.md#L22588) |
 | **HE** | 因子库/研究总结的组合层四项指标里，「换手」在 engine_gate 口径下没有对应物：run_engine_gate 的换手落在同级 diagnostics，而读侧只查 metrics ⇒ 131/152（86.2%）候选行出现「超额＝引擎组合净值、换手＝十分位组内宽截面」的混表（纪律 91）；存量 133 条 engine_gate_diagnostics 覆盖 0，无法回填 | 已修：_PV_CALIBER_FIELDS["engine_gate"] 登记 turnover_alt="engine_gate_diagnostics"（键名从 ENGINE_TURNOVER_CALIBERS 派生，不手写第二份）+ _portfolio_caliber_blocks 增加同级字典解析；写侧键名由 _gate_caliber_patch 产物在单测里钉死；缺 diagnostics 时回落仍带来源标签；回归 tests/test_portfolio_view_turnover_caliber.py（7 项，含 0.0 是值、两种嵌套形态） | [:L22669](alphaagent_effect_diagnosis_20261203.md#L22669) |
 | **HF** | 交付门禁自 HD 起默认 GATE_BOARD="main"，而模拟盘执行的生产分数通道（predict_ml_composite → pred_demo.parquet → paper 因子回放）两个环节都不过滤板块：pred_demo 最后一日 2,077 只里 435 只非主板（20.9%）、区间并集 739 只（25.1%）⇒ 门禁读数与模拟盘净值不是同一个可买集合，且差的这批是 20% 涨跌停带 | ≥2（判据是「参数生效」，不是「改完更好」）；回归 tests/test_pred_board_caliber.py（11 项） | [:L22767](alphaagent_effect_diagnosis_20261203.md#L22767) |
+| **HI** | 模拟盘 DEFAULT_RISK["amount_q"] 与回测页默认都是 trading_config.AMOUNT_Q=0.2，而生产 ML 门禁按 AGENTS 定调用 --gate-amount-q 0（该 flag 默认 None）；predict_ml_composite 三个掩码里没有流动性过滤 ⇒ pred_demo 保留着低流动性尾部，模拟盘每天把模型 top10 里那一档剔掉（2025 截面：保留域 top10 与全序 top10 重合 0/10、头名第 11 名），而 PAPER_CALIBER_KEYS 无此键 ⇒ 差异结构性不可见 | ≥2（判据是口径可见性，不是改完更好）；回归 tests/test_paper_amount_q_caliber.py（13 项） | [:L22872](alphaagent_effect_diagnosis_20261203.md#L22872) |
 
 ## 复核清单（§36.7）
 
