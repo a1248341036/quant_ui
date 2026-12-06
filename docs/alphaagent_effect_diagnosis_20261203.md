@@ -15915,3 +15915,84 @@ top10 日频、EC+ED 已修）：
 重建 c2c 基准**，正式 run 的 `report.json` 里没有 bench 序列可供事后换算——存量 run
 一律不能换算，只能重跑；③`paper`/`judgement_resolution` 侧消费 bench 的地方已随之走
 新口径（同一个 `run_backtest`），但**模拟盘历史净值**里的旧超额读数需要按此口径重跑才算数。
+
+---
+
+### 70.63 缺陷 EK：EJ 的第二处——事件驱动引擎的基准也是开盘对开盘（2026-12-06，已修）
+
+**怎么发现的**：EJ 修完后按纪律⑫「口径错不影响 X ⇒ 先复现 X」反向扫了一遍 `bench` 的所有
+生产消费者。`core/event_engine/runner.py` 是**第二条独立回测链路**（不是死代码）：
+
+| 入口 | 位置 |
+|---|---|
+| 回测页 API | `backend/routers/backtest.py:22` `from core.event_engine import run_event_backtest` |
+| 聚宽复现链路 | `backend/routers/code.py:199/216/244-245` + `core/event_engine/jq/entry.py:14-16` |
+| 模拟盘调仓 | `core/paper/rebalance.py:301/412` |
+| 走查/自测/复现脚本 | `core/walkforward.py:16`、`strategies/event/_runtime.py:47`、`strategies/template/daily.py:49`、`scripts/selftest.py`、`repro_jq_smallcap.py`、`scripts/jq_repro/*` |
+
+它自带一份 `o2o`：`core/event_engine/runner.py:148-149` `o2o = open_ff.pct_change()`，
+`:199-201` 注释「基准：股票池等权（开盘到开盘收益）」，`elig = valid_close[prev] &
+valid_open[prev] & valid_open[t]`。而它的净值在 `:249` `ctx.mark_to_market(t, close_mat[t])`
+之后取 `nav[t] = ctx.portfolio_value / capital` ⇒ **收盘对收盘**。同一个缺陷 EJ 的几何
+（净值跨 `隔夜+日内(t)`，基准跨 `日内(t−1)+隔夜(t)`），**只是换了一条链路**。
+
+**取证（同一面板、同一策略、只切 `bench_basis`）**：600 只成交额靠前的票、20 日动量 top10
+等权日调、`amount_q=0`、无滑点、`warmup_days=30`、资本 100 万：
+
+| 窗口 | 天数 | nav 最大偏差（守卫） | bench 日增量最大偏差 | σ_excess close / open | 比值 | corr(nav,bench) close / open | z close / open |
+|---|---|---|---|---|---|---|---|
+| 2024-07~2025-06 | 242 | **0.000e+00** | 1.03e-01 | **47.69% / 58.13%** | 1.22× | **+0.585 / +0.332** | +0.26 / +0.18 |
+| 2025-07~2026-06 | 225 | **0.000e+00** | 7.83e-02 | **43.56% / 56.85%** | 1.31× | **+0.631 / +0.129** | +1.52 / +1.19 |
+
+- `nav` 两臂**逐位相同**（纯基准改动，纪律㊱守卫通过）；`bench` 日增量差 8~10pp/日 ⇒ 夹具
+  有分辨力（纪律⑮阳性对照）。
+- **滞后扫描（纪律㊴）**：新口径下 `corr(nav_t, bench_{t+k})` 的峰值落在 **k=0**
+  （+0.585 / +0.631），旧口径下 k=0 只剩 +0.332 / +0.129 —— 与 §70.61 主引擎的
+  滞后峰形状同型，是「错位一天」的独立指认，不是噪声。
+- 量级比主引擎（2.27×）小，是因为这条链路的 `σ_excess` 本来就大（动量 top10 换手极高、
+  600 只大票池 β 更同质），**不等于问题更轻**：方向完全一致，且 `corr` 从 0.63 掉到 0.13
+  说明旧口径的「超额」里大半是错位噪声。
+
+**修复**（分支 `fix/event-engine-bench-basis`，Base `9932c7b`）：
+
+1. `run_event_backtest(..., bench_basis: str = "close")` —— **默认收盘对收盘**，
+   与 `nav` 同估值边界；显式传 `"open"` 完整恢复旧口径（回滚路径）。
+   传未知值时**打印可见告警**再回退 `"close"`（纪律⑭：降级不得静默）。
+2. 用**同一条 `df_close.ffill()`** 造 `c2c`（停牌按 ffill 价补 0 收益，与本文件 `o2o`
+   的约定一致），基准段按口径分支：`close` ⇒ `elig = valid_close[prev] & valid_close[t]`、
+   `nanmean(c2c[t][elig])`；`open` ⇒ 原 `o2o` 分支不动。
+3. 三处高于一切的口径约束里**只动基准**：`amount_q` 默认值未动（`tests/test_amount_q_single_source.py`
+   钉着单一真源）、成交/费用/涨跌停路径逐位不变。
+
+**回归**：`tests/test_event_engine_bench_basis.py`（4 项：默认 c2c == 手算池均值到 1e-12；
+显式 `"open"` 恢复旧口径；两口径确实不同（`max|diff|>1e-3` 且 `corr<0.99`）；未知取值告警并
+回退）。`tests/test_event_engine.py`、`tests/test_amount_q_single_source.py` 全绿。
+
+**这次修复改写哪些存量读数**：
+
+- **作废**：回测页（`/api/backtest`）历史结果、聚宽复现记录、模拟盘（`core/paper`）历史净值里
+  的**超额年化 / 超额夏普 / 超额回撤**——凡由 `run_event_backtest` 出数的都在旧口径里。
+  **绝对侧（年化/夏普/最大回撤）不受影响**（`nav` 逐位相同）。
+- **不受影响**：主引擎 `core/engine` 的四窗基线（§70.62）、§70.36–§70.42 探针层系列。
+
+**同一文件里两处未修的口径缺口（记录，不在本次改动范围）**：
+
+1. **事件引擎完全没有企业行为处理**（缺陷 EL · 未修）——`core/event_engine/` 全目录
+   `adjfactor`/`adj_close` 零命中，与主引擎 EC 修前同病：除权日跳空被当真实亏损。
+   EC 的正解（只把股数按 `r = adjfactor[t]/adjfactor[t−1]` 缩放）在这里同样适用，
+   但需要面板带 `adjfactor` 且回测页/模拟盘的面板契约一并改，属独立一轮。
+2. **ST 掩码静默失效**（缺陷 ED 的第二处 · 未修）——`runner.py:24-26`
+   `except (CneUnavailable, Exception): return None`，本环境实测直接抛
+   `CneUnavailable` ⇒ `build_limit_flags` 退化成 10% 判定 ST 涨跌停。修法同 ED：
+   面板 `is_st` 优先 → CNE 后备 → 可见告警。
+
+| 编号 | 缺陷 | 状态 |
+|---|---|---|
+| **EK** | 事件驱动引擎（`core/event_engine/runner.py`）的基准是开盘对开盘，而它的净值按收盘估值——EJ 的第二处；回测页 / 聚宽复现 / 模拟盘的超额口径同错（2026-12-06，已修） | — |
+| **EL** | 事件驱动引擎完全没有企业行为处理（`core/event_engine/` 内 `adjfactor` 零命中）——除权除息跳空被当成真实亏损，EC 的同型未修点（2026-12-06，未修） | — |
+
+**新纪律**：㊶**修一个口径缺陷后，必须按「谁在消费同一个量」把全仓的并列实现扫一遍**
+——`grep bench` 两分钟就能找到第二条回测链路；同一份代码库里存在两条独立引擎时，
+「口径统一」是逐条链路的动作，不是改一处默认值。
+
+**复现**：`artifacts\_tmp\probe_ek_event.py`（两窗 A/B + nav 守卫 + 滞后扫描，~60 秒）。
