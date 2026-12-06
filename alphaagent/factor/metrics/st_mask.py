@@ -95,13 +95,16 @@ def dataset_dir() -> Path | None:
     默认路径不存在时尝试从 CNE 运行时配置 ``[data].root`` 推导（数据湖可被
     配置迁移到别处）；都不可用返回 ``None``（调用方 fail-open）。
 
-    ``ALPHA_ST_MASK_PATH`` 仅接受仓库内 ``CNEquity`` 数据目录（白名单），
-    防止环境变量被注入任意路径读取 parquet。
+    ``ALPHA_ST_MASK_PATH`` 仅接受仓库目录内的路径（白名单 = 仓库根，
+    不再收窄到 ``CNEquity``），防止环境变量被注入任意路径读取 parquet。
+    收窄到 ``CNEquity`` 是手挑前缀（纪律 102）：仓库内其它合法数据位置
+    （迁移后的 ``data/quant_dataset``、测试夹具的临时目录）会被一并拒绝，
+    表现是「路径设了但 ST 掩码恒不可用」，比不设路径更难查。
     """
     env = os.environ.get("ALPHA_ST_MASK_PATH")
     if env and str(env).strip():
         cand = Path(str(env).strip())
-        root = _repo_root() / "CNEquity"
+        root = _repo_root()
         try:
             cand_resolved = cand.resolve()
             root_resolved = root.resolve()
@@ -111,8 +114,9 @@ def dataset_dir() -> Path | None:
         if cand_resolved == root_resolved or root_resolved in cand_resolved.parents:
             return cand
         logger.warning(
-            "ST 掩码：ALPHA_ST_MASK_PATH=%s 不在仓库 CNEquity 白名单内，忽略该路径",
+            "ST 掩码：ALPHA_ST_MASK_PATH=%s 不在仓库目录 %s 内，忽略该路径",
             env,
+            root,
         )
         return None
 
