@@ -43,6 +43,8 @@ def test_reference_caliber_comes_from_config_center():
         "board": str(trading_config.GATE_BOARD),
         # 缺陷 HI：回测页三处请求模型的默认值就是 `trading_config.AMOUNT_Q`
         "amount_q": float(trading_config.AMOUNT_Q),
+        # 缺陷 HU：选股池价格上界，页面/门禁默认 = `trading_config.GATE_PRICE_CEILING`
+        "price_ceiling": float(trading_config.GATE_PRICE_CEILING),
     }
     assert storage.NEW_ACCOUNT_RISK_CALIBER == storage.BACKTEST_REFERENCE_CALIBER
 
@@ -53,7 +55,7 @@ def test_legacy_account_is_reported_as_not_comparable():
     cal = storage.risk_caliber(None)
     assert cal["matches_backtest_default"] is False
     assert set(cal["differences"]) == {"buffer_ratio", "no_trade_band", "exclude_st",
-                                       "board"}
+                                       "board", "price_ceiling"}
     assert cal["differences"]["no_trade_band"]["account"] == 0.0
     assert cal["differences"]["no_trade_band"]["backtest_default"] == pytest.approx(0.25)
     # GJ：历史模拟盘不剔 ST，页面/门禁剔 —— 这是最贵的那一条差异
@@ -181,7 +183,7 @@ def test_gj_explicit_false_and_open_are_values_not_missing():
     assert cal["exclude_st"] is True
     assert set(cal["differences"]) == {"buffer_ratio", "no_trade_band",
                                        "adjust_corporate_actions", "bench_basis_cash",
-                                       "board"}
+                                       "board", "price_ceiling"}
 
 
 def test_gj_new_account_persists_buyable_set_caliber():

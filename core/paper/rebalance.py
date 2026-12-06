@@ -498,6 +498,15 @@ def _run_one_factor(
             exclude_st=bool(caliber["exclude_st"]),
             adjust_corporate_actions=bool(caliber["adjust_corporate_actions"]),
             bench_basis_cash=str(caliber["bench_basis_cash"]),
+            # 缺陷 HU（§70.144）：选股池价格上界。修前这条链路只有引擎默认 0.0，
+            # 而页面/门禁/实盘推分自 HS 起默认 10.0 元 ⇒ 同一份分数，
+            # 模拟盘会在「页面买不到」的高价票上建仓（纪律 145）。
+            # **ETF 腿传 0.0**：10 元是**个股** close 的门槛（HS 的判据来自
+            # `predict_ml_composite._apply_low_price_floor`，实盘推分只推个股），
+            # 基金净值量级与个股不可比，且 `/api/backtest/*` 三条 `run_backtest`
+            # 调用点里 ETF 一律传 0.0（`req.price_ceiling if not _is_etf(...) else 0.0`）
+            # ⇒ 这里必须与页面同口径，不自己发明。
+            price_ceiling=0.0 if is_etf else float(caliber["price_ceiling"]),
             weight_band=(float(risk["weight_band"])
                          if risk.get("weight_band") is not None else 0.15),
             position_scale=resolve_position_scale(risk),

@@ -61,6 +61,13 @@ PAPER_CALIBER_KEYS: tuple[str, ...] = (
     # **每天把模型最爱的那一档剔掉**。此前 `PAPER_CALIBER_KEYS` 里没有这个键
     # ⇒ 按纪律 123，缺登记等于「这条差异永远不可能被报出来」。
     "amount_q",
+    # 缺陷 HU（§70.144）：**选股池价格上界**。交付门禁自 HS（§70.143）起默认
+    # `GATE_PRICE_CEILING=10.0`，页面/门禁/实盘推分三条链路都会把 `close > 10` 的
+    # (date, code) 打分置 NaN；但**模拟盘因子回放**吃的是引擎 dataclass 默认
+    # `price_ceiling=0.0`（= 不设上界）⇒ 同一份分数，页面/门禁买不到的票，
+    # 模拟盘照买。这是纪律 145 的第三次命中（收窄必须同时存在于读数链路与下单链路），
+    # 与 HF/GJ 同族：登记进口径表才可能被 `risk_caliber()` 报出来（纪律 123）。
+    "price_ceiling",
 )
 
 # 回测页/交付门禁的参照口径（唯一真源在 trading_config，不在这里重写字面量）。
@@ -78,6 +85,9 @@ BACKTEST_REFERENCE_CALIBER: dict[str, Any] = {
     # 与 `DEFAULT_RISK["amount_q"]` 同值 ⇒ **登记它不改变任何存量账户的读数**。
     # 生产 ML 链路的 0.0 是**另一套参照**，见下面的 `PROD_REFERENCE_CALIBER`。
     "amount_q": float(trading_config.AMOUNT_Q),
+    # 缺陷 HU（§70.144）：选股池价格上界，参照 = 页面/门禁的默认（HS 之后 10.0 元）。
+    # 真源只有 `trading_config.GATE_PRICE_CEILING`，这里不重写字面量（纪律 116）。
+    "price_ceiling": float(trading_config.GATE_PRICE_CEILING),
 }
 
 # 生产（ML 组合）链路的参照口径（缺陷 HI，§70.134）：只登记**与页面/门禁默认刻意不同**
@@ -99,6 +109,10 @@ DEFAULT_RISK = {
     "min_commission": 0.0,
     "lot_size": trading_config.LOT_SIZE,
     "amount_q": trading_config.AMOUNT_Q,
+    # 缺陷 HU（§70.144）：**默认 0.0 = 历史模拟盘重放口径（引擎 dataclass 默认）**，
+    # 与 GI 同一条理由——改默认会重写已发出的历史成交。新账户由
+    # `NEW_ACCOUNT_RISK_CALIBER` 写成量产口径 10.0，旧账户重放逐位不变。
+    "price_ceiling": 0.0,
     "max_weight": 0.5,
     # 策略仓位（占账户总资产比例），剩余部分留现金/货基。
     # 这是唯一被实证有效的回撤控制手段：2026-11-29 实测 5 类内部择时门
