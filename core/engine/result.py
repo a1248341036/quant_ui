@@ -237,7 +237,10 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
     cand = cand[valid].sort_values(ascending=ascending)
     top = cand.head(top_n)
     if long_short:
-        short_count = short_n or top_n
+        # 缺陷 FV：`short_n or top_n` 会把显式 `short_n=0`（不要空腿）抹成整条
+        # top_n 空腿 —— 用户要的是纯多头，拿到的却是满额多空对冲。
+        # 只有 None 才回落，0 原样生效（纪律 92 的 int 版）。
+        short_count = top_n if short_n is None else max(0, int(short_n))
         bottom = cand.tail(short_count)
         bottom = bottom[~bottom.index.isin(top.index)]
         rows = []

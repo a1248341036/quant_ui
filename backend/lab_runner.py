@@ -77,10 +77,17 @@ def main() -> int:
                     capital=cfg["capital"],
                     warmup_days=cfg["warmup_days"],
                     amount_q=cfg["amount_q"],
-                    slippage_bps=float(cfg.get("slippage_bps", trading_config.SLIPPAGE_BPS) or trading_config.SLIPPAGE_BPS),
-                    max_participation=float(cfg.get("max_participation", 0.0) or 0.0),
-                    buy_cost=float(cfg.get("buy_cost", trading_config.BUY_COST) or trading_config.BUY_COST),
-                    sell_cost=float(cfg.get("sell_cost", trading_config.SELL_COST) or trading_config.SELL_COST),
+                    # 缺陷 FV：成本/滑点是「0.0 有语义」的键（零成本、零滑点是正式
+                    # 实验口径），`x or 默认` 会把显式 0.0 静默换回默认费率 ⇒
+                    # 零成本 A/B 变成「跑了两遍同一件事」。只有 None 才回落。
+                    slippage_bps=float(cfg["slippage_bps"]) if cfg.get("slippage_bps") is not None
+                    else trading_config.SLIPPAGE_BPS,
+                    max_participation=float(cfg["max_participation"]) if cfg.get("max_participation") is not None
+                    else 0.0,
+                    buy_cost=float(cfg["buy_cost"]) if cfg.get("buy_cost") is not None
+                    else trading_config.BUY_COST,
+                    sell_cost=float(cfg["sell_cost"]) if cfg.get("sell_cost") is not None
+                    else trading_config.SELL_COST,
                 )
             else:
                 if strategy not in STRATEGIES:

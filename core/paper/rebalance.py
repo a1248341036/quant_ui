@@ -224,7 +224,9 @@ def _run_one_event(
                 "message": f"模块中没有事件策略: {event_name}"}
 
     risk = {**DEFAULT_RISK, **(acc.get("risk_config") or {})}
-    warmup_days = int(risk.get("warmup_days", 400) or 400)
+    # 缺陷 FV：`int(risk.get("warmup_days", 400) or 400)` 把显式 warmup_days=0
+    # （不预热、直接按起始日取数）抹成 400 天 ⇒ 账户重放的起点被静默前移。
+    warmup_days = 400 if risk.get("warmup_days") is None else max(0, int(risk["warmup_days"]))
     start_date = acc.get("start_date")
     if not start_date:
         start_date = exec_ts.date().isoformat()
@@ -369,7 +371,9 @@ def _run_one_factor(
         return {**base, "processed": "error", "message": f"未知股票池: {acc['universe']}"}
 
     risk = {**DEFAULT_RISK, **(acc.get("risk_config") or {})}
-    warmup_days = int(risk.get("warmup_days", 400) or 400)
+    # 缺陷 FV：`int(risk.get("warmup_days", 400) or 400)` 把显式 warmup_days=0
+    # （不预热、直接按起始日取数）抹成 400 天 ⇒ 账户重放的起点被静默前移。
+    warmup_days = 400 if risk.get("warmup_days") is None else max(0, int(risk["warmup_days"]))
     start_date = acc.get("start_date")
     if not start_date:
         dates_all = pd.DatetimeIndex(sorted(panel["date"].unique()))

@@ -394,7 +394,8 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                         long_n = PortfolioBuilder.selection_count(
                             len(cand), top_n, selection_mode, selection_pct,
                             min_positions, max_positions)
-                        short_count = short_n or long_n
+                        # 缺陷 FV：`short_n or long_n` 会把 `short_n=0` 抹成整条空腿
+                        short_count = long_n if short_n is None else max(0, int(short_n))
                         min_cand = long_n + short_count if long_short else long_n
                         ordered = portfolio_builder.rank_select(
                             cand, scores, ascending, min_cand, "top_n", 0.10,
@@ -442,7 +443,9 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                                 remain_long = max(_scale - long_stuck, 0.0)
                                 new_hold[chosen] = remain_long / len(chosen)
                                 last_chosen = [codes_used[int(c)] for c in chosen]
-                            if long_short:
+                            if long_short and short_count > 0:
+                                # `ordered_sel[-0:]` 等于 `ordered_sel[0:]`（切片 ≠ 负数索引），
+                                # 不挡住 short_count=0 会把**整条全序**当空腿建仓。
                                 shorts = ordered_sel[-short_count:]
                                 short_stuck = float(np.maximum(-hold[cant_sell], 0).sum()) if len(cant_sell) else 0.0
                                 remain_short = 1.0 - short_stuck
