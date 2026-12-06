@@ -326,29 +326,36 @@ export default {
       this.bt.short_rate = Math.round(((s.short_cost_rate || 0) * 100) * 10) / 10;
       this.bt.min_score = (s.min_score != null ? s.min_score : null);
     },
+    // 回测页与「QuantStats 绩效报告」必须用同一份请求体（缺陷 FL / §70.90）。
+    // 报告按钮此前自己拼一个白名单 payload，漏掉 composite_weights / alpha_factor_id /
+    // 成本四项 / analyze … ⇒ 报告跑的是另一套信号与另一套成本，且页面上看不出差别。
+    buildBacktestPayload() {
+      const payload = {
+        ...this.bt,
+        exclude_kechuang: this.bt.exclude,
+        industry_neutral: this.bt.neutral,
+        short_cost_rate: (this.bt.short_rate || 0) / 100,
+        industry_cap: this.bt.industry_cap > 0 ? this.bt.industry_cap : null,
+        min_score: (this.bt.min_score === '' || this.bt.min_score == null) ? null : Number(this.bt.min_score),
+        analyze: !!this.bt.analyze,
+      };
+      // AlphaAgent 因子模式：传 alpha_factor_id，策略字段留空
+      if (this.bt.useAlphaFactor && this.bt.alphaFactorId) {
+        payload.alpha_factor_id = this.bt.alphaFactorId;
+        payload.alpha_library = this.bt.alphaLibrary || 'production';
+        payload.alpha_ascending = this.bt.alphaAscending;
+        payload.strategy = '';
+      } else {
+        delete payload.alpha_factor_id;
+        delete payload.alpha_library;
+        delete payload.alpha_ascending;
+      }
+      return payload;
+    },
     async runBacktest() {
       this.btRunning = true; this.btError = '';
       try {
-        const payload = {
-          ...this.bt,
-          exclude_kechuang: this.bt.exclude,
-          industry_neutral: this.bt.neutral,
-          short_cost_rate: (this.bt.short_rate || 0) / 100,
-          industry_cap: this.bt.industry_cap > 0 ? this.bt.industry_cap : null,
-          min_score: (this.bt.min_score === '' || this.bt.min_score == null) ? null : Number(this.bt.min_score),
-          analyze: !!this.bt.analyze,
-        };
-        // AlphaAgent 因子模式：传 alpha_factor_id，策略字段留空
-        if (this.bt.useAlphaFactor && this.bt.alphaFactorId) {
-          payload.alpha_factor_id = this.bt.alphaFactorId;
-          payload.alpha_library = this.bt.alphaLibrary || 'production';
-          payload.alpha_ascending = this.bt.alphaAscending;
-          payload.strategy = '';
-        } else {
-          delete payload.alpha_factor_id;
-          delete payload.alpha_library;
-          delete payload.alpha_ascending;
-        }
+        const payload = this.buildBacktestPayload();
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 300000);
         let r;
@@ -408,19 +415,9 @@ export default {
     async genReport() {
       this.reportLoading = true;
       try {
-        const payload = {
-          universe: this.bt.universe, strategy: this.bt.strategy,
-          top_n: this.bt.top_n, capital: this.bt.capital, freq: this.bt.freq,
-          start: this.bt.start, end: this.bt.end,
-          exclude_kechuang: this.bt.exclude, affordable: this.bt.affordable,
-          amount_q: this.bt.amount_q, warmup_days: this.bt.warmup_days,
-          long_short: this.bt.long_short, short_n: this.bt.short_n,
-          short_cost_rate: (this.bt.short_rate || 0) / 100,
-          industry_neutral: this.bt.neutral,
-          industry_cap: this.bt.industry_cap > 0 ? this.bt.industry_cap : null,
-          use_financial: !!this.bt.use_financial,
-          risk_neutral: !!this.bt.risk_neutral,
-        };
+        // 与「运行回测」同一份请求体（缺陷 FL / §70.90）：此前这里是手写白名单，
+        // 复合因子/AlphaAgent 因子/成本四项/analyze 全被丢掉，报告跑的是另一套信号。
+        const payload = this.buildBacktestPayload();
         const r = await api('/api/backtest/quantstats', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
         if (r.error) { alert(r.error); return; }
         this.reportHtml = r.html;

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import pandas as pd
 from pathlib import Path
@@ -1339,7 +1340,7 @@ def backtest_run_delete(run_id: int):
 @router.post("/backtest/quantstats")
 def backtest_quantstats(req: BacktestRequest):
     """跑一次回测并生成 QuantStats HTML 报告，返回 HTML 文本。"""
-    if not req.composite_weights:
+    if not req.composite_weights and not req.alpha_factor_id:
         strategy_error = _validate_strategy_for_universe(req.strategy, req.universe)
         if strategy_error:
             return {"error": strategy_error}
@@ -1347,8 +1348,15 @@ def backtest_quantstats(req: BacktestRequest):
         req.composite_weights, req.universe)
     if composite_error:
         return {"error": composite_error}
-    strat = _resolve_strategy(req.strategy)
-    if strat is None:
+    # 缺陷 FL / §70.90：「导出 QuantStats 报告」此前只认单策略 —— 复合因子的
+    # `composite_weights` 只参与校验、从不进引擎（股票腿连 `factor_weights` 都没传，
+    # 基金腿传了 weights 但 `factor` 仍取单策略名 ⇒ 引擎不切 composite 路径），
+    # AlphaAgent 因子模式更是直接报「未知策略:」（前端该模式下 strategy 是空串）
+    # ⇒ 报告与回测页跑的是两套信号，且默认成本参数还少四项。见 §70.90。
+    is_composite = bool(req.composite_weights)
+    is_alpha = bool(req.alpha_factor_id)
+    strat = None if (is_composite or is_alpha) else _resolve_strategy(req.strategy)
+    if strat is None and not (is_composite or is_alpha):
         return {"error": f"未知策略: {req.strategy}"}
     is_fund = _is_fund(req.universe)
     if _is_etf(req.universe) and (
@@ -1365,8 +1373,10 @@ def backtest_quantstats(req: BacktestRequest):
                                                  codes=codes)
     if is_fund:
         res = run_fund_backtest(
-            nav=data["fund_nav"], codes=codes, factor=strat["factor"],
-            ascending=strat["ascending"], start=req.start, end=req.end,
+            nav=data["fund_nav"], codes=codes,
+            factor="composite" if is_composite else strat["factor"],
+            ascending=False if is_composite else strat["ascending"],
+            start=req.start, end=req.end,
             capital=req.capital, top_n=req.top_n, freq=req.freq,
             affordable=req.affordable, amount_q=req.amount_q,
             warmup_days=req.warmup_days, cash_mode=req.cash_mode,
@@ -1388,10 +1398,23 @@ def backtest_quantstats(req: BacktestRequest):
             position_scale=req.position_scale,
         )
     else:
+        # AlphaAgent 因子模式：与主回测入口同一份外部分数（缺陷 FL / §70.90）
+        external_scores = None
+        if is_alpha:
+            try:
+                external_scores = _eval_alpha_factor(
+                    req.alpha_factor_id, req.alpha_library,
+                    panel, calc_start, req.end)
+            except Exception as exc:
+                return {"error": f"AlphaAgent 因子求值失败：{exc}"}
+        merged = _merge_strategy_params(req, strat)
         etf_cost = _is_etf(req.universe) and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
         res = run_backtest(
-            panel=panel, codes=codes, factor=strat["factor"],
-            ascending=strat["ascending"], start=req.start, end=req.end,
+            panel=panel, codes=codes,
+            factor="pred" if is_alpha else ("composite" if is_composite else strat["factor"]),
+            ascending=(req.alpha_ascending if is_alpha
+                       else (False if is_composite else strat["ascending"])),
+            start=req.start, end=req.end,
             capital=req.capital, top_n=req.top_n, freq=req.freq,
             affordable=req.affordable, amount_q=req.amount_q,
             warmup_days=req.warmup_days,
@@ -1400,40 +1423,77 @@ def backtest_quantstats(req: BacktestRequest):
             slippage_bps=req.slippage_bps,
             max_participation=req.max_participation,
             max_weight=req.max_weight,
+            # 执行成本四项：修前这里一个都没传（缺陷 FL），报告与回测页成本口径不同。
+            spread_bps=req.spread_bps,
+            min_commission=req.min_commission,
+            impact_coef=req.impact_coef,
+            impact_vol=req.impact_vol,
             lot_size=req.lot_size,
             buy_cost=trading_config.ETF_BUY_COST if etf_cost else req.buy_cost,
             sell_cost=trading_config.ETF_SELL_COST if etf_cost else req.sell_cost,
+            # `industry_cap` 与主回测入口同源（都取请求值）：修前这里取策略定义值，
+            # 两个入口对同一个「行业上限」输入读的是不同来源。
             industry_map=services.get_industry_map()
-            if (strat.get("industry_cap") or req.industry_neutral or req.risk_neutral)
+            if (req.industry_cap or merged["industry_neutral"] or req.risk_neutral)
             else None,
-            industry_cap=strat.get("industry_cap"),
-            long_short=req.long_short if req.long_short is not None else strat.get("long_short", False),
-            short_n=req.short_n if req.short_n is not None else strat.get("short_n"),
-            short_cost_rate=(req.short_cost_rate if req.short_cost_rate is not None
-                             else strat.get("short_cost_rate", 0.0)),
-            industry_neutral=(req.industry_neutral if req.industry_neutral is not None
-                              else strat.get("industry_neutral", False)),
+            industry_cap=req.industry_cap,
+            analyze=req.analyze,
+            factor_weights=req.composite_weights,
+            factor_directions=req.composite_directions,
+            long_short=merged["long_short"],
+            short_n=merged["short_n"],
+            short_cost_rate=merged["short_cost_rate"],
+            industry_neutral=merged["industry_neutral"],
             use_financial=req.use_financial,
             risk_neutral=req.risk_neutral,
-            adx_filter=req.adx_filter,
-        chandelier_mult=req.chandelier_mult,
-        chandelier_period=req.chandelier_period,
-        regime_adx=req.regime_adx,
-        regime_scale=req.regime_scale,
-        execution_profile=ETF_PROFILE if _is_etf(req.universe) else STOCK_PROFILE,
-        # 调仓规则（缺陷 FB）：quantstats 报告与回测页同口径。
-        buffer_ratio=req.buffer_ratio,
-        no_trade_band=req.no_trade_band,
-        sell_down_to_target=req.sell_down_to_target,
-        weight_band=req.weight_band,
-        max_swaps=req.max_swaps,
-        reject_fallback=req.reject_fallback,
-        position_scale=req.position_scale,
-)
+            adx_filter=merged["adx_filter"],
+            min_score=merged["min_score"],
+            chandelier_mult=req.chandelier_mult,
+            chandelier_period=req.chandelier_period,
+            regime_adx=req.regime_adx,
+            regime_scale=req.regime_scale,
+            execution_profile=ETF_PROFILE if _is_etf(req.universe) else STOCK_PROFILE,
+            external_scores=external_scores,
+            use_screener=req.use_screener,
+            screener_lookback=req.screener_lookback,
+            screener_min_ic=req.screener_min_ic,
+            screener_max_corr=req.screener_max_corr,
+            screener_factors=list(req.composite_weights.keys()) if req.composite_weights else None,
+            # 调仓规则（缺陷 FB）：quantstats 报告与回测页同口径。
+            buffer_ratio=req.buffer_ratio,
+            no_trade_band=req.no_trade_band,
+            sell_down_to_target=req.sell_down_to_target,
+            weight_band=req.weight_band,
+            max_swaps=req.max_swaps,
+            reject_fallback=req.reject_fallback,
+            position_scale=req.position_scale,
+        )
+    # 文件名/标题必须带信号来源与口径（缺陷 FL / §70.90）：修前只有
+    # `strategy_start_end`，复合模式与单策略模式、top_n/资本/带宽任意组合都写同一个
+    # 文件，后一次静默覆盖前一次，打开的报告看不出是哪套口径。
+    if is_alpha:
+        label = f"alpha-{req.alpha_factor_id}"
+    elif is_composite:
+        label = f"composite-{req.composite_name or len(req.composite_weights)}f"
+    else:
+        label = req.strategy
+    safe = label.replace("/", "_").replace(" ", "")
+    caliber = {
+        "factor": label, "top_n": req.top_n, "capital": req.capital,
+        "freq": req.freq, "start": req.start, "end": req.end,
+        "band": req.no_trade_band, "buffer": req.buffer_ratio,
+        "slippage": req.slippage_bps, "spread": req.spread_bps,
+        "min_comm": req.min_commission, "impact": (req.impact_coef, req.impact_vol),
+        "buy_cost": req.buy_cost, "sell_cost": req.sell_cost,
+        "scale": req.position_scale, "swaps": req.max_swaps,
+    }
+    tag = hashlib.md5(
+        json.dumps(caliber, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:8]
     out_dir = PROJECT_ROOT / "results" / "performance"
-    safe = req.strategy.replace("/", "_").replace(" ", "")
-    out_path = out_dir / f"quantstats_{safe}_{req.start}_{req.end}.html"
-    title = f"{req.strategy} · {req.universe} · {req.start}~{req.end}"
+    out_path = out_dir / f"quantstats_{safe}_{req.start}_{req.end}_{tag}.html"
+    title = (f"{label} · {req.universe} · {req.start}~{req.end} · "
+             f"top{req.top_n} / {req.capital:,.0f} / {req.freq} / band {req.no_trade_band}")
     html_path = quantstats_html(res["nav"], res["bench"], title=title,
                                 out_path=out_path)
     if html_path is None or not html_path.exists():

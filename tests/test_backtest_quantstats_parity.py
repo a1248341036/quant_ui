@@ -1,0 +1,191 @@
+"""缺陷 FL / docs §70.90：「QuantStats 绩效报告」跑的是另一套回测。
+
+背景：`/api/backtest`（页面主入口）与 `/api/backtest/quantstats`（报告按钮）共用一个
+请求模型，但实现是两份：
+
+* 后端 `backtest_quantstats` 只认单策略 —— `composite_weights` 只参与校验、从不进引擎
+  （股票腿连 `factor_weights` 都没传；基金腿传了 weights 但 `factor` 仍取单策略名，
+  引擎因此不切 composite 路径），AlphaAgent 因子模式下 `strat` 解析不到直接返回
+  「未知策略:」，`spread_bps`/`min_commission`/`impact_coef`/`impact_vol` 四项执行成本
+  **一个都没传**；
+* 前端 `genReport()` 自己拼了一个白名单 payload，`composite_weights`/`composite_directions`/
+  `alpha_factor_id`/`analyze` 等全被丢掉。
+
+⇒ 同一页面相邻两个按钮给出两套信号、两套成本，且报告文件名 `strategy_start_end` 不含
+口径，后一次覆盖前一次，打开的报告看不出是哪套参数跑出来的。本文件的守卫：
+
+1. 两个入口传给引擎的 kwarg **集合必须相同**（结构守卫，将来任一侧漏传会直接红）；
+2. 复合模式下 `factor=="composite"` 且 `factor_weights` 真的传下去、`ascending=False`；
+3. AlphaAgent 因子模式下 `factor=="pred"` 且 `external_scores` 真的算出来并传下去；
+4. 报告文件名带口径指纹（不同 top_n 不互相覆盖）；
+5. 前端两个按钮共用同一份请求体。
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+ROUTER = Path(__file__).resolve().parents[1] / "backend" / "routers" / "backtest.py"
+VUE = Path(__file__).resolve().parents[1] / "static" / "src" / "views" / "Backtest.vue"
+
+ENGINE_CALLS = {"run_backtest", "run_fund_backtest"}
+
+
+def _engine_calls(source: str) -> dict[int, tuple[str, set[str]]]:
+    tree = ast.parse(source)
+    out: dict[int, tuple[str, set[str]]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = getattr(func, "id", None) or getattr(func, "attr", None)
+        if name in ENGINE_CALLS:
+            out[node.lineno] = (name, {kw.arg for kw in node.keywords if kw.arg})
+    return out
+
+
+def _stock_calls() -> dict[int, set[str]]:
+    calls = _engine_calls(ROUTER.read_text(encoding="utf-8"))
+    return {ln: kws for ln, (name, kws) in calls.items() if name == "run_backtest"}
+
+
+def test_quantstats_forwards_exactly_the_same_kwargs_as_main_backtest():
+    """结构守卫：主回测入口与报告入口的引擎调用必须逐键对齐（缺陷 FL）。
+
+    `compare` 入口是另一条已知的产能缺口（`CompareRequest` 根本没有这些字段，
+    归档里标 `端点不支持`，见 §70.90 遗留项），不在本条守卫范围内。
+    """
+    stock = _stock_calls()
+    assert len(stock) == 3, f"预期 3 处股票腿引擎调用，实际 {len(stock)}"
+    full = {ln: kws for ln, kws in stock.items() if len(kws) >= 50}
+    assert len(full) == 2, (
+        f"预期主回测与 QuantStats 两处调用同为全参数集，实际 {sorted((ln, len(k)) for ln, k in stock.items())}"
+    )
+    sets = list(full.values())
+    assert len(sets[0]) == 55, f"主入口 kwarg 数变了（{len(sets[0])}），先确认是否有意为之"
+    missing = sets[0] ^ sets[1]
+    assert not missing, f"两个入口的引擎 kwarg 不一致：{sorted(missing)}"
+
+
+
+def test_quantstats_passes_execution_cost_four():
+    """四项执行成本此前一个都没传（研判：报告与页面成本口径不同）。"""
+    stock = _stock_calls()
+    full = [kws for kws in stock.values() if "impact_coef" in kws]
+    assert full, "没有任何股票腿调用传 impact_coef"
+    for kws in full:
+        for name in ("spread_bps", "min_commission", "impact_coef", "impact_vol"):
+            assert name in kws, f"缺执行成本参数 {name}"
+
+
+def test_frontend_report_button_reuses_the_backtest_payload():
+    """前端守卫：报告按钮不许再手写白名单（漏字段是这条缺陷的源头）。"""
+    src = VUE.read_text(encoding="utf-8")
+    assert src.count("buildBacktestPayload") >= 3, "缺少共享的请求体构造器"
+    start = src.index("async genReport()")
+    body = src[start:start + 900]
+    assert "buildBacktestPayload()" in body, "genReport 没复用共享请求体"
+    assert "start: this.bt.start" not in body, "genReport 仍在手写白名单字段"
+
+
+def _fake_res(nav_index: int = 3) -> dict:
+    idx = pd.date_range("2024-01-02", periods=nav_index, freq="B")
+    return {
+        "nav": pd.Series([1.0, 1.01, 1.02][:nav_index], index=idx),
+        "bench": pd.Series([1.0, 1.0, 1.01][:nav_index], index=idx),
+    }
+
+
+@pytest.fixture()
+def router(monkeypatch, tmp_path):
+    """把外部依赖挡掉，只观察传给引擎的 kwarg。"""
+    from backend.routers import backtest as mod
+
+    captured: dict = {}
+
+    def fake_run_backtest(**kwargs):
+        captured.clear()
+        captured.update(kwargs)
+        return _fake_res()
+
+    def fake_run_fund_backtest(**kwargs):
+        captured.clear()
+        captured.update(kwargs)
+        return _fake_res()
+
+    def fake_quantstats_html(nav, bench, title=None, out_path=None):
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("<html>ok</html>", encoding="utf-8")
+        captured["__title__"] = title
+        captured["__out_path__"] = str(out_path)
+        return out_path
+
+    monkeypatch.setattr(mod, "run_backtest", fake_run_backtest)
+    monkeypatch.setattr(mod, "run_fund_backtest", fake_run_fund_backtest)
+    monkeypatch.setattr(mod, "quantstats_html", fake_quantstats_html)
+    monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(mod.services, "load_data",
+                        lambda **kw: {"fund_nav": pd.DataFrame()})
+    monkeypatch.setattr(mod.services, "build_codes", lambda *a, **k: ["000001.SZ"])
+    monkeypatch.setattr(mod.services, "get_industry_map", lambda: {})
+    monkeypatch.setattr(mod, "_load_panel_for", lambda *a, **k: pd.DataFrame())
+    return mod, captured
+
+
+def test_composite_mode_actually_runs_the_composite(router):
+    """复合模式下 `factor` 必须是 composite，weights/directions 必须真的传下去。"""
+    mod, captured = router
+    req = mod.BacktestRequest(
+        universe="科技TMT", strategy="低换手冷门", start="2024-01-02",
+        end="2024-03-01", top_n=10,
+        composite_weights={"ROC20": 0.6, "VOL20": 0.4},
+        composite_directions={"ROC20": True, "VOL20": False},
+    )
+    out = mod.backtest_quantstats(req)
+    assert out.get("error") is None, out
+    assert captured["factor"] == "composite", "复合因子被忽略了（缺陷 FL 本体）"
+    assert captured["ascending"] is False, "composite 必须按降序选，不能沿用策略方向"
+    assert captured["factor_weights"] == {"ROC20": 0.6, "VOL20": 0.4}
+    assert captured["factor_directions"] == {"ROC20": True, "VOL20": False}
+
+
+def test_alpha_mode_runs_the_alpha_factor(router, monkeypatch):
+    """AlphaAgent 因子模式此前直接「未知策略」，修后必须走 pred + external_scores。"""
+    mod, captured = router
+    scores = pd.DataFrame({"000001.SZ": [0.1, 0.2]},
+                          index=pd.date_range("2024-01-02", periods=2, freq="B"))
+    monkeypatch.setattr(mod, "_eval_alpha_factor",
+                        lambda fid, lib, panel, start, end: scores)
+    req = mod.BacktestRequest(
+        universe="科技TMT", strategy="", start="2024-01-02", end="2024-03-01",
+        alpha_factor_id="roc20_z", alpha_library="production",
+        alpha_ascending=True,
+    )
+    out = mod.backtest_quantstats(req)
+    assert out.get("error") is None, out
+    assert captured["factor"] == "pred"
+    assert captured["ascending"] is True
+    assert captured["external_scores"] is scores
+
+
+def test_report_filename_carries_caliber_tag(router):
+    """同区间不同 top_n 不许写到同一个文件（修前会静默互相覆盖）。"""
+    mod, captured = router
+    paths, titles = [], []
+    for top_n in (10, 20):
+        req = mod.BacktestRequest(
+            universe="科技TMT", strategy="低换手冷门", start="2024-01-02",
+            end="2024-03-01", top_n=top_n,
+        )
+        out = mod.backtest_quantstats(req)
+        assert out.get("error") is None, out
+        paths.append(captured["__out_path__"])
+        titles.append(captured["__title__"])
+    assert paths[0] != paths[1], "不同口径写到了同一个报告文件"
+    assert "top10" in titles[0], "报告标题不含口径"
+    assert "top20" in titles[1], "报告标题不含口径"
