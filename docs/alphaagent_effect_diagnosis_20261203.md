@@ -19307,3 +19307,158 @@ compare：L820 adx_filter=req.adx_filter  L821 chandelier_mult  L824 regime_scal
 - 实测回归集全绿：`test_backtest_archive_caliber.py + test_backtest_router_knobs.py +
   test_backtest_report_tag.py + test_backtest_quantstats_parity.py + test_walkforward_knobs.py`
   共 **36 项**；`-k "backtest or archive or sweep or walkforward"` 全选 **97 项** 通过。
+### §70.93 缺陷 FO：对比页缺 12 个引擎旋钮，是"决策面"与"执行面"不同口径（2026-12-06）
+
+#### 一、现象
+
+「对比策略」页是**判断哪个策略好**的地方。它走的是 `POST /api/backtest/compare`（`CompareRequest`），
+而单策略页走 `POST /api/backtest`（`BacktestRequest`）。两个模型在修前有 **25 项差集**：
+
+```text
+BacktestRequest 54 字段 / CompareRequest 30 字段（修前）
+12 项 = 真·引擎口径旋钮（本次修的就是它们）
+       position_scale, max_swaps, reject_fallback, min_score,
+       impact_coef, impact_vol, risk_neutral, use_financial,
+       use_screener, screener_lookback, screener_min_ic, screener_max_corr
+13 项 = 结构性不支持（对比页没有这两条信号来源）
+       strategy, alpha_factor_id, alpha_library, alpha_ascending,
+       composite_name, composite_weights, composite_directions,
+       analyze, industry_cap, industry_neutral, long_short, short_n, short_cost_rate
+```
+
+引擎调用层的差集同样可以数出来（AST 数 kwarg 个数，不靠人眼）：
+
+| 调用点 | 修前 kwarg 数 | 修后 | 主入口 | 修后仍缺 |
+|---|---|---|---|---|
+| 对比·股票腿 `backtest.py:826` | **38** | **50** | 55 | `analyze, external_scores, factor_weights, factor_directions, screener_factors` |
+| 对比·基金腿 `backtest.py:799` | **25** | **28** | 31 | `analyze, factor_weights, factor_directions` |
+
+修前这 12 个旋钮在对比页**一律吃 `core/engine/config.py` 的 dataclass 默认**：
+满仓（`position_scale=1.0`）、无换手上限（`max_swaps=0`）、不开顺延补位（`reject_fallback=False`）、
+无分数下限（`min_score=None`）、无成本冲击（`impact_coef=0.0`）、不做风控中性化（`risk_neutral=False`）、
+不筛因子（`use_screener=False`）。
+
+**必须诚实说明的一点**：这 12 项的**请求默认值与引擎默认值逐项相同**（见下表），所以
+**缺省请求下两页的净值恰好一致**——这不是一个"现在读数就错了"的缺陷。它的伤害在别处：
+
+| 旋钮 | `BacktestRequest` 默认 | 引擎 dataclass 默认 | 相同？ |
+|---|---|---|---|
+| `position_scale` | 1.0 | 1.0 | ✓ |
+| `max_swaps` | 0 | 0 | ✓ |
+| `reject_fallback` | False | False | ✓ |
+| `min_score` | None | None | ✓ |
+| `impact_coef` | 0.0 | 0.0 | ✓ |
+| `impact_vol` | 0.02 | 0.02 | ✓ |
+| `risk_neutral` | False | False | ✓ |
+| `use_financial` | False | False | ✓ |
+| `use_screener` | False | False | ✓ |
+| `screener_lookback` | 10 | 10 | ✓ |
+| `screener_min_ic` | 0.02 | 0.02 | ✓ |
+| `screener_max_corr` | 0.7 | 0.7 | ✓ |
+
+一旦用户在单策略页动过任何一个（降仓位 / 限换手 / 开冲击成本 / 设分数门槛），
+**对比页给出的排序就是在另一套交易规则上排出来的**，而页面上没有任何提示、
+也没有任何输入框告诉用户"这里改不了"。
+
+**最要紧的一条是 AGENTS 红线 3 的三件套**：`position_scale < 1` **必须**同时开
+`reject_fallback=True` 并核对实际仓位。修前对比页连 `position_scale` 都没有 ⇒
+**"降仓位"这条研究线在对比页整条不可用**：想知道"0.6 仓的五个策略谁更好"，
+只能一个一个去单策略页跑，然后自己拼表——这正好是"对比页"应当消灭的动作。
+
+家族定位：「手挑字段/白名单必然漏第 N+1 个」+「参数有值 ≠ 生效」的第 20 次复现，
+也是「同一路由族的入口必须逐一 grep 对齐」（纪律 61）在**请求模型**上的落点——
+FB 修的是两个入口都**没有**这些字段，FO 修的是**两个入口不对等**。
+
+#### 二、根因
+
+1. **两个请求模型各自手写**。`CompareRequest` 是照着"对比页需要什么"写的，
+   不是照着"引擎需要什么"写的。每加一个引擎旋钮，主入口加、对比页不加，差集只增不减。
+2. **默认值隐性兜底**。引擎把所有旋钮都给了 dataclass 默认 ⇒ 漏传不报错、不缺字段、
+   不抛异常，只在"用户想表达"时表现为**能力缺失而不是错误**。这类缺陷永远不会出现在
+   traceback 里，只能从"请求模型 vs 引擎 config 的字段差集"这种结构比对里找出来。
+3. **对比页多一层策略表合并**。单策略页的 `industry_neutral` / `long_short` / `short_n` /
+   `short_cost_rate` 走 `_merge_strategy_params(req, strat)`（请求值可覆盖策略表），
+   对比页直接取策略表——这一层差异是**故意的**（对比页比的是"策略自己的规则"），
+   但它让"照抄主入口的 kwargs 清单"这件事变得不直观，容易顺手把行业映射的判据也抄错
+   （见下条）。
+
+#### 三、修复
+
+`backend/routers/backtest.py`：
+
+1. `CompareRequest` 补 12 个字段，默认值与 `BacktestRequest` 逐项相同（注释里写明
+   "这才是两页同口径的前提，不是可选项"）。
+2. 股票腿 12 项**全部按请求值透传**：`impact_coef / impact_vol / min_score / use_financial /
+   risk_neutral / use_screener / screener_lookback / screener_min_ic / screener_max_corr /
+   max_swaps / reject_fallback / position_scale`。
+3. 基金腿补风险承诺三件套 `max_swaps / reject_fallback / position_scale`
+   （其余 9 项在基金腿结构性不支持：`run_fund_backtest` 签名里没有行业/筛选/冲击成本参数）。
+4. **顺带修掉同族的判据抄漏**：`industry_map` 的传入判据从 `strat.get("industry_cap")`
+   扩成 `industry_cap or industry_neutral or risk_neutral`（与主入口 `backtest.py:588-589`
+   同源）。修前打开 `risk_neutral` 时 `ind_map` 被丢成 `None`，引擎只能自己解析。
+   实测该改动对存量读数**零影响**：`prepare.resolve_industry_map` 会优先用面板
+   `industry_sw_l1`（FE 的正解），传 6 位 TMT 字典与传 `None` 归一化后等价。
+5. **归档自动跟上**：FN 已把 `params` 快照改成枚举 `type(req).model_fields`，所以新增的
+   12 个字段**自动**进 `backtest_runs.params` —— `kind="compare"` 的记录从此带 42 键。
+   这正是不再手挑白名单的好处：本条修复没有动归档代码一行。
+
+#### 四、取证（`artifacts/_tmp/probe_fo_compare.py`）
+
+同窗同分数（科技TMT / `低波动` / 2024-11-01~2024-12-02 / top10 / 资本 10 万 / weekly），
+只翻转一个旋钮，看净值路径有没有被改写。**这里判的是"参数生效"，不是"改完更好"**
+（纪律 63）：
+
+| 臂 | 年化 | 回撤 | 夏普 | `max|Δnav|` vs 默认 |
+|---|---|---|---|---|
+| default | +0.25% | −0.07% | 1.14 | — |
+| `position_scale=0.6` + `reject_fallback=True` | +0.07% | −0.05% | 0.57 | **1.43e-02** |
+| `impact_coef=0.5` / `impact_vol=0.05` | +0.22% | −0.07% | 1.04 | **3.76e-03** |
+| `min_score=1e9`（全剔） | +0.00% | +0.00% | — | **4.51e-02** |
+| `max_swaps=1` | +0.11% | −0.07% | 0.56 | **1.04e-02** |
+| `use_screener=True` | +2.31% | −0.08% | 4.05 | **1.06e-01** |
+| `use_financial=True` | +0.25% | −0.07% | 1.14 | **0.00e+00** |
+
+`use_financial=True` 净值逐位不变是**参数语义**而不是空转：它只解锁"财务因子可用性"，
+`低波动` 是纯技术因子，没有财务分量可解锁。判定一个旋钮"是否空转"必须先问
+"这个策略里有没有它的作用对象"（纪律 63 的前提条件，本条的第一次实际命中）。
+其余六个臂全部改写净值路径 ⇒ 12 个旋钮真的进到了引擎里。
+
+`min_score=1e9` 那一行顺带给出了"全剔"的指纹：年化 0.00%、回撤 +0.00%、夏普 `None`。
+拿它当"门槛类旋钮是否真的生效"的阳性对照，比看净值差更硬。
+
+#### 五、处置边界（明确不做的）
+
+- **不给对比页加复合因子/AlphaAgent 入口**（`factor_weights` / `factor_directions` /
+  `external_scores` / `alpha_*`）：对比页比的是注册表策略，这两条信号源属于单策略页。
+- **不给对比页加 `analyze`**：它只产出 `factor_quality` / `brinson` / 风险归因块，
+  对比页的返回结构里没有这些键，传进去是纯浪费算力。
+- **不改引擎 `BacktestConfig` 默认**：那 12 个默认值是"双口径的另一半"（探针/历史脚本靠它
+  逐位复现旧读数，FB 已定调）。
+- **不动前端**：本次只让后端可表达；`static/src` 的对比页输入框是另一件活。
+
+#### 六、新纪律
+
+- **88 决策面必须与执行面同旋钮**。凡用于**排序/选优/比较**的页面，它的请求模型与主执行
+  入口的引擎旋钮集合必须同集；差集只允许"结构性不支持"，并且必须写成一个断言
+  （`test_compare_request_has_no_missing_engine_knob`），而不是写在文档里靠记。
+- **89 默认值相同 ≠ 可比**。默认相等只保证"缺省请求下无差"；可比性要求**可表达同一组旋钮**。
+  凡是"A 页有、B 页没有"的字段，先问"B 页是不是一个决策面"——是就必须补，哪怕默认值一样、
+  哪怕补完读数一个字节都不变。
+- **90 多入口族改口径时，差集由 AST 直接比 kwarg 集合**。FN（归档）、FM（报告指纹）、
+  FO（请求模型）三次都是"手挑清单漏项"，三次都靠"把两个集合打出来做差"才定位干净。
+  人眼过一遍 55 个 kwarg 一定会漏。
+
+#### 七、回归
+
+`tests/test_compare_router_knobs.py`（6 项）：请求模型差集只允许结构性不支持项、
+12 项默认 == 引擎 dataclass 默认（这是"行为不变"的证明）、股票腿 12 项按 `req.<name>`
+逐项透传（源码片段比对，不认同名字符串）、基金腿三件套透传、两条腿的 kwarg 差集 ⊆ 结构性不支持、
+ETF+`risk_neutral` 前置拒绝。
+
+专项：`tests/test_compare_router_knobs.py` **6 项通过**；同批回归
+`test_backtest_router_knobs.py + test_walkforward_knobs.py + test_backtest_archive_caliber.py +
+test_backtest_report_tag.py` 全绿。
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **FO** | 对比页缺 12 个引擎旋钮（决策面 ≠ 执行面） | 已修（`fix/compare-endpoint-caliber`；12 字段 + 股票腿 12 项 / 基金腿 3 项透传 + `industry_map` 判据补齐 + ETF `risk_neutral` 前置拒绝；回归 `tests/test_compare_router_knobs.py` 6 项，默认口径与修前逐项相同） |
