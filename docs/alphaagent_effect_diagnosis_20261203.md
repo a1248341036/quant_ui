@@ -21554,3 +21554,118 @@ DH（§70.111）把「同名列有多个生产者」这件事收口成一张口�
 
 | 编号 | 描述 | 最终状态 |
 | **GP** | `_portfolio_view` 固定读十分位**组内**口径 ⇒ 因子库的「超额/年化/夏普」与交付门禁、研究总结是两套口径同一个名字（131/131 条两口径并存，中位差 −16.47pp、67.9% 符号翻面）；写侧 FactorLab 导出不带来源，导出口 CSV 列名是裸「超额年化」 | 已修：口径块从 EXCESS_CALIBERS / RETURN_CALIBERS 派生（顺序即优先级、is None 判缺、NaN 视同缺、派生指标不跨档混装）+ 三条读路径统一走 annotate_metric_calibers 落 _source/_flag + portfolio_calibers 四档原样返回 + 前端两列常驻口径标签与两列 CSV 口径列 + 实验室导出自报来源；净值主体零影响 ⇒ 基线不重跑；回归 tests/test_library_excess_caliber.py（16 项） |
+
+## §70.118 GQ：「组合年换手」这一格把日频单边换手当年值读，差 48 倍
+
+### 一、现象
+
+研究总结页有一列「组合年换手」，排序键 `annual_turnover`、CSV 导出同名列。
+读数普遍在 **0.03 ~ 1.80**，中位 **0.33** ⇒ 读起来是「这个因子一年只换三分之一仓、几乎不动」。
+而同一批因子的成本分账实测（§70.32 / 缺陷 DZ）是单边 **46 倍/年**、费用 **8.36%/年**。
+两个数差 **48 倍**，不是噪声，是单位。
+
+存量签名（`artifacts/alphaagent/research_memory.db` / `memory_entries` 68,584 行）：
+
+| 探针项 | 实测 |
+|---|---|
+| 带 `annual_turnover` 的记录 | **1,817** 条 |
+| 取值分布 | min **0.0032** / p25 **0.1142** / 中位 **0.3301** / p75 **0.5482** / p90 **0.9043** / max **1.7959** |
+| `> 5`（年化换手该有的量级） | **0** 条 |
+| `<= 1.5`（日频量级） | **1,763** 条（97.0%） |
+| `daily_side_turnover` / `annual_turnover_quantile_top_group` / `annual_turnover_source` / `annual_turnover_flag` | **0 / 0 / 0 / 0** |
+
+⇒ 这一列**每一条**都是日频口径，且**旧记录一条也标不出来**。
+
+### 二、根因
+
+`memory/schema.py::_flatten_backtest_metrics` 修前写的是
+
+```
+("annual_turnover", qp.get("avg_daily_side_turnover"))
+```
+
+键名说「年换手」，取的是 `quantile_portfolio` 的**日频**单边换手。生产者
+（`alphaagent/factor/metrics/portfolio.py:547-579`）里两个量同时存在且定义清楚：
+
+- `avg_daily_side_turnover = daily_turnover_sum / max(n_days, 1)` —— **日频**单边换手（stage_one 换手门的输入）
+- `avg_rebalance_side_turnover = nav_turnover_sum_raw / max(nav_n_days, 1)` —— **每次调仓**的单边换手（成本口径）
+
+年化单边换手 = `avg_rebalance_side_turnover × 244 / holding_days`。`holding_days` 就在
+同一个 profile 字典里，没人去乘。这不是「口径不统一」，是**量纲错位**：日频 0.20 与年 48
+在同一个列名下面，差 `TRADING_DAYS_PER_YEAR / holding_days`（top10 日频调仓 ≈ 48.8 倍）。
+
+三处消费者全部按年读，因此三处同时错：
+
+1. `ResearchSummary.vue` 的「组合年换手」列（`entry.metrics.annual_turnover`）；
+2. 服务端排序 `advisory._RECENT_SORT_EXPRS["annual_turnover"]`；
+3. 同页 CSV 导出的「组合年换手」列。
+
+**为什么必须分开两套键，而不是「干脆改成日频」**：成本/费用是按年讲的（`8.36%/年`），
+门禁的换手带也是按每次调仓讲的（`min_daily_overlap`、`no_trade_band`），两个口径都是真读数，
+混在一个键里任何一方都会被读错。
+
+### 三、处置
+
+按「口径登记表 + 单一事实源」的同一套规矩（与 DH / GO 同族）：
+
+- `constants.py` 新增 `TURNOVER_CALIBERS`（只收**年化**键）与 `DAILY_TURNOVER_CALIBERS`
+  （收日频键，含存量 `annual_turnover` 这个「名年实日」的历史键，说明里写明不得按年读），
+  外加 `TRADING_DAYS_PER_YEAR = 244`（不写字面量）。
+- `schema.py` 新增 `_annual_turnover_from_rebalance(rebalance_side, holding_days)`：
+  `round(side × 244/hold, 4)`；`side`/`hold` 非有限、`hold <= 0`、`side < 0` 一律返回 `None`
+  ——**缺 `holding_days` 时宁可留空，也不把日频值当年值**（这正是本缺陷本体）。
+- `_flatten_backtest_metrics` 新增 ④ 段：日频事实先落 `daily_side_turnover`；年化值落
+  `annual_turnover_quantile_top_group`；规范键 `annual_turnover` **只**从 `TURNOVER_CALIBERS`
+  取，并同时写 `annual_turnover_source`。payload 只带了旧值（没有年化来源）时：**原值不动**
+  （不抠数据），补 `annual_turnover_source="legacy_daily"` + `annual_turnover_flag="daily_caliber"`，
+  回填 `daily_side_turnover`，并按进程喊一次可见告警。
+- `_compact_metrics` 的落库白名单从两张登记表**派生**（手挑必漏第 N+1 个），
+  `_source`/`_flag` 走字符串透传通路（`_safe_float` 会把它们全过滤掉）。
+- `advisory._RECENT_SORT_EXPRS["annual_turnover"]` 改读年化键，且**只在「没有年化来源」时**
+  才回落到旧值；新增 `daily_side_turnover` 排序键走 `COALESCE(daily_side_turnover, annual_turnover)`。
+- 前端：`utils/alphaagent.js` 注册 `legacy_daily`（短标签「日频旧」）；`metricCaliber` 多返回
+  `flag`（超额那列的 `suspect` 是「|值|>300%」的短窗退化读数，换手这列的「可疑」是
+  「名年实日」——两列口径不同，不能共用标记）；研究总结的单元格改成「值 + 口径标签 + 悬停说明」，
+  CSV 多一列「组合年换手口径」。
+
+**语义守卫**（同一份 profile 两种形态）：
+
+- 有 `holding_days=5` + `avg_rebalance_side_turnover=0.95` ⇒ `annual_turnover=46.36`、
+  `source=quantile_top_group`、无 flag、`daily_side_turnover=0.2031`；
+- 只有 payload `annual_turnover=0.21` ⇒ 原值 0.21、`source=legacy_daily`、
+  `flag=daily_caliber`、`daily_side_turnover` 回填 0.21、打印「缺陷 GQ」告警；
+- 只有日频事实、**没有** `holding_days` ⇒ 年化键留空（不许拿 0.20 冒充 48）。
+
+**影响面**：净值主体零影响——不碰 `run_backtest` / `run_engine_gate` / 任何成交路径 ⇒
+§70.62 四窗对账基线**不需要重跑**。变的只有 1,817 条记忆记录这一列的**显示与排序含义**。
+
+### 四、诚实边界
+
+- 存量 1,817 条**无法回算**：`holding_days` 与 `avg_rebalance_side_turnover` 在写库时就被
+  压平丢弃（`daily_side_turnover` / `annual_turnover_quantile_top_group` 均为 **0** 条），
+  没有分母就算不出年化 ⇒ 这批记录只能标「日频旧」，要真年换手**必须重跑落库**。
+- 标记只影响显示：`annual_turnover` 的原值一个字节没改，旧脚本直接读这个键的行为不变
+  （它们本来读的就是日频值，只是不知道自己读的是日频）。
+- 前端 `static/dist` 不进 git ⇒ 标签与导入只能静态核对，没有构建产物可比对。
+- 同族但**未合并处理**的两处（都已登记，本次不动）：
+
+  1. `backend/stacking_service.py:185` 的 `gate_daily_turnover` 取
+     `gd.get("avg_daily_turnover")`，而引擎门禁给的是**每次调仓**单边换手 ⇒ 同一个
+     「名日实调仓」错位（与 BN 同源）。当前无 UI 消费者，只在 diagnostics 里。
+  2. `TURNOVER_CALIBERS` 目前只有 `quantile_top_group` 一个生产者：引擎门禁的换手活在
+     `diagnostics` 里、不在 `profile_metrics` 里，`topn_portfolio` 存量 0 条 ⇒ 这两档
+     暂时没有年化来源，前端会显示 `—` 而不是拿别的档顶替（宁可空着）。
+
+### 五、纪律
+
+- **94**：**键名里的单位必须与值的单位一致**。`annual_turnover` 这种「名词+单位」的复合名，
+  写库前要做一次量纲自检（本次的病征是「整列 max 1.80，而同一项目的成本分账说 46 倍/年」——
+  两个数差一个数量级以上时，先怀疑单位，别先怀疑策略）。
+- **95**：「缺一个字段就退出」型降级要**显式留空 + 告警**，不许拿相邻口径的值顶上去。
+  `_annual_turnover_from_rebalance` 返回 `None` 是正确行为，退化成「日频即年频」才是缺陷；
+  这与纪律①（`return None` 必须在调用处留可见告警）是一对。
+
+### 六、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GQ** | `_flatten_backtest_metrics` 的 `("annual_turnover", qp.get("avg_daily_side_turnover"))` 把**日频**单边换手写进「年换手」键，差 `244/holding_days`（top10 日频 ≈ 48.8 倍）；存量 1,817 条全部落在 0.0032~1.7959（`>5` 的 0 条、中位 0.33），而成本分账是 46 倍/年、8.36%/年 ⇒ 用户读成「因子几乎不换手」，与研究总结的换手排序、CSV 导出、§70.32 成本结论三处互相矛盾 | 已修：`TURNOVER_CALIBERS` / `DAILY_TURNOVER_CALIBERS` / `TRADING_DAYS_PER_YEAR=244` 作单一真源 + `_annual_turnover_from_rebalance` 折算（缺 `holding_days` 留空不顶替）+ 规范键只收年化值并标 `annual_turnover_source`、旧值打 `daily_caliber` 并喊一次告警 + `_compact_metrics` 从登记表派生存两套单位 + 排序改读年化键并新增 `daily_side_turnover` 键 + 前端短标签「日频旧」/悬停说明/CSV 口径列；净值主体零影响 ⇒ §70.62 基线不重跑；存量 1,817 条不可回算（分母已丢）只能重跑；回归 `tests/test_memory_turnover_caliber.py`（21 项） |

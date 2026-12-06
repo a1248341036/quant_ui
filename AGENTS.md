@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **164 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **165 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.5k 行，§1–§70.117）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.7k 行，§1–§70.118）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -648,6 +648,30 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **两条纪律**：80 同名列有多个生产者时**先建口径登记表再写落库与排序**；81 「`setdefault` 决定胜者」
   是缺陷形态（它同时表达「第一优先」与「先到先得」，还把「没给」与「给了 None」压成同一状态）。
   回归 `tests/test_memory_metric_caliber.py`（12 项）；复现 `artifacts/_tmp/probe_dh_guard.py`。
+- **「组合年换手」这一格存的是**日频**单边换手，被当年值读，差 48 倍（§70.118，缺陷 GQ；2026-12-09 已修）**：
+  `schema._flatten_backtest_metrics` 修前是 `("annual_turnover", qp.get("avg_daily_side_turnover"))`
+  ——键名说「年换手」、值是**每次调仓的日频单边换手**，差 `244/holding_days`（top10 日频 ≈ **48.8 倍**）。
+  生产者 `factor/metrics/portfolio.py:547-579` 里两个量本来都有：`avg_daily_side_turnover`（日频，
+  stage_one 换手门的输入）与 `avg_rebalance_side_turnover`（每次调仓，成本口径），年化 =
+  后者 × `244/holding_days`。**存量签名**（`memory_entries` 68,584 行）：带 `annual_turnover`
+  **1,817** 条，全部落在 **0.0032~1.7959**（中位 0.33、p90 0.90、**`>5` 的 0 条**）、
+  `daily_side_turnover`/`annual_turnover_quantile_top_group`/`*_source`/`*_flag` **全 0 条**
+  ⇒ 整列都是日频且一条也标不出来。三处消费者全按年读（研究总结列 / 服务端排序 / CSV 导出），
+  于是「因子几乎不换手」与 §70.32 的「单边 46 倍/年、费用 8.36%/年」正面矛盾。
+  **修复**：`constants.TURNOVER_CALIBERS`（只收年化键）/ `DAILY_TURNOVER_CALIBERS`（日频键，
+  含存量 `annual_turnover` 这个「名年实日」历史键）+ `TRADING_DAYS_PER_YEAR=244` 作单一真源 →
+  `_annual_turnover_from_rebalance()` 折算（`side<0`、`hold<=0`、非有限一律 `None`；
+  **缺 `holding_days` 宁可留空，不拿日频顶替**）→ 规范键只取年化值并写 `annual_turnover_source`，
+  旧值原样保留 + `annual_turnover_flag=daily_caliber` + 进程内一次可见告警 → `_compact_metrics`
+  白名单从两张登记表**派生** → 排序改读年化键（只在无来源时回落旧值）+ 新增 `daily_side_turnover` 键
+  → 前端「日频旧」短标签/悬停说明/CSV 口径列（`metricCaliber` 增返 `flag`：
+  超额那列的 `suspect` 是短窗爆表，换手这列是「名年实日」，**两列不能共用标记**）。
+  净值主体零影响（不碰 `run_backtest`/`run_engine_gate`）⇒ §70.62 基线不重跑；
+  **存量 1,817 条不可回算**（`holding_days` 写库时已压平，没有分母），要真年换手只能重跑。
+  **两条纪律**：94 **键名里的单位必须与值的单位一致**——整列 max 1.80 而同项目成本分账说 46 倍/年，
+  差一个数量级以上先怀疑单位、别先怀疑策略；95 「缺字段就退出」要**显式留空 + 告警**，
+  不许拿相邻口径顶上去（与纪律①是一对）。
+  回归 `tests/test_memory_turnover_caliber.py`（21 项）。
 - **模拟盘跑的是另一套调仓规则（§70.112，缺陷 GI；2026-12-09 已修）**：FB（§70.79）把回测页
   默认调仓规则对齐到量产口径 `buffer_ratio=0.50` / `no_trade_band=0.25`，模拟盘没跟上——
   `core/paper/storage.py::DEFAULT_RISK` 里**根本没有这两个键**（修前 10 个键），而三条读取路径
