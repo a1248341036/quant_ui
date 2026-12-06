@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **118 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **120 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16k 行，§1–§70.69）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16.6k 行，§1–§70.71）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -536,6 +536,53 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律**：51 的延伸——派生状态（持仓/明细/归因）必须能由 `equity = cash + Σ shares·close`
   反查净值；凡「重放成交量」得到持仓的地方，先问「这条链路上有没有**不产生成交**的状态变更」。
   回归 `tests/test_paper_position_shares.py`（7 项）。
+
+- **场外基金净值把分红/折算跳空记成真实亏损（§70.70，缺陷 ES；2026-12-06 已修）**：
+  面板 `FundNavAdapter.build_panel` 只拿**单位净值**（`fund_nav.parquet` 的 `nav` 同当
+  `open`/`close`），而单位净值**不含分红**：现金分红是「净值下跌 + 份额不变」，份额折算同理
+  ⇒ 每来一次分红净值掉一次且永不回补。全库**没有累计净值**（`data/fund/` 只有
+  `fund_fee.*`/`fund_nav.parquet`/`fund_panel.parquet`/`fund.csv`），CNE 只存单位净值且
+  「EM 只给最近两交易日」⇒ 历史全窗没法靠换素材解决，这是**缺陷 EC 在基金腿的同型漏项**
+  （股票腿有 `adjfactor`，ETF 腿用腾讯 `qfqday` 前复权，基金腿两份都没有）。
+  **修复**：`core/assets.py::repair_fund_nav_payouts` —— **在价格矩阵内做前复权**，
+  命中日 `ratio = prev/close`、整条尾部 `np.cumprod(ratio)`（跳空后收益路径逐位保留）。
+  判据是**双条件**：`ret <= -10%` **且** `ret <= -8σ60.shift(1)`（`FUND_PAYOUT_Z=8.0`、
+  `FUND_PAYOUT_VOL_WINDOW=60`，模块常量，改它=改口径）——**真实暴跌会顶高基金自己的 σ60**，
+  2015-07/2020-02/2024-08 实测 z<5 ⇒ 不会被当分红削掉。两条歧路都已排除：
+  ①**不动份额**（股票腿缩 `positions` 股数那套）——`FUND_NAV_PROFILE` 是 `lot_size=1`、
+  `limit_flags=False`、无参与率上限，价格改写不可能扰动成交路径，而 0.01 份精度加缩放
+  只会引入取整误差；②**不做单格回填**（`mat.shift(1)`）——那会造出一次 −26% 的假暴跌。
+  **取证**（14.97M 行 / 11,944 代码 / 2015-01~2026-12）：2019-10 起 1833×11,813 矩阵命中
+  **2,217 次**、最大单日 **−47.8%**；等权买入持有 raw **+45.03%** → 修复后 **+53.02%**
+  （736 只读数变化）；全历史 `ret<-10%` 6,540 次、折算指纹（`nav≈1.0`+跌>10%）119 次/86 只；
+  同日聚集符合年末分红季（2026-11-03 有 18 只）。**读数边界：绝对收益仍是下界**——
+  小额分红（<10% 或不到 8σ）不可识别；持久化正解是**存累计净值**（未做）。
+  引擎侧 `prepare.py` 的「面板无 adjfactor」告警已按 `asset_type` 分叉（基金腿改打**提示**，
+  不再说「净值会被低估」）。`core/updater.py::rebuild_fund_panel` 继承同一修复。
+  **纪律**：㊷（总回报换算）在基金腿的落点；52 的延伸——凡按价格序列反推收益，
+  都要问「这份价格里有没有**不体现在价格上**的持有人收益」。回归
+  `tests/test_fund_nav_payout.py`（6 项）。
+
+- **基金执行器签名漂移让整条场外基金回测 100% 不可用（§70.71，缺陷 ET；2026-12-06 已修）**：
+  引擎 `core/engine/simulate.py:120-135` **无条件**把成本四参数（`spread_bps`/`min_commission`/
+  `impact_coef`/`impact_vol`）塞进 `adapter_kwargs`、`:261-266` 又**无条件**透传
+  `fallback_list`/`reject_fallback`，股票腿与 ETF 腿都跟进了（DY 那次三处同改），
+  只有 `FundNavExecutionAdapter` 留在半路 ⇒ `run_fund_backtest` 在**第一个执行日**抛
+  `TypeError: __init__() got an unexpected keyword argument 'spread_bps'`，补掉后立刻
+  又抛 `execute_targets() got an unexpected keyword argument 'fallback_list'`。
+  **不是读数偏差，是没有读数**：`backend/routers/backtest.py:405/:642/:1238` 三处
+  universe 回测此前全走不通。**修复**：①成本四参数**接收并转交基类**但不参与定价
+  （场外基金按净值申赎，成本只在申购费/赎回费阶梯），任一非零时打**可见告警**；
+  ②补 `fallback_list`/`reject_fallback` 顺延补位（与股票腿同义：队列=chosen+候选全序不在
+  `seen`/`targets` 的名字、买满 `len(targets)` 即停、等权 `Σpct/n`、**补位不记拒单**）；
+  ③顺带把入口缺失的调仓旋钮透传（`position_scale`/`no_trade_band`/`max_swaps`/
+  `reject_fallback`/`sell_down_to_target`/`weight_band`）——此前 AGENTS.md 红线 1 说的
+  「唯一有效回撤控制路径」在场外基金上**没有入口**。合成探针：`position_scale` 1.0/0.6/0.0
+  ⇒ 期末 nav 1.3868/1.2668/**1.0000**、名数 3.00/**4.59**/0.00（0.0 真是清仓，
+  不是被 `or 1.0` 洗成满仓）。**纪律**：适配器接口必须与引擎调用约定**成对演进**——
+  引擎每加一个无条件透传的 kwarg，三个适配器都要有**签名回归测试**兜住（本次「补上一个又
+  冒出下一个」说明缺的是护栏，不是这一次的修复）。回归 `tests/test_fund_execution_adapter.py`
+  （6 项，含 `run_fund_backtest` 端到端）。
 
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
