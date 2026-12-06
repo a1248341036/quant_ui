@@ -14,7 +14,8 @@ import pandas as pd
 from core import trading_config
 from core.score_matrix import scores_to_engine_matrix
 from alphaagent.factor.window_config import BT_DEFAULT_START
-from core.qweave import ALPHA_SETS, get_alpha_expressions, load_panel, to_qweave_df
+from core.qweave import (ALPHA_SETS, QWEAVE_WARMUP_CALENDAR_DAYS,
+                        get_alpha_expressions, load_panel, to_qweave_df)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -181,6 +182,21 @@ def parse_code(code: str) -> dict:
     return {"ok": True, "factor_count": len(names), "factors": names}
 
 
+def _clip_to_window(labeled, start: str | None):
+    """把带因子的 frame 裁回用户请求的起点（缺陷 FJ / §70.88）。
+
+    预热段只用于让滚动窗口因子在 `start` 当天就有值，**不能进评估**——
+    否则 IC/分层/换手全部按更长的窗口报，与请求区间不符。
+    """
+    if not start:
+        return labeled
+    try:
+        import polars as pl
+        return labeled.filter(pl.col("date") >= pl.lit(pd.Timestamp(start)))
+    except ImportError:  # pragma: no cover - polars 是硬依赖，仅防御
+        return labeled
+
+
 def run(req: dict) -> dict:
     import qweave
     from core.data import _pg_parquet_end
@@ -215,13 +231,22 @@ def run(req: dict) -> dict:
     universe = req.get("universe") or "沪深300+中证500+中证1000"
     is_etf = str(universe).strip().upper() == "ETF"
     codes = services.build_codes(universe, bool(req.get("exclude_kechuang", True)))
+    # 因子预热（缺陷 FJ / §70.88）：滚动窗口类因子（alpha158 最长 60 交易日）
+    # 需要 start 之前的历史才有值；不预热时 58/158 个因子的 IC 序列在区间头部
+    # 缺失（最长缺 33 个交易日），且**各因子缺失天数不同** ⇒ 跨因子 IC 不可比。
+    # 只在加载时扩窗，评估前 `_clip_to_window` 裁回用户请求区间。
+    warmup_days = req.get("warmup_days")
+    warmup_days = int(QWEAVE_WARMUP_CALENDAR_DAYS if warmup_days is None
+                      else warmup_days)
     panel = load_panel(start, end, codes or None,
-                       asset_type="etf" if is_etf else "stock")
+                       asset_type="etf" if is_etf else "stock",
+                       warmup_days=warmup_days)
     if panel.empty:
         raise ValueError("研究区间内没有可用行情数据")
     df = to_qweave_df(panel)
     enriched = qweave.with_alphas(df, "code", "date", alphas)
     labeled = qweave.with_labels(enriched, "code", "date", horizons)
+    labeled = _clip_to_window(labeled, start)
     run_dir = RUN_ROOT / f"custom_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     result = qweave.evaluate(
         labeled, "code", "date", factor_cols=names,
@@ -236,6 +261,7 @@ def run(req: dict) -> dict:
         "engine": "qweave", "universe": universe,
         "asset_type": "etf" if is_etf else "stock", "start": start, "end": end,
         "factors": names, "horizons": horizons, "rows": df.height,
+        "warmup_days": warmup_days, "panel_rows": len(panel),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     summary = result.summary.sort("ic_mean", descending=True)
     latest_factor_rows = _latest_factor_rows(labeled, names)

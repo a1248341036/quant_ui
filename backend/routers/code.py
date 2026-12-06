@@ -67,7 +67,7 @@ class QweaveRunRequest(BaseModel):
     freq: str = "weekly"
     affordable: bool = True
     amount_q: float = trading_config.AMOUNT_Q
-    warmup_days: int | None = trading_config.WARMUP_DAYS
+    warmup_days: int | None = None              # 因子预热自然日；None ⇒ core.qweave.QWEAVE_WARMUP_CALENDAR_DAYS（缺陷 FJ）
     slippage_bps: float = trading_config.SLIPPAGE_BPS
     max_participation: float = trading_config.MAX_PARTICIPATION
     max_weight: float | None = None
