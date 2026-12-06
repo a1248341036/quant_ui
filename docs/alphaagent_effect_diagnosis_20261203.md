@@ -20071,3 +20071,88 @@ new_hold[chosen] = remain_long / len(chosen)
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **FY** | 主回测/对比/quantstats 三个入口共用的请求模型只有 54 / 42 个字段，缺 13 个真实引擎旋钮（整套 vol-target、`weight_mode`、`selection_mode`/`selection_pct`、`min/max_positions`，以及 EC/EJ/「印花税拆分」三个口径的回退口）；pydantic 默认 `extra="ignore"` ⇒ 显式传这些键被静默丢弃，既不改净值也不告警 | 已修（两个模型各补 13 字段、默认值从引擎 dataclass 派生 ⇒ 默认口径逐位零影响；新增 `ENGINE_ROUTE_EXCLUDED` 12 项带理由；6 个调用点股票腿 13 / 基金腿 9 全员透传；7 臂活性实测全部改变读数；`tests/test_backtest_router_engine_fields.py` 9 项） |
+
+## §70.102 向量化支路静默丢掉成本四项（缺陷 FZ）
+
+### 一、定位：引擎有两套撮合，成本旋钮只在一套里被消费
+
+`core/engine/simulate.py` 按 `use_cash = cash_mode and not long_short` 分叉：
+
+- **现金支路**（`use_cash=True`）：`StockExecutionAdapter` / `ETFExecutionAdapter`
+  逐笔整手撮合，价格统一走
+  `px = open × (1 ± slippage_bps/1e4 ± spread_bps/1e4)`，费用走 `buy_fee`/`sell_fee`
+  （佣金含 `min_commission` 兜底 + 印花税 + 过户费），冲击成本走
+  `impact_coef × impact_vol × sqrt(成交额/ADV)`。
+- **向量化支路**（`cash_mode=False` 或 `long_short=True`）：只维护权重向量 `hold`，
+  每日 `raw` 里直接扣成本。修前那一行是
+
+  ```python
+  raw = raw - buy * (buy_cost + transfer_fee) - sell * (sell_rate_here + transfer_fee)
+  ```
+
+  ⇒ **`slippage_bps` / `spread_bps` / `min_commission` / `impact_coef` 四项全部静默失效**，
+  而且**不告警**。
+
+要紧的不是「少扣一点钱」，是**同一条支路里两种规矩**：`weight_mode` / `max_weight`
+在同一段代码里已有可见告警（缺陷 FX，`_warned_ignored_weights`），成本四项却没有
+⇒ 按「同支路一致性」判断，这四项是**漏项**，不是设计取舍。
+
+而默认口径下这不是空谈：`core/trading_config.py` 的 ETF 档是
+`ETF_SPREAD_BPS=2.0` / `ETF_MIN_COMMISSION=5.0`，`prepare.py` 在 `cfg.spread_bps is None`
+时**回落到 `profile.spread_bps`** ⇒ ETF universe 走向量化支路时，默认就带着 2bps 的点差
+被丢掉。
+
+### 二、取证：改成本参数，向量化支路净值逐位不变
+
+合成面板（5 只票 / 40 交易日 / 价格带随机游走 / 分数逐日轮换制造换手）、
+`top_n=2`、资本 100 万、`buy_cost=sell_cost=0`（只看成本四参数本身），
+同分数同面板同窗口，每臂只改一个成本参数：
+
+| 支路 | 臂 | 末期净值 | Δ vs 零成本 |
+|---|---|---|---|
+| 现金 | 零成本 | 0.966611 | 0.000e+00 |
+| 现金 | `spread_bps=200` | 0.382999 | **−5.836e−01** |
+| 现金 | `slippage_bps=200` | 0.382999 | **−5.836e−01** |
+| 现金 | `min_commission=5000` | 0.399586 | **−5.670e−01** |
+| 向量化 | 零成本 | 0.966921 | 0.000e+00 |
+| 向量化 | `spread_bps=200`（修前） | 0.966921 | **0.000e+00** |
+| 向量化 | `slippage_bps=200`（修前） | 0.966921 | **0.000e+00** |
+| 向量化 | `min_commission=5000`（修前） | 0.966921 | **0.000e+00** |
+
+`Δ` 逐位 0 就是空转的指纹（纪律 63）。两条支路的「零成本」臂本身差 3.1e−04
+（净值估值边界 `o2o` vs 收盘，属 `prepare.py` 既有口径，见「不要重开」清单），
+不影响本判读——本表只比**同一支路内**的差分。
+
+### 三、修复：按「能不能表达」二分，而不是一律告警
+
+1. **滑点与点差进成本**。两者都是**每边线性费率**，与现金支路的定价同构
+   （买 `(1+sl+spr)`、卖 `(1−sl−spr)`），在权重口径下可以无损表达：
+   `_side_cost = (slippage_bps + spread_bps) / 1e4`，买入/卖出各扣一次。
+2. **最低佣金与冲击成本只告警**。`min_commission` 要整手撮合才能算「每笔最低 5 元」，
+   `impact_coef` 要「成交额/ADV」，权重量级的撮合都没有这两个量 ⇒ 不造假入口，
+   打一条**可见告警**（含两个参数的当前值），净值保持原样。
+
+默认口径零影响：`slippage_bps=0` + 股票档 `spread_bps=0` 时
+`_side_cost=0.0`，成本式与修前**逐位相同**（回归项 `test_default_path_unchanged`
+用 `np.array_equal` 钉住）。**会变的是 ETF 向量化支路**：2bps/边补上后净额变差，
+那是把漏掉的成本收回，不是口径漂移。
+
+`tests/test_engine_vector_cost.py`（8 项）：点差必须改变净值、滑点必须改变净值、
+两者同幅度**等价**（口径一致性：都是每边线性费率）、多空入口同样生效、
+默认口径逐位不变、`min_commission`/`impact_coef` 必须打可见告警且不动净值、
+现金支路对照臂仍吃最低佣金、结构守卫（向量化支路的成本式必须含 `_side_cost`，
+防回退成只扣佣金）。
+
+### 四、新纪律
+
+- **104 同一条支路里，A 旋钮有可见告警而 B 旋钮静默 ⇒ 先假定 B 是漏项。**
+  做「参数有值≠生效」的巡检时，最快的入口不是逐个 grep 配置文件，而是读**已有的告警**：
+  它标出了作者自己认为「这里表达不了」的位置，旁边没被标出的同类旋钮就是漏项。
+- **105 「表达不了」要能说清是哪个量缺了。** 成本四项里滑点/点差只需要「每边线性费率」
+  ⇒ 权重口径能表达，就该算进去；最低佣金要**整手**、冲击要**成交额/ADV**
+  ⇒ 权重口径真的没有这个量，才允许退化成告警。判据不是「难不难做」，是
+  「这个口径下有没有该旋钮需要的输入」。
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **FZ** | 向量化支路（`cash_mode=False` / `long_short=True`）的成本式只扣 `buy_cost`/`sell_cost`+过户费，`slippage_bps`/`spread_bps`/`min_commission`/`impact_coef` 四项静默失效且不告警（ETF 档默认 `spread=2bps`/`min_commission=5元` 就在这四项里）⇒ 同分数同面板下改成本参数净值逐位不变（合成面板 Δ=0.000e+00），而同支路的 `weight_mode`/`max_weight` 早已有告警（FX）。**已修**：滑点+点差按每边线性费率进成本（`_side_cost`，默认 0 时逐位不变），最低佣金/冲击成本因缺「整手」「成交额/ADV」两个量退化为可见告警 | 已修（`fix/vector-weights`） |
