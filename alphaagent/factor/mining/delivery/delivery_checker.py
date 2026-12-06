@@ -20,7 +20,12 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from alphaagent.factor.mining.delivery_criteria import DeliveryCriteria
+from alphaagent.factor.mining.delivery_criteria import (
+    TURNOVER_DIAGNOSTIC_METRIC,
+    TURNOVER_GATE_METRIC,
+    DeliveryCriteria,
+    daily_side_turnover,
+)
 
 
 @dataclass(frozen=True)
@@ -470,31 +475,37 @@ class DeliveryChecker:
         for stage in self.stage_one:
             reasons.extend(stage.run({"metrics": metrics_train}).fail_reasons)
         qp = metrics_train.get("quantile_portfolio") or {}
-        # 换手口径（2026-10-04 起）：取**调仓口径** `avg_rebalance_side_turnover`
-        # （每 hold 个交易日调一次的真实换手）。因为 label 与调仓频率已强制一致
-        # （research_spec.label_freq_consistency），hold == freq 持有期：
-        #   · daily↔1d 时两口径数值相同（历史行为不变）；
-        #   · weekly↔5d / monthly↔20d 时调仓口径才是"实际要付的成本"，
-        #     此前误用日频口径 → 对慢档系统性过严。
-        # 旧记录（无该字段）回落日频口径，保证兼容。
-        turnover = None
-        turnover_metric = "avg_rebalance_side_turnover"
-        if isinstance(qp, dict):
-            turnover = qp.get("avg_rebalance_side_turnover")
-            if turnover is None:
-                turnover = qp.get("avg_daily_side_turnover")
-                turnover_metric = "avg_daily_side_turnover"
+        # 换手口径（**2026-12-09 二次订正，缺陷 GT**）：判定必须用**日频**单边换手
+        # `avg_daily_side_turnover`。2026-10-04 曾改成读 `avg_rebalance_side_turnover`
+        # （每次调仓口径），但门槛表 `turnover_thresholds_by_freq` 一直是**日频刻度**
+        # （daily 0.50 / weekly 0.65 / monthly 0.80，见 delivery_criteria 注释），
+        # 于是慢档因子被量纲混装误杀：两者比值实测中位 2.82、最大 14.01，
+        # 同一批 144 条候选在周频档上两种口径给出相反结论的有 74 条。
+        # 断言：`daily↔1d` 时两口径数值相同，历史 daily 记录读数逐位不变。
+        turnover, turnover_caliber = daily_side_turnover(qp if isinstance(qp, dict) else None)
         # 按 freq 分档取门槛；未匹配时回落到 max_avg_daily_side_turnover。
         # 2026-10-26 ML 终局口径：enforce_turnover_gate=False（默认）时整段跳过——
         # 候选池是 ML 样本源，单因子换手由组合层消化，不再阻断交付。
         if self.criteria.candidate.enforce_turnover_gate:
             thresholds = self.criteria.candidate.turnover_thresholds_by_freq or {}
             max_t = thresholds.get(rebalance_freq, self.criteria.candidate.max_avg_daily_side_turnover)
-            if turnover is not None and np.isfinite(float(turnover)) and float(turnover) > max_t:
+            if turnover is None:
+                # 开门时的保守口径（与 harness_mine._flags / mcp_server._gate_fails 同构）：
+                # 「未验证」不得当成「通过」。只有调仓口径时也不能拿它顶日频去比。
                 reasons.append(
-                    f"{turnover_metric}={float(turnover):.2f} > {max_t:.2f} "
-                    f"(rebalance_freq={rebalance_freq}；该指标=按声明频率调仓的单边换手，"
-                    f"label 与调仓频率已强制一致，组合换手过高，实盘不可交付)"
+                    f"{TURNOVER_GATE_METRIC} 不可判定（缺日频读数，可能是旧记录或只有"
+                    f"调仓口径；开门时按保守拒绝处理，rebalance_freq={rebalance_freq}）"
+                )
+            elif float(turnover) > max_t:
+                diag = qp.get(TURNOVER_DIAGNOSTIC_METRIC) if isinstance(qp, dict) else None
+                diag_txt = (
+                    f"；诊断（不参与判定）{TURNOVER_DIAGNOSTIC_METRIC}={float(diag):.2f}"
+                    if diag is not None else ""
+                )
+                reasons.append(
+                    f"{TURNOVER_GATE_METRIC}={float(turnover):.2f} > {max_t:.2f} "
+                    f"(rebalance_freq={rebalance_freq}；门槛与判断同为日频刻度={turnover_caliber}，"
+                    f"组合换手过高，实盘不可交付{diag_txt})"
                 )
 
         # 分箱塌缩防御（2026-09-15，decile_collapse_spec）：

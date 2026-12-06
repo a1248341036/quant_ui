@@ -57,6 +57,13 @@ class CandidateCriteria:
     # 折算成可交付成本，避免 1d 尺度把周/月频因子误杀。
     # 语义：avg_daily_side_turnover 是信号日频稳定性（与调仓频率无关），
     # 不同 freq 下"信号抖 + 低频调仓" → 实际调仓换手成本可控 → 门槛放宽。
+    # 【口径（缺陷 GT，2026-12-09）】**本表全是日频刻度**——判据必须读
+    # `avg_daily_side_turnover`（每日单边换手，`Σ调仓日换手 / 交易日数`），
+    # 拿到 `avg_rebalance_side_turnover`（每次调仓单边换手）来比是**量纲混装**：
+    # 后者 = 前者 × 持有天数，实测 144 条候选的比值中位 **2.82**、p75 4.15、最大 **14.01**
+    # ⇒ 按 weekly 档 0.65 判，日频 0.0825（远低于门槛）的 `illiqgrp5_sm40`
+    # 会被调仓口径的 0.6930 判成超标（同一批 144 条里两种口径给出 **74 条**相反的结论）。
+    # 判据唯一出口：`daily_side_turnover()`（本模块），不要在各消费点各写一次取值。
     # 起点值基于 run 2 实证（turnover=0.15 的 weekly 因子 IC 差一点过线，
     # 说明 0.50 对 weekly 偏严），最终宽度以 walk-forward 净超额最优为准。
     # engine_gate 仍用真实调仓换手算净值兜底（门槛放宽只放行进 stage_two，
@@ -787,3 +794,66 @@ def format_turnover_gate(limit: float | None) -> str:
     if limit is None or limit == float("inf"):
         return "不限（2026-10-26 ML 终局：单因子换手门已禁用，组合层消化）"
     return str(limit)
+
+
+# ── 换手门的唯一读数出口（缺陷 GT，2026-12-09）──────────────────────────
+# 门槛真源（`turnover_gate_limit` / `turnover_thresholds_by_freq` /
+# `max_avg_daily_side_turnover` / `EngineGateCriteria.max_avg_daily_turnover`）**全是日频刻度**，
+# 所以判定读数只能是日频口径。这两个常量就是「键名 ↔ 口径」的登记表，
+# 判据、prompt、验收脚本都从这里取，禁止在各处再手写键名字符串（纪律 80 的换手版）。
+TURNOVER_GATE_METRIC = "avg_daily_side_turnover"  # 每日单边换手 = Σ调仓日换手 / 交易日数
+TURNOVER_GATE_CALIBER = "per_trading_day"
+TURNOVER_DIAGNOSTIC_METRIC = "avg_rebalance_side_turnover"  # 每次调仓单边换手，仅作诊断
+
+_TURNOVER_CALIBER_WARNED: set[str] = set()
+
+
+def daily_side_turnover(
+    metrics: dict[str, Any] | None,
+    keys: tuple[str, ...] = (TURNOVER_GATE_METRIC,),
+) -> tuple[float | None, str]:
+    """按**日频**口径取单边换手，返回 ``(值, 口径标签)``。
+
+    换手硬门（``turnover_gate_limit`` / 分档表）与 diagnostics 预警线都是日频刻度，
+    所以判据统一走本函数：只认 ``avg_daily_side_turnover`` 系列键。
+
+    不拿 ``avg_rebalance_side_turnover``（每次调仓，= 日频 × 持有天数）顶日频——
+    那是量纲混装（缺陷 GT）：同一批 144 条候选里两种口径给出 74 条相反结论，
+    周频档实测比值中位 2.82、最大 14.01。也不拿历史键 ``avg_daily_turnover``
+    （名字说日均、值是每次调仓，见缺陷 BN/GS）顶日频。
+
+    ``keys`` 允许调用方补自己的别名键（如 ``harness_mine`` 的 ``turnover_daily``），
+    但每个别名都必须**已经是日频口径**。
+
+    返回值：
+    - ``(值, "per_trading_day")``：可判；
+    - ``(None, "unavailable")``：无日频读数 ⇒ 调用方跳过判定（不误伤），并在
+      有调仓口径读数时打一行可见告警（纪律 44：降级必须可见）。
+    """
+    if not isinstance(metrics, dict):
+        return None, "unavailable"
+    value = None
+    for key in keys:
+        raw = metrics.get(key)
+        if raw is None:
+            continue
+        try:
+            candidate = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if candidate == candidate and candidate not in (float("inf"), float("-inf")):
+            value = candidate
+            break
+    if value is not None:
+        return value, TURNOVER_GATE_CALIBER
+    if metrics.get(TURNOVER_DIAGNOSTIC_METRIC) is not None and not _TURNOVER_CALIBER_WARNED:
+        _TURNOVER_CALIBER_WARNED.add(TURNOVER_DIAGNOSTIC_METRIC)
+        import sys
+
+        print(
+            f"警告: 只有调仓口径换手 {TURNOVER_DIAGNOSTIC_METRIC}="
+            f"{metrics.get(TURNOVER_DIAGNOSTIC_METRIC)}、缺日频 {TURNOVER_GATE_METRIC}"
+            " ⇒ 换手门跳过判定（两口径不可互换，缺陷 GT）",
+            file=sys.stderr,
+        )
+    return None, "unavailable"

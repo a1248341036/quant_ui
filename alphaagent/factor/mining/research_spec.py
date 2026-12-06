@@ -147,6 +147,10 @@ DEFAULT_RESEARCH_SPEC: dict[str, Any] = {
     #   · 但 stage_one 的换手硬门拿**日频信号抖动**去撞 weekly 档阈值（0.65），
     #     而 hold=label 天数=1 → 组合其实每天在换（实测 n_rebalances=1615、
     #     avg_rebalance_side_turnover == avg_daily_side_turnover）→ "周频摊薄成本"的假设不成立。
+    #   · 2026-12-09 补（缺陷 GT）：当时为了"按实际调仓成本判"把 stage_one 换手门改读
+    #     `avg_rebalance_side_turnover`，却仍在拿**日频刻度**的分档表来比（daily 0.50 /
+    #     weekly 0.65 / monthly 0.80）⇒ 两口径差 2.8~14 倍量纲。现判据统一回
+    #     `avg_daily_side_turnover`（见 delivery_criteria.daily_side_turnover）。
     # 取值：daily=1 / weekly=5 / monthly=20（交易日）。调大/调小 = 改口径，必须同步单测与 docs。
     # 实现方向：**freq 缺省由 label 派生**（模式未显式声明 freq 时），显式声明但与之矛盾则报错。
     # 注：本仓 min_abs_ic / min_train_icir / reproduce_min_* 等门槛是按 **1d 尺度**标定的，

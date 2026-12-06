@@ -140,11 +140,24 @@ def _flags(mode: str, row: dict, spec: dict | None = None) -> list[str]:
     印出 `turnover>inf`」。现按开关分支：禁用即不判、不留幻影文案；文案走
     `format_turnover_gate`（inf 永不直达人类/模型）。
     ``spec`` 仅用于测试注入口径，缺省取 run 有效 spec。
+
+    2026-12-09 修缺陷 GT（换手量纲混装）：判定读数从 `turnover_rebalance`（每次调仓）
+    改为 `turnover_daily`（日频单边换手），与 `turnover_gate_limit` 的分档刻度一致
+    （两者比值实测中位 2.82、最大 14.01，慢档会被误杀）。
     """
+    from alphaagent.factor.mining.delivery.delivery_criteria import (
+        TURNOVER_GATE_METRIC,
+        daily_side_turnover,
+    )
+
     c = DeliveryCriteria.from_spec(spec if spec is not None else effective_research_spec(mode))
     cand = c.candidate
     ic, icir, cov = row.get("ic"), row.get("icir"), row.get("coverage")
-    ac, turn = row.get("cs_autocorr"), row.get("turnover_rebalance")
+    ac = row.get("cs_autocorr")
+    # 换手口径（缺陷 GT，2026-12-09）：`turnover_gate_limit` 是**日频**刻度，
+    # 判定读数必须同为日频（`turnover_daily`）。修前比的是 `turnover_rebalance`
+    # （每次调仓）⇒ 慢档被量纲混装误杀（实测比值中位 2.82、最大 14.01）。
+    turn, _caliber = daily_side_turnover(row, keys=("turnover_daily", TURNOVER_GATE_METRIC))
     fails: list[str] = []
     if ic is None or abs(ic) < cand.min_abs_ic:
         fails.append(f"ic<{cand.min_abs_ic}")
@@ -158,7 +171,7 @@ def _flags(mode: str, row: dict, spec: dict | None = None) -> list[str]:
         from alphaagent.factor.mining.delivery.delivery_criteria import format_turnover_gate
 
         if turn is None or turn > c.turnover_gate_limit:
-            fails.append(f"turnover>{format_turnover_gate(c.turnover_gate_limit)}")
+            fails.append(f"{TURNOVER_GATE_METRIC}>{format_turnover_gate(c.turnover_gate_limit)}")
     return fails
 
 

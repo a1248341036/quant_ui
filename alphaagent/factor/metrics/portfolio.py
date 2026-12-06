@@ -129,7 +129,8 @@ def quantile_portfolio_metrics(
     - 输出键 ``avg_rebalance_side_turnover_raw``（无 buffer/band 原始换手）、
       ``avg_rebalance_side_turnover_buffered_banded``（buffer+band 后换手）、
       ``turnover_reduction_pp``（换手降低百分点）。``avg_daily_side_turnover``
-      与 ``avg_rebalance_side_turnover`` 保持原口径（因子层门槛继续用原口径）。
+      与 ``avg_rebalance_side_turnover`` 保持原口径——**换手门判据用前者（日频）**，
+      后者是每次调仓口径，只作诊断（缺陷 GT，2026-12-09）。
 
     返回键（供 profile rules 引用）:
       - top_group_annualized_return / top_group_annualized_excess_return

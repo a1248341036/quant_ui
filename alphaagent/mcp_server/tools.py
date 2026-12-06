@@ -562,12 +562,19 @@ def _evaluate(svc: Any, sid: str, expr: str, name: str, split: str, quantile_n: 
 
 
 def _gate_fails(mode: str, metrics: dict) -> list[str]:
-    from alphaagent.factor.mining.delivery.delivery_criteria import format_turnover_gate
+    from alphaagent.factor.mining.delivery.delivery_criteria import (
+        TURNOVER_GATE_METRIC,
+        daily_side_turnover,
+        format_turnover_gate,
+    )
 
     c = _crit(mode)
     cand = c.candidate
     ic, icir, cov = metrics.get("ic"), metrics.get("icir"), metrics.get("coverage")
-    ac, turn = metrics.get("cs_pearson_autocorr"), metrics.get("avg_rebalance_side_turnover")
+    ac = metrics.get("cs_pearson_autocorr")
+    # 换手口径（缺陷 GT，2026-12-09）：门槛是**日频**刻度，读数必须同为日频。
+    # 修前这里读 `avg_rebalance_side_turnover`（每次调仓），与门槛差 2.8~14 倍量纲。
+    turn, _caliber = daily_side_turnover(metrics)
     fails: list[str] = []
     if ic is None or abs(ic) < cand.min_abs_ic:
         fails.append(f"ic<{cand.min_abs_ic}")
@@ -578,7 +585,7 @@ def _gate_fails(mode: str, metrics: dict) -> list[str]:
     if ac is None or ac < cand.min_cs_autocorr:
         fails.append(f"cs_autocorr<{cand.min_cs_autocorr}")
     if c.candidate.enforce_turnover_gate and (turn is None or turn > c.turnover_gate_limit):
-        fails.append(f"turnover>{format_turnover_gate(c.turnover_gate_limit)}")
+        fails.append(f"{TURNOVER_GATE_METRIC}>{format_turnover_gate(c.turnover_gate_limit)}")
     return fails
 
 

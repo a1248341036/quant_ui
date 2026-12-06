@@ -54,14 +54,16 @@ def _label_section_markdown(
             "",
             # 2026-12-05 修缺陷 DJ（prompt 幻影硬门）：换手门禁用后此处仍在宣称
             # 「换手硬门槛为 `avg_daily_side_turnover <= <format_turnover_gate 的说明文字>`」
-            # ——一句话里既称「硬门槛」又给不出数字，且指标名还停留在 2026-10-04 已废弃的
-            # `avg_daily_side_turnover`（交付口径是 `avg_rebalance_side_turnover`）。
-            # 现在按开关分支渲染，指标名同步，禁用时不出现「被拒」这类幻影后果。
+            # ——一句话里既称「硬门槛」又给不出数字。
+            # 2026-12-09 修缺陷 GT（量纲混装）：指标名曾改为 `avg_rebalance_side_turnover`，
+            # 但门槛分档表是**日频**刻度 ⇒ 又改回 `avg_daily_side_turnover`（判定口径同源）。
+            # 现在按开关分支渲染，指标名与判定同源，禁用时不出现「被拒」这类幻影后果。
             (
                 f"**实盘调仓与持有期协调**：weekly 调仓持有 5 日，纯 1d 短脉冲反转会因周度调仓"
                 f"产生极高换手而被拒，应构建中慢长窗结构（背离、筹码峰距离、资金积累）使信号"
                 f"兼具 1d 灵敏度与 5d 延续性。换手硬门槛为 "
-                f"`avg_rebalance_side_turnover <= {mt}`，降换手完整规则见行为准则「换手红线」节。"
+                f"`avg_daily_side_turnover <= {mt}`（日频单边换手；`avg_rebalance_side_turnover` "
+                f"为每次调仓口径、仅作诊断），降换手完整规则见行为准则「换手红线」节。"
                 if turnover_gate_enabled
                 else f"**实盘调仓与持有期协调**：weekly 调仓持有 5 日，纯 1d 短脉冲反转会因周度"
                      f"调仓产生极高换手；**单因子换手门已禁用（2026-10-26 ML 终局口径，由组合层"

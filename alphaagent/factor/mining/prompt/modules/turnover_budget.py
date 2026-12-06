@@ -62,8 +62,9 @@ def render(ctx) -> str:  # noqa: ANN001
 
     # 2026-10-26 ML 终局：换手门禁用时顶部改为说明文案，红线段同步软化
     gate_line = (
-        f"- 本 run 调仓频率：**{freq}**；换手硬门：`avg_rebalance_side_turnover <= {gate}`"
-        "（按频率分档，与交付门槛同源；daily↔1d 时该值 = `avg_daily_side_turnover`）。"
+        f"- 本 run 调仓频率：**{freq}**；换手硬门：`avg_daily_side_turnover <= {gate}`"
+        "（**日频**单边换手，按频率分档，与交付门槛同源。`avg_rebalance_side_turnover` 是"
+        "每次调仓口径，实测中位为日频的 2.8 倍，只作诊断、不参与比较——缺陷 GT）。"
         if gate != float("inf")
         else "- 本 run 调仓频率：**{freq}**；**换手硬门已禁用**（2026-10-26 ML 终局口径："
              "实盘是 ML 后策略，单因子换手由组合层消化，不再阻断交付）。换手仍影响组合成本，"
