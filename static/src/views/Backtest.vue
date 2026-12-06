@@ -283,7 +283,7 @@ export default {
       reportLoading: false,
       alphaFactors: [],
       alphaFactorExpr: '',
-      sweep: { mode: 'event', start: '2023-01-03', end: '', folds: 4,
+      sweep: { mode: 'event', start: '2023-01-03', end: today(), folds: 4,
                shortList: '3,5,8,10,13', longList: '10,20,30,60', top_n: 3,
                strategy: '双均线多头 5/20' },
       sweepResult: null,
@@ -431,8 +431,12 @@ export default {
       this.sweepRunning = true; this.sweepError = ''; this.sweepResult = null;
       try {
         const body = {
-          mode: this.sweep.mode, start: this.sweep.start, end: this.sweep.end,
+          mode: this.sweep.mode, start: this.sweep.start, end: this.sweep.end || today(),
           folds: this.sweep.folds, top_n: this.sweep.top_n,
+          // 股票池与预热（缺陷 FF）：后端 `sweep()` 读 req.universe / req.warmup_days，
+          // 不传就用后端默认；显式带上，免得「参数稳健性」与主回测跑在不同池上。
+          universe: this.bt.universe, warmup_days: this.bt.warmup_days,
+          exclude_kechuang: this.bt.exclude,
         };
         if (this.sweep.mode === 'event' || this.sweep.mode === 'rolling_event') {
           body.short_list = this.sweep.shortList.split(',').map(x => parseInt(x.trim(), 10)).filter(Number.isFinite);

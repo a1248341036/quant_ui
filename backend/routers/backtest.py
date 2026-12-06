@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from fastapi import APIRouter
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from backend import services
 from backend.logging_config import error_logger
@@ -791,6 +791,15 @@ class SweepRequest(BaseModel):
     mode: str = "event"  # event=双均线金叉参数扫描, factor=因子策略 walk-forward
     start: str
     end: str
+    # 股票池 / 历史预热（缺陷 FF）：`sweep()` 的**第一行**就是
+    # `_calc_start(req.start, req.warmup_days)`、紧接着 `services.build_codes(req.universe, …)`，
+    # 而这两个字段此前从未在本模型里声明 ⇒ 每次调用都 `AttributeError` → 整页 500
+    # （「参数稳健性」四个模式全部不可用，而界面只把它显示成一行错误文案）。
+    # 同时 `codes` 曾硬编码成 `services.build_codes("科技TMT", True)`：即便字段补齐，
+    # `universe` 也只决定面板口径、不决定股票池 ⇒ 换池必然池/面板错配。
+    universe: str = "科技TMT"
+    exclude_kechuang: bool = True
+    warmup_days: int | None = trading_config.WARMUP_DAYS
     capital: float = 50000.0
     folds: int = 4
     short_list: list[int] = [3, 5, 8, 10, 13]
@@ -803,6 +812,19 @@ class SweepRequest(BaseModel):
     # 显式传 0.0 / 0.0 可回到「严格 top-N、每次重排」的旧口径。
     buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO
     no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND
+
+    @field_validator("end")
+    @classmethod
+    def _fill_missing_end(cls, v: str) -> str:
+        """空 `end` 直接补成今天（缺陷 FF）。
+
+        前端「参数稳健性」分页的 `sweep.end` 默认值曾是 `''`，而 `end` 是必填 `str`
+        ⇒ `''` 合法通过校验，随后 `services.load_data(end='')` /
+        `split_windows(start, '')` 才炸；补在这里比在每个调用点判空更可靠。
+        """
+        import datetime as _dt
+
+        return v or _dt.date.today().isoformat()
 
 
 class AttributionRequest(BaseModel):
@@ -1100,7 +1122,7 @@ def alpha_signals(factor_id: str, library: str = "candidate", top_n: int = 10):
 @router.post("/sweep")
 def sweep(req: SweepRequest):
     """参数稳健性扫描（同步执行，event 模式可能耗时 1-2 分钟）。"""
-    codes = services.build_codes("科技TMT", True)
+    codes = services.build_codes(req.universe, req.exclude_kechuang)
     calc_start = _calc_start(req.start, req.warmup_days)
     data = services.load_data(start=calc_start, end=req.end, codes=codes,
                               need_panel=not _is_etf(req.universe),
