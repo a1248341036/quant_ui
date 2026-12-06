@@ -22586,3 +22586,84 @@ A 臂与 §70.109 的残余超额（+8.66/+7.17/+5.42/−0.48%）同量级，说
 
 | 编号 | 描述 | 最终状态 |
 | **HD** | `run_engine_gate` 的候选域是 `scores.unstack()` 的全部列，**没有任何板块过滤**，而生产侧（周名单 `_is_mainboard` / 推分 `--board main` / 回测页 `exclude_kechuang`）全是主板口径 ⇒ 门禁量的是「交付不出去的组合」：同分数四窗前 10 名里 40~60% 非主板，换成主板池后超额四窗同向变动 4.17~5.53pp（HAC t +0.22~+0.72，量级判不动，名数/换手几乎不变） | 已修：`trading_config.GATE_BOARD="main"`（三件套之一）+ `EngineGateCriteria.board` 由 `fields()` 派生 + `research_spec` 取值校验（合法值从 `boards.BOARD_SETS` 派生）+ `engine_gate._filter_codes_by_board` 唯一落点（空池报错）+ `ruler{board,boards,n_codes_after_board}` 随读数落盘 + `train_ml_composite --gate-board`（同时落 `gate_board_arg` 与生效值）；`--gate-board all` 逐位复现旧口径；回归 `tests/test_boards.py`（含「设 vs 不设必须不同」与口径进 ruler 的结构守卫） |
+
+## §70.132 缺陷 HE：因子库同一行的「超额」与「换手」分属两套口径——引擎换手在 diagnostics 里，读侧从不去取
+
+### 一、病征
+
+`backend/alphaagent_service._portfolio_view` 的头条优先级第一档是 `engine_gate`
+（可交易组合净值），第二档才是十分位组内。修前它把**派生指标跟着超额选中的那个来源走**
+写在 docstring 里，但 `_PV_CALIBER_FIELDS["engine_gate"]["turnover"]` 是**空元组**：
+
+```python
+"engine_gate": {
+    "nested": "engine_gate",
+    "return": ("annual_return",), "excess": ("excess_annual",),
+    "sharpe": ("sharpe",), "drawdown": ("max_drawdown",),
+    "overlap": ("daily_overlap",),
+    "turnover": (),            # ← 引擎口径没有换手
+}
+```
+
+而 `run_engine_gate` 的 `metrics` 里**本来就没有换手**（只有收益/夏普/回撤/重叠五项），
+换手在同级的 `diagnostics` 里（`ENGINE_TURNOVER_CALIBERS`：`avg_daily_side_turnover`
+每交易日 / `avg_rebalance_side_turnover` 每调仓日）。于是读侧永远取不到引擎换手，
+`_derived("turnover", "quantile_top_group")` 就**静默跨口径回落**到十分位组内——
+那个量是「十分位等权宽截面、无整手/拒单」的换手，与同一行里的超额根本不在同一张表
+（纪律 91 明令禁止的混表）。
+
+**实测（候选库 `candidate_main/mining_candidate_registry.json`，152 条，
+用修前代码逐条跑 `_portfolio_view`）**：
+
+| (超额来源, 换手来源) | 条数 |
+|---|---|
+| **(engine_gate, quantile_top_group)** | **131** |
+| (quantile_top_group, quantile_top_group) | 15 |
+| (long_group, None) | 4 |
+| (engine_gate, None) | 2 |
+
+⇒ **131/152 = 86.2% 的候选行是「超额＝引擎净值、换手＝十分位组内」**。
+另有 2 条两条腿都没有换手（读出来是 None，但页面上看不出「这一格量的是什么」）。
+规模对账：152 条里 `metrics.engine_gate` 覆盖 133、`quantile_portfolio.avg_daily_side_turnover`
+覆盖 146、**`metrics.engine_gate_diagnostics` 覆盖 0**（存量 133 条是缺陷 DL 之前的记录，
+口径三件套一个都没落）⇒ 存量记录**修完也无法恢复**，只能重跑（与 DH/GQ 的存量结论同性质）。
+
+### 二、修法
+
+只动读侧，不动写侧口径，也不改任何判定：
+
+1. `_PV_CALIBER_FIELDS["engine_gate"]` 增加 `"turnover_alt": "engine_gate_diagnostics"`，
+   `turnover` 仍保持空元组 —— **键名真源仍是 `ENGINE_TURNOVER_CALIBERS`**，
+   这里不手写第二份（纪律 89/90、缺陷 HC 的同一条纪律）。
+2. `_portfolio_caliber_blocks` 在「显式落库键 → nested 字典」都没取到时，
+   按 `turnover_alt` 指向的**同级字典**取值，键名按登记表顺序（每日优先、每次调仓兜底）。
+3. 写侧链路核对（不改代码，只确认键名一致）：`run_engine_gate` 的 `diag` 由
+   `ENGINE_TURNOVER_CALIBERS` 派生（`engine_gate.py:747`）⇒ `_gate_caliber_patch`
+   打包成 `engine_gate_diagnostics`（`submit.py:355`）⇒ 读侧正是取这个键。
+   **回归测试直接拿 `_gate_caliber_patch` 的产物去喂读侧**，把「写出来的键」与
+   「读的键」钉在一起（否则两边各自改名字，缺陷会静默复活）。
+
+### 三、判读规则
+
+- 有 `engine_gate_diagnostics` 的记录（**新 promote 之后**）：四项头条（超额/夏普/回撤/换手）
+  来源全部是 `engine_gate`，同一行同口径。
+- 存量 131 条：换手仍会落在 `quantile_top_group`，`avg_daily_side_turnover_source`
+  如实标出（**可见的不一致**），**不要**把它当引擎组合的换手读。
+- 页面/CSV 上「换手」这一格要先看 `avg_daily_side_turnover_source`，与
+  `annualized_excess_return_source` 不同源即表示该行仍是两把尺子。
+
+### 四、纪律
+
+- **120**：**「派生指标跟着主口径走」是个断言，必须能被代码证伪。**
+  主口径的容器里没有这个字段时，回落是允许的，但要（a）回落结果带来源标签、
+  （b）**登记表里能表达这个口径的这个字段**——否则「跟着走」只是注释里的一句话。
+  本条的形态与 FD（参数有值但不生效）、GG（mask 与消费者耦合）同族：
+  **一个口径缺字段，整行指标就会跨表**。
+- **121**：**同一份信息写在两个同级字典里时，消费方必须问「全部字典问过了吗」。**
+  `gate.metrics` 与 `gate.diagnostics` 是两个平级落点（前者可裁决、后者只诊断），
+  手上只有「metrics」的读者会**看起来读到了 5 项里的 4 项**，缺的那一项不报错。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **HE** | 因子库/研究总结的组合层四项指标里，「换手」在 `engine_gate` 口径下**没有对应物**：`run_engine_gate` 的换手落在同级 `diagnostics`，而读侧只查 `metrics` ⇒ 131/152（86.2%）候选行出现「超额＝引擎组合净值、换手＝十分位组内宽截面」的混表（纪律 91）；存量 133 条 `engine_gate_diagnostics` 覆盖 0，无法回填 | 已修：`_PV_CALIBER_FIELDS["engine_gate"]` 登记 `turnover_alt="engine_gate_diagnostics"`（键名从 `ENGINE_TURNOVER_CALIBERS` 派生，不手写第二份）+ `_portfolio_caliber_blocks` 增加同级字典解析；写侧键名由 `_gate_caliber_patch` 产物在单测里钉死；缺 diagnostics 时回落仍带来源标签；回归 `tests/test_portfolio_view_turnover_caliber.py`（7 项，含 0.0 是值、两种嵌套形态） |
