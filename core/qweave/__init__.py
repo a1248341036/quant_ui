@@ -51,7 +51,10 @@ def load_panel(
             panel = panel[panel["code"].astype(str).isin(codes)].copy()
         return panel
     from core.data import _load_panel_pg_parquet
-    return _load_panel_pg_parquet(start=start, end=end, codes=codes)
+    # qweave 侧只要收益率形状（它的因子表达式全部是价格比值/排序），
+    # 明确保留前复权口径；`_load_panel_pg_parquet` 的默认值已改为引擎用的 raw
+    # （缺陷 EN，§70.65），这里必须显式指定，否则 qweave 的绝对价格刻度会变。
+    return _load_panel_pg_parquet(start=start, end=end, codes=codes, adj="qfq")
 
 
 def to_qweave_df(panel: pd.DataFrame) -> Any:

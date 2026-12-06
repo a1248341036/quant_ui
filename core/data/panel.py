@@ -166,6 +166,13 @@ def _finalize_stock_df(df: pd.DataFrame, last_adj: pd.DataFrame | None = None,
          hfq=后复权（不复权价 * 当日因子，历史值永不随新分红漂移，但绝对价格
              不是真实成交价，仅适合研究/回测收益率口径）；
          raw=不复权原始价（真实成交价，除权日会有跳空）。
+
+    输出列（缺陷 EN，§70.65）：**只有 raw 口径才带 `adjfactor`**。原因：
+    `adjfactor` 的语义是「要乘到这些价格上才得到总回报序列的因子」，
+    价格已经前复权时再交给引擎就会**双算**企业行为（`core/engine` 的 EC 修复
+    和 `core/event_engine` 的 EL 修复都靠这一列判断要不要记账）。
+    `is_st` 与价格口径无关，四个口径一律带出（ST 涨跌停幅度 5% 判定依赖它，
+    缺陷 ED 的本地表来源）。
     """
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"])
@@ -210,8 +217,17 @@ def _finalize_stock_df(df: pd.DataFrame, last_adj: pd.DataFrame | None = None,
     for c in ("turn20", "am20", "volume"):
         df[c] = df[c].astype("float32")
     df["code"] = df["code"].astype("category")
-    return df[["date", "open", "high", "low", "close", "turnover", "amount", "code",
-               "turn20", "am20", "volume"]]
+    out_cols = ["date", "open", "high", "low", "close", "turnover", "amount", "code",
+                "turn20", "am20", "volume"]
+    if "is_st" in df.columns:
+        # 0/1 标记：ST/*ST 涨跌停幅度 5%（缺陷 ED 的本地表来源），与价格口径无关
+        df["is_st"] = pd.to_numeric(df["is_st"], errors="coerce").fillna(0.0).astype("int8")
+        out_cols.append("is_st")
+    if adj == "raw" and "adj_factor" in df.columns:
+        # 只有未复权价才带因子：引擎据此按 r=adjfactor[t]/adjfactor[t−1] 记账
+        df["adjfactor"] = pd.to_numeric(df["adj_factor"], errors="coerce").fillna(1.0)
+        out_cols.append("adjfactor")
+    return df[out_cols]
 
 
 def _finalize_panel_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -311,10 +327,18 @@ def _code_to_ts_map() -> dict[str, str]:
 
 
 def _load_panel_pg_parquet(start: str | None = None, end: str | None = None,
-                           codes: list[str] | None = None) -> pd.DataFrame:
+                           codes: list[str] | None = None,
+                           adj: str = "raw") -> pd.DataFrame:
     """从 CNEquant_dataset 年度 stock_daily 合并构建回测面板。
 
     使用 DuckDB glob 多文件读取 + 谓词下推，避免把全部年度数据载入内存。
+
+    adj 默认 **raw**（缺陷 EN，§70.65）：这是**引擎面板**，整手取整/最低佣金/
+    参与率/涨跌停都要落在真实成交价上。旧默认 qfq 有两个静默后果：
+      ① 前复权价让高价股看起来便宜（002594.SZ 2025-07-29 除权前 337 元 →
+         qfq 111 元），10 万本金能买的名数被系统性放大 ⇒ 可执行性被高估；
+      ② 前复权锚点是最新 adj_factor，**每拉一次新分红，历史回测数字就会漂移**
+         ⇒ 同一窗口不可复现。
     """
     years = _cne_daily_years()
     if not years:
@@ -334,7 +358,7 @@ def _load_panel_pg_parquet(start: str | None = None, end: str | None = None,
     filters.append(("trade_date", ">=", pd.Timestamp(calc_start).date()))
     filters.append(("trade_date", "<=", pd.Timestamp(end).date()))
     cols = ["ts_code", "trade_date", "open", "high", "low", "close",
-            "vol", "amount", "turnover_rate", "adj_factor"]
+            "vol", "amount", "turnover_rate", "adj_factor", "is_st"]
 
     # 只读覆盖查询区间的年度文件，减少 IO
     y0 = max(int(str(calc_start)[:4]), years[0])
@@ -382,7 +406,7 @@ def _load_panel_pg_parquet(start: str | None = None, end: str | None = None,
         raise RuntimeError("cne 面板为空")
     df = df.rename(columns={"trade_date": "date", "vol": "volume",
                             "turnover_rate": "turnover"})
-    return _finalize_stock_df(df)
+    return _finalize_stock_df(df, adj=adj)
 
 
 def _load_panel_precomputed(start: str | None = None, end: str | None = None,
@@ -421,14 +445,16 @@ def _load_panel_precomputed(start: str | None = None, end: str | None = None,
 
 
 def _load_panel_impl(start: str | None = None, end: str | None = None,
-                     codes: list[str] | None = None) -> pd.DataFrame:
+                     codes: list[str] | None = None,
+                     price_basis: str = "raw") -> pd.DataFrame:
     unbounded = start is None and end is None and codes is None
     # CNE 优先：QUANT_USE_CNE=1 时先走 CNE reader（读同一份文件，口径已验证一致），
     # 失败回退旧路径。全量（无任何过滤）仍用预计算 panel 避免整表构造。
     if _USE_CNE and not unbounded:
         try:
             from ..cne_reader import load_stock_daily
-            return load_stock_daily(codes=codes, start=start, end=end)
+            return load_stock_daily(codes=codes, start=start, end=end,
+                                    adjust=price_basis)
         except Exception as exc:
             print(f"[cne] CNE 面板加载失败，回退旧路径: {exc}", file=sys.stderr)
     if DATA_SOURCE in ("cne", "pg", "pg_parquet"):
@@ -440,21 +466,30 @@ def _load_panel_impl(start: str | None = None, end: str | None = None,
             except Exception as exc:
                 print(f"预计算面板加载失败: {exc}", file=sys.stderr)
         try:
-            return _load_panel_pg_parquet(start=start, end=end, codes=codes)
+            return _load_panel_pg_parquet(start=start, end=end, codes=codes,
+                                          adj=price_basis)
         except Exception as exc:
             print(f"Tushare parquet 面板加载失败: {exc}", file=sys.stderr)
     return _load_panel_precomputed(start=start, end=end, codes=codes)
 
 
 def load_panel(start: str | None = None, end: str | None = None,
-               codes: list[str] | None = None) -> pd.DataFrame:
+               codes: list[str] | None = None,
+               price_basis: str = "raw") -> pd.DataFrame:
     """加载回测引擎股票面板，并对面板契约做软校验。
+
+    price_basis（缺陷 EN，§70.65）：**默认 `raw`**（不复权真实成交价 + `adjfactor`）。
+    引擎是「按真实价格下单、按 adjfactor 比值记账」的记账链（缺陷 EC/EL），
+    只有 raw 口径才成立；`qfq` 只用于前端画图/信号面板这类「只要收益率形状」的场景。
+    预计算 panel.parquet 回退路径仍是前复权且无 adjfactor，此时引擎会打印
+    可见告警并退回旧口径（纪律⑭）。
 
     软校验：结构不满足 ENGINE_PANEL_SPEC 时打印警告但不中断，
     避免存量数据/个别分支破坏现有调用；新写数据路径（panel_schema
     转换器）仍是硬校验。
     """
-    panel = _load_panel_impl(start=start, end=end, codes=codes)
+    panel = _load_panel_impl(start=start, end=end, codes=codes,
+                             price_basis=price_basis)
     try:
         from ..panel_schema import validate_engine_panel
         validate_engine_panel(panel)
