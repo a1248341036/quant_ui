@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **167 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **168 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.8k 行，§1–§70.120）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（22.0k 行，§1–§70.121）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -718,6 +718,30 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   补齐（`每次调仓 × 年调仓次数` 配套；`每次调仓 vs 日频门槛` 混装）。
   本条不碰任何判定与净值 ⇒ §70.62 基线不重跑；存量产物只有 legacy 键、不可反算只能重跑；
   回归 `tests/test_turnover_outlet_labels.py`（15 项）。
+- **因子层换手门拿「每次调仓」撞「日频」门槛，慢档被量纲误杀（§70.121，缺陷 GT；2026-12-09 已修）**：
+  门槛表 `turnover_thresholds_by_freq` **一直是日频刻度**（daily 0.50 / weekly 0.65 / monthly 0.80），
+  但 2026-10-04 的一次「按 label 持有期对齐」把**四个消费者**改成读 `avg_rebalance_side_turnover`
+  （每次调仓）：`delivery_checker.stage_one_stats`（submit 路径）、`mcp_server.tools._gate_fails`、
+  `harness_mine._flags`、以及 prompt 三处红线文案（`behavior_rules` ×2 / `data_calibration` /
+  `turnover_budget`）⇒ **门槛没跟着改，等于丢掉一个持有期**。候选库实测（144 条双口径记录）：
+  比值 `per_reb/per_day` 中位 **2.82**、p75 4.15、**最大 14.01**；频率分布 monthly 86 / weekly 55 /
+  daily 3（**绝大多数在慢档**）；同一批记录「超门」结论相反者 **weekly 74/144（51.4%）、
+  monthly 66、daily 63**；样本 `liq20_w097_tsm50` 日频 0.0489 vs 每次调仓 0.6853（**14 倍**）。
+  **修复**：`delivery_criteria.daily_side_turnover(metrics, keys=...)` 单一判据出口（只读日频、
+  返回 `(value, "per_trading_day"|"unavailable")`、拒 NaN/±inf、仅剩调仓口径时打**一次**可见告警）
+  + 口径常量 `TURNOVER_GATE_METRIC` / `TURNOVER_GATE_CALIBER` / `TURNOVER_DIAGNOSTIC_METRIC`
+  + 三处代码消费者全部改走它（`fail_reason` 指标名与判据同源，调仓口径以「诊断（不参与判定）」附后）
+  + **「不可判定」统一按保守拒绝**（此前 `delivery_checker` 是「无数据不误伤 pass」、
+  `harness_mine`/`tools` 是 fail ⇒ 同一个门在两个入口给出相反结论，纪律 61 的判据版）
+  + prompt 三处文案改回日频并标注调仓口径仅诊断。
+  **两条纪律**：100 **门槛是二元组（数值 + 单位）**，改口径必须两端一起改，验收方式是拿同一批记录
+  跑两种口径看差异条数（差异条数 = 缺陷暴露面）；101 「这个门槛看起来太严」**不是换读数的理由**
+  ——先问门槛表按哪个刻度定的，分档表本身就意味着慢档已放宽过一次（用「哪个更容易过」挑口径 =
+  用结论反推判据）。
+  `enforce_turnover_gate` 默认仍 `False`（2026-10-26 ML 终局）⇒ §70.62 基线不重跑；存量记录
+  不可反算，只能重跑 `rescreen_candidate_pool.py`；回归 `tests/test_engine_gate_buffer_band.py`、
+  `tests/test_turnover_passthrough.py`、`tests/test_submit_metrics_cache.py`、
+  `tests/test_prompt_consistency_audit.py`。
 - **模拟盘跑的是另一套调仓规则（§70.112，缺陷 GI；2026-12-09 已修）**：FB（§70.79）把回测页
   默认调仓规则对齐到量产口径 `buffer_ratio=0.50` / `no_trade_band=0.25`，模拟盘没跟上——
   `core/paper/storage.py::DEFAULT_RISK` 里**根本没有这两个键**（修前 10 个键），而三条读取路径

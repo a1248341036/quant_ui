@@ -21842,3 +21842,112 @@ if t in exec_set:      # exec_set = 调仓日集合（core/engine/prepare.py:421
 
 | 编号 | 描述 | 最终状态 |
 | **GS** | GR 只修了判据与落库两条链，legacy 键 `avg_daily_turnover`（= 每次调仓单边换手）在四个读数出口仍被当「换手」直读（全池落盘 / 训练头条 / 执行参数选择 / α158 对比表）⇒ 跨 freq 比较时拿两种刻度同表：实测同一份分数、同一窗口，legacy 读成「周频 3.30 倍」，日频口径是 0.69 倍，**方向相反**；第五处 `analyze_overlap_slippage` 的 `× n_yr` 本来就配套 | 已修：`engine_gate.turnover_fields(diag)` 单一读出口（三档原样 + `turnover_caliber` 标签，缺值留空、0.0 当值、保留 legacy 键向后兼容）+ 四个出口全部改走它 + 第五处补注释与回归守卫（防「改成日频键却继续乘 n_yr」）+ 兼容 shim 导出；**不碰任何判定与净值**，§70.62 基线不重跑；存量产物只有 legacy 键、不可反算只能重跑；回归 `tests/test_turnover_outlet_labels.py`（15 项） |
+
+## §70.121 GT：换手门读「每次调仓」撞「日频」门槛——四个消费者同错，144 条候选里 74 条结论相反
+
+> 与 §70.118（GQ）/§70.119（GR）/§70.120（GS）同族，但位置**又不同**：GQ 是落库那一格把
+> 日频当年值，GR 是**引擎执行门**把每次调仓当日均，GS 是**读数出口**丢口径标签；
+> GT 是**因子层交付门**（`quantile_portfolio` 那套指标）把每次调仓当日频去撞分档门槛。
+> 四次修复的共同点：同一个键族、同一个持有期缺口，但每一次错在**不同的消费者**上。
+
+### 一、病征
+
+`turnover_thresholds_by_freq` 一直是**日频刻度**：
+
+| freq | 门槛 | 单位 |
+|---|---|---|
+| daily | 0.50 | 每交易日单边换手 |
+| weekly | 0.65 | 每交易日单边换手 |
+| 10d | 0.65 | 每交易日单边换手 |
+| monthly | 0.80 | 每交易日单边换手 |
+
+而 2026-10-04 的一次「按 label 持有期 = 调仓周期口径」订正，把这几个**消费者**改成读
+`avg_rebalance_side_turnover`（= 每次调仓的单边换手）：
+
+| 消费者 | 位置 | 修前读的键 |
+|---|---|---|
+| stage_one 组合换手预检（submit 路径） | `delivery/delivery_checker.py::stage_one_stats` | 每次调仓，缺该键时回落日频并改标签 |
+| MCP 自检门 | `mcp_server/tools.py::_gate_fails` | 每次调仓 |
+| 宿主直驱挖掘的 `_flags` | `scripts/harness_mine.py` | 每次调仓（行键 `turnover_rebalance`） |
+| prompt 的两处红线文案 | `prompt/modules/behavior_rules.py`、`prompt/modules/data_calibration.py`、`prompt/modules/turnover_budget.py` | 宣称门槛是每次调仓口径 |
+
+**门槛没跟着改**——这正是量纲混装的典型形态（纪律 95 的推论点：一处改口径，要么
+「门槛与读数一起改」，要么「两个都不改」，只改一端就是消失的持有期）。
+
+### 二、实测（`artifacts/_tmp/probe_gt_turnover_gate.py`）
+
+候选库 `artifacts/alphaagent/factorzoo/candidate_main/mining_candidate_registry.json`：
+
+- 152 条记录，其中 152 条带 `metrics.quantile_portfolio`、144 条**同时**有日频与每次调仓两个键。
+- 比值 `per_rebalance / per_day`：min 1.00 / p25 2.16 / **中位 2.82** / p75 4.15 / **max 14.01** / mean 3.39。
+- 频率分布：monthly 86 / weekly 55 / daily 3 ⇒ **绝大多数记录落在慢档**，正是比值最大的那批。
+
+同一批 144 条，两种读数各自判「超门」的结论：
+
+| 门槛档 | 结论相反的条数 | 占比 |
+|---|---|---|
+| daily 0.50 | 63 | 43.8% |
+| weekly 0.65 | **74** | **51.4%** |
+| monthly 0.80 | 66 | 45.8% |
+
+样本（weekly 0.65 档，日频 vs 每次调仓）：
+
+| 因子 | 日频读数 | 每次调仓读数 | 谁被误杀 |
+|---|---|---|---|
+| `illiqgrp5_sm40` | 0.0825 | 0.6930 | 日频在门内、每次调仓超门 ⇒ 误杀 |
+| `liq20_w097_tsm50` | 0.0489 | 0.6853 | 同上，差 14 倍 |
+| `hx_atc_cap_neu_monthly` | 0.1533 | 0.7388 | 同上 |
+| `conclvl_unstarted_diverge` | 0.3486 | 1.5569 | 同上，日频仅为门槛一半 |
+
+**推广**：只要 `enforce_turnover_gate=True`（这是交付门的应急开关），慢档因子就会被
+量纲而不是换手拦下；而 `fail_reason` 的文案还会宣称「该指标 = 按声明频率调仓的单边换手」，
+让下一个读日志的人以为判据是自洽的（纪律 79 的同族：读数带着一句错的解释）。
+
+### 三、为什么 2026-10-04 那次「订正」是反向的
+
+当时的现象是真的：weekly 因子在日频门槛下频繁被拒，直觉是「日频口径对慢档过严」。
+但**门槛表本来就是按频率分档给的日频刻度**（0.50/0.65/0.80 已经替慢档放宽过一次），
+所以正确动作是「确认门槛是不是日频」，而不是「把读数换成另一种刻度」。
+
+判据应该问的是「**这个数的单位与这个门槛的单位是否同一个**」，不是「这个数看起来是否更容易过」。
+换成每次调仓口径后，0.65 这个数字的含义从「日均 65% 单边换手」变成了「每次调仓 65%」，
+对 monthly 相当于宽松了 20 倍（持有期 20 天）——门还在，但已经几乎不可能拦住任何人。
+更糟的是它**双向失真**：慢档变松、daily 档不变，于是「换手门」这个量在跨频率比较里
+失去可比性（纪律 77 的读数版）。
+
+### 四、修法
+
+1. **判据唯一出口** `delivery_criteria.daily_side_turnover(metrics, keys=(...))`：
+   只读日频键，返回 `(value, "per_trading_day" | "unavailable")`；拒绝 NaN/±inf/非数值；
+   只在「只有每次调仓口径」时向 stderr 打**一次**可见告警（纪律㊼：降级必须可见）。
+2. **口径常量随读数走**：`TURNOVER_GATE_METRIC = "avg_daily_side_turnover"`（判定）、
+   `TURNOVER_GATE_CALIBER = "per_trading_day"`（门槛刻度）、
+   `TURNOVER_DIAGNOSTIC_METRIC = "avg_rebalance_side_turnover"`（仅诊断）。
+   `daily` 档上两口径数值相同，历史 daily 记录判定逐位不变。
+3. **三个代码消费者全部改走它**，`fail_reason` 里的指标名与判据同源（`avg_daily_side_turnover=`
+   前缀），每次调仓读数以「诊断（不参与判定）」字样附在后面。
+4. **「不可判定」统一按保守拒绝**：缺日频读数时三处消费者**同构**地 fail，
+   文案统一为「`avg_daily_side_turnover` 不可判定（…开门时按保守拒绝处理）」。
+   此前 `delivery_checker` 是「无数据不误伤（pass）」、`harness_mine`/`tools` 是 fail
+   ⇒ 同一个门在两个入口给出相反结论（纪律 61 的判据版）。门的语义是「未验证 ≠ 通过」。
+5. **prompt 三处文案同步**（`behavior_rules` 启用态与禁用态两份、`data_calibration`、
+   `turnover_budget`）：正文明说「日频」，并显式标注每次调仓口径「只作诊断、不参与比较」。
+   prompt 里写错指标名等于让模型按一条量纲错误的门自我审查（§70.24 DJ 的同族）。
+6. **不碰任何净值路径**：本条只改判据读数与文案。`enforce_turnover_gate` 默认仍 `False`
+   （2026-10-26 ML 终局），因此 §70.62 四窗基线不重跑；受影响的只有「开门时」的判定与
+   存量记录的 `rescreen_candidate_pool.py` 重筛结果（不可反推，只能重跑）。
+
+### 五、纪律
+
+- **100**：**门槛是一个二元组（数值 + 单位）**，改门槛口径必须**两端一起改**。
+  只换读数不换门槛（或反之）不会报错，只会让门在某个频率档上悄悄失效或悄悄过严；
+  验收方式是拿同一批记录跑两种口径，看结论差异——**差异条数就是缺陷暴露面**
+  （本次 144 条里 74 条，51.4%）。
+- **101**：**「这个门槛看起来太严」不能作为换读数的理由**。先问门槛表的单位是什么、
+  当初是按哪个刻度定的；分档表本身就意味着「慢档已经放宽过一次」。用「哪个更容易过」
+  来挑口径，等于用结论反推判据（§70.24 DT 的读数版）。
+
+### 六、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GT** | 因子层换手硬门的四个消费者（stage_one 预检 / MCP 自检 / 宿主挖掘自检 / prompt 三处文案）把**每次调仓**口径 `avg_rebalance_side_turnover` 与**日频刻度**门槛表 `turnover_thresholds_by_freq`（daily 0.50 / weekly 0.65 / monthly 0.80）直接比较，等于丢掉一个持有期：实测 144 条双口径记录比值中位 **2.82**、最大 **14.01**，周频档上 **74/144（51.4%）** 结论相反（monthly 66、daily 63），且 fail_reason 文案还宣称判据自洽 | 已修：`delivery_criteria.daily_side_turnover()` 单一口径出口（只读 `avg_daily_side_turnover`，返回 `(value, caliber)`，拒 NaN/inf，仅剩调仓口径时打一次可见告警）+ 口径常量 `TURNOVER_GATE_METRIC` / `TURNOVER_GATE_CALIBER` / `TURNOVER_DIAGNOSTIC_METRIC` + 三处代码消费者全部改走它（`delivery_checker` / `mcp_server.tools._gate_fails` / `harness_mine._flags`）+ 「不可判定」三处统一为保守拒绝 + prompt 三处文案改成日频并标注调仓口径仅诊断；`enforce_turnover_gate` 默认仍 False ⇒ §70.62 基线不重跑；回归 `tests/test_engine_gate_buffer_band.py`、`tests/test_turnover_passthrough.py`、`tests/test_submit_metrics_cache.py`、`tests/test_prompt_consistency_audit.py` |
