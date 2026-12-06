@@ -286,6 +286,57 @@ def _archive_caliber(req) -> dict:
     return {k: getattr(req, k, _CALIBER_UNSUPPORTED) for k in _CALIBER_FIELDS}
 
 
+# 报告文件名的「口径指纹」不许手挑字段（缺陷 FM / §70.91）：修前是一份 18 键手写
+# dict，而同一函数里两个引擎调用点分别传了 50 / 31 个 kwarg —— `universe`、
+# `amount_q`、`limit_flags`、`cash_mode`、`max_participation`、`industry_cap`、
+# `regime_*`、`screener_*`、`long_short`、`sell_down_to_target` 等全在指纹之外
+# ⇒ 换股票池、换流动性分位、开关涨跌停判定跑同一个策略，文件名**逐字相同**，
+# 后一次静默覆盖前一次（与 FL 同族：参数有值、不进标签）。
+#
+# 现在指纹直接由**真正喂给引擎的那份 kwargs** 生成（`_report_tag(engine_kw, ...)`），
+# 新增 kwarg 自动进入指纹，不会再有「加了旋钮忘了加标签」。
+# 唯一例外是两张查表：它们的值由数据源/全库决定（不是口径旋钮），既不进指纹也不该
+# 让指纹随库更新而漂移。
+_TAG_IGNORE_KWARGS = frozenset({"fund_names", "industry_map"})
+
+
+def _tag_value(value):
+    """把引擎 kwarg 值规约成稳定、可比、可 JSON 化的对象（口径指纹用）。"""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _tag_value(v)
+                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_tag_value(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_tag_value(v) for v in value), key=str)
+    # DataFrame / ndarray / ExecutionProfile 等：内容由「哪个因子/哪个资产」决定，
+    # 已体现在 label 与 universe 里；这里只留形状指纹，避免把大对象塞进键
+    # （纪律 54：报「有值」与报「内容」分开）。
+    parts = [type(value).__name__]
+    shape = getattr(value, "shape", None)
+    if shape is not None:
+        parts.append("x".join(str(int(s)) for s in shape))
+    cols = getattr(value, "columns", None)
+    if cols is not None:
+        parts.append("|".join(str(c) for c in list(cols)[:32]))
+    return "<" + ":".join(parts) + ">"
+
+
+def _report_tag(engine_kw: dict, *, label: str, universe: str,
+                start: str, end: str) -> str:
+    """由引擎实参 + 信号来源 + 股票池 + 区间生成 8 位指纹（缺陷 FM）。"""
+    payload = {k: _tag_value(v) for k, v in engine_kw.items()
+               if k not in _TAG_IGNORE_KWARGS}
+    payload["_signal"] = label
+    payload["_universe"] = universe
+    payload["_span"] = [start, end]
+    return hashlib.md5(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:8]
+
+
 class CompareRequest(BaseModel):
     universe: str = "科技TMT"
     strategies: list[str] = ["低换手冷门", "反转 20 日", "低波动"]
@@ -1381,7 +1432,10 @@ def backtest_quantstats(req: BacktestRequest):
                                                  codes=codes)
     if is_fund:
         fund_cost = req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
-        res = run_fund_backtest(
+        # 引擎入参先落成 dict 再展开（缺陷 FM / §70.91）：报告文件的「口径指纹」
+        # 必须由**真正喂给引擎的那份 kwargs**生成，手挑字段必然漏（修前就是 18 键
+        # 手写 dict 对 50/31 个 kwarg）。
+        engine_kw = dict(
             nav=data["fund_nav"], codes=codes,
             factor="composite" if is_composite else strat["factor"],
             ascending=False if is_composite else strat["ascending"],
@@ -1408,6 +1462,7 @@ def backtest_quantstats(req: BacktestRequest):
             reject_fallback=req.reject_fallback,
             position_scale=req.position_scale,
         )
+        res = run_fund_backtest(**engine_kw)
     else:
         # AlphaAgent 因子模式：与主回测入口同一份外部分数（缺陷 FL / §70.90）
         external_scores = None
@@ -1420,7 +1475,7 @@ def backtest_quantstats(req: BacktestRequest):
                 return {"error": f"AlphaAgent 因子求值失败：{exc}"}
         merged = _merge_strategy_params(req, strat)
         etf_cost = _is_etf(req.universe) and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
-        res = run_backtest(
+        engine_kw = dict(
             panel=panel, codes=codes,
             factor="pred" if is_alpha else ("composite" if is_composite else strat["factor"]),
             ascending=(req.alpha_ascending if is_alpha
@@ -1479,6 +1534,7 @@ def backtest_quantstats(req: BacktestRequest):
             reject_fallback=req.reject_fallback,
             position_scale=req.position_scale,
         )
+        res = run_backtest(**engine_kw)
     # 文件名/标题必须带信号来源与口径（缺陷 FL / §70.90）：修前只有
     # `strategy_start_end`，复合模式与单策略模式、top_n/资本/带宽任意组合都写同一个
     # 文件，后一次静默覆盖前一次，打开的报告看不出是哪套口径。
@@ -1489,18 +1545,8 @@ def backtest_quantstats(req: BacktestRequest):
     else:
         label = req.strategy
     safe = label.replace("/", "_").replace(" ", "")
-    caliber = {
-        "factor": label, "top_n": req.top_n, "capital": req.capital,
-        "freq": req.freq, "start": req.start, "end": req.end,
-        "band": req.no_trade_band, "buffer": req.buffer_ratio,
-        "slippage": req.slippage_bps, "spread": req.spread_bps,
-        "min_comm": req.min_commission, "impact": (req.impact_coef, req.impact_vol),
-        "buy_cost": req.buy_cost, "sell_cost": req.sell_cost,
-        "scale": req.position_scale, "swaps": req.max_swaps,
-    }
-    tag = hashlib.md5(
-        json.dumps(caliber, sort_keys=True, default=str).encode("utf-8")
-    ).hexdigest()[:8]
+    tag = _report_tag(engine_kw, label=label, universe=req.universe,
+                      start=req.start, end=req.end)
     out_dir = PROJECT_ROOT / "results" / "performance"
     out_path = out_dir / f"quantstats_{safe}_{req.start}_{req.end}_{tag}.html"
     title = (f"{label} · {req.universe} · {req.start}~{req.end} · "

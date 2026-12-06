@@ -42,6 +42,47 @@ VUE = Path(__file__).resolve().parents[1] / "static" / "src" / "views" / "Backte
 ENGINE_CALLS = {"run_backtest", "run_fund_backtest"}
 
 
+def _dict_literal_keys(node: ast.AST) -> set[str] | None:
+    """`dict(a=1, b=2)` / `{"a": 1}` 的键集合；其它形状返回 None。"""
+    if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "dict":
+        return {kw.arg for kw in node.keywords if kw.arg}
+    if isinstance(node, ast.Dict):
+        return {k.value for k in node.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+    return None
+
+
+def _spread_source(tree: ast.AST, node: ast.Call) -> tuple[ast.AST | None, str | None]:
+    """`f(**engine_kw)` 的展开来源：(dict 字面量节点, 变量名)。
+
+    2026-12-06 起 QuantStats 的两个引擎调用改成先落 `engine_kw = dict(...)` 再
+    `f(**engine_kw)`（缺陷 FM / §70.91：口径指纹必须由真实入参生成），AST 里因此
+    看不到 keyword，得顺着 `**Name` 找回那份字面量——否则结构守卫会看到一个空集合，
+    「逐键对齐」变成空转。
+    """
+    for kw in node.keywords:
+        if kw.arg is None and isinstance(kw.value, ast.Name):
+            name = kw.value.id
+            assigns = [
+                a for a in ast.walk(tree)
+                if isinstance(a, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == name for t in a.targets)
+                and a.lineno < node.lineno
+            ]
+            if not assigns:
+                return None, name
+            return max(assigns, key=lambda a: a.lineno).value, name
+    return None, None
+
+
+def _kwargs_of(tree: ast.AST, node: ast.Call) -> set[str]:
+    names = {kw.arg for kw in node.keywords if kw.arg}
+    literal, _ = _spread_source(tree, node)
+    if literal is not None:
+        names |= (_dict_literal_keys(literal) or set())
+    return names
+
+
 def _engine_calls(source: str) -> dict[int, tuple[str, set[str]]]:
     tree = ast.parse(source)
     out: dict[int, tuple[str, set[str]]] = {}
@@ -51,7 +92,7 @@ def _engine_calls(source: str) -> dict[int, tuple[str, set[str]]]:
         func = node.func
         name = getattr(func, "id", None) or getattr(func, "attr", None)
         if name in ENGINE_CALLS:
-            out[node.lineno] = (name, {kw.arg for kw in node.keywords if kw.arg})
+            out[node.lineno] = (name, _kwargs_of(tree, node))
     return out
 
 
@@ -110,7 +151,8 @@ def test_fund_legs_honour_custom_buy_and_sell_cost():
     ]
     assert len(calls) == 3, f"预期 3 处基金腿调用，实际 {len(calls)}"
     for node in calls:
-        text = ast.get_source_segment(src, node) or ""
+        literal, _ = _spread_source(tree, node)
+        text = ast.get_source_segment(src, literal if literal is not None else node) or ""
         assert "FUND_BUY_COST if fund_cost else req.buy_cost" in text, (
             f"run_fund_backtest@{node.lineno} 没按 fund_cost 判定费率，自定义成本会静默不生效"
         )

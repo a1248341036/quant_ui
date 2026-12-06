@@ -32,6 +32,29 @@ def _router_ast() -> ast.Module:
     return ast.parse(ROUTER.read_text(encoding="utf-8"))
 
 
+def _kwarg_names(tree: ast.Module, node: ast.Call) -> set[str]:
+    """调用的 kwarg 名集合，含 `f(**engine_kw)` 展开的那份字面量（缺陷 FM 改结构后）。
+
+    QuantStats 的两个引擎调用先落 `engine_kw = dict(...)` 再展开，AST 里因此看不到
+    keyword；顺着 `**Name` 找回最近一次赋值的字面量，否则这条守卫会看到空集合空转。
+    """
+    names = {kw.arg for kw in node.keywords if kw.arg}
+    for kw in node.keywords:
+        if kw.arg is None and isinstance(kw.value, ast.Name):
+            assigns = [
+                a for a in ast.walk(tree)
+                if isinstance(a, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == kw.value.id for t in a.targets)
+                and a.lineno < node.lineno
+            ]
+            if not assigns:
+                continue
+            value = max(assigns, key=lambda a: a.lineno).value
+            if isinstance(value, ast.Call) and getattr(value.func, "id", None) == "dict":
+                names |= {k.arg for k in value.keywords if k.arg}
+    return names
+
+
 def test_config_center_holds_production_knobs():
     """量产口径收口在配置中心，不是散落在 backend。"""
     assert trading_config.BACKTEST_BUFFER_RATIO == pytest.approx(0.50)
@@ -77,7 +100,7 @@ def test_every_engine_call_forwards_the_knobs():
         if name not in targets:
             continue
         seen += 1
-        kws = {kw.arg for kw in node.keywords if kw.arg}
+        kws = _kwarg_names(tree, node)
         for required in ("buffer_ratio", "no_trade_band"):
             assert required in kws, (
                 f"{ROUTER.name}:{node.lineno} 的 {name}() 没传 {required}"
