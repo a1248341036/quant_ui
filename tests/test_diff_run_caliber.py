@@ -293,6 +293,11 @@ def _ml_report(**over) -> dict:
     """ML 报告的形态：口径在顶层与 `gate` 标量里，**没有** `gate.ruler`。"""
     gate = {"top_n": 10, "freq": "daily", "selection_mode": "pct",
             "selection_pct": 0.1, "metrics": {"超额年化": 0.05},
+            # 真实 ML report 都落 `thresholds`（96 份里 92 份有）；不给它会让
+            # 「判定线未知」这条（缺陷 FQ）把所有 fixture 都判成 unknown_threshold
+            "thresholds": {"min_excess_annual": 0.03, "min_excess_sharpe": 0.5,
+                           "max_drawdown": None, "min_daily_overlap": 0.0,
+                           "min_invested_ratio": 0.5},
             "fee_caliber": {"sell_cost_basis": "statutory_schedule"}}
     rep = {
         "run_id": "ml1",
@@ -381,3 +386,64 @@ def test_matrix_near_miss_points_at_the_closest_pair() -> None:
     assert count == 2 and set(keys) == {"gate.freq", "gate.top_n"}
     text = D.format_matrix(matrix)
     assert "最接近可同表" in text
+
+
+# ---------------------------------------------------------------- 缺陷 FQ：判定线段的新旧键 ----------
+def test_threshold_gap_separates_value_diff_from_missing_key() -> None:
+    """「值不同」与「只有一侧记了」必须分开：后者是版本差，不是调参（缺陷 FQ）。"""
+    rows, only_a, only_b = D.threshold_gap(
+        {"min_excess_annual": 0.03, "old_key": 1},
+        {"min_excess_annual": 0.05, "new_key": 2})
+    assert rows == [("min_excess_annual", 0.03, 0.05)]
+    assert only_a == ["old_key"] and only_b == ["new_key"]
+
+
+def test_threshold_keys_missing_on_one_side_is_not_a_threshold_change() -> None:
+    """旧 run 少落键（真实语料 63/96 只落 5 个键）⇒ 判「缺记」，不判「判定线不同」。"""
+    a = _ml_report()
+    b = _ml_report(run_id="ml2")
+    for key in ("min_excess_sharpe", "max_drawdown", "min_daily_overlap"):
+        b["gate"]["thresholds"].pop(key)
+    diff = D.build_diff(a, b)
+    assert diff["verdict"] == "incomplete_threshold"
+    text = "\n".join(diff["notes"])
+    assert "没有一处值不同" in text and "缺记" in text
+
+
+def test_threshold_value_change_still_wins_over_missing_key() -> None:
+    """两边都有值的键真的不同 ⇒ 仍是 `different_threshold`，缺键只作补充说明。"""
+    a = _ml_report()
+    b = _ml_report(run_id="ml2")
+    b["gate"]["thresholds"]["min_excess_annual"] = 0.10
+    b["gate"]["thresholds"].pop("min_invested_ratio")
+    diff = D.build_diff(a, b)
+    assert diff["verdict"] == "different_threshold"
+    text = "\n".join(diff["notes"])
+    assert "min_excess_annual" in text and "min_invested_ratio" in text
+
+
+def test_both_sides_without_thresholds_is_unknown_not_same() -> None:
+    """两侧都没落判定线 ⇒ 判定线未知（纪律 161：没人记过 ≠ 两边一致）。"""
+    a = _ml_report()
+    b = _ml_report(run_id="ml2")
+    a["gate"].pop("thresholds")
+    b["gate"].pop("thresholds")
+    diff = D.build_diff(a, b)
+    assert diff["verdict"] == "unknown_threshold"
+    assert D._EXIT_CODES["unknown_threshold"] == 3
+
+
+def test_threshold_inventory_reports_key_coverage_and_short_runs() -> None:
+    """清点表要回答「这个键是哪一版加的」，并把少落键的 run 点名。"""
+    a = _ml_report()
+    b = _ml_report(run_id="ml2")
+    b["gate"]["thresholds"].pop("min_daily_overlap")
+    b["gate"]["thresholds"].pop("min_invested_ratio")
+    flats = [("a", D._flat(a)), ("b", D._flat(b))]
+    inv = D.threshold_inventory(flats)
+    assert inv["counts"]["min_excess_annual"] == 2
+    assert inv["counts"]["min_invested_ratio"] == 1
+    assert inv["last_seen"]["min_invested_ratio"] == "a"
+    text = D.format_inventory(inv)
+    assert "判定线键清点" in text and "min_invested_ratio" in text
+

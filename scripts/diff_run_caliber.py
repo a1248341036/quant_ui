@@ -42,7 +42,8 @@
     或任意 `report.json` 路径。
 
 退出码：0 = 口径相同（可直接比）；2 = 口径不同（禁止同表）；
-3 = 口径未知（两侧都缺口径段，禁止同表）；1 = 输入有问题。
+4 = 不同裁决窗口（读数不可同表）；5 = 一侧缺记（口径段或判定线键：读数可比、
+`passed` 不可比）；3 = 口径未知（两侧都缺口径段，禁止同表）；1 = 输入有问题。
 """
 from __future__ import annotations
 
@@ -148,6 +149,10 @@ _EXIT_CODES = {
     "different_caliber": 2,
     "different_window": 4,
     "incomplete_caliber": 5,
+    # 判定线段只有「缺键」没有「值不同」：`passed` 仍不可比，但成因是版本差不是调参（缺陷 FQ）
+    "incomplete_threshold": 5,
+    # 判定线段两侧都没落盘：`passed` 无从判断（与 `unknown_caliber` 同型）
+    "unknown_threshold": 3,
     "unknown_caliber": 3,
 }
 
@@ -316,6 +321,68 @@ def one_side_absent(flat_a: dict[str, dict[str, Any]],
             if bool(flat_a.get(s)) != bool(flat_b.get(s))]
 
 
+def threshold_gap(a: dict[str, Any], b: dict[str, Any]
+                  ) -> tuple[list[tuple[str, Any, Any]], list[str], list[str]]:
+    """把 `thresholds` 段的差异拆成「值不同」与「只有一侧记了」（缺陷 FQ）。
+
+    为什么必须拆：判定线段是**会随代码长出新键**的段（`min_invested_ratio`、
+    `max_excess_drawdown`、`max_avg_daily_turnover_caliber` 都是后来补的）。
+    `diff_section` 把「某键只在一侧存在」与「两侧都有值但不同」都写成同一行差异，
+    于是**旧 run × 新 run 恒被读成「判定线不同」**——而实际生效的判定线可能一字不差，
+    排查的人会去追一个不存在的调参动作（这正是纪律 163 在整段层面的病，段内没有治）。
+
+    返回 `(值不同的行, 只有 A 记了的键, 只有 B 记了的键)`。缺键用键名而不是 `_MISSING`
+    ——调用方要拿它去查「这个键是哪一版加的」。
+    """
+    rows: list[tuple[str, Any, Any]] = []
+    only_a: list[str] = []
+    only_b: list[str] = []
+    for key in sorted(set(a) | set(b)):
+        if key not in a:
+            only_b.append(key)
+        elif key not in b:
+            only_a.append(key)
+        elif a[key] != b[key]:
+            rows.append((key, a[key], b[key]))
+    return rows, only_a, only_b
+
+
+def threshold_inventory(flat_list: list[tuple[str, dict[str, dict[str, Any]]]]
+                        ) -> dict[str, Any]:
+    """跨 run 清点每个判定线键的出现次数（新旧键清点表）。
+
+    用途：`A vs B` 判成「缺键」之后，立刻要回答的下一问是「这个键是哪一版开始记的」。
+    没有这张表就只能猜；有了它，缺键立刻变成「A 是旧版（少 N 个键），重跑 A」而不是
+    「口径漂移」。按出现次数降序输出，附每个键**最近一次**出现的 run。
+    """
+    seen: Counter[str] = Counter()
+    last: dict[str, str] = {}
+    per_run: list[tuple[str, int]] = []
+    for name, flat in flat_list:
+        sec = flat.get(THRESHOLD_SECTION) or {}
+        seen.update(sec.keys())
+        for key in sec:
+            last[key] = name
+        per_run.append((name, len(sec)))
+    return {"n": len(flat_list), "counts": seen, "last_seen": last,
+            "per_run": per_run}
+
+
+def format_inventory(inv: dict[str, Any]) -> str:
+    n = inv["n"]
+    lines = [f"判定线键清点（{n} 个 run）：键 / 出现次数 / 最近一次出现的 run", ""]
+    for key, count in inv["counts"].most_common():
+        lines.append(f"  {key:34s} {count:3d}/{n}   {inv['last_seen'].get(key, '')}")
+    old = [(name, k) for name, k in inv["per_run"] if k < max(
+        (c for _n, c in inv["per_run"]), default=0)]
+    if old:
+        lines.append("")
+        lines.append("记的键少于当前最多者的 run（这些 run 的 `passed` 与新 run 不可直接比）：")
+        for name, k in old[:20]:
+            lines.append(f"  {name:34s} {k} 个键")
+    return "\n".join(lines)
+
+
 def verdict(diffs: dict[str, list[tuple[str, Any, Any]]],
             flat_a: dict[str, dict[str, Any]] | None = None,
             flat_b: dict[str, dict[str, Any]] | None = None) -> tuple[str, list[str]]:
@@ -373,9 +440,37 @@ def verdict(diffs: dict[str, list[tuple[str, Any, Any]]],
             "结论：**不同裁决窗口** ⇒ 读数可记录、不可同表；"
             "这不是口径缺陷，是两次实验问的不是同一个问题")
         return "different_window", notes
-    if diffs.get(THRESHOLD_SECTION):
-        rows = diffs[THRESHOLD_SECTION]
-        notes.append(f"thresholds 有 {len(rows)} 处不同：{', '.join(r[0] for r in rows)}")
+    threshold_rows = diffs.get(THRESHOLD_SECTION) or []
+    if have_flats and not ((flat_a.get(THRESHOLD_SECTION) or {})
+                           or (flat_b.get(THRESHOLD_SECTION) or {})):
+        # 两侧都没有判定线：逐键做差得到「无差异」⇒ 会一路走到「判定线均相同」。
+        # 这与 §70.152 的 `fee_caliber` 同型（纪律 161：没人记过 ≠ 两边一致）。
+        notes.append("判定线段两侧都没落盘 ⇒ **判定线未知**，`passed` 不可比、也不可判「相同」")
+        notes.append("结论：**判定线未知** ⇒ 读数可比，但任何 `passed` 结论都不成立；"
+                     "存量 run 不回填，要判只能重跑并落 thresholds")
+        return "unknown_threshold", notes
+    if threshold_rows and have_flats:
+        thr_rows, only_a, only_b = threshold_gap(flat_a.get(THRESHOLD_SECTION) or {},
+                                                flat_b.get(THRESHOLD_SECTION) or {})
+        if thr_rows:
+            notes.append(f"thresholds 有 {len(thr_rows)} 处**值不同**："
+                         + ", ".join(r[0] for r in thr_rows))
+            if only_a or only_b:
+                notes.append("另有键只有一侧记了（版本差，不是调参）："
+                             f"A 独有 {', '.join(only_a) or '—'}；"
+                             f"B 独有 {', '.join(only_b) or '—'}")
+            notes.append("结论：口径相同、**判定线不同** ⇒ 读数可直接比，`passed` 不可直接比")
+            return "different_threshold", notes
+        notes.append("thresholds 的差异**全是缺键、没有一处值不同**："
+                     f"A 独有 {', '.join(only_a) or '—'}；B 独有 {', '.join(only_b) or '—'}")
+        notes.append(
+            "结论：**判定线缺记**（旧版 report 少落键）⇒ 读数可比，但两边的 `passed` "
+            "是在不同判定表下得出的，不得直接比；处置是重跑旧的那条，"
+            "不要去追「参数哪里不一样」——那些键在另一侧根本不存在（纪律 163 的段内形态）")
+        return "incomplete_threshold", notes
+    if threshold_rows:
+        notes.append(f"thresholds 有 {len(threshold_rows)} 处不同："
+                     + ", ".join(r[0] for r in threshold_rows))
         notes.append("结论：口径相同、**判定线不同** ⇒ 读数可直接比，`passed` 不可直接比")
         return "different_threshold", notes
     notes.append("结论：口径与判定线均相同 ⇒ 读数差异可直接比较")
@@ -441,11 +536,14 @@ def comparability_matrix(flat_list: list[tuple[str, dict[str, dict[str, Any]]]])
     key_counts: Counter[str] = Counter()
     absent_counts: Counter[str] = Counter()
     coverage: Counter[str] = Counter()
+    threshold_gap_counts: Counter[str] = Counter()
     near_miss: list[tuple[int, str, str, tuple[str, ...]]] = []
     for _name, flat in flat_list:
         for section in CALIBER_SECTIONS:
             if flat.get(section):
                 coverage[section] += 1
+        if flat.get(THRESHOLD_SECTION):
+            coverage[THRESHOLD_SECTION] += 1
     n = len(flat_list)
     for i in range(n):
         name_a, flat_a = flat_list[i]
@@ -466,9 +564,15 @@ def comparability_matrix(flat_list: list[tuple[str, dict[str, dict[str, Any]]]])
             elif code == "unknown_caliber":
                 for section in unknown_sections(flat_a, flat_b):
                     absent_counts[section] += 1
+            elif code == "incomplete_threshold":
+                _rows, only_a, only_b = threshold_gap(
+                    flat_a.get(THRESHOLD_SECTION) or {}, flat_b.get(THRESHOLD_SECTION) or {})
+                for key in (*only_a, *only_b):
+                    threshold_gap_counts[key] += 1
     near_miss.sort(key=lambda row: (row[0], row[1], row[2]))
     return {"n": n, "codes": codes, "key_counts": key_counts,
             "absent_counts": absent_counts, "coverage": coverage,
+            "threshold_gap_counts": threshold_gap_counts,
             "near_miss": near_miss[:12],
             "clusters": _clusters([name for name, _ in flat_list], codes)}
 
@@ -503,13 +607,14 @@ def format_matrix(matrix: dict[str, Any], top_keys: int = 12) -> str:
     lines = [f"run 数 {matrix['n']}，两两比较 {pairs} 对", ""]
     coverage = matrix.get("coverage") or Counter()
     lines.append("口径登记覆盖率（有多少个 run 真的落了这一段）：")
-    for section in CALIBER_SECTIONS:
+    for section in (*CALIBER_SECTIONS, THRESHOLD_SECTION):
         lines.append(f"  {section:34s} {coverage.get(section, 0)}/{matrix['n']}")
     lines.append("")
     lines.append("结论分布：" + " / ".join(
         f"{code} {tally.get(code, 0)}" for code in
-        ("same_caliber", "different_threshold", "different_window",
-         "different_caliber", "incomplete_caliber", "unknown_caliber")))
+        ("same_caliber", "different_threshold", "incomplete_threshold",
+         "different_window", "different_caliber", "incomplete_caliber",
+         "unknown_caliber")))
     multi = [c for c in clusters if len(c) > 1]
     lines.append("")
     lines.append(f"同口径簇 {len(multi)} 个（簇内两两可同表；跨簇不可换算）：")
@@ -537,6 +642,14 @@ def format_matrix(matrix: dict[str, Any], top_keys: int = 12) -> str:
         for section, count in absent.most_common():
             lines.append(f"  {section:34s} {count}"
                          + ("   ⇒ 只能重跑，补不上去" if section == "fee_caliber" else ""))
+    gap = matrix.get("threshold_gap_counts") or Counter()
+    if gap:
+        lines.append("")
+        lines.append("「判定线缺记」的成因（哪些门槛键只有一侧有，出现在多少对里）：")
+        for key, count in gap.most_common():
+            lines.append(f"  {key:34s} {count}")
+        lines.append("  ⇒ 这些键是后来才补落盘的，旧 run 的 `passed` 与新 run 不可直接比；"
+                     "重跑旧的即可，不要去追参数漂移")
     return "\n".join(lines)
 
 
@@ -549,9 +662,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--matrix", action="store_true",
                     help="两两比较最近 N 个 run，划出「谁和谁能同表」（不传 runA/runB）")
     ap.add_argument("--limit", type=int, default=20, help="--matrix 取最近多少个 run")
+    ap.add_argument("--inventory", action="store_true",
+                    help="清点最近的 run 各自落了哪些判定线键（新旧键清点表，缺陷 FQ）")
     ap.add_argument("--json", action="store_true", help="机读输出")
     args = ap.parse_args(argv)
     root = Path(args.root)
+
+    if args.inventory:
+        names = _list_runs(root, limit=max(args.limit, 2))
+        if not names:
+            print(f"{root} 下没有 run（report.json 全缺）", file=sys.stderr)
+            return 1
+        flat_list = [(name, _flat(load_report(resolve_report(name, root))))
+                     for name in names]
+        inv = threshold_inventory(flat_list)
+        if args.json:
+            print(json.dumps({"n": inv["n"],
+                              "counts": dict(inv["counts"].most_common()),
+                              "last_seen": inv["last_seen"],
+                              "per_run": inv["per_run"]}, ensure_ascii=False, indent=2))
+        else:
+            print(_escape_pipes(format_inventory(inv)))
+        return 0
 
     if args.matrix:
         names = _list_runs(root, limit=args.limit)
@@ -577,6 +709,8 @@ def main(argv: list[str] | None = None) -> int:
                 "clusters": [g for g in matrix["clusters"] if len(g) > 1],
                 "key_counts": dict(matrix["key_counts"].most_common()),
                 "absent_counts": dict((matrix.get("absent_counts") or Counter()).most_common()),
+                "threshold_gap_counts": dict(
+                    (matrix.get("threshold_gap_counts") or Counter()).most_common()),
                 "coverage": dict(matrix.get("coverage") or {}),
             }, ensure_ascii=False, indent=2))
         else:

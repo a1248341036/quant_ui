@@ -24864,3 +24864,95 @@ run 数 96，两两比较 4560 对
   本身是对的，出问题的只有「用了旧检出」的那两次。**缺陷在「没有核对」，不在「截断」**。
 - 复现：`artifacts/_tmp/probe_gn_isolation.py`（扫 96 个 run，约 40 秒）；
   回归 `tests/test_isolation_check.py`（7 项）。
+
+## §70.158 判定线段的「缺键」被读成「调参」：新旧阈值键没有清点（缺陷 FQ）
+
+**日期**：2026-12-09　**缺陷编号**：FQ　**状态**：已修（段内区分缺键/值不同 + 清点表）　
+**关联**：§70.154/§70.155（GK，口径清点表驱动）、纪律 161/163（缺键 ≠ None / 缺记 ≠ 不同）、
+纪律 102（手挑字段必然漏第 N+1 个）
+
+### 一、缺陷
+
+§70.155 把「口径段」的缺记形态治了（`one_side_absent` / `unknown_sections`，
+`verdict()` 按 `different_caliber ＞ incomplete_caliber ＞ unknown_caliber` 三档拆开），
+但**段内没有治**：`diff_section()` 对「某键只在一侧存在」与「两侧都有值但不同」
+产出同一种行，于是 `thresholds` 这一段里两者混在一起。
+
+`thresholds` 恰恰是会**随代码长新键**的段（`min_invested_ratio`、`max_excess_drawdown`、
+`max_avg_daily_turnover` 都是后来补落盘的）。实测存量 96 份 report 的键个数分布：
+
+| 落的键数 | run 数 | 缺的是什么 |
+|---|---|---|
+| 0 | 4 | 无 `gate` 段（`20260909_hrp_2023rolling` / `20260909_scheme_multi` 一类） |
+| 5 | 63 | 基线五件套（`min_excess_annual` / `min_excess_sharpe` / `max_drawdown` / `min_daily_overlap` / `min_invested_ratio`） |
+| 6 | 21 | 多 `max_avg_daily_turnover` |
+| 8 | 8 | 再多 `min_folds` / `n_folds` / `max_excess_drawdown` |
+
+4560 对两两比较里 `thresholds` 有差异的共 **3365** 对，其中 **977 对是纯缺键、零值不同**
+（`max_avg_daily_turnover` 出现在 693 对、五件套各 368 对、`min_folds`/`n_folds`/
+`max_excess_drawdown` 各 32 对）。这 977 对一旦走到判定线分支，修前会输出
+「thresholds 有 N 处不同 ⇒ **判定线不同** ⇒ `passed` 不可直接比」——把**版本差**
+写成**调参**，读者会去追一个不存在的参数动作（纪律 163 的病，只是发生在段内）。
+
+第二处同型：两侧都**没有** `thresholds` 时，逐键做差得到空表，`verdict()` 一路走到
+「口径与判定线均相同 ⇒ 读数差异可直接比较」——**把「没人记过判定线」读成「判定线相同」**
+（与 §70.152 的 `fee_caliber` 完全同型，纪律 161）。
+
+### 二、修复
+
+`scripts/diff_run_caliber.py`：
+
+1. 新增 `threshold_gap(a, b) -> (值不同的行, 只有 A 记了的键, 只有 B 记了的键)`，
+   把「缺键」从 `diff_section` 的同一行语义里拆出来（缺键返回**键名**而不是 `_MISSING`，
+   因为调用方要拿键名去查「这一版加了什么」）。
+2. `verdict()` 的判定线分支改成三档，与口径段同构：
+
+   | 形态 | 结论代码 | 退出码 | 含义 |
+   |---|---|---|---|
+   | 两边都有值且不同 | `different_threshold` | 2 | 判定线真的不同，`passed` 不可比 |
+   | 只有缺键、零值不同 | **`incomplete_threshold`** | 5 | 旧版少落键 ⇒ `passed` 不可比，但别去追参数 |
+   | 两侧都没有判定线 | **`unknown_threshold`** | 3 | 判定线未知，`passed` 结论不成立 |
+
+   结论行里把「值不同」与「只有一侧记了」**分列**，读者一眼看得出该改参数还是该重跑。
+3. 新增 `threshold_inventory(flat_list)` + `format_inventory()` 与 **`--inventory`** 模式：
+   跨 run 清点每个判定线键的出现次数、最近一次出现在哪个 run、以及**哪些 run 少落键**。
+   这就是「缺键之后立刻要回答的下一问」——有了它，缺键变成「A 是旧版，重跑 A」，
+   而不是「口径漂移」。
+4. `--matrix` 增加 `threshold_gap_counts`（哪些键只在一侧出现、出现在多少对里），
+   `coverage` 也补上 `thresholds` 一段（修前只报 5 个口径段，判定线段不在覆盖率表里），
+   结论分布里补 `incomplete_threshold` / `unknown_threshold` 两个桶。
+
+### 三、取证
+
+- `--inventory --limit 40`（真实语料）：五件套 40/40，`min_folds`/`n_folds`/
+  `max_excess_drawdown` **8/40**，`max_avg_daily_turnover` **7/40** ⇒ 三代键表一目了然；
+  20 个 run 被点名为「记的键少于当前最多者」。
+- 全语料 96 run / 4560 对：**结论分布逐位不变**（`different_caliber 4542 /
+  unknown_caliber 18`）。原因是当前语料里 `train` 段（`feature_names`/`served_model`/
+  `per_frequency`…）几乎全覆盖地不同，判定线分支根本轮不到。
+  ⇒ **本次修复不改变任何现有判读，它是「一旦两条 run 真同口径就会咬人」的陷阱拆除**，
+  而这恰好是本工具存在的目的（先凑出第一个可同表簇，再谈读数）。
+- 新回归 `tests/test_diff_run_caliber.py`（31 → **36 项**）：`threshold_gap` 拆分、
+  纯缺键判 `incomplete_threshold`、有值不同仍判 `different_threshold` 且缺键只作补充、
+  两侧都缺判 `unknown_threshold`（退出码 3）、`threshold_inventory` 的计数与点名。
+  `_ml_report` fixture 补上 `thresholds`（真实 ML 报告 92/96 都有；不补会让所有
+  fixture 都被判 `unknown_threshold`，那是 fixture 不真实，不是校验器过严）。
+
+### 四、纪律
+
+- **178 段内也要分「缺键」与「值不同」**：把某一整段判成 `incomplete_*` 只解决了
+  「段整体缺失」，**段内**同样有「版本差」与「真差异」两种形态；凡是会随版本长键的段
+  （`thresholds`、`eval_params`、`ruler`）都要问这一句。
+- **179 「缺键」的处置是「查清点表」，不是「查参数」**：报缺键时必须同时能回答
+  「这个键是哪一版开始记的」，否则结论行会把下游引向错误动作（本次 `--inventory` 就是它）。
+- **180 修完口径工具要顺带确认「结论分布没变」**：修前修后跑一遍全语料，
+  分布逐位相同才是「只拆了陷阱、没动判据」的守卫；变了就必须能解释是哪一类对被改判。
+
+### 五、残余
+
+- `--inventory` 只覆盖「最近 N 个 run」（`--limit`，默认 20）；全语料清点是 `--limit 200`。
+- `thresholds` 的**值语义**仍未登记：`max_avg_daily_turnover` 与
+  `max_avg_daily_turnover_caliber` 是两个键还是同一件事，工具不判（它只做差）。
+  真要统一需要一张「判定线登记表」（类似 §70.55 的 `EXCESS_CALIBERS`），属另一条线。
+- 复现：`artifacts/_tmp/probe_fq_gap.py`（96 run / 4560 对，约 30 秒）；
+  回归 `tests/test_diff_run_caliber.py`（36 项）。
