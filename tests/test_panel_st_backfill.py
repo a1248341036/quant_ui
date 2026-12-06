@@ -81,6 +81,36 @@ def test_backfill_keeps_rows_outside_cache_coverage(cache):
     assert out["is_st"].tolist() == [0, 0]
 
 
+def test_backfill_keeps_panel_own_st_flag(cache):
+    """面板自带的 is_st==1 不许被缓存覆盖掉（2025 起面板真的一手标记）。
+
+    覆盖式回填会把 quant_dataset 2025/2026 的 ST 标记整体换成缓存口径；取并语义下
+    两个来源任一说 ST 就是 ST。
+    """
+    panel = _panel([
+        ("2023-06-01", "000001", 1.0),   # 面板说是 ST，缓存说 0
+        ("2023-06-01", "600000", 0.0),   # 缓存说是 ST
+        ("2023-06-02", "000001", 1.0),   # 两边都说 ST
+        ("2023-06-02", "600000", 0.0),   # 两边都不是
+    ])
+    out = P._backfill_is_st(panel).sort_values(["date", "code"]).reset_index(drop=True)
+    assert out["is_st"].tolist() == [1, 1, 1, 0]
+
+
+def test_backfill_warns_when_cache_does_not_cover_tail(cache, capsys):
+    """缓存只到 2023-06-02 而面板到更晚：未覆盖段落必须可见告警（不许静默清零）。"""
+    panel = _panel([
+        ("2023-06-01", "000001", 0.0),
+        ("2023-06-09", "000001", 1.0),
+    ])
+    out = P._backfill_is_st(panel).sort_values("date").reset_index(drop=True)
+    err = capsys.readouterr().err
+    assert "缺陷 EQ" in err
+    assert "2023-06-03~2023-06-09" in err
+    # 面板自己的标记在无缓存段落里必须留着
+    assert out["is_st"].tolist() == [0, 1]
+
+
 def test_backfill_no_cache_warns_and_passthrough(monkeypatch, capsys):
     """缓存不可用时原样返回 + 可见告警（不许静默）。"""
     monkeypatch.setattr(P, "_st_cache_files", lambda: [])

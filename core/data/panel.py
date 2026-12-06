@@ -275,7 +275,9 @@ def _st_cache_span_of(path: Path) -> tuple[pd.Timestamp, pd.Timestamp] | None:
     return span
 
 
-def _load_is_st_from_cache(lo: pd.Timestamp, hi: pd.Timestamp) -> pd.DataFrame | None:
+def _load_is_st_from_cache(
+    lo: pd.Timestamp, hi: pd.Timestamp
+) -> tuple[pd.DataFrame, tuple[pd.Timestamp, pd.Timestamp]] | None:
     """从 α 面板缓存取 ``date/code/is_st``（缺陷 EQ，§70.67）。
 
     ``quant_dataset`` 年度 ``stock_daily.parquet`` 的 ``is_st`` 在 2018–2024 **全为 0**
@@ -286,7 +288,8 @@ def _load_is_st_from_cache(lo: pd.Timestamp, hi: pd.Timestamp) -> pd.DataFrame |
     α 面板缓存（``artifacts/panel/cache/panel_v*_all.parquet``）的 ``is_st`` 是建缓存时
     按 Tushare ``stock_st`` 落的，逐年有值（2019-10 起，占比 2.9~3.9%）⇒ 用它补。
 
-    返回 None 表示没有可用缓存；否则返回只覆盖 ``[lo, hi]`` 的长表。
+    返回 None 表示没有可用缓存；否则返回 ``(长表, 文件实际覆盖区间)``——调用方要拿覆盖
+    区间判断「有没有段落落在缓存之外」，那种段落会退回非 ST，必须可见告警。
     """
     files = _st_cache_files()
     if not files:
@@ -335,29 +338,81 @@ def _load_is_st_from_cache(lo: pd.Timestamp, hi: pd.Timestamp) -> pd.DataFrame |
     df["date"] = pd.to_datetime(df["date"])
     df["code"] = df["ts_code"].astype(str).str[:6]
     df["is_st"] = df["is_st"].astype("int8")
-    return df[["date", "code", "is_st"]]
+    return df[["date", "code", "is_st"]], best
 
 
 def _backfill_is_st(panel: pd.DataFrame) -> pd.DataFrame:
-    """用 α 面板缓存补齐 ``is_st``（缺陷 EQ）；缓存不可用时打可见告警后原样返回。"""
+    """把 ``is_st`` 补齐成「两路取并」（缺陷 EQ + FA）。
+
+    ``quant_dataset`` 的 ``is_st`` 不能单独当来源：**2018–2024 每年 ``is_st=1`` 行数为 0**、
+    2025 年只从 **2025-04-03** 起有值、2026 年只到 **2026-08-14**（之后又全 0）。两路来源：
+
+    | 来源 | 有效区间 |
+    |---|---|
+    | 面板自带 ``is_st`` | 2025-04-03~2025-12-31、2026-01-05~2026-08-14 |
+    | α 面板缓存 ``panel_v*_all`` | 2019-10-08~2026-11-25/27 |
+    | 兜底：按非 ST | 区间落在上面之外时打可见告警 |
+
+    **合并语义是「取并」而不是「覆盖」**（2026-12-06 订正，缺陷 FA）：任一路说是 ST 就是 ST。
+    覆盖式回填有两处硬伤——①把面板 2025/2026 的一手标记整体丢掉、换成缓存口径（实测两路
+    在 2026H1 有 **123** 格、2026-06~12 有 **229** 格只是面板为 ST）；②缓存右端（2026-11-25/27）
+    之后的交易日会被**静默清零**，正好在最近的窗口上把缺陷 ED（ST 按 10% 判涨跌停）重新打开。
+
+    第三路「用 ``up_limit/pre_close−1 ≈ ±5%`` 反推 ST」**已实测否掉、不要重复尝试**：
+    ``up_limit`` 与 ``is_st`` 是同一个 ETL 写的、寿命逐日相同（2025 都是 04-03 起、
+    2026 都是 01-05~08-14，2026-08-17 之后一起变 NULL/0）⇒ 它补不到缓存之外的尾部；
+    在 2025 全年 964,280 个「``is_st`` 非 ST」格里只多认出 **184** 格（0.02%），
+    且创业板/科创板的 ST 是 20% 板、这条路本来也识别不出。**没有本地第三源**，
+    尾部缺口只能靠重建缓存（把 end 推到 2026-12-04）解决。
+    """
     if panel is None or panel.empty or "date" not in panel.columns:
         return panel
     d = pd.to_datetime(panel["date"])
     lo, hi = d.min().normalize(), d.max().normalize()
-    st = _load_is_st_from_cache(lo, hi)
-    if st is None:
-        print(
-            "警告: 面板 is_st 缺本地替代来源（artifacts/panel/cache 不可用或未覆盖 "
-            f"{lo.date()}~{hi.date()}），ST 涨跌停按板块比例近似（缺陷 EQ）",
-            file=sys.stderr,
-        )
-        return panel
     base = panel.copy()
     base["code"] = base["code"].astype(str).str.zfill(6)
     base["date"] = pd.to_datetime(base["date"])
+    own = (
+        pd.to_numeric(base["is_st"], errors="coerce").fillna(0).to_numpy() > 0.5
+        if "is_st" in base.columns else None
+    )
     base = base.drop(columns=[c for c in ("is_st",) if c in base.columns])
-    merged = base.merge(st, on=["date", "code"], how="left")
-    merged["is_st"] = merged["is_st"].fillna(0).astype("int8")
+    got = _load_is_st_from_cache(lo, hi)
+    if got is None:
+        print(
+            "警告: 面板 is_st 缺本地替代来源（artifacts/panel/cache 不可用或未覆盖 "
+            f"{lo.date()}~{hi.date()}），只能用面板自带值（2018–2024 与 2026-08-17 之后"
+            "全为 0，等于按板块比例近似），ST 涨跌停判定不可信（缺陷 EQ）",
+            file=sys.stderr,
+        )
+        if own is None:
+            return panel
+    flags: list = []
+    if got is not None:
+        st, span = got
+        hit = base.merge(st, on=["date", "code"], how="left")["is_st"]
+        flags.append(hit.fillna(0).to_numpy() > 0)
+        # 缓存没盖满请求区间时露出未覆盖段落（覆盖式回填下这些日子会被静默清零）
+        gaps: list[str] = []
+        if lo < span[0]:
+            gaps.append(f"{lo.date()}~{min(hi, span[0] - pd.Timedelta(days=1)).date()}")
+        if hi > span[1]:
+            gaps.append(f"{max(lo, span[1] + pd.Timedelta(days=1)).date()}~{hi.date()}")
+        if gaps:
+            print(
+                "警告: α 面板缓存的 is_st 只覆盖 "
+                f"{span[0].date()}~{span[1].date()}，请求区间 {lo.date()}~{hi.date()} 的 "
+                f"{'、'.join(gaps)} 无缓存标记（缺陷 EQ）——这些交易日退回面板自带 is_st，"
+                "面板也为空时按非 ST 处理",
+                file=sys.stderr,
+            )
+    if own is not None:
+        flags.append(own)
+    total = flags[0].copy()
+    for f in flags[1:]:
+        total = total | f
+    merged = base.copy()
+    merged["is_st"] = total.astype("int8")
     merged["code"] = merged["code"].astype("category")
     # 列序稳定：is_st 追加在末尾（与 _finalize_stock_df 的契约一致）
     ordered = [c for c in panel.columns if c != "is_st"]
