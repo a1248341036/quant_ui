@@ -761,6 +761,28 @@ textarea.lab-input { resize:vertical; font:12px/1.5 var(--font-mono); }
 }
 .summary-facet-hint { color: var(--text-dim, #8a93a6); font-size: 10px; cursor: help; }
 
+/* ── 研究总结「年化超额」口径标签（缺陷 GO，2026-12-10）──
+ * 这一列混着四种口径（引擎组合净值 / top-N 组合 / 十分位组内 / 毛值多头组），
+ * 标签常驻，避免把「毛值十分组」读成「可交易组合」；`unknown` = 存量记录来源不可反推。 */
+.summary-caliber-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 6px;
+  font-size: 10px;
+  line-height: 14px;
+  vertical-align: 1px;
+  color: var(--text-dim, #8a93a6);
+  border: 1px solid var(--line, #2a3140);
+  background: transparent;
+  cursor: help;
+}
+.summary-caliber-tag.suspect {
+  color: #ffb37a;
+  border-color: #7a4a20;
+  background: rgba(255, 160, 80, 0.10);
+}
+
 /* ── 整体统计 tab ── */
 .metrics-last-select { background:transparent; border:1px solid var(--line); border-radius:7px; color:var(--muted); font:11px var(--font-mono); padding:4px 6px; }
 .metrics-cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(130px, 1fr)); gap:10px; }

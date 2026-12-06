@@ -80,7 +80,8 @@
               <th title="截面 lag-1 自相关（换手代理）：低于 0.18 的因子排名日度变化过快，交易成本吃掉 alpha，海选自动拦截">
                 换手 <span class="summary-facet-hint">ⓘ</span>
               </th>
-              <th @click="agent.setSummarySort('annualized_excess_return')" :class="{ sortable: true, 'sort-active': agent.summarySortKey === 'annualized_excess_return' }">
+              <th @click="agent.setSummarySort('annualized_excess_return')" :class="{ sortable: true, 'sort-active': agent.summarySortKey === 'annualized_excess_return' }"
+                  title="年化超额（一列多口径，角标标出每格的实际口径）：门禁=引擎组合净值（与交付门禁/实盘名单同口径）· 组合=top-N 净值 · 组内=十分位组内（不可交易）· 毛值=毛值十分组（无成本，最乐观）· 未标=存量记录来源不可反推。排序走服务端登记表，按「可交易组合净值优先」，所以这一列排序≠同一把尺子">
                 年化超额 <span class="sort-ind" v-if="agent.summarySortKey === 'annualized_excess_return'">{{ agent.summarySortOrder === 1 ? '▲' : '▼' }}</span>
               </th>
               <th @click="agent.setSummarySort('sharpe')" :class="{ sortable: true, 'sort-active': agent.summarySortKey === 'sharpe' }">
@@ -132,7 +133,11 @@
               <td>{{ formatMetricValue(entry.metrics?.icir ?? '—') }}</td>
               <td>{{ formatMetricValue(entry.metrics?.coverage ?? entry.metrics?.factor_coverage ?? '—') }}</td>
               <td :class="{ neg: (entry.metrics?.cs_pearson_autocorr ?? 1) < 0.18 }">{{ formatMetricValue(entry.metrics?.cs_pearson_autocorr ?? '—') }}</td>
-              <td :class="{ neg: (entry.metrics?.annualized_excess_return ?? entry.metrics?.long_group_annual_excess_return ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.annualized_excess_return ?? entry.metrics?.long_group_annual_excess_return ?? '—') }}</td>
+              <td :class="{ neg: (excessCaliber(entry)?.value ?? 0) < 0 }" :title="excessHint(entry)">
+                {{ formatMetricValue(excessCaliber(entry)?.value ?? '—') }}
+                <span v-if="excessCaliber(entry)?.short" class="summary-caliber-tag"
+                      :class="{ suspect: excessCaliber(entry)?.suspect }">{{ excessCaliber(entry).short }}</span>
+              </td>
               <td :class="{ neg: (entry.metrics?.sharpe ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.sharpe ?? '—') }}</td>
               <td :class="{ neg: (entry.metrics?.excess_sharpe ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.excess_sharpe ?? '—') }}</td>
               <td :class="{ neg: (entry.metrics?.annualized_return ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.annualized_return ?? '—') }}</td>
@@ -258,6 +263,7 @@ import MemoryDetailModal from './MemoryDetailModal.vue'
 import {
   formatTime, memoryVerdictLabel, VERDICT_SEMANTICS,
   formatMetricValue, icClass, freqShort, freqCadence, freqSourceHint,
+  metricCaliber,
 } from '../../utils/alphaagent.js'
 
 export default {
@@ -376,6 +382,23 @@ export default {
       const ret = m.test_ic_retention
       return ret != null ? `盲测保留比 ${(ret * 100).toFixed(0)}%（vs train IC）` : '盲测段 IC（2025+）'
     },
+    /** 「年化超额」这一格的值 + 口径标签（缺陷 GO）。
+     *
+     * 读侧已由后端 `annotate_metric_calibers` 按口径登记表补齐规范键与 `_source`，
+     * 所以这里**只读规范键**——原来那条 `?? long_group_annual_excess_return` 手写回落链
+     * 会让「毛值十分组」和「引擎组合净值」在同一列长得一模一样（存量 486 条只有毛值），
+     * 而服务端排序按登记表把两者混在一把尺子上。
+     */
+    excessCaliber(entry) {
+      return metricCaliber(entry.metrics, 'annualized_excess_return')
+    },
+    excessHint(entry) {
+      const c = this.excessCaliber(entry)
+      if (!c) return '该条目没有年化超额读数（多数评估段不算组合净值）'
+      const parts = [c.hint || '口径未登记']
+      if (c.suspect) parts.push('⚠ |超额| > 300%/年：短窗口年化把几天涨幅放大，属退化读数，不能当超额读')
+      return parts.join('；')
+    },
     stageLabel(stage) {
       // 指标来自挖掘循环内的评估段；盲测段（真正的 OOS）刻意不回流记忆，防止多重检验污染
       // evaluate_factor=独立评估工具调用；submit_factor=提交链路；full=全窗口评估；
@@ -444,7 +467,7 @@ export default {
         }
         const num = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '' : Number(v)
         const cols = ['更新时间', '因子名称', '中台ID', '状态', '阶段', '训练IC', '验证IC', '盲测IC', 'ICIR', '覆盖率', '换手(截面自相关)',
-                      '年化超额', '夏普', '超额夏普', '年化收益', '最大回撤', '组合年换手', '日重叠', '单调性',
+                      '年化超额', '年化超额口径', '夏普', '超额夏普', '年化收益', '最大回撤', '组合年换手', '日重叠', '单调性',
                       '评估次数', '调仓', '研究档位', '数据面', '结论/拒绝原因', 'run_id']
         const data = out.map(e => [
           formatTime(e.updated_at), e.factor_name || '', e.factor_uid || '',
@@ -453,7 +476,8 @@ export default {
           num(e.metrics?.icir),
           num(e.metrics?.coverage ?? e.metrics?.factor_coverage),
           num(e.metrics?.cs_pearson_autocorr),
-          num(e.metrics?.annualized_excess_return ?? e.metrics?.long_group_annual_excess_return),
+          num(this.excessCaliber(e)?.value),
+          this.excessCaliber(e)?.source || '',
           num(e.metrics?.sharpe), num(e.metrics?.excess_sharpe), num(e.metrics?.annualized_return),
           num(e.metrics?.max_drawdown), num(e.metrics?.annual_turnover), num(e.metrics?.daily_overlap),
           num(e.metrics?.monotonicity), e.attempts || 1,

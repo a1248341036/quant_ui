@@ -57,6 +57,49 @@ def _pick(*values: Any) -> Any:
     return None
 
 
+def annotate_metric_calibers(metrics: dict[str, Any] | None) -> dict[str, Any]:
+    """读侧补齐「年化超额 / 年化收益」的规范键与来源标签（缺陷 GO，docs §70.116）。
+
+    写侧从缺陷 DH 起就给规范键补 `*_source`，但**存量记录没有**：实测
+    `artifacts/alphaagent/research_memory.db` 68,584 行里规范键 1,817 条、
+    `long_group_annual_excess_return`（毛值十分组，最乐观那一档）861 条、
+    带 `*_source` 的 **0 条**；其中 **486 条只有显式键、规范键为空**。
+
+    这条缺口原来被前端用一条手写回落链补上（研究总结的单元格 + CSV 导出各一份），
+    于是「毛值十分组」和「引擎组合净值」在同一列里长得一模一样，且没有任何标签；
+    服务端排序链却按登记表把它们混在一把尺子上排。用户按这一列排序/导出，
+    读到的就是混合口径。
+
+    这里在**返回给前端/导出的那份 dict 上**按登记表顺序（与写侧同一张
+    `EXCESS_CALIBERS` / `RETURN_CALIBERS`）补齐：走的还是「显式键里有值」这条
+    可追溯通路，不反推、不猜、不改库。`None` 才代表该来源没给，`0.0` 是合法读数
+    （AGENTS 红线 2）。超出 `METRIC_SANITY_ABS_MAX` 的退化读数只补 `_flag`
+    标记，不裁剪。
+    """
+    if not isinstance(metrics, dict):
+        return {}
+    out = metrics
+    for canonical, table in (
+        ("annualized_excess_return", EXCESS_CALIBERS),
+        ("annualized_return", RETURN_CALIBERS),
+    ):
+        if out.get(canonical) is None:
+            for key, label, _note in table:
+                value = out.get(key)
+                if value is not None:
+                    out[canonical] = value
+                    out[f"{canonical}_source"] = label
+                    break
+        elif not out.get(f"{canonical}_source"):
+            # 规范键已有值但没标签：写侧会给 "payload"，存量行只能标「未登记来源」，
+            # 至少让前端知道「这一格不是按登记表落点的」，而不是假装它也是 engine_gate。
+            out[f"{canonical}_source"] = "unknown"
+        value = out.get(canonical)
+        if value is not None and abs(float(value)) > METRIC_SANITY_ABS_MAX:
+            out.setdefault(f"{canonical}_flag", "outlier")
+    return out
+
+
 class SchemaMixin:
     """SQLite 存储底座：v3 schema、连接生命周期和指标扁平化。"""
 
@@ -712,7 +755,7 @@ class SchemaMixin:
                 "stage": row["stage"],
                 "verdict": row["verdict"],
                 "failure_code": row["failure_code"],
-                "metrics": json.loads(row["metrics_json"] or "{}"),
+                "metrics": annotate_metric_calibers(json.loads(row["metrics_json"] or "{}")),
             })
         output: list[dict[str, Any]] = []
         for row in rows:
@@ -727,7 +770,7 @@ class SchemaMixin:
                 "profile_id": row["profile_id"],
                 "profile_hash": row["profile_hash"],
                 "candidate_id": row["candidate_id"],
-                "metrics": json.loads(row["metrics_json"] or "{}"),
+                "metrics": annotate_metric_calibers(json.loads(row["metrics_json"] or "{}")),
                 "error": row["error"],
                 "failure_code": row["failure_code"],
                 "fail_detail": row["fail_detail"],

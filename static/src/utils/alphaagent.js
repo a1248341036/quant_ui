@@ -227,6 +227,63 @@ export function freqSourceHint(source) {
   }[source] ?? '（按所在 run 的门禁配置回填）'
 }
 
+/** 「年化超额 / 年化收益」的口径短标签（缺陷 GO）。 */
+// 真源在后端 registry：`alphaagent/factor/mining/memory/constants.py` 的
+// EXCESS_CALIBERS / RETURN_CALIBERS（顺序即优先级）。这里只做「来源标签 → 两个汉字」
+// 的展示映射；**未登记的标签原样透出**，新增口径不会被这一层吞掉（手挑白名单必漏
+// 第 N+1 个来源，所以别把这里写成唯一真相）。
+export const CALIBER_SHORT = {
+  engine_gate: '门禁',
+  topn_portfolio: '组合',
+  quantile_top_group: '组内',
+  long_group: '毛值',
+  payload: '上游',
+  unknown: '未标',
+}
+
+// 悬停说明：同一列里这几个量差着十几 pp，读之前必须知道这一格是谁。
+export const CALIBER_HINT = {
+  engine_gate: '引擎组合净值超额（含成本/拒单/整手，与交付门禁、实盘名单同口径）',
+  topn_portfolio: 'top-N 组合净值超额（含成本；名数与调仓频率由 profile 决定）',
+  quantile_top_group: '十分位组内超额（宽截面、无整手/拒单，不能当组合净值读）',
+  long_group: '毛值十分组多头组超额（无成本，最乐观；只有 submit ingest 指标提供）',
+  payload: '上游 payload 直接给的值，口径未登记',
+  unknown: '存量记录：值在口径登记表之前落库，来源不可反推（要标签需重跑）',
+}
+
+export function caliberShort(source) {
+  if (!source) return ''
+  return CALIBER_SHORT[source] || String(source)
+}
+
+export function caliberHint(source) {
+  if (!source) return ''
+  return CALIBER_HINT[source] || `口径标签 ${source} 未在前端登记（后端已落点，按原样展示）`
+}
+
+/** 从一条记录里取出「某规范指标」的值 + 口径标签 + 可疑标记。
+ *
+ * 读侧已由后端 `annotate_metric_calibers` 按登记表补齐（缺陷 GO），所以这里**只读规范键**，
+ * 不再自己写一条 `?? long_group_annual_excess_return` 的回落链——那条手写链会让「毛值
+ * 十分组」和「引擎组合净值」在同一列长得一样，且排序（服务端按登记表）与显示（前端按
+ * 手写链）用的是两套口径。
+ */
+export function metricCaliber(metrics, canonical = 'annualized_excess_return') {
+  const m = metrics || {}
+  const raw = m[canonical]
+  if (raw === null || raw === undefined || raw === '') return null
+  const value = Number(raw)
+  if (!Number.isFinite(value)) return null
+  const source = m[canonical + '_source'] || ''
+  return {
+    value,
+    source,
+    short: caliberShort(source),
+    hint: caliberHint(source),
+    suspect: m[canonical + '_flag'] === 'outlier',
+  }
+}
+
 export function statusLabel(status) {
   return ({ starting: '准备中', running: '运行中', stopping: '停止中', completed: '已完成', failed: '失败', interrupted: '已中断' }[status] || status || '未开始')
 }
