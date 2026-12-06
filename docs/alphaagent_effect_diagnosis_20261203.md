@@ -22177,3 +22177,99 @@ f"- **建议基础字段**：{', '.join(q.get('suggested_fields', []))}"  # rend
 
 | 编号 | 描述 | 最终状态 |
 | **GW** | 题干「建议基础字段」有两个生产者（内置题库顶层 `suggested_fields`、研报抽取 `primary.spec_requirements.fields`），三个消费点各自直接读顶层键 ⇒ 研报题字段全部读空（实测 196 题：顶层 0/196、嵌套 162/196）：①`classify_question_fields` 返回三空列表，`_question_fields_eligible` 走 `known==0 → True`，**字段门 196/196 无条件放行**（行情-only 档本应拦 34 道纯基本面题，实测 0）②缺列告警永不触发③复现题面从不渲染「建议字段」。同族漏项：`_COLUMN_FAMILY_PREFIXES` 手挑 13 族而面板有 40+ 族，`rc_`/`ac_`/`fsi_`/`ann_`/`reg_` 等未登记族的字段只能进「无法判定」 | 已修：新增 `question_suggested_fields` 唯一读取口（四形态归一 + `$`/`@` 归一 + 字符串不拆字符）并铺满三个消费点；`classify_question_fields` 补**通用族确认**（首段+`_` 命中即可用，未命中不判缺）；「空即可用列 → 不判定」契约保持不变；口径与净值主体零影响（§70.62 基线不重跑）；回归 `tests/test_question_field_resolver.py`（12 项）＋ `tests/test_question_queue.py` 改走唯一读取口 |
+
+
+## §70.125 缺陷 GX：哨兵测试的「完整面板」是手挑的 13 列——真源早在 14 列，四条守卫静默失效
+
+> 定位 2026-12-09；修复同轮。前序：§70.124（缺陷 GW）、§70.118（缺陷 GQ，同一家族在落库侧的形态）。
+
+### 一、病征
+
+`tests/test_panel_cache_sentinels.py::_make_panel(complete=True)` 用**手写字典**拼「完整面板」，
+13 列；而真源 `cnequity._FUNDAMENTAL_SENTINEL_COLUMNS` 已是 **14 列**（`rc_eps_y` 于
+2026-11-28 补入，注释写明「该插件无哨兵时加载失败被静默固化成 214 列残缺缓存」）。
+两边失同步后，四条测试集体变红，报错形态是**方向反的**：
+
+```
+AssertionError: assert frozenset({'rc_eps_y'}) == frozenset()
+  # test_missing_funda_sentinels_complete_panel：所谓「完整面板」被判残缺
+```
+
+危险之处不在红，而在**红之前**：`rc_eps_y` 加入真源时没有任何测试变红，因为夹具根本
+不含它 ⇒ 「新增哨兵会被立刻校验到」这条契约当时已经是空话，只是没人发现。红只是它
+后来被抓到的形式（新哨兵一旦进入真源、夹具又不含它，任何以完整面板为前提的断言都会反）。
+
+### 二、修法
+
+1. 完整夹具 = **真源集合本身**：`cols = set(cnequity._FUNDAMENTAL_SENTINEL_COLUMNS)`。
+   残缺场景只固定抽掉 `_DEFICIENT_COLUMNS`（`funda_ocf` / `funda_netprofit_yoy`，
+   需要「有 `funda_` 列但残缺」以走通旧语义分支）；`with_funda=False` 保留非 `funda_` 前缀列。
+2. 两条通用守卫（此后新增哨兵**不需要再改测试**）：
+   - `test_fixture_covers_every_declared_sentinel`：夹具列集合 ⊇ 真源集合；
+   - `test_every_declared_sentinel_is_enforced`（按真源参数化）：逐个抽掉每个哨兵，
+     必须恰好报出该列。
+   第一条是第二条的前提——没有它，第二条会在夹具漏列时**静默漏测**。
+
+### 三、纪律
+
+- **107**：**测试里的「完整 / 典型 / 全量样本」必须从真源派生，不许手写**。
+  手写样本的失效方向是「守卫还在、但守的是旧口径」，与 102（生产侧手挑清单漏第 N+1 个）
+  同源、危害更大：生产侧漏读表现为读数偏差，测试侧漏测表现为**误以为有守卫**。
+  落地形态是「派生 + 参数化逐个抽掉」，不是「补一列」。
+
+### 四、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GX** | `tests/test_panel_cache_sentinels.py` 的「完整面板」夹具手写 13 列，真源 `_FUNDAMENTAL_SENTINEL_COLUMNS` 已 14 列（`rc_eps_y`）⇒ 完整面板被判残缺、四项哨兵测试红，且「新增哨兵立刻被校验」的契约在 `rc_eps_y` 入源时**没有任何测试变红**（守卫已失效而无人知） | 已修：夹具列集合从真源派生；新增 `test_fixture_covers_every_declared_sentinel` + 按真源参数化的 `test_every_declared_sentinel_is_enforced`（新增哨兵免改测试）；口径零影响（纯测试）；回归 `tests/test_panel_cache_sentinels.py`（24 项绿） |
+
+## §70.126 缺陷 GY：ST 掩码的注入白名单收窄到 `<repo>/CNEquity`——仓库内合法路径被静默拒绝
+
+> 定位 2026-12-09；修复同轮。前序：§70.44（缺陷 ED，`st_mask` 静默 fail-open 的量级）、
+> §70.78（缺陷 FA，同一模块的合并语义）。
+
+### 一、病征
+
+`alphaagent/factor/metrics/st_mask.py::dataset_dir()` 的 `ALPHA_ST_MASK_PATH` 白名单是
+`_repo_root() / "CNEquity"`：路径不在 `CNEquity/` 之下就**忽略并返回 `None`**。白名单的
+用意（禁止用环境变量注入仓库外任意 parquet）成立，但**边界取错了对象**（纪律 102）：
+
+- 仓库内的合法 ST 数据集位置不止 `CNEquity/`。同一份 ST 数据的另一路回填
+  （`core/data/panel.py::_backfill_is_st`，缺陷 FA 的落点）搜索顺序是
+  `QUANT_PANEL_CACHE_DIR` → 仓库根 → 上一层仓库根，说明生产里它本来就可能落在
+  仓库根下的其它位置（如 `data/quant_dataset`）。
+- 后果不是报错而是 **fail-open**：`st_row_mask` 返回 `None` ⇒ 引擎退回板块 10% 判涨跌停
+  （即 §70.44 / ED 那条 6.0~14.5pp 的乐观偏差通道），**而环境变量明明设了**。
+  「设了却被静默忽略」的诊断难度高于「没设」——日志里只有一条 warning，容易被当噪声。
+- 回归层：`tests/test_cne_trade_flags.py::st_dataset` 把数据集写在 pytest `tmp_path` 下
+  （本机 basetemp 落在仓库内、但不在 `CNEquity` 内）⇒ 4 项红，日志正是那条白名单告警：
+  `ST 掩码：ALPHA_ST_MASK_PATH=… pytest-of-… \stock_st 不在仓库 CNEquity 白名单内，忽略该路径`。
+
+### 二、修法
+
+白名单边界从 `<repo>/CNEquity` 改为 **`<repo>` 本身**（含等号边界），注入防线保留——
+路径仍必须落在仓库目录之内；越界照旧返回 `None` 并打可见告警，文案改为
+「不在仓库目录 %s 内」。
+
+配套把夹具的判定变成**确定**的：`tests/test_cne_trade_flags.py` 显式
+`monkeypatch.setattr(st_mask, "_repo_root", lambda: tmp_path)`，与
+`tests/test_st_mask.py::st_dataset` 同一写法——夹具走生产同一段白名单判定，但不再依赖
+「本机 pytest basetemp 恰好落在仓库内且非 `CNEquity`」这个偶然条件（纪律 103：
+红测试即缺陷报告，红的理由必须是对的理由，靠环境偶然性变红的测试换个机器就变绿）。
+
+### 三、口径影响
+
+只在「环境变量给的是仓库内、非 `CNEquity` 路径」时把 fail-open 变成真正加载 ST 掩码。
+默认部署（不给 `ALPHA_ST_MASK_PATH`，走 `CNEquity/stock_st` 自动发现）行为逐位不变
+⇒ §70.62 四窗基线与 §70.118/§70.124 的读数都不需要重跑。
+
+### 四、纪律
+
+- **108**：**注入白名单的边界应等于「安全语义」的边界（仓库内 / 仓库外），不要用业务子目录
+  当边界**。子目录前缀是手挑的：新增一个合法数据位置就要改一次白名单，而漏改的表现是
+  「配置无效但不报错」（与 63「参数有值 ≠ 生效」同形）。顺带把「拒绝」写成可区分的
+  状态（返回 `None` + 可见告警），不要与「路径不存在」压成同一个返回值。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GY** | `st_mask.dataset_dir()` 的 `ALPHA_ST_MASK_PATH` 白名单写死 `<repo>/CNEquity`，而仓库内合法 ST 数据位置不止该目录（另一路回填 `_backfill_is_st` 的搜索顺序含仓库根与上層仓库根）⇒ 落在仓库内其它位置的路径被**静默拒绝**、`st_row_mask` fail-open、引擎退回板块 10% 判涨跌停（即 ED 的乐观偏差通道），而环境变量明明设置了；`tests/test_cne_trade_flags.py` 4 项红（夹具数据集在 `tmp_path` 下） | 已修：白名单边界改为仓库根（含等号），越界仍返回 `None` + 可见告警（「不在仓库目录 %s 内」）；夹具显式 monkeypatch `_repo_root` 去掉环境偶然性；新增三态回归（仓库内非 CNEquity 放行 / 仓库外拒绝 / 等于根放行）；默认部署与 §70.62 四窗基线逐位不变 |
