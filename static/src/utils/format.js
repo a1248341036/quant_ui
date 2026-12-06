@@ -124,6 +124,20 @@ export function turnoverText(x) {
   return n === null ? '未测' : n.toFixed(1) + '×';
 }
 
+/**
+ * 年成本（占初始资本，`%`）。缺陷 HQ（§70.141 一）：`cost.fee_annual_pct` 在引擎侧
+ * 已经**乘过 100**（`core/cost_report.py`：`fee_total / capital / years * 100.0`，
+ * 实测 1.015 表示 1.015%），而两个页面都当成小数又过一次 `pct()`（×100）
+ * ⇒ 页面上的年成本被放大 **100 倍**（8.15% → 815.00%）。
+ *
+ * 单位定义只留这一处（纪律 138）：引擎给百分数、页面按百分数印，任何地方都不得
+ * 再乘 100。缺列一律「未测」，不得落成 0.00%（纪律 134）。
+ */
+export function feeAnnualText(x) {
+  const n = numOrNull(x);
+  return n === null ? '未测' : n.toFixed(2) + '%';
+}
+
 export function toNum(x) {
   const n = numOrNull(x);
   return n === null ? 0 : n;

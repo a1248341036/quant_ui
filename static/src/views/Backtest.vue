@@ -90,10 +90,10 @@
       <div class="card" v-if="btResult.cost">
         <h3>交易成本<span class="muted" v-if="btResult.cost.branch"> · 撮合支路 {{costBranch(btResult.cost.branch)}}</span></h3>
         <div class="cards" v-if="btResult.cost.available !== false">
-          <div class="metric"><div class="label">年成本（占净值）</div><div class="value neg">{{pct(btResult.cost.fee_annual_pct)}}</div></div>
+          <div class="metric"><div class="label">年成本（占净值）</div><div class="value neg">{{feeAnnualText(btResult.cost.fee_annual_pct)}}</div></div>
           <!-- 缺陷 HO（§70.140）：成本必须与换手同屏，否则「冻结组合」被读成「降本成功」。 -->
           <div class="metric"><div class="label">年换手（单边）</div><div class="value">{{turnoverText(btResult.cost.turnover_annual)}}</div></div>
-          <div class="metric" v-if="borrowShare(btResult.cost) !== null"><div class="label">其中融券费</div><div class="value neg">{{pct(borrowShare(btResult.cost))}}</div></div>
+          <div class="metric" v-if="borrowShare(btResult.cost) !== null"><div class="label">其中融券费</div><div class="value neg">{{feeAnnualText(borrowShare(btResult.cost))}}</div></div>
           <div class="metric"><div class="label">费用合计</div><div class="value">{{fmtAmt(btResult.cost.fee_total)}}</div></div>
         </div>
         <p class="muted" v-if="btResult.cost.available === false">{{btResult.cost.note}}</p>
@@ -212,6 +212,11 @@
             <th class="sortable" @click="sortSweep('worst_total')">最差窗口{{swArrow('worst_total')}}</th>
             <th class="sortable" @click="sortSweep('win_rate')">胜率{{swArrow('win_rate')}}</th>
             <th class="sortable" @click="sortSweep('mean_mdd')">均值回撤{{swArrow('mean_mdd')}}</th>
+            <!-- 缺陷 HP（§70.141）：净额高不代表赚得多，也可能是「几乎不交易」。
+                 成本与换手必须与净值同屏（纪律 139），否则这一页选出来的参数
+                 可能正是把组合冻住的那一组（§70.39 的 `max_swaps=1`）。 -->
+            <th class="sortable" @click="sortSweep('mean_fee_annual_pct')">均值年成本{{swArrow('mean_fee_annual_pct')}}</th>
+            <th class="sortable" @click="sortSweep('mean_turnover_annual')">均值换手(单边/年){{swArrow('mean_turnover_annual')}}</th>
           </tr>
           <tr v-for="(r,i) in sortedSweep()" :key="i">
             <td>{{r.short}}</td><td>{{r.long}}</td>
@@ -219,6 +224,8 @@
             <td>{{fmt(r.std_sharpe)}}</td><td>{{pct(r.mean_total)}}</td>
             <td>{{pct(r.worst_total)}}</td><td>{{Math.round((r.win_rate||0)*100)}}%</td>
             <td>{{pct(r.mean_mdd)}}</td>
+            <td>{{feeAnnualText(r.mean_fee_annual_pct)}}</td>
+            <td>{{turnoverText(r.mean_turnover_annual)}}</td>
           </tr>
         </table></div>
       </div>
@@ -226,12 +233,14 @@
       <div class="card" v-if="(sweepResult.mode==='rolling' || sweepResult.mode==='rolling_event') && sweepResult.summary && sweepResult.summary.length">
         <h3>滚动训练-测试汇总</h3>
         <div class="table-wrap"><table>
-          <tr><th>窗口数</th><th>已训练窗口</th><th>均值夏普</th><th>中位夏普</th><th>胜率</th><th>均值收益</th><th>最差窗口</th><th>最好窗口</th></tr>
+          <tr><th>窗口数</th><th>已训练窗口</th><th>均值夏普</th><th>中位夏普</th><th>胜率</th><th>均值收益</th><th>最差窗口</th><th>最好窗口</th><th>均值年成本</th><th>均值换手(单边/年)</th></tr>
           <tr v-for="(r,i) in sweepResult.summary" :key="i">
             <td>{{r.n_windows}}</td><td>{{r.trained_windows}}</td>
             <td>{{fmt(r.mean_sharpe)}}</td><td>{{fmt(r.median_sharpe)}}</td>
             <td>{{Math.round((r.win_rate||0)*100)}}%</td>
             <td>{{pct(r.mean_total)}}</td><td>{{pct(r.worst_total)}}</td><td>{{pct(r.best_total)}}</td>
+            <td>{{feeAnnualText(r.mean_fee_annual_pct)}}</td>
+            <td>{{turnoverText(r.mean_turnover_annual)}}</td>
           </tr>
         </table></div>
       </div>
@@ -264,7 +273,7 @@
       <div class="card" v-if="sweepResult.windows && sweepResult.windows.length">
         <h3>逐窗口明细</h3>
         <div class="table-wrap"><table>
-          <tr><th v-for="c in windowCols()" :key="c">{{c}}</th></tr>
+          <tr><th v-for="c in windowCols()" :key="c">{{windowColLabel(c)}}</th></tr>
           <tr v-for="(w,i) in sweepResult.windows" :key="i">
             <td v-for="c in windowCols()" :key="c">{{fmtCell(c, w[c])}}</td>
           </tr>
@@ -278,7 +287,7 @@
 <script>
 import { store } from '../store/index.js'
 import { api, getTradingDefaults, getWindowDefaults } from '../utils/api.js'
-import { fmt, pct, sign, stock, metricText, sortCompare, fmtAmt, turnoverText } from '../utils/format.js'
+import { fmt, pct, sign, stock, metricText, sortCompare, fmtAmt, turnoverText, feeAnnualText } from '../utils/format.js'
 import { today } from '../utils/format.js'
 import { renderLine, renderMonthlyHeatmap } from '../utils/charts.js'
 
@@ -333,6 +342,7 @@ export default {
     metricText,
     fmtAmt,
     turnoverText,
+    feeAnnualText,
     /**
      * 成本读数（缺陷 HM 的后端 → HN 的前端消费者，§70.139）。
      *
@@ -488,8 +498,27 @@ export default {
     },
     windowCols() {
       if (!this.sweepResult || !this.sweepResult.windows || !this.sweepResult.windows.length) return [];
-      const want = ['short','long','fold','start','end','n_days','chosen_top_n','chosen_freq','chosen_short','chosen_long','trained','total','annual','sharpe','mdd','calmar','win_rate','end_nav'];
+      // 缺陷 HP（§70.141）：逐窗口明细同样带成本与换手。`cost_available` 是布尔标记，
+      // 不直接展示（由 `fmtCell` 决定该列显示「未测」还是数值）。
+      const want = ['short','long','fold','start','end','n_days','chosen_top_n','chosen_freq','chosen_short','chosen_long','trained','total','annual','sharpe','mdd','calmar','win_rate','fee_annual_pct','turnover_annual','end_nav'];
       return want.filter(k => k in this.sweepResult.windows[0]);
+    },
+    /**
+     * 逐窗口明细的表头（缺陷 HP）：修前直接印英文字段名（`total` / `mdd` / `win_rate`），
+     * 与同页其它表格的中文表头不一致，读者得靠猜。「成本」与「换手」两列还自带单位，
+     * 单位必须写在表头上（纪律 138：单位是读数的一部分）。
+     */
+    windowColLabel(c) {
+      const map = {
+        short: '短期', long: '长期', fold: '窗口', start: '起点', end: '终点',
+        n_days: '天数', chosen_top_n: '选中TopN', chosen_freq: '选中频率',
+        chosen_short: '选中短期', chosen_long: '选中长期', trained: '已训练',
+        total: '区间收益', annual: '年化', sharpe: '夏普', mdd: '最大回撤',
+        calmar: '卡玛', win_rate: '胜率',
+        fee_annual_pct: '年成本(占资本)', turnover_annual: '换手(单边/年)',
+        end_nav: '期末净值',
+      };
+      return map[c] || c;
     },
     sortedSweep() {
       const rows = (this.sweepResult?.summary || []).slice();
@@ -513,6 +542,10 @@ export default {
       return Object.entries(o).sort((a,b) => Math.abs(b[1]) - Math.abs(a[1]));
     },
     fmtCell(c, v) {
+      // 缺陷 HP（§70.141）：成本/换手两列**先判缺列**——`null` 打印「未测」而不是 `-`，
+      // 这样「引擎没上报」与「该窗口恰好为 0」在页面上长得不一样（纪律 134）。
+      if (c === 'fee_annual_pct') return this.feeAnnualText(v);
+      if (c === 'turnover_annual') return this.turnoverText(v);
       if (v == null) return '-';
       if (['total','annual','mdd'].includes(c)) return this.pct(v);
       if (c === 'win_rate') return (v * 100).toFixed(0) + '%';

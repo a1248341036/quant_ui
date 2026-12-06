@@ -238,7 +238,7 @@
 <script>
 import { store } from '../store/index.js'
 import { api } from '../utils/api.js'
-import { fmt, pct, sign, num, numOrNull, toNum, sortCompare, metricText, turnoverText } from '../utils/format.js'
+import { fmt, pct, sign, num, numOrNull, toNum, sortCompare, metricText, turnoverText, feeAnnualText } from '../utils/format.js'
 import { renderLine } from '../utils/charts.js'
 
 export default {
@@ -267,21 +267,22 @@ export default {
     sortCompare,
     metricText,
     turnoverText,
+    feeAnnualText,
     /**
-     * 年成本列（缺陷 HN / HM）：`fee_annual_pct` 是小数口径；**缺列必须与 0 区分**——
-     * `cost_available === false` 或该键根本不存在时显示「未测」，不得落成 0.00%
-     * （纪律 134：结构性缺列 ≠ 值为零；HM 之前归档的 run 都没有这一列）。
+     * 年成本列（缺陷 HN / HM）：`fee_annual_pct` 是**百分数口径**（引擎
+     * `core/cost_report.py` 已乘 100，实测 1.015 表示 1.015%）——缺陷 HQ（§70.141 一）
+     * 修前这里又乘了一次 100，页面上的年成本被放大 100 倍（8.15% 印成 815.00%）。
+     * 单位只认 `feeAnnualText` 一处（纪律 138）。
+     * **缺列必须与 0 区分**——`cost_available === false` 或该键根本不存在时显示「未测」，
+     * 不得落成 0.00%（纪律 134：结构性缺列 ≠ 值为零；HM 之前归档的 run 都没有这一列）。
      */
     costText(r) {
       const s = (r && r.summary) || {};
       if (s.cost_available === false) return '未测';
-      const v = s.fee_annual_pct;
-      if (v == null || v === '') return '未测';
-      const n = Number(v);
-      if (!Number.isFinite(n)) return '未测';
+      const head = feeAnnualText(s.fee_annual_pct);
       // 缺陷 HO（§70.140）：成本列必须自带换手（§70.39：`max_swaps=1` 靠冻结组合
       // 把年成本压到 0.04%）。旧 run 没有 `turnover_annual` ⇒ 只显示成本，不补零。
-      return (n * 100).toFixed(2) + '%（换手 ' + turnoverText(s.turnover_annual) + '/年）';
+      return head + '（换手 ' + turnoverText(s.turnover_annual) + '/年）';
     },
     labHistRows() {
       return (store.labHistory || []).slice(0, this.labHist.limit)
