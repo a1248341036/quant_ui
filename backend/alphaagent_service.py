@@ -1716,7 +1716,11 @@ _PV_CALIBER_FIELDS: dict[str, dict[str, Any]] = {
         "sharpe": ("sharpe",),
         "drawdown": ("max_drawdown",),
         "overlap": ("daily_overlap",),
+        # 缺陷 HE（§70.132）：换手**不在** `gate.metrics` 里（`run_engine_gate` 的 metrics
+        # 只有收益/夏普/回撤/重叠五项），而在同级的 `engine_gate_diagnostics`；
+        # 键名由 `ENGINE_TURNOVER_CALIBERS` 提供（顺序即优先级），这张表不手写第二份。
         "turnover": (),
+        "turnover_alt": "engine_gate_diagnostics",
     },
     "topn_portfolio": {       # evaluate 插件产物
         "nested": "topn_portfolio",
@@ -1756,8 +1760,16 @@ def _portfolio_caliber_blocks(metrics: dict[str, Any]) -> dict[str, dict[str, fl
     取值先看**显式落库键**（记忆层形状，如 `excess_annual_engine_gate`），再看嵌套字典
     （registry 形状）。`_safe_float` 把 NaN 归 None —— `topn_portfolio` 不可用时写的是
     NaN，按「没有这个口径」处理，不当成 0 参与优先级竞争（红线 2 同族）。
+
+    缺陷 HE（§70.132）：`engine_gate` 的换手不在 `nested` 字典里，而在同级的
+    `engine_gate_diagnostics`（`_PV_CALIBER_FIELDS[*]["turnover_alt"]` 指向它），键名按
+    `ENGINE_TURNOVER_CALIBERS` 的顺序取（每日 → 每次调仓），不在这里手写键名。
     """
-    from alphaagent.factor.mining.memory.constants import EXCESS_CALIBERS, RETURN_CALIBERS
+    from alphaagent.factor.mining.memory.constants import (
+        ENGINE_TURNOVER_CALIBERS,
+        EXCESS_CALIBERS,
+        RETURN_CALIBERS,
+    )
 
     explicit: dict[str, dict[str, str]] = {}
     for key, label, _sem in EXCESS_CALIBERS:
@@ -1782,6 +1794,17 @@ def _portfolio_caliber_blocks(metrics: dict[str, Any]) -> dict[str, dict[str, fl
                     value = nested.get(name)
                     if value is not None:
                         break
+            if value is None:
+                # 缺陷 HE：该字段的真源是**另一个**同级字典（如引擎换手在 diagnostics 里）
+                alt_key = fields.get(f"{field}_alt")
+                alt = metrics.get(alt_key) if alt_key else None
+                if isinstance(alt, dict):
+                    alt_names = (tuple(k for k, _l, _n in ENGINE_TURNOVER_CALIBERS)
+                                 if field == "turnover" else ())
+                    for name in alt_names:
+                        value = alt.get(name)
+                        if value is not None:
+                            break
             block[field] = _safe_float(value)
         blocks[label] = block
     return blocks
