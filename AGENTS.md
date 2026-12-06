@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **159 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **160 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.1k 行，§1–§70.112）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.2k 行，§1–§70.113）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -677,7 +677,39 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   「这个功能不存在」，且没有任何一处能 grep 到；**83** **重放式系统改默认 = 改历史**，
   要对齐新标准只能落在「新对象」（新账户/新 run），老对象只能**标口径 + 告警**。
   **残余**：前端建户表单仍不暴露这两个输入（`weight_band` / `max_swaps` 同族）。
-  回归 `tests/test_paper_caliber.py`（10 项）。
+  回归 `tests/test_paper_caliber.py`（现 15 项，GJ 又加了 5 项）。
+- **模拟盘的可买集合与记账口径压根没接进引擎（§70.113，缺陷 GJ；2026-12-09 已修）**：
+  `core/paper/` **全目录** grep `exclude_st` / `adjust_corporate_actions` / `bench_basis_cash`，
+  修前命中 **0** ⇒ 模拟盘两条腿都吃 `core/engine/config.py` 的 dataclass 默认：
+  **`exclude_st` 恰好是 `False`，而回测页/门禁是 `True`（GG，§70.109）⇒ 模拟盘在实盘买不到的
+  名字上建仓**；另两项（`adjust_corporate_actions=True` / `bench_basis_cash="close"`）只是
+  **「碰巧等于引擎默认」**——账户想把 `bench_basis_cash` 写成 `"open"` 复现旧读数时被静默丢弃
+  （纪律 63），且下次谁动一次 dataclass 默认，模拟盘就静默漂移（GI 的形态）。
+  **量级就是 GG 的四窗**（同引擎、同分数、只改可买集合）：超额差 **−29.19 / −12.22 / −18.13 /
+  −13.86 pp**，4/4 同号、2/4 窗 `|t|≥2`（最长 3.07 年窗 HAC t=−2.49）；策略本身超配 ST 5.7 倍
+  （ED）。**存量不可回算**：本机 paper store **0 个账户**（纪律 83）。
+  **处置三条（与 GI 同构）**：①`DEFAULT_RISK` 登记三键，取值 = 引擎 dataclass 默认
+  （历史重放逐位不变，登记的意义是可 grep + 可覆盖）；②`NEW_ACCOUNT_RISK_CALIBER` 随参照口径
+  扩到 **5 键** ⇒ 新账户 `exclude_st=True`，与页面/门禁/生产名单同口径；③`risk_caliber()` 扩到
+  5 键并**按类型比较**（新增 `_caliber_value`：布尔键不许被 `float()` 抹成 1.0、字符串键不许崩），
+  `rebalance.py` 的告警改成遍历 `differences`（不再硬编码 `:.2f` 两个键，否则布尔/字符串会崩）。
+  **参照值单一真源**：`trading_config` 新增 `BACKTEST_ADJUST_CORPORATE_ACTIONS=True` /
+  `BACKTEST_BENCH_BASIS_CASH="close"`（此前这两项只在引擎 dataclass 里，paper 层无参照物）。
+  **落点（纪律 59 的验收对象）**：因子腿 `run_backtest` 三个 kwarg 全部来自 `caliber`；事件腿
+  `run_event_backtest` 显式传 `bench_basis=` / `adjust_corporate_actions=`（这两个形参**一直存在**，
+  模拟盘从没传过）；事件腿**没有** `exclude_st` 落点（候选域 = 传入 `codes`）⇒ 按纪律 79
+  **显式 unsupported + 逐项原因**随读数返回（`caliber.unsupported`）。
+  **语义守卫**（`artifacts/_tmp/probe_gj_paper.py`，spy 替换 `core.engine.run_backtest`，
+  不加载真面板）：A 历史账户 → 引擎收到 `False/True/close`、`match=False`；B 新账户 →
+  `True/True/close`、`match=True`；C 显式老口径 → `False/False/"open"` ⇒ **`False` 与 `"open"`
+  都是值**（AGENTS 红线 2 的字符串版）。
+  顺带订正一条过期断言：`tests/test_walkforward_knobs.py` 原断言 `"no_trade_band" not in
+  DEFAULT_RISK`（FC 时代写法），GI 登记两键后就过期了 —— 改成断言**取值仍是 0.0**。
+  **两条纪律**：**84** 「页面族 = 回测页 + 门禁 + **模拟盘** + 参数扫描」，修可买集合/调仓口径
+  必须**逐族 grep 落点**（GG 修了前两个，模拟盘才是唯一真花钱的链路）；**85** **「碰巧一致」不是
+  口径**——靠「对方默认值刚好等于我的」维持的一致性，下次改默认必然静默漂移，凡这类项
+  **要么显式传参、要么在配置中心立常量**。
+  回归 `tests/test_paper_caliber.py`（15 项，GJ 新增 5 项）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；

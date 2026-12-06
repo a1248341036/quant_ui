@@ -21112,3 +21112,112 @@ rebalance.py:373 因子腿合并 → run_backtest(buffer_ratio=..., no_trade_ban
 
 | 编号 | 描述 | 最终状态 |
 | **GI** | 模拟盘 `DEFAULT_RISK` 里没有 `buffer_ratio` / `no_trade_band` ⇒ `{**默认, **存档}` 恒缺键 ⇒ 每次重放回落 0.0/0.0（严格 top-N 每次重排），而回测页/交付门禁默认 0.50/0.25（缺陷 FB/FC 已对齐）；同一份参数两套规则，且请求/存档/响应三方都不带这条信息，唯一症状是两条净值曲线对不上 | 已修：`DEFAULT_RISK` 显式登记两键（**默认仍 0.0**——重放式系统改默认=改历史）+ `NEW_ACCOUNT_RISK_CALIBER` 只对新账户写入量产口径 + `storage.risk_caliber()` 把生效口径与「是否与回测页一致」挂到每条账户读数与每条重放返回（含 error/skipped/dry-run），不一致打可见告警；参照值单一真源 `trading_config.BACKTEST_*`；事件腿显式 `None` + 原因；回归 `tests/test_paper_caliber.py` 10 项 |
+
+## §70.113 模拟盘的可买集合与记账口径压根没接进引擎（缺陷 GJ，2026-12-09 已修）
+
+### 一、症状：同一份参数，模拟盘在实盘买不到的名字上建仓
+
+`core/paper/` **全目录** grep `exclude_st` / `adjust_corporate_actions` /
+`bench_basis_cash`，修前命中 **0**（`core/paper/*.py` 共 5 个文件）。
+
+三个旋钮在两条腿上都没有落点：
+
+| 旋钮 | 引擎形参默认 | 回测页/门禁口径 | 模拟盘修前实际行为 |
+|---|---|---|---|
+| `exclude_st` | `False` | **`True`**（`BACKTEST_EXCLUDE_ST`，缺陷 GG） | 吃引擎默认 `False` ⇒ **不剔 ST** |
+| `adjust_corporate_actions` | `True` | `True`（EC，§70.52） | 吃引擎默认 `True`（**碰巧一致**） |
+| `bench_basis_cash` | `"close"` | `"close"`（EJ，§70.63） | 吃引擎默认 `"close"`（**碰巧一致**） |
+
+第一条是真差错，后两条是**运气**：账户即使把 `risk_config["bench_basis_cash"]`
+写成 `"open"`（复现旧读数要用），也会被静默丢掉 —— 参数有值、不生效（纪律 63），
+而且下一次谁动一次引擎 dataclass 默认，模拟盘就静默漂移（缺陷 GI 的形态）。
+
+### 二、量级：GG 的四窗 A/B 就是这条旋钮的读数
+
+模拟盘与页面差的那一条是 `exclude_st`。GG（§70.109）在同一引擎、同一份分数、
+同一窗口（band 0.25）上只改「可买集合」：
+
+| 窗口 | 天数 | 超额差（剔 ST − 不剔） | 名数变化 |
+|---|---|---|---|
+| 2024H2 | 125 | **−29.19 pp** | 9.92 → 9.89 |
+| 2023-05~2025-04 | 484 | **−12.22 pp** | — |
+| 2024-07~2026-06 | 467 | **−18.13 pp** | — |
+| 2023-05~2026-06 | 747 | **−13.86 pp**（HAC **t=−2.49**） | — |
+
+**4/4 窗同号、2/4 窗 |t|≥2**。也就是说：**模拟盘历史净值里有一段超额，来自
+「买了生产名单永远买不到的名字」**。策略超配 ST 5.7 倍（ED，§70.44：top10 买入命中 ST
+13.66%、持仓 ST 权重 14.96%/14.79%，池里只有 2.6%）⇒ 这条口径不是理论洁癖。
+
+**存量不可回算**：本地 paper store **0 个账户**（`data/paper/*`）⇒ 已发出的净值不能
+用新口径反推（重放式系统改默认 = 改历史，纪律 83）。
+
+### 三、处置（三条，与 GI 同构）
+
+1. **默认值 = 引擎 dataclass 默认**：`DEFAULT_RISK` 登记
+   `exclude_st=False` / `adjust_corporate_actions=True` / `bench_basis_cash="close"`。
+   登记的意义不是改行为（历史重放逐位不变），而是把「缺键 ⇒ 吃默认」变成**可 grep
+   的事实**，并让账户能覆盖（纪律 82）。
+2. **新账户写入量产口径**：`NEW_ACCOUNT_RISK_CALIBER`（= `BACKTEST_REFERENCE_CALIBER`
+   副本）随之扩到 5 个键 ⇒ 新账户 `exclude_st=True`，从此与页面/门禁/生产名单同口径。
+3. **口径随读数返回**：`risk_caliber()` 扩到 5 键并把差异**按类型**比较
+   （新增 `_caliber_value`：布尔键不许被 `float()` 抹成 1.0、字符串键不许崩）；
+   `rebalance.py` 的告警不再硬编码 `:.2f` 两个键，改成遍历 `differences`。
+
+**参照值单一真源**：`trading_config` 新增 `BACKTEST_ADJUST_CORPORATE_ACTIONS=True` /
+`BACKTEST_BENCH_BASIS_CASH="close"`（此前这两项只在引擎 dataclass 里有，paper 层
+无参照物可指），paper 层不重写字面量。
+
+**落点（纪律 59 的验收对象）**：
+
+- 因子腿 `run_backtest(...)`：`exclude_st=` / `adjust_corporate_actions=` /
+  `bench_basis_cash=` 三个 kwarg 全部来自 `caliber`；
+- 事件腿 `run_event_backtest(...)`：`bench_basis=` / `adjust_corporate_actions=`
+  显式传（这两个形参**一直存在**，模拟盘此前从没传过）；
+- 事件腿**没有** `exclude_st` 落点（候选域 = 传入 `codes`，策略自选）⇒ 按纪律 79
+  **显式 unsupported + 逐项原因**随读数返回，`caliber.unsupported` 里能查到。
+
+### 四、取证
+
+`artifacts/_tmp/probe_gj_paper.py`（spy 替换 `core.engine.run_backtest`，
+直接读 `_run_one_factor` 实际转交的 kwargs；不加载真面板）：
+
+| 臂 | `exclude_st` | `adjust_corp` | `bench_basis_cash` | `match_default` |
+|---|---|---|---|---|
+| A 历史账户（`risk_config={}`） | **False** | True | close | **False** |
+| B 新账户（`NEW_ACCOUNT_RISK_CALIBER`） | **True** | True | close | **True** |
+| C 显式要老口径（`False`/`False`/`"open"`） | False | False | **"open"** | False |
+
+A 行的告警原文：`口径与回测页默认不一致（buffer_ratio 0.0 vs 0.5、no_trade_band 0.0 vs
+0.25、exclude_st False vs True，缺陷 GI/GJ）——该账户净值与同参数回测不可同表`。
+C 行证明 `False` / `"open"` 是值不是缺（AGENTS 红线 2 的字符串版）。
+
+### 五、顺带修掉一条过期断言
+
+`tests/test_walkforward_knobs.py::test_paper_rebalance_exposes_knobs_without_changing_default`
+原来断言 `"no_trade_band" not in DEFAULT_RISK` —— 那是 FC 时代（§70.80）的写法，
+GI 把两键登记进 `DEFAULT_RISK` 之后这条断言就过期了（GI 那轮没跑这个文件）。
+改成断言**取值仍是 0.0**：原意是「默认不变」，不是「键不存在」。
+
+### 六、两条纪律
+
+- **84** 「**页面族 = 回测页 + 门禁 + 模拟盘 + 参数扫描**」：修完可买集合/调仓口径这类
+  旋钮，必须把这四族**逐族 grep 落点**。GG 修了页面与门禁，模拟盘当时不在清单里
+  —— 而模拟盘恰恰是唯一「会真花钱」的那条链路。
+- **85** **「碰巧一致」不是口径**。靠「对方默认值刚好等于我的默认值」保持一致的耦合，
+  在下一次改默认时必然静默漂移，而且漂移方向不可预测。凡这类项，**要么显式传参，
+  要么在配置中心立常量**，两者都没有就是定时炸弹。
+
+**残余**：①前端建户表单仍不暴露这 5 个输入（改档口径要手改 `risk_config`，
+与 GI 的残余同一张待办）；②`risk_caliber()` 只覆盖「调仓/可买集合/记账」5 键，
+`weight_band` / `max_swaps` / `position_scale` 仍未进参照表（它们没有「页面默认」这个
+概念，暂不纳入比较）。
+
+**回归**：`tests/test_paper_caliber.py`（15 项，新增 5 项：默认值与引擎 dataclass
+逐项对齐、`False`/`"open"` 是值、新账户写入剔 ST、重放侧三个 kwarg 的结构守卫、
+事件腿 `exclude_st` 进 `unsupported` 而另两项不进）+
+`tests/test_walkforward_knobs.py`（过期断言订正）。
+
+**状态登记**（`docs/alphaagent_defect_index.md` 的状态列取本表）：
+
+| 编号 | 描述 | 最终状态 |
+| **GJ** | `core/paper/` 对 `exclude_st` / `adjust_corporate_actions` / `bench_basis_cash` grep 命中 0 ⇒ 模拟盘吃引擎 dataclass 默认：`exclude_st=False` 与回测页/门禁的 `True`（GG）相反 ⇒ 模拟盘在实盘买不到的名字上建仓（GG 四窗超额差 −29.19/−12.22/−18.13/−13.86pp，4/4 同号、2/4 窗 abs(t)≥2）；另两项只是「碰巧等于引擎默认」，账户显式写 `False`/`"open"` 时被静默丢弃（纪律 63） | 已修：`DEFAULT_RISK` 登记三键（默认 = 引擎 dataclass 默认，历史重放逐位不变）+ `NEW_ACCOUNT_RISK_CALIBER` 随参照口径扩到 5 键（新账户 `exclude_st=True`）+ `risk_caliber()` 按类型比较并随读数返回 + `trading_config` 新增 `BACKTEST_ADJUST_CORPORATE_ACTIONS`/`BACKTEST_BENCH_BASIS_CASH` 作单一真源 + 因子腿三 kwarg / 事件腿两 kwarg 显式透传（事件腿 `exclude_st` 记进 `unsupported`）；取证 `artifacts/_tmp/probe_gj_paper.py` 三臂；回归 `tests/test_paper_caliber.py` 15 项 |
