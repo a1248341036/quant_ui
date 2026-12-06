@@ -215,6 +215,27 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
             raw_fmat[:, mask] = sub - row_means
         fmat = raw_fmat
 
+    # 选股池剔除 ST（缺陷 GG，§70.109）。单一落点：所有支路（单因子 / 多因子
+    # 自由组合 / risk_neutral / industry_neutral）都在上面把 fmat 装配完，这里
+    # 一次性把 ST 单元格置 NaN —— 引擎的选股只认「有限分数」，NaN 即不可选，
+    # 与生产链路 `scripts/predict_ml_composite.py::_apply_st_mask` 同语义
+    # （那份实现也是把 score 置 NaN，不是打标记）。
+    #
+    # 为什么要这个开关：引擎此前只用 `is_st` 判涨跌停幅度（5%），**选股从不
+    # 排除 ST**，而生产名单恒剔 ST ⇒ 回测页/门禁的净值里含实盘买不到的名字。
+    # 四窗同分数 A/B 超额 −29.19/−12.22/−18.13/−13.86 pp（4/4 同号，最长窗
+    # HAC t=−2.49）——这不是小偏差，是「读数的主语错了」。
+    if getattr(cfg, "exclude_st", False):
+        st = prep.get("st_mask")
+        if st is None:
+            print("警告: exclude_st=True 但拿不到 ST 标记（面板无 is_st 且 CNE "
+                  "trading_status 不可用）⇒ 选股池仍含 ST，读数与生产名单不同源"
+                  "（缺陷 GG）", file=sys.stderr)
+        else:
+            st_arr = st.reindex(index=close.index, columns=codes_used)
+            blocked = np.asarray(st_arr.fillna(False).to_numpy(), dtype=bool)
+            fmat = np.where(blocked, np.nan, np.array(fmat, dtype=float, copy=True))
+
     return {
         "fmat": fmat,
         "quality": quality,

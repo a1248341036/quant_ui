@@ -46,6 +46,14 @@ class BacktestConfig:
     warmup_days: int | None = None
     cash_mode: bool = True
     limit_flags: bool = True
+    # 选股池剔除 ST（缺陷 GG，§70.109）。默认 False = 历史口径（ST 可买）。
+    # 为什么必须是一个显式旋钮：生产推分链路 `scripts/predict_ml_composite.py`
+    # 默认把 ST 的 (date, code) 分数置 NaN（`_apply_st_mask`），**实盘名单永远
+    # 买不到 ST**；而引擎此前只用 `is_st` 判涨跌停幅度（5%），从不参与选股
+    # ⇒ 回测页 / ML 门禁可以、而且确实在买 ST。四窗同分数 A/B（只改这一个
+    # 旋钮）：超额 4/4 下降 −29.19/−12.22/−18.13/−13.86 pp，最长 3.07 年窗
+    # HAC t=−2.49 ⇒ **门禁那张表里约一半的超额来自实盘买不到的名字**。
+    exclude_st: bool = False
     slippage_bps: float = trading_config.SLIPPAGE_BPS
     max_participation: float = trading_config.MAX_PARTICIPATION
     max_weight: float | None = None
@@ -239,6 +247,7 @@ def run_backtest(
     warmup_days: int | None = None,
     cash_mode: bool = True,
     limit_flags: bool = True,
+    exclude_st: bool = False,
     slippage_bps: float = trading_config.SLIPPAGE_BPS,
     max_participation: float = trading_config.MAX_PARTICIPATION,
     max_weight: float | None = None,
@@ -330,6 +339,9 @@ def run_backtest(
     每日收盘按 close 估值；False 时保留旧的权重连续模型。
 
     limit_flags: 是否启用涨跌停过滤（涨停不可买入、跌停不可卖出）。
+    exclude_st: 是否把 ST 从**可选股票池**里剔除（分数置 NaN）。默认 False 保持
+    历史口径；生产名单（`scripts/predict_ml_composite.py`）恒为 True，页面/
+    门禁要复现实盘可买集合时必须传 True（缺陷 GG，§70.109）。
     slippage_bps: 固定滑点（基点），买入价=开盘×(1+bps/1e4)，卖出反向。
     max_participation: 流动性约束，单笔买入金额 <= 20日均成交额 × 该比例。
     max_weight: 单票权重上限（占组合市值比例），None 表示不限制。
@@ -344,6 +356,7 @@ def run_backtest(
         freq=freq, buy_cost=buy_cost, sell_cost=sell_cost,
         amount_q=amount_q, affordable=affordable, lot_size=lot_size,
         warmup_days=warmup_days, cash_mode=cash_mode, limit_flags=limit_flags,
+        exclude_st=bool(exclude_st),
         slippage_bps=slippage_bps, max_participation=max_participation,
         max_weight=max_weight, industry_map=industry_map,
         industry_cap=industry_cap, factor_builder=factor_builder,

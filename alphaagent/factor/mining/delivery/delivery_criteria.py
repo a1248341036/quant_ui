@@ -211,6 +211,18 @@ class EngineGateCriteria:
     capital: float = trading_config.GATE_CAPITAL
     slippage_bps: float = trading_config.GATE_SLIPPAGE_BPS
     max_participation: float = trading_config.GATE_MAX_PARTICIPATION
+    # ── 选股池剔除 ST（缺陷 GG，docs §70.109）─────────────────────────────────
+    # True（默认）= **生产名单口径**。理由不是「ST 更差」，而是**口径必须同源**：
+    #   ① 实盘推分链路 `scripts/predict_ml_composite.py` 默认把 ST 的 (date, code)
+    #      分数置 NaN（`_apply_st_mask`，`--keep-st` 才关），实盘名单永远买不到 ST；
+    #   ② 本链路喂给引擎的 `external_scores` 是模型**原始分**
+    #      （`train_ml_composite` 的 `run_engine_gate(..., ruler_extra={"st_mask": False})`
+    #      没有施加 ST 掩码）⇒ 门禁此前可以、而且确实在买 ST；
+    #   ③ 同分数四窗 A/B（只改这一项）：组合超额 −29.19 / −12.22 / −18.13 / −13.86 pp，
+    #      4/4 同号为负，最长 3.07 年窗 HAC t=−2.49 ⇒ 不剔 ST 的门禁读数里约一半超额
+    #      来自实盘买不到的名字。**这是「读数的主语错了」，不是「参数调优」。**
+    # False = 回到 2026-12-06 之前的门禁口径（仅供复现历史读数）。
+    exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
     min_am20_yuan: float = trading_config.GATE_MIN_AM20_YUAN
     # 流动性**分位**下限（2026-12-03 审计，docs 12.14/12.15）：剔掉当日在册股票中
     # am20 最低的 amount_q 比例。与 min_am20_yuan（**绝对金额**下限）互相独立——

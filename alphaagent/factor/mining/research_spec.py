@@ -985,6 +985,15 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
     # 默认值唯一真源在 `EngineGateCriteria.no_trade_band`（0.25），此处只校验不写默认。
     if eg.get("no_trade_band") is not None:
         eg["no_trade_band"] = _bounded_number(eg.get("no_trade_band"), "engine_gate.no_trade_band", 0.0, 1.0)
+    # 选股池是否剔除 ST（2026-12-06，docs §70.109 / 缺陷 GG）。默认值唯一真源是
+    # `trading_config.BACKTEST_EXCLUDE_ST`（True），`EngineGateCriteria` 直接引用它；
+    # 这里只做类型校验，不写默认——写默认会让「缺键」与「显式 False」不可区分。
+    # 为什么必须有这项：本链路喂给引擎的是**模型原始分**（ruler_extra st_mask=False），
+    # 而实盘推分 `predict_ml_composite._apply_st_mask` 恒把 ST 的分数置 NaN
+    # ⇒ 不剔 ST 的门禁读数量的是「实盘买不到的组合」。四窗 A/B 超额差
+    # −29.19/−12.22/−18.13/−13.86 pp，4/4 同号，最长窗 HAC t=−2.49。
+    if eg.get("exclude_st") is not None:
+        eg["exclude_st"] = _require_bool(eg.get("exclude_st"), "engine_gate.exclude_st")
 
     # ── label 与调仓频率强制一致（2026-10-04 用户定调，fail-closed）──────────────
     # 规则：engine_gate.freq 的持有期 == label 的持有期（daily↔1d、weekly↔5d、monthly↔20d）。

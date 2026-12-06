@@ -217,6 +217,16 @@ def _parse_args() -> argparse.Namespace:
              "**改默认 = 改口径**：先用这个开关跑受控 A/B（只动这一个变量），"
              "看 excess_annual / excess_sharpe / 分辨率 z 三项，再谈是否改默认。")
     ap.add_argument(
+        "--gate-keep-st", action="store_true",
+        help="engine_gate 保留 ST 在可选股票池内（回到 2026-12-06 之前的门禁口径）。"
+             "缺省 **剔除 ST**（trading_config.BACKTEST_EXCLUDE_ST=True）——理由不是"
+             "「ST 更差」，而是口径必须同源：实盘推分 scripts/predict_ml_composite.py 默认把"
+             "ST 的 (date,code) 分数置 NaN（_apply_st_mask，--keep-st 才关），实盘名单永远"
+             "买不到 ST；而本脚本喂给引擎的是模型**原始分**（ruler_extra st_mask=False），"
+             "修前门禁因此可以、而且确实在买 ST。同分数四窗 A/B（只改这一项）：组合超额"
+             "−29.19 / −12.22 / −18.13 / −13.86 pp，4/4 同号为负，最长 3.07 年窗 HAC t=−2.49"
+             "（docs §70.109 / 缺陷 GG）。")
+    ap.add_argument(
         "--exec-params", default=None,
         help="执行参数锁定文件（select_ml_exec_params.py 在 train/val 段产出 exec_params.json）。"
              "指定后盲测终局 gate 用它锁定的 selection_pct/freq，盲测结果不回调参数。")
@@ -1273,6 +1283,10 @@ def main() -> None:
         # 硬换手上限（docs §70.32 / 缺陷 DZ）：显式传才覆盖，不改时与历史 run 逐位一致。
         if args.gate_max_swaps is not None:
             policy = {**policy, "max_swaps": int(args.gate_max_swaps)}
+        # 选股池 ST 口径（docs §70.109 / 缺陷 GG）：缺省剔 ST（=生产名单口径），
+        # `--gate-keep-st` 显式回退到旧口径。两个方向都写进 policy，不靠引擎兜底，
+        # 这样 report 的 ruler 与 policy 一定说同一件事。
+        policy = {**policy, "exclude_st": not bool(args.gate_keep_st)}
         sel_desc = (
             f"Top-N={policy['top_n']}" if policy["selection_mode"] == "top_n"
             else f"top {policy['selection_pct'] * 100:.2f}%"
@@ -1301,6 +1315,10 @@ def main() -> None:
                 # （底层因子表达式取原始值，不在此处施加 ST 掩码）。
                 "st_mask": False,
                 "materialize": "full",
+                # 选股池是否剔 ST（docs §70.109 / 缺陷 GG）：`st_mask` 说的是
+                # 「因子表达式有没有施加 ST 掩码」（本链路 False = 原始分），
+                # 与「引擎会不会买 ST」是两件事——后者由这个标签说明。
+                "exclude_st": not bool(args.gate_keep_st),
             },
             # 净值序列落盘（docs §42.4，缺陷 BE）：历史 88 个 report.json 零个
             # 存 nav，导致换判据必须全量重跑、且无法做「同一批 run 在不同判据下

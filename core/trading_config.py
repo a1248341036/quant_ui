@@ -98,6 +98,13 @@ COMPARE_TOP_N: int = 3              # 对比页每策略选 3 只
 BACKTEST_BUFFER_RATIO: float = 0.50   # buffer zone 比例（老持仓落在 top-(N+M) 内则保留）
 BACKTEST_NO_TRADE_BAND: float = 0.25  # 免调带阈值（|新−老|/top_n ≤ band 则整天不调）
 BACKTEST_SELL_DOWN_TO_TARGET: bool = False  # 目标权重是「目标市值」语义 ⇒ 默认不需要减仓
+# 回测页 / 门禁的选股池是否剔除 ST（缺陷 GG，§70.109）。
+# 取值依据只有一条：**生产推分链路 `scripts/predict_ml_composite.py` 默认剔 ST**
+# （`_apply_st_mask` 把 ST 的 (date, code) 分数置 NaN，`--keep-st` 才关掉），
+# 实盘名单永远买不到 ST。页面/门禁要复现实盘可买集合，就必须同口径。
+# 引擎 `BacktestConfig.exclude_st` 默认仍是 False（历史逐位可比），
+# 二者不同源是**故意的**：改页面口径不等于改引擎基线。
+BACKTEST_EXCLUDE_ST: bool = True
 
 # ── ETF / 基金覆盖（当用户未显式指定时）──
 ETF_BUY_COST: float = 0.0003       # ETF 买入费率（万3）

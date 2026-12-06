@@ -98,6 +98,7 @@ def _prepare_backtest(cfg) -> dict:
     warmup_days = cfg.warmup_days
     cash_mode = cfg.cash_mode
     limit_flags = cfg.limit_flags
+    exclude_st = bool(getattr(cfg, "exclude_st", False))
     slippage_bps = cfg.slippage_bps
     max_participation = cfg.max_participation
     max_weight = cfg.max_weight
@@ -384,22 +385,27 @@ def _prepare_backtest(cfg) -> dict:
         # 与模拟盘一致：窗口起点即首次调仓日（立即建仓）
         exec_dates = sorted(set(exec_dates) | {start_idx})
     limit_up = limit_down = None
-    if limit_flags:
-        # 缺陷 GA（§70.103）：修前这里是 `if use_cash and limit_flags:` ⇒ 权重向量支路
-        # （`cash_mode=False` 或 `long_short=True`）**连涨跌停标记都不计算**，
-        # `limit_flags=True` 与 `False` 给出同一条净值（实测 Δ=0.000e+00），
-        # 而现金支路同面板 Δ=−2.16e−01。涨跌停是执行可成交性约束，
-        # 与撮合方式无关 ⇒ 标记按开关生成，由各支路自行消费。
-        # ST 标记优先取面板自带的 is_st：面板覆盖率满（实测 100%），而
-        # CNE trading_status 会整体取不到（CneUnavailable）⇒ 静默退化成
-        # 「ST 按板块 10% 判涨跌停」，于是引擎会以为 ST 涨停还能买入、
-        # 跌停还能卖出（缺陷 ED，2026-12-06：四窗超额因此被高估 6.0~14.5pp）。
+    # ST 标记有**两个**消费者（缺陷 GG，§70.109）：
+    #   ① limit_flags → build_limit_flags（ST 是 5% 涨跌停带，不是板块 10%）；
+    #   ② exclude_st   → 选股池剔除（生产名单 `predict_ml_composite` 恒剔 ST）。
+    # 此前它只长在 `if limit_flags:` 里面，于是「要涨跌停 × 不要剔除」的调用方
+    # 顺手也拿不到标记。标记与消费解耦：有任一消费者就构造。
+    st_mask = None
+    if limit_flags or exclude_st:
         st_mask = _st_mask_from_panel(sub, cal, close.columns)
         if st_mask is None:
             st_mask = _load_st_mask_for(cal, codes_used, calc_start, end_ts)
         if st_mask is None:
             print("警告: 无 ST 标记来源（面板无 is_st 且 CNE trading_status 不可用），"
-                  "ST 涨跌停按板块比例近似 → 可成交性偏乐观", file=sys.stderr)
+                  "ST 涨跌停按板块比例近似 → 可成交性偏乐观"
+                  + ("；exclude_st 无法生效，ST 仍在选股池内（缺陷 GG）"
+                     if exclude_st else ""),
+                  file=sys.stderr)
+    if limit_flags:
+        # 缺陷 GA（§70.103）：修前这里是 `if use_cash and limit_flags:` ⇒ 权重向量支路
+        # （`cash_mode=False` 或 `long_short=True`）连涨跌停标记都不计算，
+        # `limit_flags=True` 与 `False` 给出同一条净值（实测 Δ=0.000e+00）。
+        # 涨跌停是执行可成交性约束，与撮合方式无关 ⇒ 标记按开关生成、由各支路消费。
         # 涨跌停判定用复权价：未复权的除权跳空会被读成「跌停」⇒ 卖不出（§70.44
         # 记录 1478 次误判、占全部跌停标记 24.4%）。开关关闭时退回原始价（旧口径）。
         if adjf_mat is not None:
@@ -459,6 +465,9 @@ def _prepare_backtest(cfg) -> dict:
         "dates": dates, "T": T, "K": K, "o2o": o2o, "c2c": c2c, "start_idx": start_idx,
         "exec_dates": exec_dates, "use_cash": use_cash,
         "limit_up": limit_up, "limit_down": limit_down, "exec_set": exec_set,
+        # ST 逐日标记（index=交易日, columns=代码）。缺陷 GG：选股池剔除要用它，
+        # 由 factor_matrix 在因子矩阵装配完成后统一置 NaN（单一落点）。
+        "st_mask": st_mask,
         "portfolio_builder": portfolio_builder,
         "selection_policy": selection_policy,
         "capital": capital, "top_n": top_n, "freq": freq,

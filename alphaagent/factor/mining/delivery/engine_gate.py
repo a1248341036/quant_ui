@@ -377,6 +377,11 @@ def run_engine_gate(
     _max_swaps = int(
         trading_config.GATE_MAX_SWAPS if _max_swaps_raw is None else _max_swaps_raw
     )
+    # 选股池是否剔除 ST（缺陷 GG，docs §70.109）。与上面同一个理由：`False` 是有意义
+    # 的取值（复现历史口径），不能用 `or` 回落。
+    _exclude_st_raw = policy.get("exclude_st")
+    _exclude_st = bool(trading_config.BACKTEST_EXCLUDE_ST
+                       if _exclude_st_raw is None else _exclude_st_raw)
 
     try:
         bt_kwargs: dict[str, Any] = dict(
@@ -399,6 +404,12 @@ def run_engine_gate(
             no_trade_band=float(policy.get("no_trade_band", 0.0) or 0.0),
             # 硬换手上限（docs §70.32 / 缺陷 DZ）：0 = 不限，与历史口径逐位一致。
             max_swaps=_max_swaps,
+            # 选股池剔除 ST（缺陷 GG，docs §70.109）。本链路 `external_scores` 是模型
+            # 原始分（`ruler_extra={"st_mask": False}`，即因子表达式不施加 ST 掩码），
+            # 而实盘推分 `predict_ml_composite._apply_st_mask` 默认置 NaN ⇒ 门禁不剔
+            # 就等于在量「实盘买不到的组合」。缺键回落配置中心默认（当前 True）。
+            # 注意不用 `policy.get(...) or 默认`：`False` 是**有意义的取值**（缺陷 AT/DY）。
+            exclude_st=_exclude_st,
         )
         # 流动性分位下限可显式覆盖：alpha 集中在低流动性尾部（实测 top10 的 am20
         # 中位 0.12~0.45 亿，而全市场 20% 分位阈值约 0.5 亿）。
@@ -718,6 +729,10 @@ def run_engine_gate(
             diag["nav_write_error"] = f"{type(exc).__name__}: {exc}"
     diag["nav_path"] = _nav_path
     _ruler["nav_path"] = _nav_path
+    # 选股池是否剔除 ST（缺陷 GG，docs §70.109）：必须与超额同框落盘，否则
+    # 「剔除后超额腰斩」这件事在 report 里查不出来（与 `st_mask` 标签同一性质，
+    # 纪律 CQ/CR/CE：任何改可买集合的开关都要落口径标签）。
+    _ruler["exclude_st"] = bool(_exclude_st)
 
     # 基准指标必须跟着裁决一起落盘（docs §47.2，缺陷 BU）。
     # core/engine/result.py:113 早就算出了 bench_metrics，但没有任何上游把它

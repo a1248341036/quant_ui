@@ -255,6 +255,10 @@ class BacktestRequest(BaseModel):
     warmup_days: int | None = trading_config.WARMUP_DAYS
     cash_mode: bool = trading_config.CASH_MODE
     limit_flags: bool = trading_config.LIMIT_FLAGS
+    # 选股池剔除 ST（缺陷 GG，docs §70.109）。默认 True = **生产名单口径**：
+    # `scripts/predict_ml_composite.py` 默认把 ST 的 (date, code) 分数置 NaN，实盘买不到 ST。
+    # 引擎 dataclass 默认仍是 False（历史逐位可比）——双口径是故意的（纪律 58）。
+    exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
     slippage_bps: float = trading_config.SLIPPAGE_BPS
     max_participation: float = trading_config.MAX_PARTICIPATION
     max_weight: float | None = None
@@ -543,6 +547,9 @@ class CompareRequest(BaseModel):
     warmup_days: int | None = trading_config.WARMUP_DAYS
     cash_mode: bool = trading_config.CASH_MODE
     limit_flags: bool = trading_config.LIMIT_FLAGS
+    # 与 `BacktestRequest` 同源（缺陷 GG / §70.109）：对比页也是选股决策面，
+    # 若这里不剔 ST，两页的「哪个策略好」是在不同可买集合上比出来的。
+    exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
     slippage_bps: float = trading_config.SLIPPAGE_BPS
     max_participation: float = trading_config.MAX_PARTICIPATION
     max_weight: float | None = None
@@ -812,6 +819,8 @@ def backtest(req: BacktestRequest):
             warmup_days=req.warmup_days,
             cash_mode=req.cash_mode,
             limit_flags=req.limit_flags and not _is_etf(req.universe),
+            # 选股池剔除 ST（缺陷 GG / §70.109）：ETF 无 ST 概念，与 limit_flags 同闸。
+            exclude_st=req.exclude_st and not _is_etf(req.universe),
             slippage_bps=req.slippage_bps,
             max_participation=req.max_participation,
             max_weight=req.max_weight,
@@ -1083,6 +1092,8 @@ def backtest_compare(req: CompareRequest):
                 warmup_days=req.warmup_days,
                 cash_mode=req.cash_mode,
                 limit_flags=req.limit_flags and not _is_etf(req.universe),
+                # 选股池剔除 ST（缺陷 GG / §70.109）：对比页与单策略页同口径。
+                exclude_st=req.exclude_st and not _is_etf(req.universe),
                 slippage_bps=req.slippage_bps,
                 max_participation=req.max_participation,
                 max_weight=req.max_weight,
@@ -1226,6 +1237,10 @@ class SweepRequest(BaseModel):
     # 显式传 0.0 / 0.0 可回到「严格 top-N、每次重排」的旧口径。
     buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO
     no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND
+    # 选股池剔除 ST（缺陷 GG / §70.109）：与主回测/对比/quantstats 同一默认
+    # （生产名单口径）。本分页走 `core/walkforward.py`，旋钮经 `engine_overrides`
+    # 透传（白名单从 `BacktestConfig` 派生，不在这里手写）——所以只在调用处合并。
+    exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
     # 引擎旋钮开放透传（缺陷 FW，§70.99）：本模型只有 16 个字段，而主回测页
     # `BacktestRequest` 有 54 个、引擎 `BacktestConfig` 有 70 个 ⇒ 修前「参数稳健性」
     # 分页连 `position_scale`（AGENTS 红线 1 里唯一实证有效的回撤控制手段）都传不进来。
@@ -1638,7 +1653,11 @@ def sweep(req: SweepRequest):
             top_n_list=req.top_n_list, freq_list=req.freq_list,
             n_folds=req.folds,
             buffer_ratio=req.buffer_ratio, no_trade_band=req.no_trade_band,
-            engine_overrides=req.engine_overrides,
+            # 缺陷 GG / §70.109：`exclude_st` 也必须进入**训练网格段与测试段**
+            # （walkforward 两段都走同一份 passthrough），否则会变成「用 A 口径挑
+            # 参数、用 B 口径报指标」（FC 踩过的同型坑）。显式 override 优先。
+            engine_overrides={"exclude_st": req.exclude_st,
+                              **req.engine_overrides},
         )
         run_id = backtest_archive.save_run(
             kind="sweep",
@@ -1648,6 +1667,7 @@ def sweep(req: SweepRequest):
                 "top_n_list": req.top_n_list, "freq_list": req.freq_list,
                 "buffer_ratio": req.buffer_ratio,
                 "no_trade_band": req.no_trade_band,
+                "exclude_st": req.exclude_st,
                 "engine_overrides": req.engine_overrides,
                 "universe": req.universe, "warmup_days": req.warmup_days,
                 "exclude_kechuang": req.exclude_kechuang,
@@ -1678,7 +1698,7 @@ def sweep(req: SweepRequest):
         panel, codes, strat["factor"], strat["ascending"],
         req.start, req.end, req.capital, top_n=req.top_n, n_folds=req.folds,
         buffer_ratio=req.buffer_ratio, no_trade_band=req.no_trade_band,
-        engine_overrides=req.engine_overrides,
+        engine_overrides={"exclude_st": req.exclude_st, **req.engine_overrides},
     )
     run_id = backtest_archive.save_run(
         kind="sweep",
@@ -1688,6 +1708,7 @@ def sweep(req: SweepRequest):
             "top_n": req.top_n,
             "buffer_ratio": req.buffer_ratio,
             "no_trade_band": req.no_trade_band,
+            "exclude_st": req.exclude_st,
             "engine_overrides": req.engine_overrides,
             "universe": req.universe, "warmup_days": req.warmup_days,
             "exclude_kechuang": req.exclude_kechuang,
@@ -1837,6 +1858,8 @@ def backtest_quantstats(req: BacktestRequest):
             warmup_days=req.warmup_days,
             cash_mode=req.cash_mode,
             limit_flags=req.limit_flags and not _is_etf(req.universe),
+            # 选股池剔除 ST（缺陷 GG / §70.109）：quantstats 报告与回测页同口径。
+            exclude_st=req.exclude_st and not _is_etf(req.universe),
             slippage_bps=req.slippage_bps,
             max_participation=req.max_participation,
             max_weight=req.max_weight,
