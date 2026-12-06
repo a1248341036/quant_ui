@@ -21455,3 +21455,102 @@ DH（§70.111）把「同名列有多个生产者」这件事收口成一张口�
 
 | 编号 | 描述 | 最终状态 |
 | **GO** | DH 修了年化超额的落库与排序，但**读侧**（研究总结单元格 + CSV 导出两份手写回落链 `?? long_group_annual_excess_return`）仍把「毛值十分组」渲染成「年化超额」，且界面从不显示来源 ⇒ 排序（登记表 COALESCE）与显示（手写链）是两套口径；存量 68,584 行里 `*_source` 覆盖 **0**、能显示但规范键为空 **486** 条、`long_group` 861 条 | 已修：`annotate_metric_calibers` 接在两个 hydrate 出口（补齐规范键 + 来源 + `unknown` + `outlier` flag，只读不改库）+ 前端 `metricCaliber` 只读规范键并常驻口径标签 + CSV 增「年化超额口径」列；净值主体零影响 ⇒ 基线不重跑，存量来源不可反推只能重跑；回归 `tests/test_memory_excess_caliber_read.py`（21 项） |
+
+## §70.117 GP：因子库的「超额年化」与交付门禁不是同一个量，前端还不标
+
+### 一、定位
+
+`backend/alphaagent_service.py::_portfolio_view`（修前 1701-1716）**固定**从
+`metrics.quantile_portfolio` 取 `top_group_annualized_return` /
+`top_group_annualized_excess_return` / `top_group_sharpe`，然后当成因子库的
+`annualized_return` / `annualized_excess_return` / `sharpe` **摊平**到每一条因子记录上。
+同一个页面的「研究总结」走的是记忆层口径登记表（缺陷 GO：`EXCESS_CALIBERS` 优先级
+`engine_gate` 第一）。于是**同一个字段名在两处指两个量**：
+
+- `quantile_portfolio.top_group_*` = 十分位**组内**读数：不可交易、不做整手取整、
+  不做参与率/拒单约束、不做成本与调仓带宽（`alphaagent/factor/evaluation/plugins.py:417`）；
+- `engine_gate.metrics.excess_annual` = 引擎净值口径：`run_engine_gate` 真跑
+  `run_backtest`（band 0.25 / buffer 0.50 / ST 剔除 / 工程化拒单全在内，
+  `delivery/engine_gate.py:881`）。
+
+候选库实测（`factorzoo/candidate_main/mining_candidate_registry.json`，152 条）：
+**131 条同时带两口径**：
+
+| 读数 | 均值 | 中位 | 为正 | 备注 |
+|---|---|---|---|---|
+| 组内十分位（修前显示） | **+9.00%** | +7.50% | **129/131** | 不可交易 |
+| 引擎净值（修后显示） | **−6.72%** | −9.35% | **40/131** | 可交易 |
+| 差值（engine − decile） | **−14.49pp** | −16.47pp | — | 区间 −61.75 ~ +111.24pp，**89/131（67.9%）符号翻面** |
+
+单条样本（`vwselfz250_lvl250_2leg`：组内 **+15.22%** vs 引擎 **−3.53%**；
+`am40_gdv8_gr5`：**+30.76%** vs **−5.58%**；
+`liq20_w097_gap13_gr_sm3`：**+29.59%** vs **−32.16%**）。
+⇒ 因子库「一屏全是正超额」，实盘同名因子是负的——这就是「效果太差」里
+**读数侧**的那一半：不是策略变差了，是屏幕上那一列从来不是策略。
+
+第二处同族缺陷在写侧：`FactorLab.vue:385-436` 导出候选 JSON 时把
+`qp.top_group_*` 直接写成 `annualized_return` / `annualized_excess_return`，
+**不留来源**。这条路径产出的记录进库后长得与门禁读数一模一样。
+
+第三处在导出口：`FactorLibrary.vue::exportLibraryByTime` 的 CSV 列名是裸
+「多头年化 / 超额年化」，**没有任何口径列** ⇒ 离线分析拿到的表无法自证是哪个量
+（纪律 90 的「导出」消费者）。
+
+### 二、修复
+
+1. **值改成登记表驱动**（`EXCESS_CALIBERS` / `RETURN_CALIBERS`，与记忆层同一份真源）：
+   新增 `_portfolio_caliber_blocks(metrics)` 把四个来源（`engine_gate` /
+   `topn_portfolio` / `quantile_top_group` / `long_group`）各自解析成
+   `{return, excess, sharpe, drawdown, overlap, turnover}` 六元块——
+   **顺序来自登记表**，不再手写品牌顺序（纪律 89）；兼容两种落盘形态
+   （摊平后的 `gate.metrics`、整包 `gate["metrics"]` 嵌套），显式落库键
+   （`excess_annual_engine_gate` 等，DH/GO 的产物）**优先于**嵌套字典。
+2. **`is None` 判缺、NaN 视同缺**：0.0 是有效读数（AGENTS 红线 2）；`topn_portfolio`
+   不可用时插件写的是 `float("nan")`（`plugins.py::_unavailable`），按「没有这个口径」
+   处理，不许当 0 参与优先级竞争。
+3. **派生指标跟超额来源走**：`sharpe` / `max_drawdown` / `avg_daily_side_turnover`
+   先在同一来源块里找，找不到再回落到下一档，且**各自带 `*_source`**——
+   拒绝「夏普来自组内、超额来自引擎」的口径混装（纪律 91）。
+4. **标注复用记忆层同一个函数**（`schema.annotate_metric_calibers`）：产出
+   `annualized_return(_source/_flag)`、`annualized_excess_return(_source/_flag)`、
+   `sharpe_source`、`max_drawdown_source`、`avg_daily_side_turnover_source`，
+   再加 `portfolio_calibers{label: block}` 把四档原样奉上（前端想换视角不必改后端）。
+   `|值| > 3.0` 只打 `outlier`，不裁剪。
+5. **三条读路径全部接上**：`_candidate_factor_view`（候选库列表，标签摊进 `metrics`
+   子字典 ⇒ 前端 `metricCaliber(metrics, ...)` 直接读）、`_merge_production_entry`
+   （正式库列表）、`get_factor_detail`（详情页）。
+6. **前端常驻标签**：因子库表头「多头年化」→「组合年化」并新增「超额年化」列，
+   两列各挂 `.lib-caliber-tag`（门禁/组合/组内/毛值/上游/未标，悬停给完整语义，
+   `outlier` 变色），夏普列悬停显示来源；CSV 增 `组合年化口径` / `超额年化口径`
+   两列。`FactorLab` 导出补 `annualized_return_source` /
+   `annualized_excess_return_source = 'quantile_top_group'`，让写侧自己声明口径。
+
+**读数影响面**：152 条里 **133 条**（带 `engine_gate` 的）数字会变（组内→引擎），
+**15 条**只有组内口径（标签「组内」）、**4 条**只有毛值（标签「毛值」，且年化/夏普留空，
+不借用别档）。正式库当前 2 条都带门禁口径。**净值主体零影响**：不碰
+`run_backtest` / `run_engine_gate` / 任何落库路径 ⇒ §70.62 四窗对账基线**不需要重跑**。
+
+### 三、诚实边界
+
+- 数字变小不是「修好策略」，是把**不是策略的那个数**从屏幕上撤下来。真实可交易口径下
+  这 131 条的中位超额是 **−9.35%**，与 §70.21/§70.24（单因子门无分辨力）、
+  §70.25（组合层 z 判不动）同向：候选库整体在引擎口径下**并不赚钱**。
+- 组内口径没有被删除。它仍作为「因子在十分位内的截面判别力」留在
+  `portfolio_calibers.quantile_top_group` 里——它是研究用的量，不是交付量。
+- 存量记录里两口径的**分叉量随时间漂移**（−61.75pp ~ +111.24pp），
+  **不可换算**；任何跨页面的历史对比都要先确认两边读的是同一档。
+- 前端 `static/dist` 不进 git ⇒ UI 部分只能静态核对（grep 标签与导入），
+  没有构建产物可比对。
+
+### 四、纪律
+
+- **92**：「同一字段名由两个后端函数分别赋值」是比「两个前端回落链」更深的病根
+  （GO 是显示链、本缺陷是数据源）。修这类缺陷必须落到**唯一的事实源函数**上，
+  否则第三个页面出现时又会挑另一个口径。
+- **93**：一个读数应带三样东西——值、**来源标签**、口径字典。只给值，用户就会
+  拿它跨页面比较；只给值+标签，用户想换视角时又得回头改后端。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GP** | `_portfolio_view` 固定读十分位**组内**口径 ⇒ 因子库的「超额/年化/夏普」与交付门禁、研究总结是两套口径同一个名字（131/131 条两口径并存，中位差 −16.47pp、67.9% 符号翻面）；写侧 FactorLab 导出不带来源，导出口 CSV 列名是裸「超额年化」 | 已修：口径块从 EXCESS_CALIBERS / RETURN_CALIBERS 派生（顺序即优先级、is None 判缺、NaN 视同缺、派生指标不跨档混装）+ 三条读路径统一走 annotate_metric_calibers 落 _source/_flag + portfolio_calibers 四档原样返回 + 前端两列常驻口径标签与两列 CSV 口径列 + 实验室导出自报来源；净值主体零影响 ⇒ 基线不重跑；回归 tests/test_library_excess_caliber.py（16 项） |

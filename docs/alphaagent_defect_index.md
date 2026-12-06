@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**163 个缺陷编号**、**24 条复核问**。
+当前收录：**164 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -184,6 +184,7 @@
 | **GK** | run_engine_gate 缺键回落读 EngineGateCriteria() 类默认（spec 渲染副本），不是配置中心常量 BACKTEST_BUFFER_RATIO / BACKTEST_NO_TRADE_BAND（FB 定的量产口径唯一真源）⇒ 改配置中心对门禁零影响（探针 D 臂空转），两处 0.50/0.25 靠碰巧相等维持（纪律 85）；同一处还有一条不可达的字面 0.0 or 0.0 作第三份口径；eval_params / ruler 原先只在 policy 显式带键时才留痕；submit.py 用单个键名当整包合并哨兵 | 已修：回落真源换配置中心 + 删死代码 + eval_params/ruler 无条件留痕并标 config_center/policy + submit.py 无条件 overlay + 评估插件显式传参；取证 artifacts/_tmp/probe_gk_gate_defaults.py（五臂，A≡B、D≡E 修前不成立/修后 0.0 偏差）；回归 tests/test_engine_gate_caliber_defaults.py（8 项） | [:L21313](alphaagent_effect_diagnosis_20261203.md#L21313) |
 | **GN** | run_engine_gate 不传 bench_basis_cash / adjust_corporate_actions（靠引擎形参默认「碰巧一致」，GK 同族），eval_params / ruler 也没有基准口径标签 ⇒ 改配置中心对门禁零影响、归档答不上「超额相对哪个估值边界」；submit._gate_caliber_patch 不打包 bench_metrics ⇒ 注册表 133 条 engine_gate 记录的基准指标覆盖 0、ruler.bench_basis_cash 覆盖 0（缺陷 BU 的另一半：只挂了年化） | 已修：两口径显式传参 + 配置中心回落 + eval_params/ruler 留痕并标来源 + _gate_caliber_patch 加 bench_metrics（前缀变体自动带 test 段）；默认值未变 ⇒ 基线不重跑；回归 tests/test_engine_gate_bench_caliber.py（10 项，含 kwargs 捕获与 close vs open 非空转） | [:L21381](alphaagent_effect_diagnosis_20261203.md#L21381) |
 | **GO** | DH 修了年化超额的落库与排序，但读侧（研究总结单元格 + CSV 导出两份手写回落链 ?? long_group_annual_excess_return）仍把「毛值十分组」渲染成「年化超额」，且界面从不显示来源 ⇒ 排序（登记表 COALESCE）与显示（手写链）是两套口径；存量 68,584 行里 *_source 覆盖 0、能显示但规范键为空 486 条、long_group 861 条 | 已修：annotate_metric_calibers 接在两个 hydrate 出口（补齐规范键 + 来源 + unknown + outlier flag，只读不改库）+ 前端 metricCaliber 只读规范键并常驻口径标签 + CSV 增「年化超额口径」列；净值主体零影响 ⇒ 基线不重跑，存量来源不可反推只能重跑；回归 tests/test_memory_excess_caliber_read.py（21 项） | [:L21457](alphaagent_effect_diagnosis_20261203.md#L21457) |
+| **GP** | _portfolio_view 固定读十分位组内口径 ⇒ 因子库的「超额/年化/夏普」与交付门禁、研究总结是两套口径同一个名字（131/131 条两口径并存，中位差 −16.47pp、67.9% 符号翻面）；写侧 FactorLab 导出不带来源，导出口 CSV 列名是裸「超额年化」 | 已修：口径块从 EXCESS_CALIBERS / RETURN_CALIBERS 派生（顺序即优先级、is None 判缺、NaN 视同缺、派生指标不跨档混装）+ 三条读路径统一走 annotate_metric_calibers 落 _source/_flag + portfolio_calibers 四档原样返回 + 前端两列常驻口径标签与两列 CSV 口径列 + 实验室导出自报来源；净值主体零影响 ⇒ 基线不重跑；回归 tests/test_library_excess_caliber.py（16 项） | [:L21556](alphaagent_effect_diagnosis_20261203.md#L21556) |
 
 ## 复核清单（§36.7）
 

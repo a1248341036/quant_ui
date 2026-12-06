@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **163 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **164 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.5k 行，§1–§70.116）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.5k 行，§1–§70.117）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -749,6 +749,24 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **91** `?? <另一个口径的键>` 是口径混装的最小形态，回落链只允许在**同一口径内部**表达缺失。
   回归 `tests/test_memory_excess_caliber_read.py`（21 项，含白名单覆盖登记表、`0.0` 不吃、
   `unknown` 不冒充 `engine_gate`）。
+- **因子库的「超额年化」根本不是策略读数（§70.117，缺陷 GP；2026-12-10 已修）**：
+  `backend/alphaagent_service.py::_portfolio_view` **固定**从 `metrics.quantile_portfolio`
+  取 `top_group_annualized_return/_excess_return/_sharpe` 摊平成因子库的
+  「组合年化/超额年化/夏普」，而研究总结走 `EXCESS_CALIBERS`（`engine_gate` 优先）
+  ⇒ **同一字段名在两处指两个量**：组内十分位**不可交易**（无整手/无拒单/无带宽），
+  门禁是 `run_engine_gate` 真跑引擎。候选库 131 条同时带两口径：组内中位 **+7.50%**（129/131 为正）
+  vs 引擎中位 **−9.35%**（40/131 为正），`engine − decile` 中位 **−16.47pp**、
+  **89/131（67.9%）符号翻面**；单条样本 +15.22%→−3.53%、+30.76%→−5.58%、+29.59%→−32.16%。
+  同族两处：`FactorLab.vue` 导出候选 JSON 把组内值写成规范键**不留来源**；CSV 列名是裸
+  「超额年化」**无口径列**。**修复**：`_portfolio_caliber_blocks` 从登记表派生四档
+  （顺序即优先级、`is None` 判缺、NaN 视同缺、派生指标不跨档混装）+ 三条读路径
+  （candidate/production/detail）统一走 `annotate_metric_calibers` 落 `_source`/`_flag` +
+  `portfolio_calibers{label:block}` 原样返回 + 前端「组合年化/超额年化」两列常驻口径标签
+  与两列 CSV 口径列 + 实验室导出自报来源。**净值主体零影响 ⇒ §70.62 基线不重跑**；
+  152 条里 133 条数字变（标签「门禁」）、15 条只有组内、4 条只有毛值。
+  **两条纪律**：**92**「同一字段名由两个后端函数分别赋值」比「两个前端回落链」更深，
+  修它必须落到**唯一事实源函数**；**93** 一个读数要带三样东西——值、**来源标签**、口径字典。
+  回归 `tests/test_library_excess_caliber.py`（16 项）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；
