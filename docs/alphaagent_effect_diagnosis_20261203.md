@@ -18754,3 +18754,84 @@ IC / 分层 / 换手。用户请求一个窗口，实际得到的是**每个因�
 
 **不改变任何已有基线**：股票/基金回测、引擎门禁、§70.62 四窗表、§70.53 的净值链全部走
 `core/engine`，与 qweave 面板无关；本节只改代码面板的取数区间。
+
+### §70.89 缺陷 FK：预热修复没有自检——`warmup_days` 不够时 FJ 会静默回潮，且朴素自检（`is_not_null`）恒报 0（2026-12-06）
+
+#### 一、现象
+
+§70.88（FJ）把预热段补进了研究窗口，但**没有任何东西在事后回答「这次预热够不够」**：
+
+- `QWEAVE_WARMUP_CALENDAR_DAYS = 90` 自然日只覆盖 alpha158 最宽窗口（60 交易日）。
+- 用户在自定义 `ALPHAS` 里写 `TS_MEAN(amount, 250)` / `TS_STD(close, 120)` 这类更长窗口时，
+  缺头照旧存在，而 `summary.ic_mean` 的排名仍然按**各自长度**算，页面上看不出任何异常。
+- 反过来，把 `warmup_days` 调到 250 天的请求也没有任何证据说明「已经够了」——两次运行
+  的产物长得一模一样。
+
+#### 二、根因（两层）
+
+1. **把「窗口足够」当成常量假设。** `req.get("warmup_days")` 的缺省值是记忆在
+   `core/qweave/__init__.py` 的一个数字，而窗口长度是由因子表达式决定的；runner 侧从不
+   检查两者的关系。
+2. **唯一自然的自检写法在这份数据上判错。** qweave 因子列的缺头是 **`float('nan')` 而不是
+   null**：16 只票 × 144 天面板上 `ROC60.null_count() == 0`，但前 60 行全是 `NaN`
+   ⇒ `is_not_null()` 认为「有值」⇒ 自检恒报「0 个缺头、最长 0 天」。
+   这是「有值 ≠ 有效」的第 16 次复现（前 15 次见 FD / FB / FC / EQ / FA / … / FJ），
+   唯一的新意是**载体从「空列 / 死字段」换成了「NaN」**。
+
+#### 三、修复
+
+- `backend/qweave_runner.py` 新增 `_head_lag_stats(labeled, names, warmup_days)`：
+  按日聚合 `cast(Float64).is_finite().fill_null(False).any()`（**有限值**判据，一个截面只要有
+  一只票有值就算这天可用），逐因子取首个可用日的**位置**得到缺头交易日数；整列无值按
+  「缺头到窗末」计。
+- `run()` 在 `_clip_to_window` 之后调用，结果（`max_lag` / `short_count` / `short_factors`
+  前 20 名）落 `meta.json["warmup_head_lag"]` 与响应 `warmup_head_lag`；
+  `short_count > 0` 时向 stderr 打一行可见告警：因子数、最长缺头天数、当前 `warmup_days`。
+- **不改变任何读数**，只加观测。
+
+#### 四、取证（真实数据校准，16 只票，2024-01-02~2024-06-28，alpha158 全量 158 因子）
+
+| warmup | panel_rows | eval_days | 缺头因子 | max_lag | 最长缺头 |
+|---|---|---|---|---|---|
+| 0 | 2304 | 117 | **58 / 158** | **33** | ROC60 / CORD60 / CNTP60 |
+| 90 | 3232 | 117 | 0 / 158 | 0 | — |
+
+- 与 §70.88 手写探针的读数**逐位一致（58 / 33）** ⇒ 自检已用真实数据校准，不是新口径。
+- `eval_days` 两行都是 117 ⇒ 预热段仍被 `_clip_to_window` 裁掉（FJ 的修复没被这次改动扰动）。
+- 朴素 `is_not_null` 版本在**同一份数据**上给出 `0 / 0`（「一切正常」）——这就是不装自检的代价：
+  缺头在场、告警为零、读数照旧。
+
+#### 五、处置边界
+
+- **不改 `QWEAVE_WARMUP_CALENDAR_DAYS = 90`**：它是 alpha158 的正确值；把默认抬到 250 天会让
+  每次加载多取 4 个月面板（内存红线见 AGENTS），而绝大多数请求就是 alpha158。缺头该由告警
+  暴露、由调用方显式传 `warmup_days`。
+- **不把缺头当错误拒跑**：IC 在短区间上算出来仍是一个读数，只是不可跨因子比较；拒跑会让
+  「只想看最近几天」的用法直接不可用。可见告警 + 产物字段是正确档位。
+- 不回填历史 `data/qweave/run_*` 快照（无此字段 = 旧口径，与 `meta.json` 缺 `warmup_days`
+  同一处理）。
+
+#### 六、新纪律
+
+75. **`NaN` 与 `null` 是两个不同的「缺」。** polars 里 `is_not_null()` 对 `NaN` 返回 true。
+    凡写「有值 / 覆盖率 / 缺头」判据，数值列一律 `is_finite()`（pandas 用 `notna()`），
+    并且**必须用一份已知缺头的真实数据把判据校准一次**——本次朴素版本恒报 0，就是没校准。
+76. **参数有默认值 ≠ 默认值对所有输入都够。** 窗口类默认值（warmup / lookback）的验收物是
+    **运行期自检 + 可见告警 + 产物字段**，不是文档里的一句话。凡「按窗口长度算的读数」，
+    都要能回答「这次窗口够吗」，并把答案留在产物里。
+
+#### 七、回归
+
+`tests/test_qweave_warmup.py` 新增 `TestHeadLagSelfCheck`（6 项）：
+
+- `test_warmed_frame_has_no_lag`：已预热帧 → `max_lag==0` 且不告警；
+- `test_detects_per_factor_lags_and_warns`：三因子分别缺 0 / 1 / 全列 → `short_count==2`、
+  `max_lag==4`、排序按缺头降序、stderr 含「缺陷 FJ」「2/3」「warmup_days」；
+- `test_lag_is_per_date_not_per_row`：同一日一个 code 有值、一个 code 无值 ⇒ 不算缺头
+  （截面只要有人就够算 IC）；
+- `test_missing_factor_column_is_ignored`；
+- `test_nan_counts_as_missing`：`null_count()==0` 但前两行是 NaN ⇒ 仍判 2 天（纪律 75 的守卫）；
+- `test_stats_land_in_meta_and_payload`：调用点 + `meta.json` + 响应三处接线（纪律 59/60）。
+
+`tests/test_qweave_warmup.py + test_cli_flags_wired.py + test_backtest_router_knobs.py +
+test_walkforward_knobs.py` 共 **31 项通过**。
