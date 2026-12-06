@@ -16166,3 +16166,58 @@ EM/EJ 的换算错误；②`report.py` / `judgement_resolution` 里是否有第�
 
 **复现**：`artifacts\_tmp\probe_en_basis.py`（四窗 raw/qfq A/B，~3 分钟）、
 `probe_el_event.py` / `debug_el_sell.py`（事件引擎 A/B 与卡死定位）。
+
+---
+
+## §70.66 缺陷 EO：`is_st` / `adjfactor` 的第三、第四条链路（2026-12-06）
+
+缺陷 EN 把引擎面板的主链路改成 `raw + adjfactor + is_st`，但**同一份素材还有两条旁路**，
+它们各自缺一列，缺口方向都指向同一个老缺陷 ED（ST 用 10% 判涨跌停 ⇒ 超额偏乐观 6.0~14.5pp）：
+
+| 链路 | 触发条件 | 修前缺什么 | 后果 |
+|---|---|---|---|
+| `core.cne_reader.load_stock_daily` | `QUANT_USE_CNE=1`（默认关，但代码注释写「口径已验证一致」） | **`is_st`** | 引擎打一行告警后按板块 10% 判 ST 涨跌停 ⇒ 回到 ED 老口径 |
+| `core.data._load_panel_precomputed` | `artifacts/panel/panel.parquet` 回退 | `is_st`（且**可能**带 `adjfactor`） | 同上；若带因子而价格已前复权 ⇒ 企业行为**双算**（纪律㊹） |
+| `core.data._load_panel_pg`（DuckDB `panel` 表，`_finalize_panel_df`） | 死代码，`_load_panel_impl` 不再路由到它 | `is_st` + `adjfactor` | 只记录，不修（防止将来有人接回去） |
+
+**根因不是「写漏一列」，是「补齐素材」这段逻辑把 OHLCV 之外的列按名字逐个列举**：
+`cne_reader` 的 `fields = [c for c in ("ts_code","date","turnover","adj_factor") if c in wide.columns]`
+—— `daily_bars` 只有纯 OHLCV，宽表里明明有 `is_st`（`cnequity.py:1377-1401` 无条件重写），
+但因为没在列举清单里，就永远不会被带出。**这正是缺陷 ED 的第 5 处触发点**（第 4 处是
+`panel_schema.alpha_panel_to_engine_frame`，已在 ED 里修）。纪律㊷「并行实现要横扫」的
+第二次实际命中：EC/EL/ED 每一处修完都必须问一句「**还有哪条链路在拿同一份素材、只差一列**」。
+
+**修复**：
+
+1. `cne_reader.load_stock_daily`：`fields` 清单补 `is_st`，并从 `pdf` 里同步剔除同名旧列再 merge；
+   文档字符串写明「缺 `is_st` 时引擎会告警并退回 10% 判限，不会静默」。
+2. `_load_panel_precomputed`：`is_st` 有就透传（`int8`）；`adjfactor` **有就丢弃并打印警告**
+   ——这条路径是前复权刻度，纪律㊹ 明确禁止「因子与已复权价格共存」。
+3. `_finalize_panel_df` 不动（死代码），记进本表防止被接回主路径时静默。
+
+**取证（口径守卫：同窗口、同 `adj`，只比两条链路的同一批 `(code, date)`）**：
+
+| 项 | 修前（CNE 链路） | 修后 |
+|---|---|---|
+| `is_st` 是否存在 | **无**（引擎告警 + 10% 判限） | 有 |
+| 全市场 `2025-06-01~07-31` ST 占比 | — | **2.65%**（10,307 / 389,079 行） |
+| 对照 pg 链路 ST 占比 | — | **2.91%**（10,307 / 354,009 行；行数差来自 `codes=None` 时的板块过滤差异，ST **行数完全相同**） |
+| 配对行数 | — | **354,008** |
+| `close` / `adjfactor` / `is_st` 最大绝对差 | — | **0.000e+00 / 0.000e+00 / 0.000e+00**，`n_diff = 0` |
+
+⇒ 两条链路现在**逐位同刻度**，`QUANT_USE_CNE` 这个开关不再改变结果。**没有改默认值**：
+`QUANT_USE_CNE` 仍默认关，`_load_panel_pg_parquet` 仍默认 `adj="raw"`；本缺陷修的是
+「切开关就换口径」这类不可见分叉。
+
+**新纪律㊻**：修完任意一处口径缺陷，扫的不只是「还有谁调用同一个函数」，还要扫
+**「还有谁在用同一份素材拼面板」**——判据是「这条路径输出列少了几列」。少一列不会报错、
+不会中断，只会让引擎降级并**照旧给出一个像样的数字**，这是本仓库最贵的一类静默错误
+（ED/EL/EN/EO 四条同型）。
+
+**回归**：`tests/test_panel_price_basis.py` 加 2 项（CNE 链路带 `is_st` 且 raw 带 `adjfactor`；
+前复权回退面板留 `is_st`、丢 `adjfactor`），该文件现 8 项；连同
+`test_engine_corporate_actions` / `test_event_engine_corporate_actions` /
+`test_event_engine_bench_basis` / `test_engine_bench_basis` / `test_engine_st_mask` /
+`test_panel_schema` 共 **38 passed**。
+
+**复现**：`artifacts\_tmp\probe_eo_links.py`（全市场 2 个月，pg vs CNE 双链路逐位对撞）。
