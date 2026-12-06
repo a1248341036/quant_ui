@@ -554,7 +554,13 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 # 口径与现金支路一致（买 (1+sl+spr)、卖 (1−sl−spr)）。
                 raw = raw - buy * (buy_cost + transfer_fee + _side_cost) - sell * (
                     sell_rate_here + transfer_fee + _side_cost)
-                sold_codes = [codes_used[k] for k in np.where((hold > 0) & (new_hold <= hold))[0] if hold[k] > 0]
+                # 缺陷 GB（§70.104）：修前是 `(hold > 0) & (new_hold <= hold)` ⇒
+                # **每一只持有中的票每天都被列进 sold**（减仓、不动、以及「只是没
+                # 加仓」全算），只有当天被加仓的那几只被排除。现金支路的 `sold` 来自
+                # `executed.sold_codes`（真实卖出），两支路口径必须一致；否则
+                # 「日均换出 N 只」这类读数会退化成「持仓名数」（scripts/probe_trade_cost.py
+                # 直接读这一列）。`bought` 是 `new_hold > hold`，卖出对称取 `new_hold < hold`。
+                sold_codes = [codes_used[k] for k in np.where((hold > 0) & (new_hold < hold))[0]]
                 bought_codes = [codes_used[k] for k in np.where(new_hold > hold)[0]]
                 trades.append({
                     "date": dates[t],
