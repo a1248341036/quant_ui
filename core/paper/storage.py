@@ -68,6 +68,12 @@ PAPER_CALIBER_KEYS: tuple[str, ...] = (
     # 模拟盘照买。这是纪律 145 的第三次命中（收窄必须同时存在于读数链路与下单链路），
     # 与 HF/GJ 同族：登记进口径表才可能被 `risk_caliber()` 报出来（纪律 123）。
     "price_ceiling",
+    # 缺陷 HV（§70.145）：**硬换手上限**。页面 `BacktestRequest.max_swaps` 有入口、
+    # 门禁 `bt_kwargs` 有透传、`engine_gate._RESULT_AFFECTING` 把它列进「会改读数」的
+    # 名单，而模拟盘这条链路**连入口都没有**（账户存档写了也不生效）⇒ 纪律 63「有值 ≠
+    # 生效」的又一次命中。注意它不是「省钱旋钮」：`=1` 等于冻结组合（§70.39，超额
+    # −15.5~−25.5pp），所以这条差异必须能被 `risk_caliber()` 报出来（纪律 123）。
+    "max_swaps",
 )
 
 # 回测页/交付门禁的参照口径（唯一真源在 trading_config，不在这里重写字面量）。
@@ -88,6 +94,9 @@ BACKTEST_REFERENCE_CALIBER: dict[str, Any] = {
     # 缺陷 HU（§70.144）：选股池价格上界，参照 = 页面/门禁的默认（HS 之后 10.0 元）。
     # 真源只有 `trading_config.GATE_PRICE_CEILING`，这里不重写字面量（纪律 116）。
     "price_ceiling": float(trading_config.GATE_PRICE_CEILING),
+    # 缺陷 HV（§70.145）：页面/门禁的硬换手上限默认 0（= 不限），真源
+    # `trading_config.GATE_MAX_SWAPS`（FB/FY 同一条纪律：口径数字只活在配置中心）。
+    "max_swaps": int(trading_config.GATE_MAX_SWAPS),
 }
 
 # 生产（ML 组合）链路的参照口径（缺陷 HI，§70.134）：只登记**与页面/门禁默认刻意不同**
@@ -113,6 +122,10 @@ DEFAULT_RISK = {
     # 与 GI 同一条理由——改默认会重写已发出的历史成交。新账户由
     # `NEW_ACCOUNT_RISK_CALIBER` 写成量产口径 10.0，旧账户重放逐位不变。
     "price_ceiling": 0.0,
+    # 缺陷 HV（§70.145）：**默认 0 = 引擎 dataclass 默认（不限换手）**，与 GI/HU
+    # 同一条理由——改默认会重写已发出的历史成交。新账户由
+    # `NEW_ACCOUNT_RISK_CALIBER` 写成 `GATE_MAX_SWAPS`（当前也是 0），旧账户逐位不变。
+    "max_swaps": 0,
     "max_weight": 0.5,
     # 策略仓位（占账户总资产比例），剩余部分留现金/货基。
     # 这是唯一被实证有效的回撤控制手段：2026-11-29 实测 5 类内部择时门

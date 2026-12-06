@@ -507,6 +507,11 @@ def _run_one_factor(
             # 调用点里 ETF 一律传 0.0（`req.price_ceiling if not _is_etf(...) else 0.0`）
             # ⇒ 这里必须与页面同口径，不自己发明。
             price_ceiling=0.0 if is_etf else float(caliber["price_ceiling"]),
+            # 缺陷 HV（§70.145）：硬换手上限。页面/门禁都有入口，模拟盘没有 ⇒
+            # 账户存档里写 `max_swaps` 静默无效（纪律 63）。它不是省钱旋钮：
+            # `=1` 等于冻结组合（§70.39 两窗超额 −25.52/−15.50pp），所以必须可从
+            # 账户配置、且差异要能被 `risk_caliber()` 报出来。
+            max_swaps=int(caliber["max_swaps"]),
             weight_band=(float(risk["weight_band"])
                          if risk.get("weight_band") is not None else 0.15),
             position_scale=resolve_position_scale(risk),
