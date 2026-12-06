@@ -123,6 +123,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\start_backend_with_s
 # 盲测段因子重测（默认 2026-01-01 起；盲测段是唯一诚实样本外，此命令是其正式用途）
 .venv\Scripts\python.exe scripts\blind_test_factors.py
 
+# 两个 run 的口径/读数做差并判读「能不能同表比」（§70.151；退出码 0=可比，2=口径不同）
+.venv\Scripts\python.exe scripts\diff_run_caliber.py <runA> <runB>   # --list 列最近的 run
+
 # ML 组合训练 + 门禁（默认命令，2026-11-22 起 gate 固定 --gate-amount-q 0）
 .venv\Scripts\python.exe scripts\train_ml_composite.py --eval-mode tuning --isolation strict ^
   --modes technical fundamental --scheme ml --model both --label-days 5 ^
@@ -250,7 +253,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（24.1k 行，§1–§70.150）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（24.3k 行，§1–§70.151）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值

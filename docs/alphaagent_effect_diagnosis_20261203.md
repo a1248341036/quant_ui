@@ -24307,3 +24307,65 @@ for _k, _v in eval_params.items():
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **IA** | `gate["ruler"]` 的引擎旋钮是七行手写（GG/HD/HS/GK/GN/EC 各补一次），新增旋钮不会自动进归档，而 rollup/统计脚本读的是 ruler | 已修：从 `eval_params` 派生（只补缺键、保 `bench_basis_cash` 别名）+ AST 结构守卫；`tests/test_engine_gate_eval_params.py` 9 项、门禁相关 81 项全绿 |
+
+## §70.151 提升项：run 口径对比器（`scripts/diff_run_caliber.py`，2026-12-12）
+
+### 一、缺口
+
+§70.62 立了规矩「跨口径不得同表、不得换算」，DL/CY/GN 也陆续把 `ruler` /
+`eval_params` / `bench_metrics` / `thresholds` 写进了每份 `report.json` 的 `gate` 段
+（corpus 里 96 份都带齐）。但**没有工具把它们读出来做差**：
+
+- 判读「哪个 run 更好」仍然靠肉眼比对 `run_id` 与记忆；
+- 「A 的 +43.9% vs B 的 −17.2%」这种对比里，两边的 `top_n` / `amount_q` /
+  `selection_mode` / 裁决窗口全不一样，**符号差异主要来自口径，不来自策略**；
+- 存量 run 有些根本没写 `eval_params`（CY 之前的），得让人一眼看出来「这个键是缺的，
+  不是等于 0」（纪律 134）。
+
+成熟项目里这是标准能力（MLflow `runs compare`、qlib `recorder`），本项目一直缺。
+
+### 二、工具
+
+```
+.venv\Scripts\python.exe scripts\diff_run_caliber.py <runA> <runB>
+.venv\Scripts\python.exe scripts\diff_run_caliber.py --list
+```
+
+按段做差并给**判读**（规则只实现一份，在 `verdict()`）：
+
+| 差异出现在 | 结论 | 允许的动作 |
+|---|---|---|
+| `ruler` 或 `eval_params` | **口径不同** | 可记录，**不可同表、不可换算** |
+| 只有 `thresholds` | 口径同、判定线不同 | 读数可直接比，`passed` 不可直接比 |
+| 只有 `metrics` / `bench_metrics` | 口径同 | 读数差异就是结论 |
+
+退出码 `0` = 可直接比，`2` = 口径不同，`1` = 输入有问题 ⇒ 能直接进 CI 与脚本。
+
+### 三、首跑读数（现成两个 run，只读共享工作区的 `artifacts/`）
+
+```
+A = 20261206_121740   B = 20261206_172139
+[eval_params] 5 处不同: amount_q A=— B=0 · selection_mode top_pct/top_n ·
+              selection_pct 0.004/0.001 · top_n 5/10 · window_start 2023-01-30/2024-07-01
+[ruler]      14 处不同: amount_q 0.2/0 · bench_annual −0.0137/0.7143 · …
+[metrics]    12 处不同: excess_annual −6.04%/−17.24% · nav_days 469/124 · …
+```
+
+三条立刻可见的事实：
+
+1. **`excess_annual` 一个 −6% 一个 −17%，但两边的 `top_n`（5 vs 10）、`amount_q`
+   （0.2 vs 0）、**裁决窗口**（1.9 年 vs 0.5 年）全都不同 ⇒ 这两个数字的差**不能归因于策略**，
+   也不能相减。以前这种对比会直接进「哪个模型更好」的判断。
+2. **`A` 的 `eval_params` 缺 `amount_q` 而同 run 的 `ruler.amount_q=0.2`** ——
+   正是 CY 之前的老 run；工具把它显示成 `—`（缺键）而不是 `0`（值），
+   避免把「没记录」读成「口径是 0」。
+3. 同一 run 里 `ruler` 已经有 14 个键、`eval_params` 只有 5 个 —— 这就是缺陷 IA
+   （`ruler` 手挑）与 HY（`eval_params` 派生）在存量数据上的痕迹；修完 IA 之后
+   新 run 的这两个段应当键集趋同。
+
+### 四、纪律
+
+- **160**：**口径字段落了库 ≠ 口径可对比**。凡「写了口径」的系统，必须同时给一个
+  「读出来做差并判读」的入口，否则口径字段只是安慰剂——判读照样靠记忆。
+- **161**：对比工具**必须给结论而不是给表**。只说「这 14 个键不同」等于把判断推回给人；
+  工具要直接说「口径不同 ⇒ 禁止同表」，退出码也要能表达这一点。
