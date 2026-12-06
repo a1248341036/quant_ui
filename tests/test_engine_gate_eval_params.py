@@ -174,3 +174,35 @@ def test_hand_picked_list_is_gone() -> None:
     assert "_RESULT_AFFECTING" not in names
     src = GATE.read_text(encoding="utf-8")
     assert "eval_params = build_eval_params(" in src
+
+
+def test_ruler_engine_knobs_are_derived_too() -> None:
+    """结构回归（缺陷 IA）：`ruler` 的引擎旋钮也必须从 `eval_params` 派生。
+
+    修前 ruler 是逐个 `_ruler["exclude_st"] = ...` 手写的（GG/HD/HS/GK/GN 各补一次），
+    于是「新增一个改可买集合/改读数的旋钮」时 eval_params 有、ruler 没有，
+    而 rollup 与统计脚本读的是 ruler。守的是同一个纪律 102。
+    """
+    tree = ast.parse(GATE.read_text(encoding="utf-8"))
+    funcs = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "run_engine_gate"]
+    assert funcs, "run_engine_gate 不见了"
+    derived = False
+    for node in ast.walk(funcs[0]):
+        if not isinstance(node, ast.For):
+            continue
+        it = node.iter
+        if not (
+            isinstance(it, ast.Call)
+            and isinstance(it.func, ast.Attribute)
+            and it.func.attr == "items"
+            and isinstance(it.func.value, ast.Name)
+            and it.func.value.id == "eval_params"
+        ):
+            continue
+        # 循环体里必须真的往 _ruler 里写（可能嵌在 if 里，逐层展开）
+        for stmt in ast.walk(node):
+            if isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Subscript):
+                tgt = stmt.targets[0].value
+                if isinstance(tgt, ast.Name) and tgt.id == "_ruler":
+                    derived = True
+    assert derived, "ruler 的引擎旋钮又回到手挑写法了（应从 eval_params 派生）"
