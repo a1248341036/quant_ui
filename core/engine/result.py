@@ -14,6 +14,22 @@ from .factors import (
 from ..metrics import compute_excess_metrics, compute_metrics, drawdown_series
 
 
+def _risk_return_matrix(cfg, prep: dict):
+    """风险模型用的日收益矩阵：与 `simulate` 的净值估值边界一致（缺陷 EJ 同型）。
+
+    - 现金/整手支路（`use_cash`）且 `bench_basis_cash == "close"`（默认）⇒ c2c；
+    - 其余（权重连续支路按 o2o 复利）⇒ o2o。
+
+    旧实现无条件喂 `o2o`：现金支路的 `nav` 是收盘估值，而协方差吃的是「今日开盘 →
+    次日开盘」，日内腿错开一天，特异性方差与因子协方差都错位。
+    """
+    use_cash = bool(prep.get("use_cash", True))
+    bench_close = str(getattr(cfg, "bench_basis_cash", "close") or "close").strip().lower() == "close"
+    if use_cash and bench_close:
+        return prep["c2c"]
+    return prep["o2o"]
+
+
 def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
     """阶段 4 收尾:预热段切片、指标、持仓表、风险归因与结果字典。"""
     profile = prep["profile"]
@@ -21,7 +37,6 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
     codes_used = prep["codes_used"]
     dates = prep["dates"]
     K = prep["K"]
-    o2o = prep["o2o"]
     start_ts = prep["start_ts"]
     start_idx = prep["start_idx"]
     exec_set = prep["exec_set"]
@@ -94,7 +109,12 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
     if _X_risk is not None:
         from ..risk_model import (covariance_from_exposures,
                                  portfolio_risk_attribution)
-        _, factor_cov, spec_var = covariance_from_exposures(_X_risk, o2o)
+        # 风险归因的收益坐标必须与净值同边界（缺陷 EJ 的同型漏项）：现金/整手支路
+        # 的 `nav` 按 close 估值 ⇒ 协方差取收盘对收盘 `c2c`；权重连续支路按 `o2o`
+        # 复利 ⇒ 那里仍用 `o2o`。口径写在 `_risk_return_matrix` 里，与
+        # `simulate._bench_close` 的判据逐字一致。
+        risk_rets = _risk_return_matrix(cfg, prep)
+        _, factor_cov, spec_var = covariance_from_exposures(_X_risk, risk_rets)
         last_w = np.zeros(K)
         for c, v in last_holdings.items():
             last_w[codes_used.index(str(c))] = v

@@ -22,13 +22,20 @@ def _winsorize(mat: np.ndarray, lo: float = -3.0, hi: float = 3.0) -> np.ndarray
 
 
 def _standardize(mat: np.ndarray) -> np.ndarray:
-    """横截面 z-score（按行=日期）。全 NaN 行保留 NaN。"""
+    """横截面 z-score（按行=日期）。全 NaN 行保留 NaN。
+
+    **缺陷 EW（2026-12-06 已修）**：原实现把样本标准差又除了一次 `cnt`：
+    `sd = sqrt(sq/(cnt-1)) / cnt` ⇒ 截面 z 被放大 **cnt 倍**（2000 名时 std = 2000、
+    5000 名时约 5000 倍），紧接着 `_winsorize(±3)` 把 **99.85%** 的格子压成 ±3
+    ⇒ 暴露矩阵退化成三值变量，
+    风格/行业暴露的全部截面信息被丢掉，`neutralize` 与风险归因都建在这个残骸上。
+    """
     cnt = np.sum(~np.isnan(mat), axis=1, keepdims=True)
     s = np.nansum(np.where(np.isnan(mat), 0.0, mat), axis=1, keepdims=True)
     mu = np.divide(s, cnt, out=np.full_like(s, np.nan), where=cnt > 0)
     sq = np.nansum(np.where(np.isnan(mat), 0.0, (mat - mu) ** 2), axis=1, keepdims=True)
-    sd = np.divide(np.sqrt(sq / np.maximum(cnt - 1, 1.0)),
-                   cnt, out=np.full_like(sq, np.nan), where=cnt > 1)
+    sd = np.sqrt(np.divide(sq, np.maximum(cnt - 1.0, 1.0),
+                           out=np.full_like(sq, np.nan), where=cnt > 1))
     sd[sd < 1e-12] = 1.0
     return (mat - mu) / sd
 
