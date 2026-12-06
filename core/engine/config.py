@@ -195,6 +195,17 @@ class BacktestConfig:
     #   只作用于股票腿；ETF（免征印花税）与场外基金（申赎费阶梯）不受影响。
     #   回退：显式传 statutory_stamp_duty=False，或显式钉一个 sell_cost 值。
     statutory_stamp_duty: bool = True
+    # ── 法定费用分解（缺陷 EZ 正解，2026-12-06 新增，默认 True）──
+    # statutory_fee_split：True 时把单边费用拆成**三个独立法定项**再相加 ——
+    #   佣金 `max(金额×佣金率, min_commission)` + 印花税 `金额×当日税率`（仅卖出）
+    #   + 过户费 `金额×TRANSFER_FEE`（双向）。
+    #   旧实现 `_fee(金额, 全价费率) = max(金额×全价费率, min_commission)` 把三项
+    #   合成一个费率再套最低额，而**印花税与过户费都没有最低额** ⇒ 小额卖出单被少收，
+    #   净值被系统性高估（四窗实测 0.39~1.40pp/年）。过户费此前完全不在模型里。
+    #   只作用于股票腿（ETF 免印花税、无过户费；场外基金走申赎费阶梯）；
+    #   且必须与 statutory_stamp_duty=True 同时成立（分解要用逐日印花税分量）。
+    #   回退：显式传 statutory_fee_split=False 即回到 2026-12-06 的合并口径。
+    statutory_fee_split: bool = True
 
 
 def run_backtest_config(cfg: BacktestConfig) -> dict:
@@ -280,6 +291,7 @@ def run_backtest(
     adjust_corporate_actions: bool = True,
     bench_basis_cash: str = "close",
     statutory_stamp_duty: bool = True,
+    statutory_fee_split: bool = True,
 ) -> dict:
     """事件驱动回测：T+1、一手 100 股、费用、可承载性过滤。
 
@@ -368,5 +380,6 @@ def run_backtest(
         adjust_corporate_actions=bool(adjust_corporate_actions),
         bench_basis_cash=str(bench_basis_cash or "close"),
         statutory_stamp_duty=bool(statutory_stamp_duty),
+        statutory_fee_split=bool(statutory_fee_split),
     )
     return run_backtest_config(cfg)

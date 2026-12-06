@@ -128,7 +128,11 @@ def _rate(sell: dict) -> float:
 
 
 def test_engine_charges_schedule_by_trade_date() -> None:
-    """同一次回测里跨越减半日：之前按万12.5、之后按万7.5（佣金+印花税）。"""
+    """同一次回测里跨越减半日：之前按万12.5+过户费、之后按万7.5+过户费。
+
+    注：缺陷 EZ（§70.77）修好后，每元卖出额外含 0.001% 过户费（双向），
+    因此全价从 0.00125/0.00075 变为 0.00126/0.00076——印花税分量的**差额**不变。
+    """
     sells = _run(statutory=True)
     assert sells, "合成面板必须产生至少一笔卖出"
 
@@ -137,9 +141,9 @@ def test_engine_charges_schedule_by_trade_date() -> None:
     assert before and after, [t["date"] for t in sells]
 
     for t in before:
-        assert _rate(t) == pytest.approx(0.00125, abs=1e-9), t["date"]
+        assert _rate(t) == pytest.approx(0.00126, abs=1e-9), t["date"]
     for t in after:
-        assert _rate(t) == pytest.approx(0.00075, abs=1e-9), t["date"]
+        assert _rate(t) == pytest.approx(0.00076, abs=1e-9), t["date"]
 
 
 def test_legacy_flat_rate_reproducible() -> None:

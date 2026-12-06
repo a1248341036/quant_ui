@@ -127,6 +127,8 @@ def _prepare_backtest(cfg) -> dict:
         getattr(cfg, "adjust_corporate_actions", False))
     statutory_stamp_duty = bool(
         getattr(cfg, "statutory_stamp_duty", True))
+    statutory_fee_split = bool(
+        getattr(cfg, "statutory_fee_split", True))
     selection_mode = cfg.selection_mode
     selection_pct = cfg.selection_pct
     min_positions = cfg.min_positions
@@ -279,8 +281,23 @@ def _prepare_backtest(cfg) -> dict:
     # （2023-08-28 由万10 减半至万5），而 SELL_COST 一直是一个常数全价（万12.5）
     # ⇒ 2023-08-28 之后每 1 元卖出多扣 0.0005。只在股票腿、调用方没显式钉死费率、
     # 且开关打开时按日期解析；否则 sell_cost 保持标量，与 2026-12-06 之前逐位相同。
+    #
+    # 法定费用分解（缺陷 EZ）：佣金 / 印花税 / 过户费是**三个独立法定项**，
+    # 而引擎把三项合成一个费率再套「单笔最低 5 元」⇒ 印花税没有最低额却被兜住、
+    # 过户费根本没进模型。⇒ 分解口径要额外带出 `sell_commission` / `stamp_duty` /
+    # `transfer_fee` 三个分量；任一缺失时执行器退回合并口径（逐位等于旧行为）。
+    sell_commission = None
+    stamp_duty = None
+    transfer_fee = 0.0
+    sell_cost_base = sell_cost          # 调用方原始入参（哨兵语义要用它，不能被覆写）
     if profile.asset_type == "stock" and statutory_stamp_duty:
-        sell_cost = trading_config.sell_cost_series(dates, sell_cost)
+        sell_cost = trading_config.sell_cost_series(dates, sell_cost_base)
+        # 分解只对「按法定日程解析」的那条路生效：调用方显式钉死费率时
+        # （`sell_cost_series` 原样返回标量）保持合并口径，逐位等于旧行为。
+        if statutory_fee_split and isinstance(sell_cost, np.ndarray):
+            sell_commission = trading_config.SELL_COMMISSION
+            stamp_duty = trading_config.stamp_duty_series(dates, sell_cost_base)
+            transfer_fee = trading_config.TRANSFER_FEE
     T, K = close.shape
     if T < 5:
         raise ValueError("数据区间太短")
@@ -388,6 +405,8 @@ def _prepare_backtest(cfg) -> dict:
         "profile": profile, "spread_bps": spread_bps,
         "min_commission": min_commission, "buy_cost": buy_cost,
         "sell_cost": sell_cost, "start_ts": start_ts, "end_ts": end_ts,
+        "sell_commission": sell_commission, "stamp_duty": stamp_duty,
+        "transfer_fee": transfer_fee,
         "cal": cal, "close": close, "open_": open_, "turnover": turnover,
         "am20": am20, "turn20": turn20, "high": high, "low": low,
         "volume_w": volume_w, "codes_used": codes_used,

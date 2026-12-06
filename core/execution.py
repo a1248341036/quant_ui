@@ -52,6 +52,9 @@ class _CashExecutionAdapter:
         min_commission: float = 0.0,
         impact_coef: float = 0.0,
         impact_vol: float = 0.02,
+        commission_rate: float | None = None,
+        stamp_duty=None,
+        transfer_fee: float = 0.0,
     ) -> None:
         self.codes = codes
         self.open_mat = open_mat
@@ -73,6 +76,19 @@ class _CashExecutionAdapter:
         # impact_coef=0 时关闭；impact_vol 为代表性日波动率（默认2%）。
         self.impact_coef = max(float(impact_coef), 0.0)
         self.impact_vol = max(float(impact_vol), 1e-6)
+        # 法定费用分解（缺陷 EZ / §70.77）：佣金、印花税、过户费是**三个独立法定项**。
+        # commission_rate 非 None ⇒ 打开分解：佣金按 max(金额×佣金率, 最低佣金) 兜底，
+        # 印花税（卖出单边、逐日法定税率）与过户费（双向）**另加**，都不受最低额约束。
+        # 为 None ⇒ 退回合并口径 `max(金额×全价费率, 最低佣金)`，与 2026-12-06 之前逐位相同
+        # （ETF/场外基金腿、显式钉死费率的调用方都走这条路）。
+        self.commission_rate = None if commission_rate is None else float(commission_rate)
+        self.stamp_duty = stamp_duty          # None / 标量 / 与 dates 等长的逐日数组
+        self.transfer_fee = max(float(transfer_fee), 0.0)
+
+    @property
+    def fee_split(self) -> bool:
+        """是否走法定分解（佣金 + 印花税 + 过户费三项，缺陷 EZ）。"""
+        return self.commission_rate is not None
 
     def _impact(self, trade_value: float, adv_value: float | None) -> float:
         """按本单金额占20日均成交额的比例返回冲击率（小数）。"""
@@ -85,6 +101,46 @@ class _CashExecutionAdapter:
 
     def _fee(self, amount: float, rate: float) -> float:
         return max(amount * rate, self.min_commission) if amount > 0 else 0.0
+
+    def _duty_at(self, exec_idx: int) -> float:
+        """该执行日的印花税率（标量 / 逐日数组 / None ⇒ 0）。"""
+        sd = self.stamp_duty
+        if sd is None:
+            return 0.0
+        if isinstance(sd, np.ndarray):
+            idx = int(exec_idx)
+            if idx < 0 or idx >= len(sd):
+                print(f"警告: stamp_duty 逐日数组越界（exec_idx={idx}, len={len(sd)}），"
+                      f"按最后一档计费")
+                idx = min(max(idx, 0), len(sd) - 1)
+            return float(sd[idx])
+        return float(sd)
+
+    def buy_fee(self, amount: float) -> float:
+        """买入费用。分解口径 = 佣金（含最低额兜底）+ 过户费。
+
+        买入侧没有印花税；未打开分解时退回 ``max(金额×buy_cost, 最低佣金)``。
+        """
+        if amount <= 0:
+            return 0.0
+        if not self.fee_split:
+            return self._fee(amount, self.buy_cost)
+        return max(amount * self.buy_cost, self.min_commission) + amount * self.transfer_fee
+
+    def sell_fee(self, amount: float, exec_idx: int) -> float:
+        """卖出费用。分解口径 = 佣金（含最低额兜底）+ 印花税 + 过户费。
+
+        缺陷 EZ（§70.77）：旧口径把三项**合并成一个费率**再套最低佣金
+        ``max(金额×全价费率, 最低佣金)``，而法定印花税与过户费都**没有最低额**
+        ⇒ 小额卖出单被少收（引擎默认口径四窗实测 0.4~1.4pp/年）。
+        """
+        if amount <= 0:
+            return 0.0
+        if not self.fee_split:
+            return self._fee(amount, self.sell_rate(exec_idx))
+        duty = self._duty_at(exec_idx)
+        return (max(amount * self.commission_rate, self.min_commission)
+                + amount * (duty + self.transfer_fee))
 
     def sell_rate(self, exec_idx: int) -> float:
         """取该执行日的卖出全价费率（标量费率或逐日数组）。
@@ -129,7 +185,7 @@ class _CashExecutionAdapter:
                 continue
             px = float(self.open_mat[exec_idx, k]) * (1.0 - self.slippage - self.spread)
             amount = shares * px
-            fee = self._fee(amount, self.sell_rate(exec_idx))
+            fee = self.sell_fee(amount, exec_idx)
             result.cash += amount - fee
             result.positions.pop(k)
             result.sell_amount += amount
@@ -207,7 +263,7 @@ class StockExecutionAdapter(_CashExecutionAdapter):
                                   if np.isfinite(self.am20_mat[signal_idx, k]) else None)
             px *= (1.0 - impact)
             amount = shares * px
-            fee = self._fee(amount, self.sell_rate(exec_idx))
+            fee = self.sell_fee(amount, exec_idx)
             result.cash += amount - fee
             result.sell_amount += amount
             result.positions.pop(k)
@@ -262,7 +318,7 @@ class StockExecutionAdapter(_CashExecutionAdapter):
                                       if np.isfinite(self.am20_mat[signal_idx, k]) else None)
                 px *= (1.0 - impact)
                 amount = shares_sell * px
-                fee = self._fee(amount, self.sell_rate(exec_idx))
+                fee = self.sell_fee(amount, exec_idx)
                 result.cash += amount - fee
                 result.sell_amount += amount
                 # 差额按整手向下且目标权重 > 0，卖出股数严格小于持仓股数，
@@ -365,7 +421,7 @@ class StockExecutionAdapter(_CashExecutionAdapter):
                 })
                 continue
             shares = lots * self.lot_size
-            fee = self._fee(shares * px, self.buy_cost)
+            fee = self.buy_fee(shares * px)
             amount = shares * px
             result.cash -= amount + fee
             result.buy_amount += amount

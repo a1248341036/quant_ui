@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**125 个缺陷编号**、**24 条复核问**。
+当前收录：**126 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -131,21 +131,22 @@
 | **EH** | resolution_stats 的 σ 是「几何年化 ÷ 算术夏普」，混合口径把 z 放大 3.5 倍（2026-12-06，已修） | — | [:L15553](alphaagent_effect_diagnosis_20261203.md#L15553) |
 | **EI** | ridge 腿被「全特征有限」规则饿死，--model both 实际是 96% 手 LGBM（2026-12-06 已修） | — | [:L15620](alphaagent_effect_diagnosis_20261203.md#L15620) |
 | **EJ** | 基准取「开盘对开盘」而净值取「收盘对收盘」——超额 σ 被撑大 2.27 倍、z 被压掉一半（2026-12-06，已修） | — | [:L15773](alphaagent_effect_diagnosis_20261203.md#L15773) |
-| **EK** | 事件驱动引擎（core/event_engine/runner.py）的基准是开盘对开盘，而它的净值按收盘估值——EJ 的第二处；回测页 / 聚宽复现 / 模拟盘的超额口径同错（2026-12-06，已修） | — | [:L15991](alphaagent_effect_diagnosis_20261203.md#L15991) |
-| **EL** | 事件驱动引擎完全没有企业行为处理（core/event_engine/ 内 adjfactor 零命中）——除权除息跳空被当成真实亏损，EC 的同型未修点（2026-12-06，已修，见 §70.65） | — | [:L15992](alphaagent_effect_diagnosis_20261203.md#L15992) |
-| **EM** | 除权除息记账的基准侧把「收益率」与「调整倍数」直接相乘（ret·r），事件日误差恒为 r−1（4/4 窗单向、HAC t +2.90~+6.51），基准被系统性低估/高估，组合层超额被压低 1.9~4.8pp（2026-12-06，已修） | — | [:L16049](alphaagent_effect_diagnosis_20261203.md#L16049) |
-| **EN** | 引擎面板（core.data.load_panel）默认前复权且 _finalize_stock_df 丢掉 adjfactor/is_st ⇒ EC/EL/ED 在 UI 回测路径上静默失效、且价格不是可交易价（整手/最小额 feasibility 错 3 倍）、不可复现；两条链路数字不可比（2026-12-06，已修） | — | [:L16144](alphaagent_effect_diagnosis_20261203.md#L16144) |
-| **EO** | is_st / adjfactor 的第三、第四条链路（2026-12-06） | — | [:L16172](alphaagent_effect_diagnosis_20261203.md#L16172) |
-| **EP** | Brinson 归因的两处口径错误（位置错位 + 未复权收益）（2026-12-06） | — | [:L16305](alphaagent_effect_diagnosis_20261203.md#L16305) |
-| **EQ** | is_st 在 2018–2024 全为 0，ED 的 5% 判限在 UI 链路上整体空转 | — | [:L16225](alphaagent_effect_diagnosis_20261203.md#L16225) |
-| **ER** | 模拟盘持仓股数不含企业行为，与净值口径互斥（2026-12-06） | — | [:L16387](alphaagent_effect_diagnosis_20261203.md#L16387) |
-| **ES** | 场外基金净值的分红/折算跳空被当成真实亏损（2026-12-06） | — | [:L16443](alphaagent_effect_diagnosis_20261203.md#L16443) |
-| **ET** | 基金执行器签名漂移，整条场外基金回测 100% 不可用（2026-12-06） | — | [:L16534](alphaagent_effect_diagnosis_20261203.md#L16534) |
-| **EU** | 前瞻收益用未复权价，IC/分组价差被企业行为污染（2026-12-06） | — | [:L16603](alphaagent_effect_diagnosis_20261203.md#L16603) |
-| **EV** | 引擎内置因子用未复权价，动量/波动/突破因子被 ex-date 跳空污染（2026-12-06） | — | [:L16717](alphaagent_effect_diagnosis_20261203.md#L16717) |
-| **EW** | 风险模型的截面 z 多除一次「名数」，风格暴露退化成三值变量（2026-12-06） | — | [:L16829](alphaagent_effect_diagnosis_20261203.md#L16829) |
-| **EX** | style_state 的载体也用未复权价，约 4.9% 的交易日被贴上错误状态（2026-12-06） | — | [:L16958](alphaagent_effect_diagnosis_20261203.md#L16958) |
-| **EY** | 卖出印花税按一个常数收全价，减半之后每边多扣 0.0005（2026-12-06） | — | [:L17109](alphaagent_effect_diagnosis_20261203.md#L17109) |
+| **EK** | 事件驱动引擎（core/event_engine/runner.py）的基准是开盘对开盘，而它的净值按收盘估值——EJ 的第二处；回测页 / 聚宽复现 / 模拟盘的超额口径同错（2026-12-06，已修） | — | [:L15997](alphaagent_effect_diagnosis_20261203.md#L15997) |
+| **EL** | 事件驱动引擎完全没有企业行为处理（core/event_engine/ 内 adjfactor 零命中）——除权除息跳空被当成真实亏损，EC 的同型未修点（2026-12-06，已修，见 §70.65） | — | [:L15998](alphaagent_effect_diagnosis_20261203.md#L15998) |
+| **EM** | 除权除息记账的基准侧把「收益率」与「调整倍数」直接相乘（ret·r），事件日误差恒为 r−1（4/4 窗单向、HAC t +2.90~+6.51），基准被系统性低估/高估，组合层超额被压低 1.9~4.8pp（2026-12-06，已修） | — | [:L16055](alphaagent_effect_diagnosis_20261203.md#L16055) |
+| **EN** | 引擎面板（core.data.load_panel）默认前复权且 _finalize_stock_df 丢掉 adjfactor/is_st ⇒ EC/EL/ED 在 UI 回测路径上静默失效、且价格不是可交易价（整手/最小额 feasibility 错 3 倍）、不可复现；两条链路数字不可比（2026-12-06，已修） | — | [:L16150](alphaagent_effect_diagnosis_20261203.md#L16150) |
+| **EO** | is_st / adjfactor 的第三、第四条链路（2026-12-06） | — | [:L16178](alphaagent_effect_diagnosis_20261203.md#L16178) |
+| **EP** | Brinson 归因的两处口径错误（位置错位 + 未复权收益）（2026-12-06） | — | [:L16311](alphaagent_effect_diagnosis_20261203.md#L16311) |
+| **EQ** | is_st 在 2018–2024 全为 0，ED 的 5% 判限在 UI 链路上整体空转 | — | [:L16231](alphaagent_effect_diagnosis_20261203.md#L16231) |
+| **ER** | 模拟盘持仓股数不含企业行为，与净值口径互斥（2026-12-06） | — | [:L16393](alphaagent_effect_diagnosis_20261203.md#L16393) |
+| **ES** | 场外基金净值的分红/折算跳空被当成真实亏损（2026-12-06） | — | [:L16449](alphaagent_effect_diagnosis_20261203.md#L16449) |
+| **ET** | 基金执行器签名漂移，整条场外基金回测 100% 不可用（2026-12-06） | — | [:L16540](alphaagent_effect_diagnosis_20261203.md#L16540) |
+| **EU** | 前瞻收益用未复权价，IC/分组价差被企业行为污染（2026-12-06） | — | [:L16609](alphaagent_effect_diagnosis_20261203.md#L16609) |
+| **EV** | 引擎内置因子用未复权价，动量/波动/突破因子被 ex-date 跳空污染（2026-12-06） | — | [:L16723](alphaagent_effect_diagnosis_20261203.md#L16723) |
+| **EW** | 风险模型的截面 z 多除一次「名数」，风格暴露退化成三值变量（2026-12-06） | — | [:L16835](alphaagent_effect_diagnosis_20261203.md#L16835) |
+| **EX** | style_state 的载体也用未复权价，约 4.9% 的交易日被贴上错误状态（2026-12-06） | — | [:L16964](alphaagent_effect_diagnosis_20261203.md#L16964) |
+| **EY** | 卖出印花税按一个常数收全价，减半之后每边多扣 0.0005（2026-12-06） | — | [:L17115](alphaagent_effect_diagnosis_20261203.md#L17115) |
+| **EZ** | 三项法定费用被合成一个费率再套最低佣金，小额卖出单被系统性少收（2026-12-06） | — | [:L17286](alphaagent_effect_diagnosis_20261203.md#L17286) |
 
 ## 复核清单（§36.7）
 

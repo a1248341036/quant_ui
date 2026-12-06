@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **125 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **126 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.3k 行，§1–§70.76）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（17.5k 行，§1–§70.77）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -730,6 +730,52 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `_component_fees=False` 分支仍用旧的合并常数（事件引擎不在现役净值路径上）。
   复现 `artifacts\_tmp\probe_ey_statutory.py`（四窗 A/B，~46 秒；**探针读数无 adjfactor，
   属 raw frame，不可与 §70.62/§70.53 表同表**）；回归 `tests/test_engine_stamp_duty.py`（7 项）。
+
+- **三项法定费用被合成一个费率再套最低佣金，小额卖出单被系统性少收（§70.77，缺陷 EZ；2026-12-06）**：
+  `core/execution.py::_fee(amount, rate) = max(amount·rate, min_commission)` 把「佣金（有 5 元
+  最低额）+ 印花税（**无**最低额）」先加成一个全价费率再整体套下限 ⇒ 数学上等价于
+  「**印花税也有 5 元最低额**」；而**过户费（双向 0.001%，无最低额）此前完全不在模型里**。
+  两处都是**单边少收** ⇒ 成本被低估、净值被高估。**是记账错误不是参数选择**（三项费用的方向、
+  有无下限、计费基数都由法规规定）。**两个机制同一个符号、但成因不同**：①最低额错位——
+  卖出额 `a·(0.00025+duty) < 5`（前段 `a<6667` / 后段 `a<20000`）时旧式子只收 5 元；
+  ②过户费漏计——恒 `a·1e-5`，与金额和下限都无关。**买入侧只有第二种机制**
+  （买入无印花税，`max(a·0.00025,5)` 在 `a<20000` 时本来就对）。
+  **取证一·解析式分账**（`probe_ez_fee.py`，直接逐笔重算 `trades_detail`，不跑第二遍回测）：
+  Δ年费率 = **+1.17% / +1.40% / +0.39% / +0.93%**（四窗），均卖出额 11,961/9,634/15,376/10,630、
+  触发最低额笔数占比 0.4%/2.8%/0.5%/2.5% ⇒ 量级由「换手 × 均卖出额」共同决定，不是常数偏移。
+  **取证二·四窗真净值 A/B**（`probe_ez_ab.py`，~7 分钟；臂 A `statutory_fee_split=False`
+  = 只带 EY 的合并口径，臂 B 默认）：
+  Δ年化 = **−1.62%（t−3.15）/ −2.01%（t−3.60）/ −0.07%（t−0.16）/ −1.55%（t−2.18）**，
+  Δ年费率 = +1.12/+1.30/+0.38/+0.83pp ⇒ **4/4 同向为负、3/4 窗 |t|≥2**，且 Δ年费率与取证一
+  **逐窗吻合**（两条独立方法互证）。唯一不过线的是换手最低的 466 天窗（费率只差 0.38%）。
+  **口径守卫放在基准上**（费用不进基准 ⇒ `bench` 最大偏差 `0.00e+00`），**不能放成交笔数**：
+  两臂笔数差 0.1~0.3%（费用↑→现金↓→整手/预算边界的一两笔翻面，二阶效应），
+  把守卫放错量会误判「探针没接上变量」。
+  **修复**：`trading_config` 新增 `TRANSFER_FEE=1e-5` + `stamp_duty_series(dates, base)`
+  （印花税**分量**，与 `sell_cost_series` 同一套哨兵语义，被钉死 ⇒ 返回 `0.0`）；
+  `execution.py` 新增 `commission_rate/stamp_duty/transfer_fee` 三个 kwarg +
+  `fee_split` 属性 + `_duty_at(exec_idx)` + `buy_fee`/`sell_fee`，**非分解时逐位走旧 `_fee`**
+  （回退通路不是另写公式），三处卖出 + 一处买入统一换过去；`prepare.py` 用 `sell_cost_base`
+  保存调用方原始入参（哨兵判断必须用它，不能被 `sell_cost_series` 的覆写污染——本条唯一
+  容易写错的地方），并且**只在 `sell_cost_series` 真的返回数组时**才分解（调用方钉死费率 ⇒
+  不分解、不叠过户费）；`simulate.py` 三个 kwarg**只在非 `FundNavExecutionAdapter` 时**注入
+  （场外基金显式签名，§70.71 的 `TypeError` 教训），权重连续路径同步加过户费；
+  `BacktestConfig.statutory_fee_split` 默认 **True**。
+  **五条纪律**：①`max(amount·rate, floor)` 里的 `rate` 混了几项费用？它们各自有没有下限？
+  （这是本仓库第 4 次踩同一类坑：`SELL_COST`/`ETF_SELL_COST`/`min_commission`/本条）；
+  ②费用模型的分量数 = **法定项数**，合成会让「哪项被兜底」这类关键信息从代码里消失；
+  ③新的执行器 kwarg 必须成对演进，引擎无条件透传的参数三个适配器都要有（本条的解法是**条件注入**）；
+  ④解析式分账要能独立于 A/B 存在（40 秒给量级），**两者 Δ年费率逐窗吻合**才敢写「机制确定」；
+  ⑤A/B 守卫要放「本来就该逐位相同」的量上，本条是基准、不是笔数。
+  **未做**：①§70.62 四窗基线现同时带 EY(+1.4~3.1pp) 与 EZ(+0.4~1.4pp) 两项**同向**乐观偏差
+  ⇒ 旧表整体乐观约 **1.8~4.5pp/年**，已在 §70.62 顶部加口径警告，**只能当旧口径参考、
+  不得换算**；②过户费历史分段（沪市 2015 前按面值、深市 2022-04-29 前免收）未建模，
+  所有可信窗口都在统一之后 ⇒ 单常数可辩护，假设已写进注释；③`core/paper/rebalance.py`
+  的成本预估仍读标量 `sell_cost`（不进净值）；④`min_commission` 仍是全局常数 5 元（属参数）。
+  复现 `artifacts\_tmp\probe_ez_fee.py` / `probe_ez_ab.py`；回归 `tests/test_engine_fee_split.py`
+  （10 项，含「合并口径逐位等于旧式子」「显式钉死费率不分解」两条回退钉子）；
+  `tests/test_engine_stamp_duty.py` 两处费率断言同步 0.00125/0.00075 → 0.00126/0.00076
+  （多出的 0.00001 就是过户费，**印花税分量差额不变**）。
 
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/

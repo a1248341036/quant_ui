@@ -67,6 +67,11 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     max_participation = prep["max_participation"]
     spread_bps = prep["spread_bps"]
     min_commission = prep["min_commission"]
+    # 法定费用分解（缺陷 EZ）：佣金 / 印花税 / 过户费三项分量。缺失时为 None/0，
+    # 执行器走合并口径（与 2026-12-06 之前逐位相同）。
+    sell_commission = prep.get("sell_commission")
+    stamp_duty = prep.get("stamp_duty")
+    transfer_fee = float(prep.get("transfer_fee") or 0.0)
     impact_coef = prep["impact_coef"]
     impact_vol = prep["impact_vol"]
     max_weight = prep["max_weight"]
@@ -128,6 +133,14 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
             min_commission=min_commission,
             impact_coef=impact_coef, impact_vol=impact_vol,
         )
+        if adapter_cls is not FundNavExecutionAdapter:
+            # 场外基金按净值申赎（无佣金/印花税/过户费），执行器签名也不收这三项，
+            # 只有现金撮合的股票/ETF 腿带法定分解分量（缺陷 EZ）。
+            adapter_kwargs.update(
+                commission_rate=sell_commission,
+                stamp_duty=stamp_duty,
+                transfer_fee=transfer_fee,
+            )
         if adapter_cls is FundNavExecutionAdapter:
             # 传入 A/C 类信息，供申购费率判断
             if share_classes:
@@ -443,7 +456,8 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 sell_rate_here = (float(sell_cost[t])
                                   if isinstance(sell_cost, np.ndarray)
                                   else float(sell_cost))
-                raw = raw - buy * buy_cost - sell * sell_rate_here
+                raw = raw - buy * (buy_cost + transfer_fee) - sell * (sell_rate_here
+                                                                       + transfer_fee)
                 sold_codes = [codes_used[k] for k in np.where((hold > 0) & (new_hold <= hold))[0] if hold[k] > 0]
                 bought_codes = [codes_used[k] for k in np.where(new_hold > hold)[0]]
                 trades.append({

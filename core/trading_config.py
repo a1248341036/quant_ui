@@ -4,7 +4,9 @@
 以后改参数只需改这一个文件。
 
 散户口径（10万级资金）：
-  - 佣金：买入万2.5 (0.00025)、卖出万12.5 (0.00125，含印花税万10+佣金万2.5)
+  - 佣金：买卖各万2.5 (0.00025)，单笔最低 5 元（**只对佣金项兜底**）
+  - 印花税：卖出单边，2023-08-28 起万5（此前万10），**无最低额**
+  - 过户费：双向 0.001%（`TRANSFER_FEE`）
   - 滑点：3bps
   - 参与率：10%（小资金无流动性压力）
   - 选股：top 0.4% ≈ 20只
@@ -29,6 +31,10 @@ STAMP_DUTY_SCHEDULE: tuple[tuple[str, float], ...] = (
 # **不要再把它当成「当前卖出总费率」**：2023-08-28 起的法定全价是 0.00075
 # （佣金万2.5 + 印花税万5），见 docs/alphaagent_effect_diagnosis_20261203.md §70.76。
 SELL_COST: float = SELL_COMMISSION + STAMP_DUTY_SCHEDULE[0][1]   # = 0.00125
+# 过户费：**双向**按成交金额收取，沪深 2022-04-29 起统一为 0.001%（十万分之一）。
+# 它与佣金/印花税是**三个独立法定项**，此前完全没有进费用模型（缺陷 EZ，§70.77）：
+# 按 62.8 倍/年单边换手，漏计约 0.13pp/年；引擎默认口径下四窗 0.07~0.13pp/年。
+TRANSFER_FEE: float = 0.00001
 SLIPPAGE_BPS: float = 0.0          # 固定滑点（基点）：散户小资金低频日频，滑点不计（与米筐镜像口径一致）
 MAX_PARTICIPATION: float = 0.10    # 单笔买入 <= 20日均成交额 × 此比例
 LOT_SIZE: int = 100                # 整手股数
@@ -194,6 +200,22 @@ def sell_cost_series(dates, base: float | None = None):
     if base is not None and abs(float(base) - SELL_COST) > 1e-12:
         return float(base)
     return np.array([sell_cost_at(d) for d in dates], dtype=float)
+
+
+def stamp_duty_series(dates, base: float | None = None):
+    """卖出印花税的逐日数组（与 ``sell_cost_series`` 同一套哨兵语义）。
+
+    缺陷 EZ（§70.77）：`_fee(amount, rate) = max(amount*rate, min_commission)` 把
+    **佣金的最低额兜到了印花税上**，而法定印花税没有最低额 ⇒ 卖出小额单被少收。
+    正解是把费用拆成三项：佣金 ``max(amount*佣金率, min_commission)`` +
+    印花税 ``amount*当日税率`` + 过户费 ``amount*TRANSFER_FEE``。
+    因此引擎需要的不只是「全价费率」，还要拿到**印花税分量本身**。
+    """
+    import numpy as np
+
+    if base is not None and abs(float(base) - SELL_COST) > 1e-12:
+        return 0.0
+    return np.array([stamp_duty_rate(d) for d in dates], dtype=float)
 
 
 def defaults() -> dict:
