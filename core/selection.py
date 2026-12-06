@@ -136,23 +136,41 @@ class PortfolioBuilder:
             order = order[::-1]
         ordered = [int(candidates[o]) for o in order]
 
-        if self.industry_cap and self.industry_map:
-            selected: list[int] = []
-            counts: dict[str, int] = {}
-            for k in ordered:
-                industry = self.industry_map.get(str(self.codes[k]), "?")
-                if counts.get(industry, 0) >= self.industry_cap:
-                    continue
-                counts[industry] = counts.get(industry, 0) + 1
-                selected.append(k)
-                if limit_count is not None and len(selected) >= limit_count:
-                    break
-            ordered = selected
+        capped = self.industry_capped(ordered, limit_count=limit_count)
 
+        # 数量口径按**门控后候选池**算：行业上限是「约束」，不是候选池本身。
+        # 修前这里传 len(ordered)（已被上限缩小过的长度），top_pct 模式下会
+        # 在收缩后的名单上再取一次比例 ⇒ 名数被双重收缩（缺陷 FD）。
         count = limit_count if limit_count is not None else self.selection_count(
-            len(ordered), top_n, selection_mode, selection_pct,
+            len(candidates), top_n, selection_mode, selection_pct,
             min_positions, max_positions)
-        return ordered[:count] if count > 0 else []
+        count = min(count, len(capped))
+        return capped[:count] if count > 0 else []
+
+    def industry_capped(self, ordered: list[int],
+                        limit_count: int | None = None) -> list[int]:
+        """按 ``industry_cap`` 过滤一个「已排序的可选代码序列」。
+
+        抽出单一实现，让**选股队列**（``rank_select`` 的返回值）与**补位队列**
+        （``build_targets`` 的 ``last_ordered``）共用同一约束——修前补位队列
+        只做门控 + 排序，不看行业上限，于是 ``reject_fallback`` 一旦打开，
+        被拒单顺延进来的名字可以把行业上限顶穿（缺陷 FD，§70.81）。
+        未配置上限时原样返回（保持旧行为逐位不变）。
+        """
+        if not (self.industry_cap and self.industry_map):
+            return list(ordered)
+        cap = int(self.industry_cap)
+        out: list[int] = []
+        counts: dict[str, int] = {}
+        for k in ordered:
+            industry = self.industry_map.get(str(self.codes[k]), "?")
+            if counts.get(industry, 0) >= cap:
+                continue
+            counts[industry] = counts.get(industry, 0) + 1
+            out.append(k)
+            if limit_count is not None and len(out) >= limit_count:
+                break
+        return out
 
     @staticmethod
     def selection_count(
@@ -246,7 +264,13 @@ class PortfolioBuilder:
         if not policy.ascending:
             order = order[::-1]
         ordered_all = [int(gated[o]) for o in order]
-        self.last_ordered = ordered_all
+        # 行业上限必须同时约束**补位队列**：reject_fallback 会从 last_ordered 顺延
+        # 买入，修前这条队列不看 industry_cap ⇒ 行业分散约束被静默打破
+        # （缺陷 FD，§70.81；AGENTS 红线 3 要求降仓位必须开 reject_fallback，
+        #  两个开关必然同时出现）。与 rank_select 共用同一实现。
+        # 只收口补位队列本身，**不动** buffer zone 的全序口径（那里是「名次带」
+        # 语义，另改会把「行业上限」和「免调带宽」两件事混进同一次改动）。
+        self.last_ordered = self.industry_capped(ordered_all)
         # ── P1-1 Buffer Zone：老持仓在 top-(N+M) 内则保留 ──
         if buffer_keep and buffer_ratio > 0.0 and chosen:
             long_n = len(chosen)
@@ -287,6 +311,20 @@ class PortfolioBuilder:
                              if k not in allow and k not in keep][:need - len(keep)]
                 picked = allow | set(keep)
                 chosen = [k for k in ordered_all if k in picked][:long_n]
+        # ── 行业上限收口（缺陷 FD，§70.81）──
+        # 前面三段（rank_select / buffer zone / max_swaps）都可能让「目标名单」
+        # 出现同一行业超过 industry_cap 只：buffer zone 是从老持仓**拉回**来的，
+        # max_swaps 也是按老持仓补，二者都不看行业约束；执行层的 reject_fallback
+        # 又会从 last_ordered 顺延补位。这里统一收口一次：
+        # 优先级 = 现有 chosen（老持仓优先）→ 已过上限的全序（补位安全），
+        # 逐个占行业额度，凑满 long_n 为止。
+        if self.industry_cap and self.industry_map and chosen:
+            long_n = len(chosen)
+            capped_order = self.industry_capped(ordered_all)
+            head = list(chosen)
+            seen = set(head)
+            seq = head + [k for k in capped_order if k not in seen]
+            chosen = self.industry_capped(seq, limit_count=long_n)
         targets = self.equal_weights(chosen)
         if getattr(policy, "weight_mode", "equal") == "score" and chosen:
             # 质量分越高 → 权重越大。用质量分（方向归一化）而非原始分数，
