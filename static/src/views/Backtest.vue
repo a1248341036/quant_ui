@@ -87,6 +87,17 @@
         <div class="metric"><div class="label">基准最大回撤</div><div class="value" :class="sign(store.benchInfo.metrics.mdd)">{{pct(store.benchInfo.metrics.mdd)}}</div></div>
       </div>
       <div class="card"><h3>资金曲线（策略 vs 基准）</h3><div id="btEquity" class="chart"></div></div>
+      <div class="card" v-if="btResult.cost">
+        <h3>交易成本<span class="muted" v-if="btResult.cost.branch"> · 撮合支路 {{costBranch(btResult.cost.branch)}}</span></h3>
+        <div class="cards" v-if="btResult.cost.available !== false">
+          <div class="metric"><div class="label">年成本（占净值）</div><div class="value neg">{{pct(btResult.cost.fee_annual_pct)}}</div></div>
+          <div class="metric" v-if="borrowShare(btResult.cost) !== null"><div class="label">其中融券费</div><div class="value neg">{{pct(borrowShare(btResult.cost))}}</div></div>
+          <div class="metric"><div class="label">费用合计</div><div class="value">{{fmtAmt(btResult.cost.fee_total)}}</div></div>
+        </div>
+        <p class="muted" v-if="btResult.cost.available === false">{{btResult.cost.note}}</p>
+        <p class="muted" v-if="btResult.cost.fee_basis_note">{{btResult.cost.fee_basis_note}}</p>
+      </div>
+
       <div class="card"><h3>月度收益热力图</h3><div id="btMonthly" class="chart heatmap"></div><p class="muted">按回测净值计算；首月和末月按实际区间统计，年度列为月度收益复合值。</p></div>
       <div class="card"><h3>回撤</h3><div id="btDraw" class="chart small"></div></div>
       <div class="card" v-if="btResult.factor_quality">
@@ -265,7 +276,7 @@
 <script>
 import { store } from '../store/index.js'
 import { api, getTradingDefaults, getWindowDefaults } from '../utils/api.js'
-import { fmt, pct, sign, stock, metricText, sortCompare } from '../utils/format.js'
+import { fmt, pct, sign, stock, metricText, sortCompare, fmtAmt } from '../utils/format.js'
 import { today } from '../utils/format.js'
 import { renderLine, renderMonthlyHeatmap } from '../utils/charts.js'
 
@@ -318,6 +329,27 @@ export default {
     pct,
     sign,
     metricText,
+    fmtAmt,
+    /**
+     * 成本读数（缺陷 HM 的后端 → HN 的前端消费者，§70.139）。
+     *
+     * 两条硬约束都在这里落地：
+     *  - `branch` 决定「fee 含不含滑点」（现金支路 `explicit_fees_only`，权重/多空支路
+     *    已把点差+滑点折进净值 ⇒ 两列绝对量级不可比），所以口径必须显示在读数旁边（纪律 79/131）；
+     *  - `available === false` 是「结构性没这列」，不是「成本为零」（纪律 134）。
+     */
+    costBranch(branch) {
+      if (branch === 'cash_lots') return '现金账本（逐笔配对，费用为显式费用）';
+      if (branch === 'vector_weight') return '权重向量（点差与滑点已折进净值）';
+      return branch || '未知';
+    },
+    borrowShare(cost) {
+      const incl = Number(cost && cost.fee_annual_pct_incl_borrow);
+      const base = Number(cost && cost.fee_annual_pct);
+      if (!Number.isFinite(incl) || !Number.isFinite(base)) return null;
+      const d = incl - base;
+      return d > 1e-12 ? d : null;
+    },
     stock(code, name) { return stock(code, name, store.names); },
     applyBtStrategyDefaults() {
       const s = store.strategies.find(x => x.name === this.bt.strategy) || {};

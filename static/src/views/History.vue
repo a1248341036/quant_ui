@@ -125,6 +125,7 @@
             <th class="sortable" @click="setHistorySort('excess_annual')">超额年化<span class="sort-arrow" v-if="history.sortKey==='excess_annual'">{{history.sortDir==='asc' ? '↑' : '↓'}}</span></th>
             <th class="sortable" @click="setHistorySort('excess_sharpe')">超额夏普<span class="sort-arrow" v-if="history.sortKey==='excess_sharpe'">{{history.sortDir==='asc' ? '↑' : '↓'}}</span></th>
             <th class="sortable" @click="setHistorySort('max_drawdown')">最大回撤<span class="sort-arrow" v-if="history.sortKey==='max_drawdown'">{{history.sortDir==='asc' ? '↑' : '↓'}}</span></th>
+            <th class="sortable" @click="setHistorySort('fee_annual_pct')">年成本<span class="sort-arrow" v-if="history.sortKey==='fee_annual_pct'">{{history.sortDir==='asc' ? '↑' : '↓'}}</span></th>
             <th class="sortable" @click="setHistorySort('data_version')">数据版本<span class="sort-arrow" v-if="history.sortKey==='data_version'">{{history.sortDir==='asc' ? '↑' : '↓'}}</span></th>
             <th></th>
           </tr></thead>
@@ -141,6 +142,7 @@
               <td>{{pct(r.summary?.excess_annual)}}</td>
               <td>{{num(r.summary?.excess_sharpe)}}</td>
               <td>{{pct(r.summary?.max_drawdown)}}</td>
+              <td>{{costText(r)}}</td>
               <td>{{r.data_version||''}}</td>
               <td><button class="ghost" @click.stop="openHistory(r.run_id)">详情</button></td>
             </tr>
@@ -155,7 +157,7 @@
         <h2>详情 #{{history.detail.run_id}} <span class="muted">{{history.detail.created_at}}</span></h2>
         <div class="cards" v-if="history.detail.metrics">
           <div class="metric" v-for="(v,k) in history.detail.metrics" :key="k">
-            <div class="label">{{k}}</div><div class="value">{{num(v)}}</div>
+            <div class="label">{{k}}</div><div class="value">{{metricText(k, v)}}</div>
           </div>
         </div>
         <h3 v-if="history.detail.params">参数</h3>
@@ -236,7 +238,7 @@
 <script>
 import { store } from '../store/index.js'
 import { api } from '../utils/api.js'
-import { fmt, pct, sign, num, numOrNull, toNum, sortCompare } from '../utils/format.js'
+import { fmt, pct, sign, num, numOrNull, toNum, sortCompare, metricText } from '../utils/format.js'
 import { renderLine } from '../utils/charts.js'
 
 export default {
@@ -263,6 +265,20 @@ export default {
     numOrNull,
     toNum,
     sortCompare,
+    metricText,
+    /**
+     * 年成本列（缺陷 HN / HM）：`fee_annual_pct` 是小数口径；**缺列必须与 0 区分**——
+     * `cost_available === false` 或该键根本不存在时显示「未测」，不得落成 0.00%
+     * （纪律 134：结构性缺列 ≠ 值为零；HM 之前归档的 run 都没有这一列）。
+     */
+    costText(r) {
+      const s = (r && r.summary) || {};
+      if (s.cost_available === false) return '未测';
+      const v = s.fee_annual_pct;
+      if (v == null || v === '') return '未测';
+      const n = Number(v);
+      return Number.isFinite(n) ? (n * 100).toFixed(2) + '%' : '未测';
+    },
     labHistRows() {
       return (store.labHistory || []).slice(0, this.labHist.limit)
     },
@@ -355,6 +371,7 @@ export default {
           case 'excess_annual': return this.numOrNull(s.excess_annual);
           case 'excess_sharpe': return this.numOrNull(s.excess_sharpe);
           case 'max_drawdown': return this.numOrNull(s.max_drawdown);
+          case 'fee_annual_pct': return this.numOrNull(s.fee_annual_pct);
           case 'data_version': return r.data_version || '';
           default: return '';
         }

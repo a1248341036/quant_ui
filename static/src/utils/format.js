@@ -50,27 +50,60 @@ export function fmtVol(x) {
   return fmt(x, 0) + '手';
 }
 
+/**
+ * 指标键分类表 —— 决定「这个数字怎么读」的唯一真源（缺陷 HN / §70.139）。
+ *
+ * 键名来源：`core/metrics.py::compute_metrics` / `compute_excess_metrics`
+ * （引擎 `metrics` 字典）与 QuantStats 报告键。**新增指标必须在这里登记**：
+ * `tests/test_frontend_metric_format.py` 会把本文件的三个集合与 Python 侧实际
+ * 落库的键名逐项对照，漏登记即测试失败 —— 手挑字段必然漏第 N+1 个（纪律 102）。
+ *
+ * 三类的语义差别就是「单位」：
+ *  - PCT：小数口径（0.3214 ⇒ 32.14%）。收益/波动/回撤/胜率/超额 都属此类；
+ *  - RATIO：倍数口径（1.234 ⇒ 1.234）。**卡玛是 年化/|最大回撤| 的倍数，不是百分比**，
+ *    把它放进 PCT 会把 1.23 读成 123.00%（修复前就是这个错）；
+ *  - INT：笔数/月数，整数。
+ */
 const PCT_KEYS = new Set([
-  '总收益', '年化收益', '年化波动', '最大回撤', '卡玛', '胜率',
-  '策略收益', '策略年化收益', '基准收益', '超额收益', '超额收益最大回撤',
-  '策略波动率', '基准波动率',
+  '总收益', '年化收益', '年化波动', '最大回撤', '胜率',
+  '超额年化', '超额收益', '超额收益最大回撤', '累计超额', '超额最大回撤',
+  '月度超额胜率', '月度超额均值', '月度超额中位', '超额最差月',
+  '策略收益', '策略年化收益', '基准收益', '策略波动率', '基准波动率',
+  'long_group_annual_excess_return',
 ]);
 
-const INT_KEYS = new Set(['盈利次数', '亏损次数']);
+const INT_KEYS = new Set(['盈利次数', '亏损次数', '覆盖月数']);
 
 const RATIO_KEYS = new Set([
+  '夏普', '超额夏普', '卡玛',
   '阿尔法', '贝塔', '夏普比率', '索提诺比率', '信息比率',
   '日均超额收益', '超额收益夏普比率',
 ]);
 
+// 后缀兜底：显式表漏登记时的第二道网。判据只看键名的语义后缀，不看具体名字。
+const PCT_SUFFIX = ['收益', '年化', '波动', '回撤', '胜率', '超额', '率'];
+const RATIO_SUFFIX = ['夏普', '卡玛', '比率', '阿尔法', '贝塔'];
+
+function classifyKey(k) {
+  if (PCT_KEYS.has(k)) return 'pct';
+  if (INT_KEYS.has(k)) return 'int';
+  if (RATIO_KEYS.has(k)) return 'ratio';
+  const name = String(k || '');
+  for (const s of PCT_SUFFIX) if (name.endsWith(s)) return 'pct';
+  for (const s of RATIO_SUFFIX) if (name.endsWith(s)) return 'ratio';
+  return 'raw';
+}
+
 export function metricText(k, v) {
-  if (PCT_KEYS.has(k)) return pct(v);
-  if (INT_KEYS.has(k)) return fmt(v, 0);
-  if (RATIO_KEYS.has(k)) {
-    const n = Number(v);
-    return Number.isFinite(n) ? n.toFixed(3) : '-';
+  switch (classifyKey(k)) {
+    case 'pct': return pct(v);
+    case 'int': return fmt(v, 0);
+    case 'ratio': {
+      const n = Number(v);
+      return Number.isFinite(n) ? n.toFixed(3) : '-';
+    }
+    default: return fmt(v);
   }
-  return fmt(v);
 }
 
 export function numOrNull(x) {
