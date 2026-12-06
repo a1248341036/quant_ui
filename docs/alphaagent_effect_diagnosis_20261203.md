@@ -23449,3 +23449,155 @@ HN 之后，页面与历史表都有「年成本」列了。于是最常见的�
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HO** | 成本读数（HL→HM→HN 三修才到页面）**从不带换手**：`cost` 无换手键、归档 summary 无换手键、前端无换手位 ⇒ 页面把 `max_swaps=1` 的年成本 0.04% 印成「降本成功」（§70.39 已证那是冻结组合，超额两窗 −25.52pp / −15.50pp）。合成四臂实测冻结臂成本 −2.78pp 同时换手 −35%（40.56×→26.48×） | 已修：引擎 `cost` 汇总 `trades.turnover`（分母=净值天数，年化×244）+ `turnover_available`；归档 summary（主回测 + 对比页）落换手；`format.js::turnoverText` + 回测页成本卡「年换手」格 + 历史页「年成本」列内联换手；回归 `tests/test_cost_turnover.py`（5 项）；复现 `artifacts\_tmp\probe_ho_turnover.py` / `probe_ho_fmt.mjs` |
+
+## §70.141 成本/换手只做在主回测页：扫描、滚动、归因三条腿各算一遍，其中两条连 `cost` 段都没有（缺陷 HP），而页面把百分数又乘了一次 100（缺陷 HQ，2026-12-12）
+
+### 一、现象 A：同一份读数，主回测页带成本、扫描页不带（HP）
+
+HL → HM → HN → HO 四修之后，主回测页的成本卡已经能同时给出「年成本 + 年换手」。
+但同一个页面的「参数扫描」分页有**三种模式**，走的是另一条代码路径：
+
+| 分页模式 | 底层函数 | 修前折叠表里的列 |
+|---|---|---|
+| `factor` | `walk_forward_factor` | `total` / `annual` / `sharpe` / `mdd` / … 无成本无换手 |
+| `event` | `walk_forward_event` | 同上，且**事件腿结果里根本没有 `cost` 段** |
+| `rolling` / `rolling_event` | `rolling_train_test_*` | 同上，汇总行（`_rolling_summary`）也没有 |
+| 归因表 | `/backtest/attribution` | 事件腿 `res` 里没 `cost` ⇒ 响应里没 `cost` 键 |
+
+于是「哪个参数组合更好」在这一页只能看**净额**（`annual` 已经是扣费后的），
+看不出这个净额是「赚得多」还是「几乎不交易」——正是 §70.39 / §70.140 那条：
+`max_swaps=1` 靠冻结组合把年成本压到 0.04%，而超额两窗 −25.52pp / −15.50pp。
+**纪律 139「成本与换手是一条读数」在主回测页有消费者，在扫描页一个都没有**
+（纪律 141 的原话：纪律没有消费者等于不存在）。
+
+更基础的一处：`core/event_engine/runner.py` 的返回字典里**从来没有 `cost` 这一段**
+——不是前端没显示，是引擎没上报。所以事件腿的净值曲线在任何消费者眼里都是「无成本」的，
+即便 `trades_detail[*]["fee"]` 一直在那里记着钱。
+
+### 二、现象 B：年成本被印成 100 倍（HQ）
+
+HN 之后页面上有了「年成本（占净值）」格，`History.vue` 的年成本列也上线了。
+两处都用了「小数口径 → 乘 100 变百分数」的默认写法
+（`pct(x)` 与 `(n * 100).toFixed(2)`），而引擎侧 `cost.fee_annual_pct`
+**在组装时已经乘过 100**。合起来就是乘两次：
+
+```
+fee_total = 49.9197 元，capital = 100000，years = 0.04918
+手算 = 49.9197 / 100000 / 0.04918 = 0.0101503   ← 小数口径的真实值
+引擎 fee_annual_pct = 1.0150330288008438        ← 已 ×100（百分数口径）
+前端 pct() 再 ×100 → 101.50330288008438 %       ← 页面读数
+```
+
+默认口径下这个数会更刺眼：真实年成本 8.15% 在页面上印成 **815.00%**。
+这类错最阴的地方是**它不会显得离谱到被怀疑**——读者只会觉得「成本怎么这么高」，
+然后去调旋钮降成本，而所有降本实验的起点读数本身就是假的。
+
+### 三、机制
+
+1. **一份读数四个生产者**：成本原本只在 `core/engine/result.py` 里内联拼装，
+   事件腿 `runner.py` 自己有一套 `trades_detail` 却没人汇总；扫描/归因再把
+   各自引擎的返回值搬来搬去，谁搬谁决定带不带（纪律 102 的变体：
+   手挑字段必然漏第 N+1 个消费者）。
+2. **折叠表的列是手挑的**：`_metrics_row` 里 12 个键是硬编码的，
+   `_aggregate` / `_rolling_summary` 与空结果的 `pd.DataFrame(columns=[...])`
+   又各自再写一份，三份列清单没有共同来源。
+3. **单位没有单一真源**：`fee_annual_pct` 的百分数性质只写在注释里，
+   前端只能靠猜；两个页面各猜一次，两次都猜成小数口径。
+
+### 四、修复
+
+**一份实现、四条接线**（延续纪律 116：不在 `result.py` 里重算第二次）：
+
+- 新增 `core/cost_report.py`（唯一实现）：`build_cost_report(nav_days, capital,
+  fees, fee_dates, turnover, borrow_fee_total)` 产出
+  `fee_total` / `fee_annual_pct`（**百分数**）/ `fee_annual_pct_incl_borrow` /
+  `fee_days` / `years` / `turnover_daily` / `turnover_annual`（×244）/
+  `turnover_trade_days` / `turnover_days` / 两个 `*_available` 布尔；
+  另有 `label_branch(cost, branch=...)` 把「fee 含不含滑点」标记上去
+  （`cash_lots` → `explicit_fees_only`；`vector_weight` →
+  `explicit_fees_plus_spread_and_slippage`）。
+  **缺列不补 0.0**（纪律 134）：`turnover is None` 或全 NaN ⇒ 三个换手键一律
+  `None` + `turnover_available=False`。
+- `core/engine/result.py` 与 `core/event_engine/runner.py` 都改成调它
+  ⇒ **事件腿第一次有自己的 `cost` 段**（`branch=cash_lots`，`fee_dates` 用
+  `trades_detail[*]["date"]` 去重计 `fee_days`）。
+- `core/walkforward.py`：新增 `_cost_cols(res)`（唯一取列点）与
+  `_mean_col(rows, key)`（缺列/全 NaN ⇒ `None`）；`_metrics_row` 一行
+  `row.update(_cost_cols(res))` ⇒ **四个走它的函数自动获得**
+  （`walk_forward_event` / `walk_forward_factor` / `rolling_train_test_factor` /
+  `rolling_train_test_event`）；`_aggregate` 与 `_rolling_summary` 各加
+  `mean_fee_annual_pct` / `mean_turnover_annual` / `cost_available`；
+  空结果的列清单同步补 4 个键。顺带修掉一个边界：空参数网格时
+  `sort_values(["mean_sharpe", ...])` 会 `KeyError`（空表没有这列）。
+- `backend/routers/backtest.py`：`/backtest/attribution` 响应补
+  `"cost": _cost_payload(res.get("cost"))`；`_cost_payload` 非 dict/空
+  ⇒ `{"available": False, "note": ...}`，其余逐键透传 + 浮点归一。
+- 前端：`format.js` 新增 `feeAnnualText(x)`（**百分数口径**，`1.015` → `1.015%`，
+  `null`/`NaN` → 「未测」）与既有 `turnoverText`；`Backtest.vue` 扫描汇总表 +
+  滚动汇总表各加「均值年成本 / 均值换手(单边/年)」两列、逐窗口明细表改用
+  `windowColLabel(c)` 中文表头并渲染这两列；`History.vue::costText` 改用
+  `feeAnnualText`（删掉那句「`fee_annual_pct` 是小数口径」的错误注释）。
+
+### 五、取证
+
+`artifacts\_tmp\probe_hp_sweep.py`（合成 4 只票 / 140 交易日 / 双均线金叉 /
+两折 walk-forward）：
+
+```
+== 事件腿 cost 段（修前不存在）==
+  branch = cash_lots        fee_basis = explicit_fees_only
+  fee_total = 489.4469      fee_annual_pct = 0.9952
+  turnover_daily = 0.01995  turnover_annual = 4.8679
+  turnover_days = 120       turnover_trade_days = 10    fee_days = 10
+
+== walk_forward_event 逐窗口 ==
+ fold  start       end         n_days  total    sharpe    fee_annual_pct  turnover_annual
+    1  2024-01-30  2024-04-22      60  0.2947   7.5129            0.8087           4.9717
+    2  2024-04-22  2024-07-15      61  0.7612  12.7979            0.0991           1.8751
+
+== _aggregate ==
+  mean_fee_annual_pct = 0.45389282736757525
+  mean_turnover_annual = 3.4233883516792307
+  手算逐位一致 fee = True    turnover = True
+```
+
+- **两折的成本/换手差 8 倍**（0.81% vs 0.10%、4.97× vs 1.88×），而两折的
+  `sharpe` 是 7.51 与 12.80——只看净额时第二折「更好」，加上成本两列才看得出
+  它其实是**更不交易**的那一折。
+- 分母守卫：事件腿 `turnover_days=120` 而 `turnover_trade_days=10`
+  ⇒ 拿 `trades_detail` 行数当分母会把日均换手放大 12 倍（纪律 140 的第二次命中）。
+- 单位守卫（`artifacts\_tmp\probe_hp_cost_unit.py`）：主引擎合成跑
+  `fee_total=49.9197` / `years=0.04918` / 手算 0.0101503 ⇒ 引擎的
+  `fee_annual_pct=1.0150` 是**百分数**；前端若再乘 100 得到 101.50%，
+  默认口径下 8.15% → **815.00%**。
+- 回归 `tests/test_cost_report_walkforward.py`（18 项）：年化口径是百分数、
+  融券费只进 `_incl_borrow`、`fee_days` 按不同日期数、换手分母是净值天数、
+  缺换手 ⇒ 三键全 `None` + `available=False`、`_metrics_row` 有/无 `cost`
+  两种形态、`_aggregate`/`_rolling_summary` 均值与全 NaN 回落、
+  空结果列清单含新键、事件腿 `cost` 非零且 `turnover_available=True`、
+  `_cost_payload` 出现在归因响应里、`Backtest.vue` 真的消费这四个键、
+  两个视图里**不得**对 `fee_annual_pct` 再乘 100、`feeAnnualText` 全仓只有一份实现。
+- 相邻 6 个测试文件（45 项）全绿；两个 Vue SFC 的模板 + 脚本编译通过；
+  `feeAnnualText` 单元读数 `8.15 → 8.15%`、`1.015 → 1.01%`、`null/NaN → 未测`、
+  `0 → 0.00%`。
+- **净值与既有指标逐位未动**（纯读数层，与 HL/HM/HN/HO 同性质）。
+
+### 六、纪律
+
+- **142**：**同一份读数只允许一个生产者。** 成本与换手由 `core/cost_report.py`
+  唯一实现，主引擎、事件引擎、扫描折叠表、归因响应全部调它。第二个引擎自己
+  拼一遍的后果不是「重复」，是**两条口径**：事件腿根本没有换手列，于是同一张
+  页面上「主回测带成本、扫描不带」。判据不是「有没有算」，是「第二个消费者
+  拿到的键集是否与第一个完全相同」。
+- **143**：**单位也是读数的一部分，换算只允许一处。** `fee_annual_pct` 是百分数，
+  格式化只在 `feeAnnualText` 里做一次乘法（这次一次都没乘）。同一数字两种单位
+  = 缺陷，而它比数值错误更难发现：页面不会报错、不会越界，只会让读者去调一个
+  本来正常的旋钮。凡新增「某某率」列，先回答「引擎给的是小数还是百分数」，
+  并把答案写进格式化函数的名字里（`*Text` 一处实现 + 单测锁死）。
+
+### 七、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HP** | 成本/换手只做在主回测页：`/backtest/sweep` 的 `factor`/`event`/`rolling`/`rolling_event` 四种折叠表全部只有毛指标，`/backtest/attribution` 响应无 `cost` 键，**事件腿结果里连 `cost` 段都没有** ⇒ 同一读数两条引擎上一个带成本、一个不带（纪律 139/141） | 已修：新增 `core/cost_report.py` 单一实现（含 `label_branch` 口径标签、缺列不补 0）；主引擎与事件引擎共用；`walkforward` 的 `_cost_cols`/`_mean_col` + `_metrics_row` 一行接线覆盖四个折叠函数、`_aggregate`/`_rolling_summary`/空结果列清单同步；归因响应补 `cost`；前端扫描/滚动汇总表 + 逐窗口明细新增「均值年成本 / 均值换手」并改中文表头；回归 `tests/test_cost_report_walkforward.py`（18 项）；复现 `artifacts\_tmp\probe_hp_sweep.py` |
+| **HQ** | `cost.fee_annual_pct` 是**百分数**（引擎侧已 ×100），而 `Backtest.vue` 用 `pct()`、`History.vue::costText` 用 `n*100` ⇒ 年成本显示 **100 倍**（默认口径 8.15% 印成 815.00%），所有降本实验的起点读数是假的 | 已修：`format.js::feeAnnualText`（百分数口径、缺列「未测」，全仓唯一实现）+ 两个视图改调它 + 单测锁死「视图里不得再 ×100」「`feeAnnualText` 只有一份」；复现 `artifacts\_tmp\probe_hp_cost_unit.py` |
