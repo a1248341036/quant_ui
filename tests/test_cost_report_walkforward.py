@@ -257,6 +257,28 @@ def test_fee_annual_text_defined_once():
     assert [p.name for p in hits] == ["format.js"]
 
 
+@pytest.mark.parametrize("rel", ["backend/routers/backtest.py",
+                                 "core/walkforward.py",
+                                 "core/engine/result.py",
+                                 "core/event_engine/runner.py"])
+def test_no_backend_rescales_fee_annual_pct(rel: str):
+    """缺陷 HR（§70.142）：后端也不许对百分数再乘 100。
+
+    修前 `QuantStats` 报告标题里是 `_cost['fee_annual_pct'] * 100`，把 1.02% 印成
+    102.00%——前端修完了，**第四条第 N+1 个消费点**还留在后端（纪律 102）。
+    """
+    src = (REPO / rel).read_text(encoding="utf-8")
+    offenders = []
+    for lineno, line in enumerate(src.splitlines(), 1):
+        stripped = line.lstrip()
+        if stripped.startswith(("#", "*", '"""', "'''")):
+            continue
+        # 排除产出侧（`cost_report.py` 才是唯一允许乘 100 的地方，不在此参数表里）
+        if "fee_annual_pct" in line and ("* 100" in line or "*100" in line):
+            offenders.append((lineno, line.strip()))
+    assert not offenders, f"{rel} 里仍有把百分数再乘 100 的地方: {offenders}"
+
+
 # ---------------------------------------------------------------- 8. 接线守卫（纪律 59）
 def test_attribution_router_returns_cost():
     """`/backtest/attribution` 必须把引擎的 `cost` 段带出去（缺陷 HP）。"""

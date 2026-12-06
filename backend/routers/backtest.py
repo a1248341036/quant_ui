@@ -2080,9 +2080,12 @@ def backtest_quantstats(req: BacktestRequest):
     # 已知的量（§70.32/DZ）；不写进来，打开报告的人会把净额当毛额读。
     _cost = _cost_payload(res.get("cost"))
     if _cost.get("available") and _cost.get("fee_annual_pct") is not None:
-        title += f" · 年成本 {_cost['fee_annual_pct'] * 100:.2f}%"
+        # 缺陷 HR（§70.142）：`fee_annual_pct` **已经是百分数**（`core/cost_report.py`
+        # 里乘过 100），修前这里又乘一次 ⇒ 报告标题把 1.02% 印成 102.00%。百分比
+        # 换算只允许出现在 `core/cost_report.py` 一处（纪律 143），这里直接格式化。
+        title += f" · 年成本 {_cost['fee_annual_pct']:.2f}%"
         if _cost.get("fee_annual_pct_incl_borrow") not in (None, _cost.get("fee_annual_pct")):
-            title += f"（含融券 {_cost['fee_annual_pct_incl_borrow'] * 100:.2f}%）"
+            title += f"（含融券 {_cost['fee_annual_pct_incl_borrow']:.2f}%）"
         if _cost.get("fee_basis") == "explicit_fees_only":
             title += " · 仅显式费用（滑点已折进成交价）"
     html_path = quantstats_html(res["nav"], res["bench"], title=title,

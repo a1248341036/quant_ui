@@ -23600,4 +23600,73 @@ fee_total = 49.9197 元，capital = 100000，years = 0.04918
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HP** | 成本/换手只做在主回测页：`/backtest/sweep` 的 `factor`/`event`/`rolling`/`rolling_event` 四种折叠表全部只有毛指标，`/backtest/attribution` 响应无 `cost` 键，**事件腿结果里连 `cost` 段都没有** ⇒ 同一读数两条引擎上一个带成本、一个不带（纪律 139/141） | 已修：新增 `core/cost_report.py` 单一实现（含 `label_branch` 口径标签、缺列不补 0）；主引擎与事件引擎共用；`walkforward` 的 `_cost_cols`/`_mean_col` + `_metrics_row` 一行接线覆盖四个折叠函数、`_aggregate`/`_rolling_summary`/空结果列清单同步；归因响应补 `cost`；前端扫描/滚动汇总表 + 逐窗口明细新增「均值年成本 / 均值换手」并改中文表头；回归 `tests/test_cost_report_walkforward.py`（18 项）；复现 `artifacts\_tmp\probe_hp_sweep.py` |
-| **HQ** | `cost.fee_annual_pct` 是**百分数**（引擎侧已 ×100），而 `Backtest.vue` 用 `pct()`、`History.vue::costText` 用 `n*100` ⇒ 年成本显示 **100 倍**（默认口径 8.15% 印成 815.00%），所有降本实验的起点读数是假的 | 已修：`format.js::feeAnnualText`（百分数口径、缺列「未测」，全仓唯一实现）+ 两个视图改调它 + 单测锁死「视图里不得再 ×100」「`feeAnnualText` 只有一份」；复现 `artifacts\_tmp\probe_hp_cost_unit.py` |
+| **HQ** | `cost.fee_annual_pct` 是**百分数**（引擎侧已 ×100），而 `Backtest.vue` 用 `pct()`、`History.vue::costText` 用 `n*100` ⇒ 年成本显示 **100 倍**（默认口径 8.15% 印成 815.00%），所有降本实验的起点读数是假的 | 已修：`format.js::feeAnnualText`（百分数口径、缺列「未测」，全仓唯一实现）+ 两个视图改调它 + 单测锁死「视图里不得再 ×100」「`feeAnnualText` 只有一份」；复现 `artifacts\_tmp\probe_hp_cost_unit.py` | |
+
+## §70.142 修完页面上的「×100」，后端报告标题还留着同一个错（缺陷 HR，2026-12-12）
+
+### 一、现象
+
+§70.141 的 HQ 修完之后，页面上「年成本（占净值）」读数正常了。但同一个成本段还有
+**第四个消费点**没被跟着数进去：QuantStats HTML 报告（`/backtest/quantstats`）的标题。
+
+```
+修前 backend/routers/backtest.py:2083
+title += f" · 年成本 {_cost['fee_annual_pct'] * 100:.2f}%"
+修前 :2085
+title += f"（含融券 {_cost['fee_annual_pct_incl_borrow'] * 100:.2f}%）"
+```
+
+`fee_annual_pct` 在 `core/cost_report.py` 里**已经是百分数**（`fee_total/capital/years*100`），
+这里再乘一次 ⇒ 默认口径 8.15% 的年成本在报告标题上印成 **815.00%**，
+合成探针的 1.015% 印成 **101.50%**。标题还会写进文件名之外的 `<h1>`，
+是这个 HTML 报告里**唯一**一处成本读数——打开报告的人看到的第一行数字就是错的。
+
+### 二、机制（和 HQ 完全同构，只是位置更靠后）
+
+HQ 的根因是「单位没有单一真源」，修法是「格式化只在 `format.js::feeAnnualText` 里做」。
+那条纪律写在**前端**，而同一个后端文件里有三条成本消费线：
+
+| 消费点 | 修前状态 |
+|---|---|
+| `summary` 落盘（`fee_annual_pct` 等 6 键） | 原样透传，正确（HM/HO） |
+| 对比页每只策略的 `summary` | 原样透传，正确 |
+| 归因响应 `"cost": _cost_payload(...)` | 原样透传，正确（HP） |
+| **QuantStats 报告标题** | **`* 100`，错** |
+
+所以这条缺陷不是「又漏了一处」，而是**验收口径写窄了**：HQ 的静态守卫只扫
+`static/src/views/*.vue`，于是「页面不乘 100」被当成「没人乘 100」。
+**纪律 143 的守卫必须扫到该读数的全部消费者，而不只是刚好出问题的那个语言**。
+
+### 三、修复
+
+- `backend/routers/backtest.py`：标题直接格式化百分数（`{x:.2f}%`），删掉两处 `* 100`，
+  并在注释里点名「换算只允许出现在 `core/cost_report.py` 一处」。
+- `tests/test_cost_report_walkforward.py` 新增
+  `test_no_backend_rescales_fee_annual_pct`（参数化 4 个文件：
+  `backend/routers/backtest.py` / `core/walkforward.py` / `core/engine/result.py` /
+  `core/event_engine/runner.py`）——**后端也不许对 `fee_annual_pct` 乘 100**，
+  与前端那条守卫成对（纪律 142/143 的守卫覆盖「生产者之外的每个消费者」）。
+- `core/cost_report.py` 仍是唯一允许出现 `* 100.0` 的地方（它没有列进守卫的参数表）。
+
+### 四、取证
+
+- 修前 `Select-String` 全仓（源码目录）搜 `fee_annual_pct` 共 25 行命中，
+  带 `* 100` 的只有 `backtest.py:2083/2085` 两行；修后 **0 行**。
+- 标题字符串单测级核对：`fee_annual_pct=1.0150330288008438` ⇒ 修前
+  `年成本 101.50%`、修后 `年成本 1.02%`；`8.15` ⇒ 修前 `815.00%`、修后 `8.15%`。
+- 回归 `tests/test_cost_report_walkforward.py`（**22 项**，原 18 + 新守卫 4 个参数）。
+- 净值与既有指标零影响（纯展示层）。
+
+### 五、纪律
+
+- **144**：**同一份读数的守卫要覆盖「全部消费者」，不是「出问题的那一个」。**
+  单位类缺陷天生是「N 个消费者里只有 1 个算错」，修一处不改守卫等于等下一次复发；
+  判据是「该字段在源码里的每一行命中都被检查过」，不是「页面已经对了」。
+  实现方式：把消费者清单写进参数化测试（前端 2 个视图 + 后端 4 个文件），
+  新增消费者时这条测试会**要求把它加进清单**（否则清单本身过期）。
+
+### 六、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HR** | QuantStats 报告标题对 `fee_annual_pct` 再乘 100（`backend/routers/backtest.py:2083/2085`）⇒ 报告第一行成本读数放大 100 倍；HQ 的静态守卫只扫前端两个视图，把「页面对了」当成「没人乘 100」（纪律 144） | 已修：标题直接格式化百分数 + 新增 `test_no_backend_rescales_fee_annual_pct`（4 个后端文件参数化）；回归 22 项 |

@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**189 个缺陷编号**、**24 条复核问**。
+当前收录：**190 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -210,6 +210,7 @@
 | **HO** | 成本读数（HL→HM→HN 三修才到页面）从不带换手：cost 无换手键、归档 summary 无换手键、前端无换手位 ⇒ 页面把 max_swaps=1 的年成本 0.04% 印成「降本成功」（§70.39 已证那是冻结组合，超额两窗 −25.52pp / −15.50pp）。合成四臂实测冻结臂成本 −2.78pp 同时换手 −35%（40.56×→26.48×） | 已修：引擎 cost 汇总 trades.turnover（分母=净值天数，年化×244）+ turnover_available；归档 summary（主回测 + 对比页）落换手；format.js::turnoverText + 回测页成本卡「年换手」格 + 历史页「年成本」列内联换手；回归 tests/test_cost_turnover.py（5 项）；复现 artifacts\_tmp\probe_ho_turnover.py / probe_ho_fmt.mjs | [:L23451](alphaagent_effect_diagnosis_20261203.md#L23451) |
 | **HP** | 成本/换手只做在主回测页：/backtest/sweep 的 factor/event/rolling/rolling_event 四种折叠表全部只有毛指标，/backtest/attribution 响应无 cost 键，事件腿结果里连 cost 段都没有 ⇒ 同一读数两条引擎上一个带成本、一个不带（纪律 139/141） | 已修：新增 core/cost_report.py 单一实现（含 label_branch 口径标签、缺列不补 0）；主引擎与事件引擎共用；walkforward 的 _cost_cols/_mean_col + _metrics_row 一行接线覆盖四个折叠函数、_aggregate/_rolling_summary/空结果列清单同步；归因响应补 cost；前端扫描/滚动汇总表 + 逐窗口明细新增「均值年成本 / 均值换手」并改中文表头；回归 tests/test_cost_report_walkforward.py（18 项）；复现 artifacts\_tmp\probe_hp_sweep.py | [:L23602](alphaagent_effect_diagnosis_20261203.md#L23602) |
 | **HQ** | cost.fee_annual_pct 是百分数（引擎侧已 ×100），而 Backtest.vue 用 pct()、History.vue::costText 用 n*100 ⇒ 年成本显示 100 倍（默认口径 8.15% 印成 815.00%），所有降本实验的起点读数是假的 | 已修：format.js::feeAnnualText（百分数口径、缺列「未测」，全仓唯一实现）+ 两个视图改调它 + 单测锁死「视图里不得再 ×100」「feeAnnualText 只有一份」；复现 artifacts\_tmp\probe_hp_cost_unit.py | [:L23603](alphaagent_effect_diagnosis_20261203.md#L23603) |
+| **HR** | QuantStats 报告标题对 fee_annual_pct 再乘 100（backend/routers/backtest.py:2083/2085）⇒ 报告第一行成本读数放大 100 倍；HQ 的静态守卫只扫前端两个视图，把「页面对了」当成「没人乘 100」（纪律 144） | 已修：标题直接格式化百分数 + 新增 test_no_backend_rescales_fee_annual_pct（4 个后端文件参数化）；回归 22 项 | [:L23672](alphaagent_effect_diagnosis_20261203.md#L23672) |
 
 ## 复核清单（§36.7）
 
