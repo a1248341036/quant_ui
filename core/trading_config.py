@@ -70,6 +70,22 @@ MIN_AM20_YUAN: float = 5_000_000.0  # 20日均成交额下限（500万）
 COMPARE_CAPITAL: float = 100_000.0  # 对比页资金
 COMPARE_TOP_N: int = 3              # 对比页每策略选 3 只
 
+# ── 页面 / API 回测的调仓规则（唯一真源；缺陷 FB，docs §70.79）──
+# 背景：`core/engine/config.py` 里 `buffer_ratio` / `no_trade_band` 的 dataclass 默认
+# 是 **0.0 / 0.0**（历史向后兼容口径，脚本与探针/回归靠它逐位复现），而
+# `EngineGateCriteria`（交付门禁）与 docs 里全部头条 A/B 表用的是 **0.5 / 0.25**
+# （`probe_ec_engine.BASE` 同值）。此前 `backend/routers/backtest.py` 的
+# `BacktestRequest` **两个字段都没有**，页面上跑的一直是 `0.0 / 0.0`
+# ⇒ **页面看到的净值与交付口径/文档基线不是同一套交易规则**：
+#   · `buffer_ratio=0.0` ⇒ 严格 top-N，老持仓只要掉出前 N 就换掉；
+#   · `no_trade_band=0.0` ⇒ 名次一有变化就整天重排。
+# 两者一起把换手顶到上限，成本吃掉超额（§70.32/§70.46：最长窗 band 0.15→0.25 是
+# 超额 +8.53%→+14.43%、年成本 7.24%→6.78%，12/12 个 band>0.15 的格子都优于 0.15）。
+# ⇒ 页面默认改用量产口径；要回到「每次全换」的原始口径，显式传 0.0 即可（判据未删）。
+BACKTEST_BUFFER_RATIO: float = 0.50   # buffer zone 比例（老持仓落在 top-(N+M) 内则保留）
+BACKTEST_NO_TRADE_BAND: float = 0.25  # 免调带阈值（|新−老|/top_n ≤ band 则整天不调）
+BACKTEST_SELL_DOWN_TO_TARGET: bool = False  # 目标权重是「目标市值」语义 ⇒ 默认不需要减仓
+
 # ── ETF / 基金覆盖（当用户未显式指定时）──
 ETF_BUY_COST: float = 0.0003       # ETF 买入费率（万3）
 ETF_SELL_COST: float = 0.0003      # ETF 卖出费率（万3）

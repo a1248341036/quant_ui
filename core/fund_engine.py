@@ -59,6 +59,7 @@ def run_fund_backtest(
     fund_names: dict[str, str] | None = None,
     position_scale: float = 1.0,
     no_trade_band: float = 0.0,
+    buffer_ratio: float = 0.0,
     max_swaps: int = 0,
     reject_fallback: bool = False,
     sell_down_to_target: bool = False,
@@ -69,8 +70,9 @@ def run_fund_backtest(
     fund_names: {code: 基金简称}，用于识别 A/C 类决定申购费率。
     传入时构建 share_classes 传给执行适配器；不传时全部按 A 类处理。
 
-    ``position_scale`` / ``no_trade_band`` / ``max_swaps`` / ``reject_fallback`` /
-    ``sell_down_to_target`` / ``weight_band`` 是股票腿已实证过的调仓旋钮，
+    ``position_scale`` / ``no_trade_band`` / ``buffer_ratio`` / ``max_swaps`` /
+    ``reject_fallback`` / ``sell_down_to_target`` / ``weight_band`` 是股票腿已实证过的
+    调仓旋钮，
     此前**没有**在场外基金入口暴露（缺陷 ET 的同族问题：执行器支持、入口不透传），
     导致基金腿无法做降仓位/免调带实验。``position_scale < 1`` 时引擎会自动
     打开 ``sell_down_to_target``（AGENTS.md 红线 1），这里不重复判断。
@@ -114,6 +116,7 @@ def run_fund_backtest(
         share_classes=share_classes,
         position_scale=position_scale,
         no_trade_band=no_trade_band,
+        buffer_ratio=buffer_ratio,
         max_swaps=max_swaps,
         reject_fallback=reject_fallback,
         sell_down_to_target=sell_down_to_target,

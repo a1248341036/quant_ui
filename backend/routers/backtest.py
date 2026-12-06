@@ -238,6 +238,17 @@ class BacktestRequest(BaseModel):
     screener_lookback: int = 10
     screener_min_ic: float = 0.02
     screener_max_corr: float = 0.7
+    # ── 调仓规则（缺陷 FB，docs §70.79）──
+    # 此前这两个旋钮**完全没有入口**，页面一直跑 0.0/0.0（每次全换），
+    # 与交付门禁/文档基线的 0.5/0.25 不是同一套交易规则。默认取配置中心量产口径，
+    # 显式传 0.0 即回到旧行为。
+    buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO
+    no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND
+    sell_down_to_target: bool = trading_config.BACKTEST_SELL_DOWN_TO_TARGET
+    weight_band: float = 0.15
+    max_swaps: int = 0
+    reject_fallback: bool = False
+    position_scale: float = 1.0
 
 
 class CompareRequest(BaseModel):
@@ -267,6 +278,12 @@ class CompareRequest(BaseModel):
     chandelier_period: int = 22
     regime_adx: float | None = None
     regime_scale: float = 0.5
+    # 调仓规则与 `BacktestRequest` 同源（缺陷 FB）：对比页也必须与单策略页同口径，
+    # 否则「哪个策略好」是在另一套交易规则上比出来的。
+    buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO
+    no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND
+    sell_down_to_target: bool = trading_config.BACKTEST_SELL_DOWN_TO_TARGET
+    weight_band: float = 0.15
 
 
 @router.get("/strategies")
@@ -427,6 +444,14 @@ def backtest(req: BacktestRequest):
             factor_weights=req.composite_weights,
             factor_directions=req.composite_directions,
             fund_names=services.get_fund_name_map(),
+            # 调仓规则与股票腿同源（缺陷 FB）：基金腿入口此前也不透传（缺陷 ET 同族）。
+            buffer_ratio=req.buffer_ratio,
+            no_trade_band=req.no_trade_band,
+            sell_down_to_target=req.sell_down_to_target,
+            weight_band=req.weight_band,
+            max_swaps=req.max_swaps,
+            reject_fallback=req.reject_fallback,
+            position_scale=req.position_scale,
         )
     else:
         # AlphaAgent 因子模式：从 DSL 求值注入 external_scores
@@ -488,6 +513,16 @@ def backtest(req: BacktestRequest):
         screener_min_ic=req.screener_min_ic,
         screener_max_corr=req.screener_max_corr,
         screener_factors=list(req.composite_weights.keys()) if req.composite_weights else None,
+        # 调仓规则（缺陷 FB，docs §70.79）：页面此前完全没有这两个入口，一直跑引擎
+        # dataclass 默认 0.0/0.0（每次全换），与交付门禁 / 文档基线的 0.5/0.25 不是
+        # 同一套交易规则。默认取配置中心量产口径，显式传 0.0 即回到旧行为。
+        buffer_ratio=req.buffer_ratio,
+        no_trade_band=req.no_trade_band,
+        sell_down_to_target=req.sell_down_to_target,
+        weight_band=req.weight_band,
+        max_swaps=req.max_swaps,
+        reject_fallback=req.reject_fallback,
+        position_scale=req.position_scale,
     )
     brinson = None
     if (not is_fund and not _is_etf(req.universe)
@@ -650,6 +685,11 @@ def backtest_compare(req: CompareRequest):
                 max_weight=req.max_weight, lot_size=1,
                 buy_cost=trading_config.FUND_BUY_COST, sell_cost=trading_config.FUND_SELL_COST,
                 fund_names=services.get_fund_name_map(),
+                # 调仓规则（缺陷 FB）：基金腿与股票腿同口径。
+                buffer_ratio=req.buffer_ratio,
+                no_trade_band=req.no_trade_band,
+                sell_down_to_target=req.sell_down_to_target,
+                weight_band=req.weight_band,
             )
         else:
             res = run_backtest(
@@ -680,6 +720,11 @@ def backtest_compare(req: CompareRequest):
         regime_adx=req.regime_adx,
         regime_scale=req.regime_scale,
         execution_profile=ETF_PROFILE if _is_etf(req.universe) else STOCK_PROFILE,
+        # 调仓规则（缺陷 FB）：对比页与单策略页同口径。
+        buffer_ratio=req.buffer_ratio,
+        no_trade_band=req.no_trade_band,
+        sell_down_to_target=req.sell_down_to_target,
+        weight_band=req.weight_band,
     )
         holdings = res["holdings"].copy()
         holdings["name"] = [nm.get(str(c), "") for c in holdings["code"]]
@@ -1249,6 +1294,14 @@ def backtest_quantstats(req: BacktestRequest):
             factor_weights=req.composite_weights,
             factor_directions=req.composite_directions,
             fund_names=services.get_fund_name_map(),
+            # 调仓规则（缺陷 FB）：quantstats 报告与回测页同口径，否则两边数字对不上。
+            buffer_ratio=req.buffer_ratio,
+            no_trade_band=req.no_trade_band,
+            sell_down_to_target=req.sell_down_to_target,
+            weight_band=req.weight_band,
+            max_swaps=req.max_swaps,
+            reject_fallback=req.reject_fallback,
+            position_scale=req.position_scale,
         )
     else:
         etf_cost = _is_etf(req.universe) and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
@@ -1284,6 +1337,14 @@ def backtest_quantstats(req: BacktestRequest):
         regime_adx=req.regime_adx,
         regime_scale=req.regime_scale,
         execution_profile=ETF_PROFILE if _is_etf(req.universe) else STOCK_PROFILE,
+        # 调仓规则（缺陷 FB）：quantstats 报告与回测页同口径。
+        buffer_ratio=req.buffer_ratio,
+        no_trade_band=req.no_trade_band,
+        sell_down_to_target=req.sell_down_to_target,
+        weight_band=req.weight_band,
+        max_swaps=req.max_swaps,
+        reject_fallback=req.reject_fallback,
+        position_scale=req.position_scale,
 )
     out_dir = PROJECT_ROOT / "results" / "performance"
     safe = req.strategy.replace("/", "_").replace(" ", "")
