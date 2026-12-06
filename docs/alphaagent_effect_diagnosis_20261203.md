@@ -18298,3 +18298,104 @@ FC 是 walkforward 少了形参、FF 是端点读了不存在的字段。三者�
 `run_backtest` / `run_fund_backtest` / `run_event_backtest` 与 walkforward 六函数）。
 本节全部读数由它 + `git show HEAD:backend/routers/backtest.py` 的 `model_fields`
 对账得出，未加载任何面板。
+
+---
+
+## §70.85 缺陷 FG：回测归档只记「选股输入」不记「执行口径」，两条不同净值的 run 带同一个 params（2026-12-06）
+
+**定位**：`backend/routers/backtest.py` 的 6 处 `backtest_archive.save_run(params=...)`
+（修前 `:574` / `:746` / `:1139` / `:1172` / `:1207` / `:1242`）。
+
+### 一、现象
+
+`/api/backtest/runs` 列出来的历史记录，`params` 里只有**选股输入**：`universe` /
+`strategy` / `top_n` / `capital` / `freq` / `start` / `end` / `amount_q` /
+`warmup_days` / `industry_cap` / `exclude_kechuang`（对比页还更少，只有 11 个键）。
+而真正决定净值的**执行口径一个都没有**：
+
+| 类别 | 修前是否归档 | 代表字段 |
+|---|---|---|
+| 调仓规则 | 否 | `buffer_ratio` / `no_trade_band` / `sell_down_to_target` / `weight_band` / `max_swaps` / `reject_fallback` / `position_scale` |
+| 成交与限价 | 否 | `limit_flags` / `slippage_bps` / `max_participation` / `lot_size` |
+| 成本 | 否 | `buy_cost` / `sell_cost` / `spread_bps` / `min_commission` |
+| 资金/权重约束 | 部分 | `cash_mode` / `max_weight`（`industry_cap` 只在主回测记） |
+
+后果有三个，都不报错：
+
+1. **两条净值差十几个点的 run 在记录表里带同一个 `params`**。FB/FC 把
+   `buffer_ratio`/`no_trade_band` 从 0.0/0.0 改成 0.50/0.25 时，跨那条线的记录
+   全靠人脑记「哪个月之前的数是旧口径」；只在文档里写着，记录本身看不出来。
+2. **历史记录无法复现**。要给某个旧读数做 A/B 对照，必须去翻当时的 git 提交
+   才能知道当时传了什么 —— 而 §70.30 的「门禁 A/B 不必重训」探针恰恰靠
+   「复刻当时口径」才成立。
+3. **扫描页（sweep）更严重**：四个分支的 `params` 连 `universe` / `warmup_days` /
+   `exclude_kechuang` 都不记（FF 新增的三个字段只进了引擎、没进归档）
+   ⇒ 同一份 params 可能对应 TMT 池或全 A 池、预热 400 天或 800 天。
+
+这与 CQ（`ruler_source` 注释表与实现差 2 个值）、CY（`gate.thresholds` 只落 6 个键）、
+DL（口径落库三处退出路径）是**同一族**：口径不落库 ⇒ 读数不可追溯。区别是那三条在
+门禁侧，本条在页面回测侧。
+
+### 二、根因
+
+`save_run(params=...)` 的 `params` 是**逐字面量手写**的 dict，而请求模型有
+24~31 个字段。手写 dict 天然只会写「作者当时在想的那些字段」（选股输入），
+执行旋钮是后来一个个加进去的（FB 加 7 个、FC 加 2 个、ED/EC 加判定开关），
+**没人回头补归档**。所以缺的不是某个字段，而是**缺一个「口径即全集」的收口点**
+（纪律 58：双口径必须收口成配置中心常量 + 注释；这里是「多口径必须收口成一处快照」）。
+
+### 三、修复
+
+`backend/routers/backtest.py` 新增模块级 `_CALIBER_FIELDS`（20 项）+ `_archive_caliber(req)`，
+**6 处 `save_run(params={...})` 全部 `**_archive_caliber(req)` 展开**；
+`sweep` 四个分支同时补 `universe` / `warmup_days` / `exclude_kechuang`。
+键数变化：主回测 **24 → 41**、对比页 **11 → 31**、sweep 各分支 **8~10 → 29~31**。
+
+两个实现细节都是**故意的**：
+
+1. **端点没有的字段标 `端点不支持`，不写 `None`**。`CompareRequest` 没有
+   `position_scale` / `max_swaps` / `reject_fallback`，而 `max_weight=None`、
+   `spread_bps=None` 在别的字段上本身就是合法取值（= 不设上限 / 用成本默认）
+   ⇒ 若统一写 `None`，「端点没暴露」与「显式不设限」在归档里同形，
+   读归档的人会得出相反结论（纪律 54 的同型坑）。
+2. **走 `getattr(req, k, 标记)` 而不是在调用点逐个写 `req.xxx`**。FB/FC/FF 三次
+   缺陷全是「调用点漏写一个 `req.xxx`」的形态；收口成一处，漏写的可能性从
+   「6 处 × 每次新增字段」降到 0。
+
+### 四、处置边界（有意不做）
+
+- **不回填存量记录**：`artifacts/` 不进 git，旧记录的 params 也无法反推当时传了什么
+  （与 CY/DL 同处理）。⇒ **2026-12-06 之前的页面回测记录，执行口径一律视为未知**；
+  判读旧记录时按文档写的当时默认值（FB 之前 0.0/0.0、之后 0.50/0.25）标注。
+- **不给 `CompareRequest` 补 `max_swaps` / `reject_fallback` / `position_scale`**：
+  这是能力缺口（对比页不支持这三个旋钮），不是归档缺陷；归档侧已用
+  `端点不支持` 显式写明，补能力是另一件事（纪律 65）。
+- **不动 `summary` 字段**：`summary` 是给人看的摘要（总收益/年化/夏普），
+  口径应进 `params`，两处都写会漂移。
+
+### 五、纪律
+
+- **74 归档是口径的一部分，不是日志**：凡「进引擎会改净值」的参数，必须在
+  `save_run`/落库那一刻整体快照；逐字面量手写 dict 的归档，一定随时间腐烂。
+- **75 快照用「字段全集 + 一处展开」，不要用「调用点逐字段手写」**：后者每加一个
+  旋钮就要改 N 个地方，而漏改是静默的（FB/FC/FF 的三次根因都是它）。
+- **76 `None` 不能同时表示「没这个字段」与「显式不设限」**：多来源/多模型合并的
+  快照里必须有一个独立的缺失标记，否则读归档的人会把「不支持」读成「关掉了」。
+
+### 六、回归
+
+`tests/test_backtest_archive_caliber.py`（5 项）：
+
+1. `test_archive_caliber_marks_unsupported_fields`：`CompareRequest` 的三个旋钮
+   得到 `端点不支持`，而同模型的 `buffer_ratio` 取真实值（防止「一律填标记」的假修复）；
+2. `test_archive_caliber_none_is_a_real_value_not_missing`：`max_weight is None`
+   且 ≠ 标记；
+3. `test_caliber_fields_cover_engine_knobs`：清单覆盖 15 个必需旋钮，
+   且它们在 `BacktestRequest.model_fields` 里是真字段；
+4. `test_every_save_run_archives_caliber`：**结构守卫** —— 扫描全文件的
+   `save_run(params=...)`，每处 `params` 必须含 `**` 展开；
+5. `test_sweep_save_run_archives_pool_and_warmup`：sweep 的四个 `mode`
+   （`event` / `rolling_event` / `rolling` / `factor`）都存在，且每处 params
+   都带 `universe` / `warmup_days` / `exclude_kechuang`。
+
+本节不改变任何净值数字（只改「记什么」，不改「算什么」）。
