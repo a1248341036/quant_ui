@@ -184,7 +184,7 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
     # `close × adjfactor` 上算；面板没有该列时退回原始价（与旧读数可比）。
     adjf = pivot("adjfactor").reindex(index=close.index,
                                      columns=close.columns) if "adjfactor" in sub.columns else None
-    if adjf is not None and not adjf.notna().any():
+    if adjf is not None and not adjf.notna().to_numpy().any():
         adjf = None
     adx_row = None
     if adx_filter is not None and high is not None and low is not None:
@@ -231,11 +231,14 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
              & close_row[cand.index].notna())
     if adx_row is not None:
         valid = valid & (adx_row[cand.index] >= adx_filter)
+    # ascending 就是「买低」：True 升序（分数最小的排前），False 降序（分数最大的排前）。
+    # 排序方向与取头尾必须自洽——修前 `sort_values(ascending=ascending)` 配
+    # `tail() if not ascending`，买高类因子取到的是分数**最低**的 top_n（缺陷 FN）。
     cand = cand[valid].sort_values(ascending=ascending)
-    top = cand.tail(top_n) if not ascending else cand.head(top_n)
+    top = cand.head(top_n)
     if long_short:
         short_count = short_n or top_n
-        bottom = cand.head(short_count) if not ascending else cand.tail(short_count)
+        bottom = cand.tail(short_count)
         bottom = bottom[~bottom.index.isin(top.index)]
         rows = []
         for c, s in top.items():
