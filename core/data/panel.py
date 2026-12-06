@@ -440,6 +440,17 @@ def _load_panel_precomputed(start: str | None = None, end: str | None = None,
     for c in ("turn20", "am20", "volume"):
         if c in panel.columns and panel[c].dtype == "float64":
             panel[c] = panel[c].astype("float32")
+    # is_st 与价格口径无关，有就透传（缺陷 EO，§70.66）：这条回退路径是**前复权**
+    # 面板，`adjfactor` 必须继续缺席（否则 EC 双算），但 ST 标记缺席会让引擎
+    # 退回 10% 板块幅度判涨跌停（缺陷 ED 老口径，超额偏乐观 6.0~14.5pp）。
+    if "is_st" in panel.columns:
+        panel["is_st"] = pd.to_numeric(panel["is_st"], errors="coerce").fillna(0.0).astype("int8")
+    if "adjfactor" in panel.columns:
+        # 纪律㊹：`adjfactor` 与已复权价格**不得共存**——这条路径是前复权刻度，
+        # 因子若被引擎看到就会把企业行为再记一次（双算）。宁可丢掉并告警。
+        panel = panel.drop(columns=["adjfactor"])
+        print("警告: 预计算面板是前复权口径，已丢弃 adjfactor（避免除权记账双算）",
+              file=sys.stderr)
     panel["code"] = panel["code"].astype("category")
     return panel
 

@@ -116,3 +116,71 @@ def test_missing_adjfactor_column_absent_when_source_lacks_it() -> None:
     df = _raw_df().drop(columns=["adj_factor"])
     out = panel_mod._finalize_stock_df(df, adj="raw")
     assert "adjfactor" not in out.columns
+
+
+# ---------------------------------------------------------------------------
+# 缺陷 EO（§70.66）：同一口径修正的第二、第三条链路
+# ---------------------------------------------------------------------------
+
+
+class _StubFrame:
+    """极简 polars 替身：只实现 cne_reader 用到的两个方法。"""
+
+    def __init__(self, df: pd.DataFrame) -> None:
+        self._df = df
+
+    def is_empty(self) -> bool:
+        return self._df.empty
+
+    def to_pandas(self) -> pd.DataFrame:
+        return self._df.copy()
+
+
+def test_cne_reader_carries_is_st_from_wide_bridge(monkeypatch) -> None:
+    """`daily_bars` 只有 OHLCV，ST 标记必须从宽表补上，否则 ED 在 CNE 链路失效。"""
+    from core import cne_reader
+
+    daily = pd.DataFrame({
+        "trade_date": pd.to_datetime(["2025-07-28", "2025-07-29"]),
+        "symbol": ["002594.SZ"] * 2,
+        "open": [337.0, 168.5], "high": [340.0, 170.0],
+        "low": [335.0, 167.0], "close": [337.0, 168.5],
+        "volume": [1e5, 2e5], "amount": [3.4e9, 3.4e9],
+    })
+    wide = pd.DataFrame({
+        "trade_date": pd.to_datetime(["2025-07-28", "2025-07-29"]),
+        "ts_code": ["002594.SZ"] * 2,
+        "turnover_rate": [0.4289, 0.8578],   # PG 存百分数
+        "adj_factor": [1.0, 2.0],
+        "is_st": [0, 1],
+    })
+
+    def _fake_load(name: str, **_kw):
+        return _StubFrame(daily if name == "daily_bars" else wide)
+
+    monkeypatch.setattr(cne_reader, "_lazy_load", lambda: (None, _fake_load))
+    out = cne_reader.load_stock_daily(start="2025-07-28", end="2025-07-29",
+                                      adjust="raw")
+    assert "is_st" in out.columns, "CNE 链路必须带出 is_st（否则 ED 静默退化）"
+    assert int(out["is_st"].iloc[-1]) == 1
+    assert "adjfactor" in out.columns, "raw 口径必须带 adjfactor（EC/EL 记账依据）"
+    np.testing.assert_allclose(out["adjfactor"].to_numpy(), np.array([1.0, 2.0]))
+
+
+def test_precomputed_fallback_keeps_is_st_and_drops_adjfactor(tmp_path,
+                                                              monkeypatch) -> None:
+    """前复权回退面板：ST 标记要留，`adjfactor` 必须丢（纪律㊹，不得双算）。"""
+    path = tmp_path / "panel.parquet"
+    pd.DataFrame({
+        "date": pd.to_datetime(["2025-07-28", "2025-07-29"]),
+        "open": [337.0, 168.5], "high": [340.0, 170.0],
+        "low": [335.0, 167.0], "close": [337.0, 168.5],
+        "turnover": [0.0043, 0.0086], "amount": [3.4e9, 3.4e9],
+        "code": ["002594", "002594"], "turn20": [0.0043, 0.0086],
+        "am20": [3.4e9, 3.4e9], "volume": [1e5, 2e5],
+        "is_st": [0, 1], "adjfactor": [1.0, 2.0],
+    }).to_parquet(path, index=False)
+    monkeypatch.setattr(panel_mod, "PANEL_FILE", path)
+    out = panel_mod._load_panel_precomputed()
+    assert "is_st" in out.columns and int(out["is_st"].iloc[-1]) == 1
+    assert "adjfactor" not in out.columns

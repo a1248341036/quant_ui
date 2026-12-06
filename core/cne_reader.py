@@ -166,7 +166,10 @@ def load_stock_daily(
     """从 CNE 原生 ``daily_bars`` 读取日线并整理成框架面板口径。
 
     返回列：date, open, high, low, close, turnover, amount, code,
-            turn20, am20, volume（与 ``core.data._finalize_stock_df`` 一致）。
+            turn20, am20, volume（与 ``core.data._finalize_stock_df`` 一致），
+            外加 ``is_st``（宽表可用时）与 ``adjfactor``（仅 ``adjust="raw"``，
+            缺陷 EN/EO，§70.65/§70.66）。缺 ``is_st`` 时引擎会打可见告警并退回
+            10% 板块幅度判 ST 涨跌停，不会静默。
     失败抛 CneUnavailable，由上层回退。
 
     factor_buffer_days: 与旧路径 ``_load_panel_pg_parquet`` 一致，查询起点
@@ -214,9 +217,15 @@ def load_stock_daily(
         wide = wide.rename(columns={"trade_date": "date", "turnover_rate": "turnover"})
         wide["date"] = pd.to_datetime(wide["date"])
         wide["ts_code"] = wide["ts_code"].astype(str)
-        fields = [c for c in ("ts_code", "date", "turnover", "adj_factor") if c in wide.columns]
+        # is_st 一并带出（缺陷 EO，§70.66）：``daily_bars`` 是纯 OHLCV，没有 ST 标记；
+        # 只补 turnover/adj_factor 会让 CNE 链路的面板缺 ``is_st`` ⇒ 引擎退回
+        # 「板块 10% 判涨跌停」（真实 ST 是 5%）⇒ 又回到缺陷 ED 的老口径，
+        # 超额被高估 6.0~14.5pp。两列都是 OHLCV 之外的派生素材，同源同一次 merge。
+        fields = [c for c in ("ts_code", "date", "turnover", "adj_factor", "is_st")
+                  if c in wide.columns]
         if len(fields) > 2:
-            pdf = pdf.drop(columns=[c for c in ("turnover", "adj_factor") if c in pdf.columns])
+            pdf = pdf.drop(columns=[c for c in ("turnover", "adj_factor", "is_st")
+                                    if c in pdf.columns])
             pdf = pdf.merge(wide[fields], on=["ts_code", "date"], how="left")
     except Exception:
         pdf["adj_factor"] = 1.0
