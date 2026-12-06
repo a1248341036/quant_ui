@@ -373,7 +373,7 @@ def _prepare_backtest(cfg) -> dict:
         exec_dates = sorted(set(exec_dates) | {start_idx})
     limit_up = limit_down = None
     if limit_flags:
-        # 缺陷 FY（§70.103）：修前这里是 `if use_cash and limit_flags:` ⇒ 权重向量支路
+        # 缺陷 GA（§70.103）：修前这里是 `if use_cash and limit_flags:` ⇒ 权重向量支路
         # （`cash_mode=False` 或 `long_short=True`）**连涨跌停标记都不计算**，
         # `limit_flags=True` 与 `False` 给出同一条净值（实测 Δ=0.000e+00），
         # 而现金支路同面板 Δ=−2.16e−01。涨跌停是执行可成交性约束，

@@ -364,7 +364,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
             else:
                 gross = float(np.abs(hold).sum())
                 if gross > 0:
-                    # 缺陷 FY（§70.103）：修前是 `float((rr*hold).sum()) / hold.sum()`
+                    # 缺陷 GA（§70.103）：修前是 `float((rr*hold).sum()) / hold.sum()`
                     # ——按「已投资毛额」归一化，等价于**永远满仓**：`position_scale=0.5`
                     # 与 `1.0` 给出逐位相同的净值（合成面板实测末值 1.01373 vs 1.01373），
                     # 余量现金既不吃收益也不进波动。而 `position_scale` 是本仓库
@@ -394,7 +394,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 if adx_ok is not None:
                     valid = valid & adx_ok
                 cand = np.where(valid)[0]
-                # 缺陷 FY（§70.103）：跌停卖不出。现金支路在 `core/execution.py:253/298`
+                # 缺陷 GA（§70.103）：跌停卖不出。现金支路在 `core/execution.py:253/298`
                 # 拒单，权重口径下唯一等价表达是「保持原持仓不动」；修前这里只看
                 # `valid_open`（停牌），`limit_flags` 在向量化支路里连标记都没算。
                 _blocked_sell = ~valid_open[t]
@@ -502,7 +502,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                                     # 标记跳过
                                     chosen = None
                             if chosen is not None:
-                                # 缺陷 FY（§70.103）：涨停买不进——现金支路在
+                                # 缺陷 GA（§70.103）：涨停买不进——现金支路在
                                 # `core/execution.py:358-362` 拒单，权重向量支路修前
                                 # 没有这道检查（`limit_up` 当时根本没被计算）。
                                 # 被挡掉的那一档**留作现金**：不把它的权重摊给同组
@@ -530,7 +530,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                                 # `ordered_sel[-0:]` 等于 `ordered_sel[0:]`（切片 ≠ 负数索引），
                                 # 不挡住 short_count=0 会把**整条全序**当空腿建仓。
                                 shorts = ordered_sel[-short_count:]
-                                # 缺陷 FY：开空腿＝卖出，跌停同样卖不出（与 cant_sell 同义）。
+                                # 缺陷 GA：开空腿＝卖出，跌停同样卖不出（与 cant_sell 同义）。
                                 n_short_slot = len(shorts)
                                 if limit_down is not None and n_short_slot:
                                     shorts = shorts[~limit_down[t][shorts]]
