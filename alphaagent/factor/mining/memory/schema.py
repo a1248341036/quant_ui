@@ -51,15 +51,53 @@ def _compute_motif(parent_expr: str, child_expr: str) -> str:
         return "other"
 
 
+def _is_missing(value: Any) -> bool:
+    """「这个来源没给」的判据：`None` **或非有限浮点**（NaN / ±inf）。
+
+    缺陷 GV（docs §70.123）：缺陷 DH 把「没给」定义成 `is None`，但本仓第三态是
+    **NaN**——`plugins.quantile_portfolio` 之类的腿在失败时显式写 `float("nan")`
+    占位（`_unavailable()`），交付/评估链路里也到处是 pandas 的 NaN。`is None`
+    会把 NaN 当「有值」，于是它既能在 `_pick` 里压掉后面的真读数，又会原样 dumped
+    进 `metrics_json` 变成**非法 JSON**（`json.dumps` 默认 `allow_nan=True`，
+    `json.loads` 严格模式与 JS `JSON.parse` 都会整条记录解析失败）。
+
+    `0.0` / `False` / `""` **不是**缺值（AGENTS 红线 2），这里只判 `None` 与非有限数。
+    """
+    if value is None:
+        return True
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    return False
+
+
+def _json_safe(value: Any) -> Any:
+    """递归把非有限浮点（NaN / ±inf）换成 `None`，其余原样返回。
+
+    缺陷 GV（docs §70.123）的序列化侧：JSON 没有 NaN，`json.dumps` 默认把它写成
+    字面量 `NaN` —— 那不是合法 JSON，严格解析器（`json.loads(parse_constant=...)`、
+    JS `JSON.parse`、`pandas.read_json`）会整条记录失败。落成 `null` 与
+    `_is_missing` 保持同一语义：**缺失，不是 0**（AGENTS 红线 2）。
+    `0.0` / `False` / `""` 原样保留。
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
 def _pick(*values: Any) -> Any:
-    """返回第一个非 None 的值。
+    """返回第一个「真给了」的值（判缺见 `_is_missing`）。
 
     缺陷 DH 的落库侧工具：三个来源都可能给 0.0（超额正好为 0 是合法读数），
-    只有 None 才代表「这个来源没给」——所以只能用 `is None` 判缺，**不用 `or`**
-    （`or` 会把 0.0 当缺值吃掉，AGENTS 红线 2）。
+    只有缺值才代表「这个来源没给」——所以只能用 `is None` 判缺，**不用 `or`**
+    （`or` 会把 0.0 当缺值吃掉，AGENTS 红线 2）。缺陷 GV 起判据扩成
+    `_is_missing`（None / NaN / ±inf），否则 NaN 会冒充有值挡掉后面的来源。
     """
     for value in values:
-        if value is not None:
+        if not _is_missing(value):
             return value
     return None
 
@@ -655,7 +693,18 @@ class SchemaMixin:
 
     @staticmethod
     def _metrics_json(metrics: dict[str, Any]) -> str:
-        return json.dumps(metrics, ensure_ascii=False, separators=(",", ":"))
+        """metrics 落库的唯一序列化口（缺陷 GV，docs §70.123）。
+
+        修前是裸 `json.dumps(...)`（默认 `allow_nan=True`）⇒ NaN/±inf 原样写成
+        **字面量 `NaN` / `Infinity`**，那不是合法 JSON：`json.loads` 严格模式、
+        JS `JSON.parse`、`pandas.read_json` 全部整条记录解析失败（存量 5 条
+        `ct_*` 冷门赛道记录已带 `"resid_ic": NaN`）。这里统一把非有限数落成
+        `null`（= 「这个来源没给」，与 `_is_missing` 同语义），并 `allow_nan=False`
+        兜底：以后任何路径再漏进非有限数都会显式报错而不是静默写出坏 JSON。
+        """
+        return json.dumps(
+            _json_safe(metrics), ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        )
 
     def _write_entry(self, conn: sqlite3.Connection, entry: dict[str, Any]) -> None:
         from alphaagent.factor.identity import factor_uid
@@ -905,7 +954,7 @@ class SchemaMixin:
             "long_group_annual_excess_return": flat.get("long_group_annual_excess_return"),
         }
         for key, value in explicit.items():
-            if value is not None and flat.get(key) is None:
+            if not _is_missing(value) and _is_missing(flat.get(key)):
                 flat[key] = value
 
         # ② 规范键：按登记表顺序落一次，并标注来源（payload 自带的不覆盖，只补标签）
@@ -913,9 +962,9 @@ class SchemaMixin:
             ("annualized_excess_return", EXCESS_CALIBERS),
             ("annualized_return", RETURN_CALIBERS),
         ):
-            if flat.get(canonical) is None:
+            if _is_missing(flat.get(canonical)):
                 for key, label, _note in table:
-                    if flat.get(key) is not None:
+                    if not _is_missing(flat.get(key)):
                         flat[canonical] = flat[key]
                         flat[f"{canonical}_source"] = label
                         break
@@ -923,7 +972,7 @@ class SchemaMixin:
                 flat[f"{canonical}_source"] = "payload"
             # 口径可疑的退化读数（短窗口年化把几天涨幅放大）：只标记、不裁剪、不排序屏蔽
             value = flat.get(canonical)
-            if value is not None and abs(float(value)) > METRIC_SANITY_ABS_MAX:
+            if not _is_missing(value) and abs(float(value)) > METRIC_SANITY_ABS_MAX:
                 flat[f"{canonical}_flag"] = "outlier"
                 if canonical not in _LOGGED_OUTLIERS:  # 每个进程只喊一次，避免回放刷屏
                     _LOGGED_OUTLIERS.add(canonical)
@@ -942,7 +991,7 @@ class SchemaMixin:
             ("monotonicity", qp.get("monotonicity")),
             ("daily_overlap", _pick(tp.get("daily_overlap"), eb_m.get("daily_overlap"))),
         ):
-            if value is not None and flat.get(key) is None:
+            if not _is_missing(value) and _is_missing(flat.get(key)):
                 flat[key] = value
 
         # ④ 换手：日频事实与年化口径分开落（缺陷 GQ，docs §70.118）。
@@ -958,10 +1007,11 @@ class SchemaMixin:
                   flat.get("annual_turnover_topn_portfolio")),
             _pick(qp.get("holding_days"), flat.get("annual_turnover_holding_days")),
         )
-        if annual_explicit is not None:
+        if not _is_missing(annual_explicit):
             flat["annual_turnover_quantile_top_group"] = annual_explicit
         annual_hit = next(
-            ((flat.get(key), label) for key, label, _note in TURNOVER_CALIBERS if flat.get(key) is not None),
+            ((flat.get(key), label) for key, label, _note in TURNOVER_CALIBERS
+         if not _is_missing(flat.get(key))),
             None,
         )
         legacy_label = next(
@@ -972,7 +1022,7 @@ class SchemaMixin:
             flat["annual_turnover"] = annual_hit[0]
             flat["annual_turnover_source"] = annual_hit[1]
             flat.pop("annual_turnover_flag", None)
-        elif flat.get("annual_turnover") is not None:
+        elif not _is_missing(flat.get("annual_turnover")):
             # payload 自带的 `annual_turnover`：修前所有写入路径存的都是日频值
             # ⇒ 保留原值（不抠数据），但标明「这是日频」，并留一条日频事实键供排序/展示用。
             source = flat.get("annual_turnover_source")
@@ -981,7 +1031,7 @@ class SchemaMixin:
                 flat["annual_turnover_source"] = source
             if source == legacy_label:
                 flat["annual_turnover_flag"] = "daily_caliber"
-                if flat.get("daily_side_turnover") is None:
+                if _is_missing(flat.get("daily_side_turnover")):
                     flat["daily_side_turnover"] = flat["annual_turnover"]
                 if "annual_turnover" not in _LOGGED_TURNOVER_LEGACY:
                     _LOGGED_TURNOVER_LEGACY.add("annual_turnover")
