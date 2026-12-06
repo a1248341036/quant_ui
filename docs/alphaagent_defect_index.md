@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**165 个缺陷编号**、**24 条复核问**。
+当前收录：**166 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -186,6 +186,7 @@
 | **GO** | DH 修了年化超额的落库与排序，但读侧（研究总结单元格 + CSV 导出两份手写回落链 ?? long_group_annual_excess_return）仍把「毛值十分组」渲染成「年化超额」，且界面从不显示来源 ⇒ 排序（登记表 COALESCE）与显示（手写链）是两套口径；存量 68,584 行里 *_source 覆盖 0、能显示但规范键为空 486 条、long_group 861 条 | 已修：annotate_metric_calibers 接在两个 hydrate 出口（补齐规范键 + 来源 + unknown + outlier flag，只读不改库）+ 前端 metricCaliber 只读规范键并常驻口径标签 + CSV 增「年化超额口径」列；净值主体零影响 ⇒ 基线不重跑，存量来源不可反推只能重跑；回归 tests/test_memory_excess_caliber_read.py（21 项） | [:L21457](alphaagent_effect_diagnosis_20261203.md#L21457) |
 | **GP** | _portfolio_view 固定读十分位组内口径 ⇒ 因子库的「超额/年化/夏普」与交付门禁、研究总结是两套口径同一个名字（131/131 条两口径并存，中位差 −16.47pp、67.9% 符号翻面）；写侧 FactorLab 导出不带来源，导出口 CSV 列名是裸「超额年化」 | 已修：口径块从 EXCESS_CALIBERS / RETURN_CALIBERS 派生（顺序即优先级、is None 判缺、NaN 视同缺、派生指标不跨档混装）+ 三条读路径统一走 annotate_metric_calibers 落 _source/_flag + portfolio_calibers 四档原样返回 + 前端两列常驻口径标签与两列 CSV 口径列 + 实验室导出自报来源；净值主体零影响 ⇒ 基线不重跑；回归 tests/test_library_excess_caliber.py（16 项） | [:L21556](alphaagent_effect_diagnosis_20261203.md#L21556) |
 | **GQ** | _flatten_backtest_metrics 的 ("annual_turnover", qp.get("avg_daily_side_turnover")) 把日频单边换手写进「年换手」键，差 244/holding_days（top10 日频 ≈ 48.8 倍）；存量 1,817 条全部落在 0.0032~1.7959（>5 的 0 条、中位 0.33），而成本分账是 46 倍/年、8.36%/年 ⇒ 用户读成「因子几乎不换手」，与研究总结的换手排序、CSV 导出、§70.32 成本结论三处互相矛盾 | 已修：TURNOVER_CALIBERS / DAILY_TURNOVER_CALIBERS / TRADING_DAYS_PER_YEAR=244 作单一真源 + _annual_turnover_from_rebalance 折算（缺 holding_days 留空不顶替）+ 规范键只收年化值并标 annual_turnover_source、旧值打 daily_caliber 并喊一次告警 + _compact_metrics 从登记表派生存两套单位 + 排序改读年化键并新增 daily_side_turnover 键 + 前端短标签「日频旧」/悬停说明/CSV 口径列；净值主体零影响 ⇒ §70.62 基线不重跑；存量 1,817 条不可回算（分母已丢）只能重跑；回归 tests/test_memory_turnover_caliber.py（21 项） | [:L21671](alphaagent_effect_diagnosis_20261203.md#L21671) |
+| **GR** | engine_gate 的换手硬门与 stacking_service.gate_daily_turnover 都读 diag["avg_daily_turnover"] = mean(trades.turnover)，而 trades 行只在调仓日 ⇒ 拿「每次调仓」比日频门槛（weekly 档差 4.81 倍，0.5336 比 daily 门槛 0.50 直接误判 high_turnover，真实日频 0.111 只有门槛 22%）；daily 档恰好逐位相等（偏差 0.00e+00）故长期未被发现 | 已修：ENGINE_TURNOVER_CALIBERS / LEGACY_ENGINE_TURNOVER_KEY 单一真源 + turnover_caliber_diag 纯函数一次算齐三个口径（*_source 只随真值写）+ 硬门改读日频键并把口径写进 thresholds.max_avg_daily_turnover_caliber + 缺 n_days 时留空告警不顶替（纪律 95）+ stacking_service 规范键优先/退化标 per_rebalance_legacy + prompt 与 docstring 文案同口径订正；默认（daily）口径零影响 ⇒ §70.62 基线不重跑；存量 diagnostics 只有 legacy 键、不可回算只能重跑；回归 tests/test_engine_gate_turnover_caliber.py（13 项） | [:L21773](alphaagent_effect_diagnosis_20261203.md#L21773) |
 
 ## 复核清单（§36.7）
 

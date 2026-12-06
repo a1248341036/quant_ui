@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **165 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **166 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.7k 行，§1–§70.118）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.8k 行，§1–§70.119）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -672,6 +672,30 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   差一个数量级以上先怀疑单位、别先怀疑策略；95 「缺字段就退出」要**显式留空 + 告警**，
   不许拿相邻口径顶上去（与纪律①是一对）。
   回归 `tests/test_memory_turnover_caliber.py`（21 项）。
+- **换手硬门拿「每次调仓」比「日均」门槛，低频档差一个持有期（§70.119，缺陷 GR；2026-12-09 已修）**：
+  GQ 的同族第二处，错位长在**判据**而不是落库：`engine_gate` 的硬门与
+  `backend/stacking_service.py` 的 `gate_daily_turnover` 都读
+  `diag["avg_daily_turnover"] = mean(trades["turnover"])`，而 **`trades` 的行只出现在调仓日**
+  （`core/engine/simulate.py:241 if t in exec_set`；免调日写一行 `turnover=0.0`，`:309`）
+  ⇒ 量出来的是「每次调仓的单边换手」，比值恰是**持有期**。门槛一侧全是日频刻度
+  （`turnover_thresholds_by_freq` daily 0.50 / weekly 0.65 / monthly 0.80）。
+  **实测**（`probe_gr_turnover.py`，同一份分数同一 125 交易日窗口、band 0.25、只改 `freq`）：
+  daily **0.1615 / 0.1615 = 1.00x**（**逐位相同，偏差 0.00e+00** ⇒ 改动对默认是 no-op，
+  §70.62 基线不重跑）；weekly/10d **0.5336 / 0.1110 = 4.81x** ⇒ 拿 0.53 比 daily 档 0.50
+  直接误判 `high_turnover`，真实日频只有门槛 **22%**，而门槛本意是「调仓太勤、成本扛不住」。
+  daily 档 `per_reb ÷ per_day = 2.12x` 是因为 band 0.25 让 125 天里只有 **59 天**真调仓
+  （免调日的 0 也在 trades 里，所以 per_day 的分母是交易日数不是行数）。
+  **修复**：`constants.ENGINE_TURNOVER_CALIBERS` / `LEGACY_ENGINE_TURNOVER_KEY` 作单一真源
+  （存量键「名日实调仓」**故意留在表外**）→ 算式抽成纯函数
+  `engine_gate.turnover_caliber_diag(trades, n_days)` 一次算齐三个口径、`*_source` 只随真值写
+  → 硬门改读 `avg_daily_side_turnover` 并把口径落 `thresholds.max_avg_daily_turnover_caliber`
+  → 拿不到 `n_days` 时**留空 + 可见告警**，不拿每次调仓值顶日频（纪律 95）
+  → `stacking_service` 规范键优先、退化时标 `per_rebalance_legacy`
+  → `to_prompt_text()` 与 docstring 文案同口径（原文「调仓口径单边换手」是被证伪的前提）。
+  **两条纪律**：96 **「日均」必须能对上分母**——键名带 `daily`/`avg`/`per_day` 的量，写库前
+  问一句「分母是交易日数还是行数」；97 **默认档恰好相等 ≠ 没有缺陷**（GR 在 daily 是 no-op，
+  「改完一位不差」既是守卫也最容易被读成「不用改」，验收要跑一档非默认参数看倍数关系）。
+  存量 diagnostics 只有 legacy 键、不可回算只能重跑；回归 `tests/test_engine_gate_turnover_caliber.py`（13 项）。
 - **模拟盘跑的是另一套调仓规则（§70.112，缺陷 GI；2026-12-09 已修）**：FB（§70.79）把回测页
   默认调仓规则对齐到量产口径 `buffer_ratio=0.50` / `no_trade_band=0.25`，模拟盘没跟上——
   `core/paper/storage.py::DEFAULT_RISK` 里**根本没有这两个键**（修前 10 个键），而三条读取路径
