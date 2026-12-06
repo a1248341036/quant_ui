@@ -20689,3 +20689,117 @@ if avg_inv is None or not np.isfinite(float(avg_inv)) or float(avg_inv) < min_in
 另外订正 `tests/test_backtest_quantstats_parity.py` 里那句已过时的 docstring。
 
 | **GF** | 场外基金腿把 25 个引擎旋钮静默丢弃（成本四项 / `chandelier_*` / `regime_*` / `adx_filter` / `min_score` / `industry_*` / `long_short` / `screener_*` …）：有值、进存档、净值逐位不变、零告警；且缺陷 ET 写的「成本已忽略」告警因入口无此形参而**永远不可达** | 已修（成本四项接进 `run_fund_backtest` 并转交 ⇒ ET 告警可达；新增 `FUND_STOCK_ONLY_CALIBERS` 声明股票专用口径；路由层 `_fund_leg_unsupported` 由**结构推导**披露，三处基金腿调用统一 `fund_kw` + 跑引擎前告警；顺手补缺失的 `import sys`；默认口径零变化；tests/test_fund_leg_knob_disclosure.py 21 项） |
+## §70.109 引擎「选股不剔 ST」，而生产名单恒剔 ST：读数的主语错了（缺陷 GG）
+
+**结论先行**：同一份分数、只改「ST 能不能被选中」，四窗组合超额差 **−29.19 / −12.22 /
+−18.13 / −13.86 pp**（4/4 同号、最长 3.07 年窗 HAC **t=−2.49**）。这不是一个可以靠调参
+抹平的偏差，而是**回测读数与实盘名单问的是两个不同问题**。
+
+### 一、机制：`is_st` 只喂了涨跌停，没喂选股池
+
+`core/engine/prepare.py` 里 `st_mask` 的**唯一**消费者是 `build_limit_flags`（判 ST 的
+5% 涨跌停带，缺陷 ED 修的那一处）。选股侧从来不看它 —— `factor_matrix.py` 把分数装配完
+就交给 `selection`，ST 与非 ST 在同一张候选表里竞争名次。
+
+而生产推分链路 `scripts/predict_ml_composite.py:122 _apply_st_mask` 是**默认关掉 ST 的**
+（`--keep-st` 是 `store_true`，不传 = 剔）：
+
+```python
+frame, n_st = _apply_st_mask(frame, panel, not args.keep_st)
+```
+
+⇒ **实盘名单永远买不到 ST，回测页与交付门禁却会在 ST 上建仓**。策略恰好把 ST 买到
+5.7 倍（§70.44 实测 top10 买入命中 ST **13.66%**、持仓 ST 权重 **14.96%/14.79%**、池里只有
+2.6%）⇒ 这个口径差落在**超额的主要来源**上，不是边角。
+
+### 二、取证：四窗 A/B（同一份分数，只改可买集合）
+
+臂 A = ST 可买（历史口径）；臂 B = ST 的 (date, code) 分数置 NaN（生产名单口径）。
+band 0.25 / `adjust_corporate_actions=True` / 资本 10 万 / top10 日频 / `amount_q=0`。
+
+| 窗口 | 天数 | 年化A | 年化B | 超额A | 超额B | **Δ(B−A)** | HAC t | 名数A | 名数B |
+|---|---|---|---|---|---|---|---|---|---|
+| 2024H2 | 124 | +132.05% | +70.42% | +35.52% | −0.48% | **−29.19pp** | −1.66 | 9.62 | 9.61 |
+| 2023-05~2025-04 | 483 | +23.67% | +9.15% | +23.10% | +8.66% | **−12.22pp** | −1.74 | 9.87 | 9.84 |
+| 2024-07~2026-06 | 466 | +69.21% | +40.66% | +28.92% | +7.17% | **−18.13pp** | **−2.41** | 9.90 | 9.88 |
+| 2023-05~2026-06 | 747 | +31.48% | +14.32% | +21.24% | +5.42% | **−13.86pp** | **−2.49** | 9.92 | 9.89 |
+
+**两条口径守卫**：①、年化A 列与 §70.62 四窗基线（+132.05% / +23.67% / +69.21% / +31.48%）
+**逐位相同** ⇒ 探针接的是同一个引擎、同一份分数，只多了「ST 可买性」这一个变量；
+②、超额列**不与 §70.62 同表比较**（本表读 `metrics["超额年化"]`，§70.62 走探针自算的
+close-to-close 基准，两把尺子）；③、**名数几乎不动**（9.62→9.61、9.87→9.84、9.92→9.89）
+⇒ 差别不是「被挤掉了名次」，是「换成了另一批票」。
+
+**判据**：Δ 四窗**全为负**（4/4 同号，纪律 ⑨ 的多窗通路），最长窗 **|t|≥2**（2/4 窗）⇒
+足以把默认改成「剔 ST」。
+
+**残余**：剔掉 ST 之后超额只剩 **+8.66 / +7.17 / +5.42 / −0.48%**，四窗 z **全部 <1**
+⇒ **这条修复不产生可裁决的正超额，它只是把此前记在「alpha」名下的那部分收回去**。
+「效果太差」里又有一块不是模型不行，而是**读数的池子里有一批实盘买不到的名字**。
+
+### 三、修复：一个开关，七个文件，一个落点
+
+单一落点选**因子矩阵装配完之后**（`core/engine/factor_matrix.py`）——所有支路
+（单因子 / 多因子自由组合 / `risk_neutral` / `industry_neutral`）都在那里汇合，置 NaN 即
+不可选，与生产链路「把 score 置 NaN」**同语义**（不是打标记——标记还要选股侧再消费一次，
+就是本次这个 bug 的形状）。
+
+| 文件 | 改动 |
+|---|---|
+| `core/engine/config.py` | `BacktestConfig.exclude_st`（默认 **False**）+ `run_backtest` 形参（插在 `limit_flags` 之后） |
+| `core/engine/prepare.py` | `st_mask` 的构造从 `if limit_flags:` 里**提出来**，改成 `if limit_flags or exclude_st:`；两者都拿不到 ST 源时，告警追加「exclude_st 无法生效」；`prep["st_mask"]` 出栈 |
+| `core/engine/factor_matrix.py` | 单一落点：`st.reindex(close.index, codes_used)` → `np.where(blocked, nan, fmat)`；`None` 打可见告警 |
+| `core/trading_config.py` | `BACKTEST_EXCLUDE_ST = True`（**双口径是故意的**，纪律 58） |
+| `backend/routers/backtest.py` | `BacktestRequest` / `CompareRequest` / `SweepRequest` 各补 `exclude_st`；**6 条引擎调用点**全部透传（含 factor/rolling 两个扫描模式与 quantstats）；ETF universe 走 `and not _is_etf(...)`（ETF 无 ST）；`save_run(params=...)` 带口径标签 |
+| `delivery/engine_gate.py` | `_exclude_st_raw is None` → 回落 `trading_config.BACKTEST_EXCLUDE_ST`（**不用 `or 默认`**，红线 2）；`bt_kwargs["exclude_st"]`；`ruler["exclude_st"]` 落口径标签 |
+| `delivery/delivery_criteria.py` | `EngineGateCriteria.exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST` |
+| `research_spec.py` | `engine_gate.exclude_st` 走 `_require_bool`（只校验、不写默认） |
+| `scripts/train_ml_composite.py` | `--gate-keep-st`（默认 = 剔 ST）；policy 覆写 + `ruler_extra["exclude_st"]` |
+
+**默认值双轨（故意的）**：引擎 dataclass 仍 `False`，页面/门禁/spec 落 `True`。理由与
+FB/FC 同：探针与历史回归要能**逐位复现旧口径**，只有「页面 = 生产名单」这一侧才该改。
+`core/walkforward.py::engine_passthrough` 的白名单由 `dataclasses.fields(BacktestConfig)` 派生
+⇒ 自动获得该键，无需改代码（纪律 66 的红利）。
+
+### 四、语义守卫：旋钮实现的就是那个口径
+
+`artifacts/_tmp/probe_gg_knob.py`，一个窗口（2023-05~2025-04，876 天，ST 格 60,101）三臂：
+
+| 臂 | 实现 | 年化 | 超额 | 夏普 | 名数 |
+|---|---|---|---|---|---|
+| A | `exclude_st=False`（旧口径） | +23.86% | +18.65% | 0.792 | 9.87 |
+| B | `exclude_st=True`（旋钮） | +9.49% | +4.88% | 0.434 | 9.84 |
+| C | `exclude_st=False` + 调用方自己把 ST 分数置 NaN | +9.49% | +4.88% | 0.434 | 9.84 |
+
+- **守卫①** B vs C 净值最大偏差 = **0.000e+00** ⇒ 旋钮实现的正是「手工掩 ST」那个口径。
+- **守卫②** B vs A 最大偏差 = **3.384e-01** ⇒ 旋钮不是空转（纪律 63：设 vs 不设必须不同）。
+- 本表超额列与 §70.62 不同源（bench 不同，年化侧 A 臂仍与基线一致），**只用来读两臂之差**。
+
+### 五、影响面与不重跑声明
+
+- **默认口径已变**（页面 / 对比页 / 参数扫描 / 交付门禁）：2026-12-06 之后这几处的读数
+  **不能与存量 top-N 读数同表**，也不能换算（Δ 随窗口内 ST 分布摆动，−29pp ~ −12pp）。
+- **§70.62 四窗表仍然有效**，它对应的是**臂 A（ST 可买）**，可继续当作「旧口径对账基线」；
+  生产名单口径要读的是臂 B（超额 +8.66 / +7.17 / +5.42 / −0.48%）。
+- 不受影响：探针层**宽截面**读数（§70.36–§70.42 池减尾等权系列），它们不做持仓/可买性判定；
+  `probe_*` 里显式传 `exclude_st=False` 的历史复现同理。
+- `scripts/engine_gate_full_pool.py` 的 `--st-mask`（默认 0）与本开关**不是同一个东西**：
+  前者是「分数掩 ST」的脚本层实现，后者是引擎层；两者同时开是幂等的，不要当成两个效应。
+
+### 六、纪律（新增两条）
+
+- **76** 「可买集合」类开关必须**同时出现在两条链路**上：一条是回测页/门禁，一条是生产
+  推分/实盘名单。只在其中一侧实现，两侧读数就不同源，而**两侧都会被拿来当「这个策略行不行」
+  的证据**。凡看到生产脚本里有 `_apply_*_mask` / `--keep-*` 这类开关，先在引擎侧 grep 一遍。
+- **77** 「标记」与它的「消费者」必须解耦：把 mask 的构造写进**某个消费者**的 `if` 里，
+  第二个消费者出现时它会静默拿不到（本次就是 `st_mask` 长在 `if limit_flags:` 里，
+  于是「不要涨跌停 × 要剔 ST」的调用方直接失效）。构造条件只能由「有没有消费者」决定，
+  不能由「哪个消费者」决定（纪律 75 的构造版）。
+
+**回归**：`tests/test_engine_exclude_st.py`（12 项：引擎 dataclass 默认 False、默认仍买 ST、
+旋钮真的换票、设 vs 不设净值必须不同、与手工掩分数**逐位等价**、门禁/spec 默认 True、
+spec 拒非布尔、`from_spec` 保住显式 False、三个请求模型暴露该字段、
+`run_engine_gate` 结构守卫（`exclude_st=_exclude_st` 在 `bt_kwargs` 里 + `is None` 判断在）。
+复现 `artifacts/_tmp/probe_gg_knob.py`（三臂语义守卫，~70 秒）。
+
+| **GG** | 引擎选股从不排除 ST（`is_st` 只喂 5% 涨跌停判定），而生产推分 `predict_ml_composite._apply_st_mask` 默认把 ST 分数置 NaN ⇒ 回测页/交付门禁在**实盘买不到的名字**上建仓；四窗超额差 −29.19/−12.22/−18.13/−13.86 pp、4/4 同号、最长窗 HAC t=−2.49；且 `st_mask` 的构造长在 `if limit_flags:` 里，「要剔 ST × 不要涨跌停」的调用方连标记都拿不到 | 已修（引擎 `exclude_st` 旋钮 + `factor_matrix` 单一落点置 NaN + `st_mask` 构造与消费者解耦 + `trading_config.BACKTEST_EXCLUDE_ST=True` 作页面/门禁默认（引擎 dataclass 仍 False，双口径故意）+ 6 条路由调用点透传 + `engine_gate`/spec/`--gate-keep-st` 链路；语义守卫 B≡C 偏差 0.000e+00、B≠A 3.384e-01；剔除后残余超额四窗 z 全 <1；tests/test_engine_exclude_st.py 12 项） |

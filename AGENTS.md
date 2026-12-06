@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **156 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **157 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（20.7k 行，§1–§70.108）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（20.8k 行，§1–§70.109）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -588,6 +588,29 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   65 别把两个旋钮塞进同一次改动（第一版直接改流入 buffer zone 的全序，读数变成
   +25.16pp/+1.51pp，混了「行业上限」与「免调带宽」两个效应，收窄后才干净）。
   回归 `tests/test_selection_industry_cap.py`（8 项）。
+- **引擎选股从不排除 ST，而生产名单恒剔 ST（§70.109，缺陷 GG；2026-12-06 已修）**：
+  `prepare.py` 的 `st_mask` 唯一消费者是 `build_limit_flags`（ST 的 5% 涨跌停带，ED 那处），
+  选股侧从来不看它；而生产推分 `predict_ml_composite._apply_st_mask` **默认把 ST 分数置 NaN**
+  ⇒ **回测页/交付门禁在实盘买不到的名字上建仓**（策略把 ST 买到 5.7 倍，见 ED）。
+  四窗 A/B（同一份分数、只改可买集合，band 0.25）：超额差 **−29.19 / −12.22 / −18.13 /
+  −13.86 pp**，**4/4 同号、最长 3.07 年窗 HAC t=−2.49（2/4 窗 |t|≥2）**，名数几乎不动
+  （9.92→9.89）；**年化 A 臂与 §70.62 四窗逐位相同**（+132.05/+23.67/+69.21/+31.48%）
+  ⇒ 口径守卫通过，只多了「ST 可买性」一个变量（超额列读 `metrics["超额年化"]`，
+  **不与 §70.62 的 c2c 基准同表**）。剔除后残余超额 +8.66/+7.17/+5.42/−0.48%，**z 全 <1**
+  ⇒ 这条修复不产生可裁决 alpha，只是把记在「alpha」名下的那部分收回去。
+  **修复**：引擎 `exclude_st` 旋钮（`config.py` 形参 + `factor_matrix.py` 装配后单一落点置 NaN，
+  与生产「score 置 NaN」同语义）+ `st_mask` 构造从 `if limit_flags:` **提出来**
+  （否则「要剔 ST × 不要涨跌停」的调用方连标记都拿不到）+ `trading_config.BACKTEST_EXCLUDE_ST=True`
+  作页面/门禁默认（**引擎 dataclass 仍 False，双口径故意**，同 FB/FC）+
+  `BacktestRequest`/`CompareRequest`/`SweepRequest` 字段与 **6 条调用点**透传 +
+  `engine_gate`/`ruler`/`research_spec`/`--gate-keep-st` 链路；
+  `walkforward.engine_passthrough` 由 `fields()` 派生 ⇒ 自动获得（纪律 66 的红利）。
+  **语义守卫**（`probe_gg_knob.py`，876 天三臂）：B（旋钮）vs C（手工掩分数）净值偏差
+  **0.000e+00**、B vs A **3.384e-01** ⇒ 旋钮实现的就是那个口径且不是空转。
+  **两条纪律**：76 「可买集合」类开关必须**同时**出现在「回测页/门禁」与「生产推分/实盘名单」
+  两条链路（凡见 `_apply_*_mask` / `--keep-*` 先 grep 引擎侧）；77 「标记」与其「消费者」必须解耦
+  ——mask 构造写进某个消费者的 `if` 里，第二个消费者出现时它会静默拿不到（纪律 75 的构造版）。
+  回归 `tests/test_engine_exclude_st.py`（12 项）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；
