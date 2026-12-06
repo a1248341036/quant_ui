@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**146 个缺陷编号**、**24 条复核问**。
+当前收录：**147 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -167,6 +167,7 @@
 | **FT** | latest_signals：DataFrame 真值歧义崩 + 排序方向与取头尾不自洽（反向净值不报错） | 已修（.to_numpy().any()；sort_values(ascending=ascending) + head/tail；回归 tests/test_latest_signals_direction.py 5 项） | [:L19720](alphaagent_effect_diagnosis_20261203.md#L19720) |
 | **FU** | 自检脚本被基金因子 KeyError 打断，12 个检查段从未跑过；后端未启即 traceback；字面量市值断言 | 已修（两处 types 过滤 + API 段 health 预检 + 市值断言改派生值；修后 223 通过 / 0 失败） | [:L19721](alphaagent_effect_diagnosis_20261203.md#L19721) |
 | **FV** | short_n or top_n/long_n 把「不要空腿」抹成满额对冲；ordered_sel[-0:] 取整条全序；buy_cost/sell_cost/slippage_bps or 默认 让零成本 A/B 空转；warmup_days or 400 让「不预热」失效 | 已修（4 处 is None 判定 + short_count > 0 切片守卫；默认口径逐位不变；回归 tests/test_zero_semantic_fallbacks.py 10 项含 6 项结构守卫） | [:L19776](alphaagent_effect_diagnosis_20261203.md#L19776) |
+| **FW** | 参数扫描请求模型 16 个字段 vs 引擎 70 个：position_scale/max_swaps/industry_cap/weight_mode 等 44 个旋钮在扫描与页面上不可达，「唯一有效回撤控制」做不了 A/B | 已修（fix/weight-mode-exposure；engine_passthrough 从 dataclasses.fields(BacktestConfig) 派生白名单，未知/冲突键显式抛错；SweepRequest.engine_overrides + 3 处引擎调用点全部透传 + 归档写入口径；tests/test_engine_override_passthrough.py 10 项，含 3 个调用点的 AST 结构守卫；默认 {} ⇒ 净值逐位不变） | [:L19866](alphaagent_effect_diagnosis_20261203.md#L19866) |
 
 ## 复核清单（§36.7）
 

@@ -19774,3 +19774,93 @@ AGENTS 红线 2 记了 `position_scale` / `equity_weight`（0.0 = 清仓被抹�
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **FV** | `short_n or top_n/long_n` 把「不要空腿」抹成满额对冲；`ordered_sel[-0:]` 取整条全序；`buy_cost/sell_cost/slippage_bps or 默认` 让零成本 A/B 空转；`warmup_days or 400` 让「不预热」失效 | 已修（4 处 `is None` 判定 + `short_count > 0` 切片守卫；默认口径逐位不变；回归 `tests/test_zero_semantic_fallbacks.py` 10 项含 6 项结构守卫） |
+
+### §70.99 缺陷 FW：引擎 70 个旋钮，API 只放出 16 个——`position_scale` 等 44 个旋钮在扫描/页面上不可达（2026-12-06）
+
+#### 一、现象与落点
+
+缺陷 FB（§70.79）/ FC（§70.80）修的是「请求模型缺字段 ⇒ 页面吃引擎默认值」。同一族还有
+更深一层：**参数扫描分页（`/api/backtest/sweep`）的请求模型只有 16 个字段，而引擎
+`BacktestConfig` 有 70 个**。也就是说，即使把某个旋钮写进主回测页，它也照样进不了扫描，
+更谈不上「同一页面两个分页同一口径」。
+
+实测差距（`artifacts/_tmp/probe_knob_gap.py`，直接 `dataclasses.fields` / pydantic
+`model_fields` 求差集）：
+
+| 层 | 字段数 | 说明 |
+|---|---|---|
+| `core/engine/config.py::BacktestConfig` | **70** | 引擎真正认的全部旋钮 |
+| `backend/routers/backtest.py::BacktestRequest` | **54** | 主回测/对比页能传的（FB/FO 修完后的口径） |
+| `backend/routers/backtest.py::SweepRequest` | **16** | 扫描分页能传的 |
+
+⇒ **18 个引擎旋钮连主回测页都传不进去**（`weight_mode`、`selection_mode`、`selection_pct`、
+`min_positions`/`max_positions`、`vol_target_*`、`adjust_corporate_actions`、`bench_basis_cash`、
+`statutory_*` 等），**44 个 `BacktestRequest` 已支持的旋钮在扫描里不可达**——其中包含
+**`position_scale`**（AGENTS 红线 1：唯一在实践中有效的回撤控制路径）、`max_swaps`、
+`reject_fallback`、`weight_band`、`industry_cap`、`slippage_bps`、`spread_bps`。
+
+**这一条的重点不是「少了个字段」，而是「唯一被证明有效的那类实验做不了」**：任何
+「降仓位 / 限行业 / 调带宽」的扫描都只能用改代码或手工拼 `run_backtest` 来做，
+页面上的 A/B 永远只能扫 `top_n` / `freq` / `top_n_list` 这 16 个。
+
+顺带确认一条**不是缺陷**的：`weight_mode="score"` 在引擎里是活的，不缺实现——
+`core/engine/config.py:75-78/268/360` → `core/engine/prepare.py:139`
+（`str(getattr(cfg,"weight_mode","equal") or "equal")`）→ `prepare.py:424` →
+`core/selection.py:349-355`（`rank_weights(chosen, quality_by_code)`）；`cash_mode=True` 是默认
+⇒ 走 `build_targets` 那条（`simulate.py:157` 循环）会照它加权，只有向量化的 `else` 分支
+（`simulate.py:310`，long_short 兜底）在 `:444` 写死等权。⇒ **缺口在「API 暴露」，不在「引擎能力」**。
+
+#### 二、取证（合成面板，同分数同窗口，只改一个变量）
+
+`artifacts/_tmp/probe_fw_scale.py`（4 只票 / 180 交易日 / `top_n=2` / 月度调仓 / 零费率，
+旋钮经新通道 `engine_passthrough` 透传）：
+
+| 臂 | 末值 nav | 总收益 | 夏普 | 最大回撤 |
+|---|---|---|---|---|
+| `position_scale=1.0`（默认，走原路径） | 0.949963 | −5.00% | −1.418 | **−9.41%** |
+| `position_scale=0.6` | 0.971074 | −2.89% | −1.395 | **−5.62%** |
+| `position_scale=0.3` | 0.985997 | −1.40% | −1.415 | **−2.73%** |
+
+三臂逐位不同 ⇒ 通道**真的接上了变量**（这是 FB/FC 那两次的验收标准：不是「参数有值」，
+是「读数变了」）。这条读数本身没有交易含义（合成面板、4 只票），它证明的是
+**「扫描里现在能做降仓位 A/B 了」**——修前这三行根本跑不出来。
+
+#### 三、修复
+
+不逐个往请求模型里手抄字段（那是纪律 99 要禁止的写法），而是开一条**从引擎 dataclass 派生**的
+通道：
+
+- `core/walkforward.py::engine_passthrough(overrides)`：`allowed = {f.name for f in
+  dataclasses.fields(BacktestConfig)}` 现场求集合；未知键 → `ValueError`（列出键名 + 引擎字段数），
+  与位置参数/本函数显式形参冲突（`panel`/`codes`/`factor`/`ascending`/`start`/`end`/`capital` 与
+  `top_n`/`freq`/`top_n_list`/`freq_list`/`n_folds`/`warmup_days`/`amount_q`/`affordable`/
+  `buffer_ratio`/`no_trade_band`）→ `ValueError`；空输入返回 `{}`（**默认路径 kwargs 逐位不变**）。
+- `walk_forward_factor(..., engine_overrides=None)` 一处、`rolling_train_test_factor(...)`
+  **两处**（训练网格段 + 测试段，只改一段会变成「用 A 规则挑参数、用 B 规则报指标」，FC 已踩过）。
+- `SweepRequest.engine_overrides: dict[str, Any]`；`sweep()` 在**读数据之前**先做校验，
+  非法键直接返回 `{"error": ...}`；两个调用点都转发；两个 `backtest_archive.save_run(params=...)`
+  都写入 `"engine_overrides"`（归档带口径标签，FN 的同一条纪律）。
+- `tests/test_engine_override_passthrough.py`（10 项）：空输入 noop、白名单确实来自 dataclass
+  （`SAMPLE_KNOBS` 含 `position_scale`/`max_swaps`/`industry_cap`/`weight_mode`/`slippage_bps`）、
+  未知键抛错、位置参数/显式形参冲突抛错（6 个键参数化）、**`walkforward.py` 里 3 个
+  `run_backtest` 调用必须都带 `**kwargs` 的 AST 结构守卫**、两个函数转发、路由两处转发
+  （`src.count(...) >= 2`）、以及行为项 `test_position_scale_through_channel_changes_nav`
+  （`position_scale=0.5` 的 nav 与 1.0 不相等）。
+
+**默认口径零影响**：`engine_overrides` 缺省 `{}` ⇒ `passthrough == {}` ⇒ `run_backtest` 收到的
+kwargs 与修前逐位相同 ⇒ §70.62 基线与 §70.53 四窗表不用重跑。
+
+#### 四、新纪律
+
+- **99 白名单必须从引擎 dataclass 派生，禁止手抄。** 修前「API 只认 16 个 / 引擎认 70 个」这个
+  缺口是**手挑字段**的必然产物：字段表一改就漏第 N+1 个（FN 的 20 键归档、FM 的文件名指纹、
+  FB/FO 的请求模型都是同一个病）。凡是「把库里的东西列出来」的地方，一律
+  `dataclasses.fields` / `model_fields` / `__annotations__` 现场求集合，并用**结构守卫**把
+  「手写列表」钉死成失败；**未知键要显式抛错而不是静默丢弃**（纪律 63 的反面：静默丢弃会
+  把「参数打错了」伪装成「参数有值但不生效」）。
+- **纪律 59 的镜像**：该族前几次修的是「页面传了、引擎没接」；这一条是「引擎能、页面传不了」。
+  **两者都叫空转**——验收一律看「设 vs 不设的读数是否不同」，而不是看字段是否存在。
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **FW** | 参数扫描请求模型 16 个字段 vs 引擎 70 个：`position_scale`/`max_swaps`/`industry_cap`/`weight_mode` 等 44 个旋钮在扫描与页面上不可达，「唯一有效回撤控制」做不了 A/B | 已修（`fix/weight-mode-exposure`；`engine_passthrough` 从 `dataclasses.fields(BacktestConfig)` 派生白名单，未知/冲突键显式抛错；`SweepRequest.engine_overrides` + 3 处引擎调用点全部透传 + 归档写入口径；`tests/test_engine_override_passthrough.py` 10 项，含 3 个调用点的 AST 结构守卫；默认 `{}` ⇒ 净值逐位不变） |
