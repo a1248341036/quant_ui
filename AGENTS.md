@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **121 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **122 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16.6k 行，§1–§70.71）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（16.6k 行，§1–§70.73）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -611,6 +611,32 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `alphaagent/` 侧 ML 标签**本来就是 `adj_close`**（`alphaagent/data/panel.py:154`），无需改。
   复现 `artifacts\_tmp\probe_forward_tr.py`（全 A 三档 × 三因子）、`probe_eu_entry.py`（引擎入口）；
   回归 `tests/test_forward_return_total_return.py`（7 项）。
+
+- **引擎内置因子用未复权价，动量/波动/突破被 ex-date 跳空污染（§70.73，缺陷 EV；2026-12-06 已修）**：
+  `core/engine/factors.py::build_factor_frames` 的全部**价格派生因子**（`mom20`/`mom60`/`vol20`/
+  `ma_cross5_10`…`ma_cross20_60`/`brk20`/基金腿 `mdd`/`sharpe`/`sortino`/`nav_stability`）
+  直接吃 `close.pct_change(...)`，而 `close` 是**未复权原始价**（EC 定的口径）⇒ 一次
+  **10 转 10 让 `mom20` 读出 −50%**：动量因子把它踢到最后、反转因子里吸到最前，`vol20` 被顶到
+  分位顶端、`brk20` 假报跌破。**EC 在因子层的同型第四处**（EP 归因、EU 前瞻收益之后）。
+  **取证**（α 面板缓存 2023-04~2026-11，864×5,370；`adjfactor` 变动 **0.6444%**）：
+  `|差|>5%` 占比 **mom20 0.88% / mom60 2.59%**、符号翻转 0.83% / 1.60%、**十分位换组率中位
+  3.20% / 7.00%（最大 42.7% / 51.3%）**，最大偏差格 `mom20` 2023-05-08 `300654.SZ`
+  **+0.5567→+1.6647**、`mom60` 2026-06-22 `301319.SZ` **+3.8062→+5.9948**。
+  **截面秩相关 0.9977 ≠ 安全**：top-N 动的是尾部名次，秩相关是全截面指标。
+  **修复**：`build_factor_frames(..., adjfactor=None)` / `_ensure_ma_cross_factor(..., adjfactor=)`
+  在 `close × adjfactor` 上算价格派生因子，**复用** `core.performance.total_return_close`
+  （不复制算法）；量价与财务因子不动。三处入口透传：`factor_matrix._default_builder`（回测路径）、
+  `result.latest_signals`（**预览路径，另一份独立实现**）、`config.factor_builder` 契约不变
+  （自定义 builder 仍收 `(close, am20, turn20)`，语义不静默变）。`adjfactor=None` 逐位等于旧口径。
+  入口已取证（spy 拦 `build_factor_frames`）：`adjfactor is not None`、引擎内 `mom20` 送转日为 0。
+  **净值层 A/B 判不动**（两窗 × 两因子年化差 −0.24/+13.26/+0.75/−2.77 pp、HAC t −0.19/+1.38/
+  +0.55/−0.23）⇒ **改的是「定义错了」，不是「效果变好」**：top-N 只用头部名次，而送转/大比例
+  分红的票大量落在流动性尾部。**三条纪律**：①因子层改动的取证位置是**因子值**不是净值；
+  ②秩相关对尾部不敏感，top-N 消费方看**换组率/换手**；③「改因子定义 = 全库重交付」只对
+  `alphaagent/dsl` 那套因子库成立，`core/engine/factors.py` 不落交付物，改它是局部修复。
+  **未做**：`composite` 的成分权重（`am20.rank + vol20.rank`）不变，只改 `vol20` 的坐标。
+  复现 `artifacts\_tmp\probe_ev_factor_adj.py`（因子值层）、`probe_ev_engine.py`（两窗 A/B）；
+  回归 `tests/test_engine_factor_adjfactor.py`（8 项）。
 
 - **交付门曾在做噪声分区（§70.21，缺陷 DQ；§70.22 已处置）**：`min_excess_annual=3%` /
   `min_excess_sharpe=0.5` 只有该量在 2 年裁决窗口内标准误的 **0.08 倍**（年化，/1SE）/
