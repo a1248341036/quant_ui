@@ -148,5 +148,8 @@ def test_paper_rebalance_exposes_knobs_without_changing_default():
 
     from core.paper.storage import DEFAULT_RISK
 
-    assert "no_trade_band" not in DEFAULT_RISK
-    assert "buffer_ratio" not in DEFAULT_RISK
+    # 缺陷 GI 起这两个键**已登记**进 `DEFAULT_RISK`（要能被 `risk_caliber` 看见、
+    # 能被账户覆盖），但值仍是历史重放口径 0.0 ⇒ 本测试的原意（「默认不变」）
+    # 改为断言取值，而不是断言键不存在（那条断言在 GI 之后已过期）。
+    assert DEFAULT_RISK["no_trade_band"] == 0.0
+    assert DEFAULT_RISK["buffer_ratio"] == 0.0

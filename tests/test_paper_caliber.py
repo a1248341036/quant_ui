@@ -35,6 +35,10 @@ def test_reference_caliber_comes_from_config_center():
     assert storage.BACKTEST_REFERENCE_CALIBER == {
         "buffer_ratio": float(trading_config.BACKTEST_BUFFER_RATIO),
         "no_trade_band": float(trading_config.BACKTEST_NO_TRADE_BAND),
+        # 缺陷 GJ
+        "exclude_st": bool(trading_config.BACKTEST_EXCLUDE_ST),
+        "adjust_corporate_actions": bool(trading_config.BACKTEST_ADJUST_CORPORATE_ACTIONS),
+        "bench_basis_cash": str(trading_config.BACKTEST_BENCH_BASIS_CASH),
     }
     assert storage.NEW_ACCOUNT_RISK_CALIBER == storage.BACKTEST_REFERENCE_CALIBER
 
@@ -44,9 +48,12 @@ def test_reference_caliber_comes_from_config_center():
 def test_legacy_account_is_reported_as_not_comparable():
     cal = storage.risk_caliber(None)
     assert cal["matches_backtest_default"] is False
-    assert set(cal["differences"]) == {"buffer_ratio", "no_trade_band"}
+    assert set(cal["differences"]) == {"buffer_ratio", "no_trade_band", "exclude_st"}
     assert cal["differences"]["no_trade_band"]["account"] == 0.0
     assert cal["differences"]["no_trade_band"]["backtest_default"] == pytest.approx(0.25)
+    # GJ：历史模拟盘不剔 ST，页面/门禁剔 —— 这是最贵的那一条差异
+    assert cal["exclude_st"] is False
+    assert cal["differences"]["exclude_st"]["backtest_default"] is True
 
 
 def test_new_account_caliber_matches_backtest_default():
@@ -138,3 +145,67 @@ def test_run_one_attaches_caliber_even_when_skipped():
     out2 = rebalance_mod._run_one(paused_factor, None, {}, None, True)
     assert out2["caliber"]["engine"] == "paper_replay"
     assert out2["caliber"]["matches_backtest_default"] is False
+
+
+# ---------- 缺陷 GJ：可买集合与记账口径（exclude_st / 除权 / 基准边界） ----------
+
+def test_gj_defaults_keep_engine_dataclass_semantics():
+    """登记这三个键不改历史读数：默认值 == 引擎 dataclass 默认。
+
+    `exclude_st=False` 与页面默认 True 相反，那是**故意的**（改默认=重写历史成交）；
+    `adjust_corporate_actions=True` / `bench_basis_cash="close"` 与引擎默认一致。
+    """
+    from core.engine.config import BacktestConfig
+
+    assert storage.DEFAULT_RISK["exclude_st"] is False
+    assert storage.DEFAULT_RISK["adjust_corporate_actions"] is True
+    assert storage.DEFAULT_RISK["bench_basis_cash"] == "close"
+    # 与引擎默认对齐（谁改了 dataclass 默认，这条会红）
+    assert BacktestConfig.exclude_st is False
+    assert BacktestConfig.adjust_corporate_actions is True
+    assert BacktestConfig.bench_basis_cash == "close"
+
+
+def test_gj_explicit_false_and_open_are_values_not_missing():
+    """False / "open" 都是值：显式写不许被参照口径吃掉（AGENTS 红线 2）。"""
+    cal = storage.risk_caliber({"adjust_corporate_actions": False,
+                               "bench_basis_cash": "open",
+                               "exclude_st": True})
+    assert cal["adjust_corporate_actions"] is False
+    assert cal["bench_basis_cash"] == "open"
+    assert cal["exclude_st"] is True
+    assert set(cal["differences"]) == {"buffer_ratio", "no_trade_band",
+                                       "adjust_corporate_actions", "bench_basis_cash"}
+
+
+def test_gj_new_account_persists_buyable_set_caliber():
+    """新账户必须写入剔 ST（否则模拟盘买实盘买不到的名字）。"""
+    risk = {**storage.DEFAULT_RISK, **storage.NEW_ACCOUNT_RISK_CALIBER}
+    assert risk["exclude_st"] is True
+    assert risk["adjust_corporate_actions"] is True
+    assert risk["bench_basis_cash"] == "close"
+
+
+def test_gj_rebalance_forwards_three_knobs_to_engine():
+    """纪律 59：验收看调用点有没有真的把口径传进引擎。"""
+    src = (REPO / "core/paper/rebalance.py").read_text(encoding="utf-8")
+    assert 'exclude_st=bool(caliber["exclude_st"])' in src
+    assert 'adjust_corporate_actions=bool(caliber["adjust_corporate_actions"])' in src
+    assert 'bench_basis_cash=str(caliber["bench_basis_cash"])' in src
+    # 事件腿的两个形参（run_event_backtest 有，模拟盘此前没传）
+    assert 'bench_basis=str(base["caliber"].get("bench_basis_cash")' in src
+    assert 'adjust_corporate_actions=bool(' in src
+
+
+def test_gj_event_leg_lists_exclude_st_as_unsupported():
+    """纪律 79：结构性不支持要显式 + 随读数走。"""
+    paused = {"id": 9, "name": "e", "status": "paused",
+              "strategy_type": "event", "risk_config": {}}
+    cal = rebalance_mod._run_one(paused, None, {}, None, True)["caliber"]
+    assert cal["engine"] == "event_replay"
+    assert "exclude_st" in cal["unsupported"]
+    # 事件腿这两个是**真生效**的（形参存在且被透传），不许混进 unsupported
+    assert "adjust_corporate_actions" not in cal["unsupported"]
+    assert "bench_basis_cash" not in cal["unsupported"]
+    assert cal["bench_basis_cash"] == "close"
+    assert cal["adjust_corporate_actions"] is True
