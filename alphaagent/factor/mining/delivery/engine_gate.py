@@ -77,7 +77,8 @@ def bench_scope_diag(nav: Any, bench: Any, bench_cand: Any) -> dict[str, Any]:
 
     本函数只做**并列陈述**，不产出「两者是否一致」这种合成判断（纪律 125）：
       - `pool`       = 现行（全池等权）口径，与既有 `超额年化` 逐位同源；
-      - `candidates` = 候选池等权口径（`~isnan(fmat[sig])` 子集）；
+      - `candidates` = 候选池等权口径（`~isnan(fmat[sig]) & am20 非缺 & turn>0
+        & am20>=amount_q 分位`，缺陷 HK 起补齐流动性那一半）；
       - `delta_pp`   = `candidates − pool`：**正数表示现行全池口径低估了超额**。
     `nav` 两条口径共用 ⇒ Δ超额年化 恒等于 −Δ基准年化，故只报基准侧差值。
     """
@@ -88,6 +89,8 @@ def bench_scope_diag(nav: Any, bench: Any, bench_cand: Any) -> dict[str, Any]:
         "nav_annual": None,
         "excess_annual_pool": None,
         "excess_annual_candidates": None,
+        # 判据随读数走（缺陷 HK）：存量 run 的 `candidates` 是「只带 fmat」的旧判据读数。
+        "candidates_scope": "fmat_nan+am20_nonnan+turn_gt0+amount_q",
         "note": "全池等权 vs 可买集合等权；正 delta = 全池口径低估超额",
     }
     if nav is None or bench is None or bench_cand is None:
@@ -1055,6 +1058,11 @@ def run_engine_gate(
     _scope = (diag.get("bench_scope_compare") or {}) if isinstance(diag, dict) else {}
     _ruler["bench_annual_candidates"] = _scope.get("candidates")
     _ruler["bench_scope_delta_pp"] = _scope.get("delta_pp")
+    # 缺陷 HK（§70.136）：候选基准的**判据本身**改过——修前只带 `~isnan(fmat)`，
+    # 修后补齐 `am20` 非缺 + `turn>0` + `amount_q` 分位下限。存量 run 的
+    # `bench_annual_candidates` 是旧判据的读数，不能与新读数同表，故把口径名随读数落盘
+    # （纪律 79：结构性口径差异必须显式，且随读数走）。
+    _ruler["bench_candidates_scope"] = "fmat_nan+am20_nonnan+turn_gt0+amount_q"
 
     # 夏普的抽样误差与可判定性（docs §60，缺陷 CS）。
     #

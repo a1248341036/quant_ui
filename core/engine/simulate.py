@@ -62,6 +62,35 @@ def _resolve_scale(cfg) -> float:
     return min(max(float(raw), 0.0), 1.0)
 
 
+def _liquidity_buyable(am_row: np.ndarray, turn_row: np.ndarray,
+                       amount_q: float) -> tuple[np.ndarray, float]:
+    """`am20` 非缺 + 成交额截面分位下限 + 当日有成交（缺陷 HK，docs §70.136）。
+
+    这是「策略真能给它排上名」的那半个可买集合**唯一一份**判据（纪律 116）：
+    ①选股候选掩码（`valid`，现金支路与权重支路各一处）用它；
+    ②第二套基准参照 `bench_candidates`（缺陷 HJ）也用它。
+    修前②只带了 `~isnan(fmat)`（= `exclude_st` / `board` / `min_am20_yuan`），
+    漏了引擎自己的流动性收窄（`amount_q` 默认 0.2 ⇒ 再剔 20% 名数）与停牌
+    （`turn_mat` 缺失/为 0）⇒ 「分子可买、分母全池」这条缺陷在分母侧只修了三分之一。
+
+    刻意**不含**（不是漏，是分层，写清楚免得以后又被当成同一判据）：
+    · `valid_open[t]` / `limit_up[t]`——买入当日的执行约束（当日停牌、当日涨停买不到），
+      不是「可买集合」的静态属性；`bench`（全池）本身也不带这两条，加进来会把
+      执行噪声混进「分母口径」这一个变量里（方向已知偏乐观，见 §70.44）。
+    · `adx_filter`——技术择时门，与可买性无关。
+    · `min_am20_yuan`——脚本层把分数掩成 NaN，已经在 `fmat` 里。
+
+    返回 `(mask, thr)`：`thr` 是该日的分位阈值（无有限值时 `nan`），
+    选股侧复用同一个 `thr`（原先它自己算了一遍，第二份副本）。
+    """
+    finite = am_row[~np.isnan(am_row)]
+    thr = float(np.nanquantile(am_row, amount_q)) if finite.size else float("nan")
+    mask = ~np.isnan(am_row) & (turn_row > 0)
+    if not np.isnan(thr):
+        mask &= am_row >= thr
+    return mask, thr
+
+
 def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     """阶段 3 主循环:现金/整手模型与旧权重连续模型(含多空)。"""
     codes_used = prep["codes_used"]
@@ -131,12 +160,14 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
 
     nav = np.ones(T)
     bench = np.ones(T)
-    # 缺陷 HJ（§70.135）：**第二套基准参照**——「策略真能排上名」的子集等权。
+    # 缺陷 HJ（§70.135）+ HK（§70.136）：**第二套基准参照**——「策略真能排上名」的子集等权。
     # 修前 `bench` 是**全池**等权（`elig_c` 只问「有没有收盘价」），而超额分子是
-    # `exclude_st` / `board` / `min_am20_yuan` 收窄后的可买集合（自 GG 起还剔 ST）。
-    # 分子可买、分母全池 ⇒ 超额被系统性地读歪（实测主板口径下基准年化差 −2.3~−8.0pp）。
-    # 语义与选股的候选掩码完全同源（均为 `~isnan(fmat[sig])`，纪律 116），
-    # 因此这不是「另造一把尺子」，而是同一判据在分母侧的落地。
+    # `exclude_st` / `board` / `min_am20_yuan` / `amount_q` / 停牌 收窄后的可买集合。
+    # 分子可买、分母全池 ⇒ 超额被系统性地读歪。
+    # 判据与选股候选掩码**同源**：`~isnan(fmat[prev])`（score 侧收窄）
+    # `& _liquidity_buyable(...)`（引擎侧流动性收窄 + 有成交），两处都只有一份实现
+    # （纪律 116）。刻意**不含** `valid_open[t]` / `limit_up[t]`（当日执行约束，
+    # 见 `_liquidity_buyable` docstring）与 `adx_filter`（择时门）。
     # 双参照**分开报**、不合成一个「是否一致」（纪律 125）；`bench` 一步不改，
     # 存量读数逐位不变。
     bench_cand = np.ones(T)
@@ -247,20 +278,23 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 bench_ret = float(np.nanmean(np.where(elig_c, c2c[t], np.nan))) if elig_c.any() else 0.0
             else:
                 bench_ret = float(np.nanmean(np.where(elig, o2o[t], np.nan))) if elig.any() else 0.0
-            # 缺陷 HJ（§70.135）：候选池参照。掩码 = 基准可交易/可估值掩码
-            # `& ~isnan(fmat[prev])`——`fmat` 里已被 `exclude_st` / `board` /
-            # `min_am20_yuan` 写成 NaN 的票天然落选，与选股候选掩码同一判据。
+            # 缺陷 HJ（§70.135）+ HK（§70.136）：候选池参照。掩码 =
+            # 基准可交易/可估值掩码 & `~isnan(fmat[prev])`（`exclude_st` / `board` /
+            # `min_am20_yuan` 已把票写成 NaN）& 流动性可买性（`_liquidity_buyable`：
+            # `am20` 非缺 + `amount_q` 分位下限 + 当日有成交）。
             _hj_base = elig_c if _bench_close else elig
             _hj_ret_mat = c2c[t] if _bench_close else o2o[t]
-            _hj_mask = _hj_base & ~np.isnan(fmat[prev])
+            _liq_row = am20_mat[prev]
+            _liq_mask, _am_thr_prev = _liquidity_buyable(
+                _liq_row, turn_mat[prev], amount_q)
+            _hj_mask = _hj_base & ~np.isnan(fmat[prev]) & _liq_mask
             bench_cand_ret = (float(np.nanmean(np.where(_hj_mask, _hj_ret_mat, np.nan)))
                               if _hj_mask.any() else 0.0)
 
             if t in exec_set:
                 sig = prev
-                am_vals = am20_mat[sig]
-                finite = am_vals[~np.isnan(am_vals)]
-                am_thr = np.nanquantile(am_vals, amount_q) if finite.size else np.nan
+                # 分位阈值与 `bench_candidates` 同源（缺陷 HK：原处自算一份，纪律 116）。
+                am_thr = _am_thr_prev
                 adx_ok = (adx_mat[sig] >= adx_filter) if adx_mat is not None else None
                 valid = (valid_close[sig] & valid_open[t]
                          & ~np.isnan(fmat[sig])
@@ -462,16 +496,18 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
 
             elig = valid_close[prev] & valid_open[prev] & valid_open[t]
             bench_ret = float(np.nanmean(np.where(elig, rr, np.nan))) if elig.any() else 0.0
-            # 缺陷 HJ（§70.135）：候选池参照（本支路行情矩阵是 `rr = o2o[t]`）。
-            _hj_mask = elig & ~np.isnan(fmat[prev])
+            # 缺陷 HJ（§70.135）+ HK（§70.136）：候选池参照（本支路行情矩阵是 `rr = o2o[t]`），
+            # 可买集合与选股候选掩码同源：`fmat` 非 NaN & 流动性可买性。
+            _liq_mask, _am_thr_prev = _liquidity_buyable(
+                am20_mat[prev], turn_mat[prev], amount_q)
+            _hj_mask = elig & ~np.isnan(fmat[prev]) & _liq_mask
             bench_cand_ret = (float(np.nanmean(np.where(_hj_mask, rr, np.nan)))
                               if _hj_mask.any() else 0.0)
 
             if t in exec_set:
                 sig = prev
-                am_vals = am20_mat[sig]
-                finite = am_vals[~np.isnan(am_vals)]
-                am_thr = np.nanquantile(am_vals, amount_q) if finite.size else np.nan
+                # 分位阈值与 `bench_candidates` 同源（缺陷 HK，纪律 116）。
+                am_thr = _am_thr_prev
                 adx_ok = (adx_mat[sig] >= adx_filter) if adx_mat is not None else None
                 valid = (valid_close[sig] & valid_open[t]
                          & ~np.isnan(fmat[sig])
