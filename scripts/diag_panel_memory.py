@@ -43,8 +43,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=("full", "pruned", "facets"), default="full")
     ap.add_argument("--factors", type=int, default=5)
-    ap.add_argument("--start", default="2020-01-01")
-    ap.add_argument("--end", default="2026-10-20")
+    # 修前有 --start/--end 但 SessionCreateRequest 没有对应字段 ⇒ 传了不生效（缺陷 FI，
+    # docs §70.87）。诊断脚本恒用面板全区间，直接删掉，用了会 argparse 报错而不是静默忽略。
     args = ap.parse_args()
 
     t = threading.Thread(target=_sampler, daemon=True)

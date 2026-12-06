@@ -121,6 +121,12 @@ def main() -> int:
               f"skip={row['skipped_reason']} err={str(row['error'])[:80]}")
 
     out = ROOT / "artifacts" / "alphaagent" / "replay_3754c22c40c8_results.json"
+    # 修前 --dry-run 声明了却没人读（缺陷 FI，docs §70.87）：传了照样落盘。
+    # 现在 dry-run 只在终端回显汇总，不写文件。
+    if args.dry_run:
+        print(f"[dry-run] 不写 {out}；共 {len(results)} 条"
+              f"（stored={sum(1 for r in results if r['stored'])}）")
+        return 0
     out.write_text(json.dumps(results, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"结果 -> {out}")
     return 0

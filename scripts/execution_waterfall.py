@@ -109,6 +109,13 @@ def main() -> int:
     ok_wide = (panel["is_trade"].fillna(False).astype(bool)
                & panel["not_st"].fillna(False).astype(bool)).unstack("instrument")
     common = score_wide.index.unique().intersection(close_wide.index)
+    # --start/--end 是评估窗口（缺陷 FI，docs §70.87）：面板往前多取只为预热，
+    # 修前 args.start 全脚本零引用 ⇒ 传了也不生效，瀑布表恒为分数缓存全区间。
+    _lo, _hi = pd.Timestamp(args.start), pd.Timestamp(args.end)
+    common = common[(common >= _lo) & (common <= _hi)]
+    if len(common) == 0:
+        print(f"[waterfall] 窗口 {args.start}~{args.end} 内没有共同交易日", file=sys.stderr)
+        return 1
     day_list = np.array(sorted(common))
     ppy = TRADING_DAYS / 5.0
 

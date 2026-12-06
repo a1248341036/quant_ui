@@ -59,6 +59,13 @@ def main() -> int:
     mom20 = close_wide.pct_change(20)
 
     common_days = score_wide.index.unique().intersection(px_wide.index)
+    # --start/--end 是评估窗口（缺陷 FI，docs §70.87）：面板往前多取只为预热，
+    # 修前 args.start 全脚本零引用 ⇒ 传了也不生效，归因窗口恒为分数缓存全区间。
+    _lo, _hi = pd.Timestamp(args.start), pd.Timestamp(args.end)
+    common_days = common_days[(common_days >= _lo) & (common_days <= _hi)]
+    if len(common_days) == 0:
+        print(f"[attr] 窗口 {args.start}~{args.end} 内没有共同交易日", file=sys.stderr)
+        return 1
     day_list = np.array(sorted(common_days))
     reb_days = day_list[:: args.rebalance]
     cost = args.cost_bps / 1e4

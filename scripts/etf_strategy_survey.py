@@ -37,8 +37,6 @@ def main() -> int:
     ap.add_argument("--freq", default="monthly")
     ap.add_argument("--top-n", type=int, default=3)
     ap.add_argument("--capital", type=float, default=100000.0)
-    ap.add_argument("--min-codes", type=int, default=0,
-                    help="只回测至少包含 N 个 ETF 的策略（0=不过滤）")
     ap.add_argument("--min-history", type=int, default=0,
                     help="过滤上市不足 N 个交易日的次新 ETF（0=不过滤）")
     ap.add_argument("--adx-filter", type=float, default=0,

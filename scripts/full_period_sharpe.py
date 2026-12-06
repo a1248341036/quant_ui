@@ -192,7 +192,14 @@ def main() -> int:
         if col in panel.columns:
             trade_ok &= panel[col].fillna(False).astype(bool)
 
-    day_list = np.array(sorted(score.index.get_level_values(0).unique()))
+    # --start/--end 是评估窗口（缺陷 FI，docs §70.87）：面板往前多取只为预热，
+    # 修前 args.start 全脚本零引用 ⇒ 传了也不生效，夏普/换手恒按分数缓存全区间算。
+    _lo, _hi = pd.Timestamp(args.start), pd.Timestamp(args.end)
+    _days = [d for d in score.index.get_level_values(0).unique() if _lo <= pd.Timestamp(d) <= _hi]
+    if not _days:
+        print(f"[full] 窗口 {args.start}~{args.end} 内没有分数日", file=sys.stderr)
+        return 1
+    day_list = np.array(sorted(_days))
     px_wide = px.unstack("instrument")
     ok_wide = trade_ok.unstack("instrument")
     score_wide = score["score"].unstack("instrument")

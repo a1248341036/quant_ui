@@ -85,7 +85,14 @@ def main() -> int:
     px_wide = px.unstack("instrument")
     ok_wide = trade_ok.unstack("instrument")
 
-    day_list = np.array(sorted(score_wide.index.unique()))
+    # --start/--end 是评估窗口（缺陷 FI，docs §70.87）：面板要多取做预热，但调仓日必须
+    # 按窗口裁——修前 args.start 全脚本零引用，传了也不生效，读数恒为分数缓存的全区间。
+    _lo, _hi = pd.Timestamp(args.start), pd.Timestamp(args.end)
+    _days = [d for d in score_wide.index.unique() if _lo <= pd.Timestamp(d) <= _hi]
+    if not _days:
+        print(f"[lag] 窗口 {args.start}~{args.end} 内没有分数日", file=sys.stderr)
+        return 1
+    day_list = np.array(sorted(_days))
     reb_days = day_list[:: args.rebalance]
     ppy = TRADING_DAYS / args.rebalance
     cost = args.cost_bps / 1e4

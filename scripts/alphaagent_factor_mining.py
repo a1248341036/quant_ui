@@ -163,7 +163,11 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--quiet", action="store_true", help="不在终端流式打印（仍写 JSONL 日志）")
     p.add_argument("--factorlib", type=Path, default=None, help=f"factorzoo 根目录（默认 {FACTORZOO_DIR}）")
     p.add_argument("--no-reviewer", action="store_true", help="禁用提交前 FactorReviewer 子 Agent（仅调试）")
-    p.add_argument("--max-cs-corr", type=float, default=0.8, help="submit 截面去重 |corr| 上限")
+    # 修前是 default=0.8 且从没人读（submit 实际吃 research_spec 的值）⇒ 传了不生效
+    # （缺陷 FI，docs §70.87）。改成 None = 不覆盖，显式传数字才生效。
+    p.add_argument("--max-cs-corr", type=float, default=None,
+                   help="submit 截面去重 |corr| 上限；不传 = 吃 research_spec "
+                        "delivery_policy.candidate.max_abs_corr")
     p.add_argument("--similar-top-k", type=int, default=3, help="查重失败时返回的最相似因子数")
     p.add_argument("--ingest-overwrite", action="store_true", help="submit 时覆盖已存在 factor_id")
     return p.parse_args()
@@ -302,7 +306,8 @@ def main() -> int:
         enable_reviewer=not args.no_reviewer and research_spec["review_policy"]["enabled"],
         research_spec=research_spec,
         focus_facets=focus_facets or None,
-        max_cs_corr=research_spec["delivery_policy"]["candidate"]["max_abs_corr"],
+        max_cs_corr=(args.max_cs_corr if args.max_cs_corr is not None
+                     else research_spec["delivery_policy"]["candidate"]["max_abs_corr"]),
         similar_top_k=args.similar_top_k,
         ingest_overwrite=args.ingest_overwrite,
     )

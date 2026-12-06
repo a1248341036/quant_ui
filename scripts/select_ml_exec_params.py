@@ -50,7 +50,9 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--no-candidate", action="store_true")
     ap.add_argument("--label-days", type=int, default=5)
     ap.add_argument("--max-corr", type=float, default=0.6)
-    ap.add_argument("--mining-end", default="auto")
+    ap.add_argument("--mining-end", default="auto",
+                    help="盲测段界线 YYYY-MM-DD；auto = 按记录 eval_end/created_at 推断。"
+                         "不传不等于没影响——它决定 train/val 折能用到哪天（缺陷 FI）")
     ap.add_argument("--widths", default="0.002,0.003,0.004,0.006",
                     help="候选选股宽度（top_pct），逗号分隔")
     ap.add_argument("--freqs", default="weekly,monthly",
@@ -84,7 +86,17 @@ def main() -> None:
     )
     if len(entries) < 2:
         sys.exit("因子数不足（<2），无法执行参数选定。")
-    mining_end = _resolve_mining_end(entries)
+    # 修前 --mining-end 声明了却没人读（只按 eval_end/created_at 推断）⇒ 传了不生效，
+    # 而它正是「盲测段界线」（缺陷 FI，docs §70.87）。显式传值优先，并做前后一致性告警。
+    if str(args.mining_end or "auto").lower() != "auto":
+        mined = pd.Timestamp(args.mining_end)
+        inferred = _resolve_mining_end(entries)
+        if mined != inferred:
+            print(f"[warn] --mining-end={mined.date()} 覆盖了从记录推断的 "
+                  f"{inferred.date()}（缺陷 FI）：盲测段界线以命令行值为准", flush=True)
+        mining_end = mined
+    else:
+        mining_end = _resolve_mining_end(entries)
     print(f"mining_end={mining_end.date()}（== 盲测段界线；本脚本绝不使用其之后数据）")
 
     print("加载 CNE panel …")

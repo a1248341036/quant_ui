@@ -225,10 +225,8 @@ def _parse_args() -> argparse.Namespace:
         help="engine_gate 门禁资金，显式覆盖。默认固定散户口径 GATE_CAPITAL=10 万"
              f"（{trading_config.GATE_CAPITAL:,.0f}）——盲测隔离纪律：不按宽度联动放大，"
              "执行参数在 train/val 段选定，而非改资金。")
-    ap.add_argument(
-        "--exec-selection", default=None,
-        help="（已废弃 → 用 scripts/select_ml_exec_params.py）执行参数选定模式。"
-             "盲测隔离：参数只在 train/val 段选定，盲测段只做终局裁决。")
+    # 修前有 --exec-selection（help 写着「已废弃」）但全脚本零引用 ⇒ 传了既不生效也不报错
+    # （缺陷 FI，docs §70.87）。已删除：现在传它会直接 unrecognized arguments。
     ap.add_argument("--write-pred", action="store_true",
                     help="显式写全局 pred 通道（默认仅 blind_test 终审写；tuning 研发态不写，"
                          "避免研发分数覆盖通道上可用的盲测推盘分数）")
