@@ -72,6 +72,44 @@ def test_quantstats_forwards_exactly_the_same_kwargs_as_main_backtest():
 
 
 
+def test_engine_calls_only_pass_kwargs_the_engine_accepts():
+    """结构守卫：路由里传给引擎的 kwarg 必须都在函数签名里（否则运行期 TypeError）。
+
+    这条守卫是「对齐两个入口」的安全网：`run_fund_backtest` **没有** `spread_bps` /
+    `min_commission`，照着股票腿抄过来会当场炸，而且只在基金 universe 上炸。
+    """
+    import inspect
+
+    import core.fund_engine as fund_engine
+    import core.engine as stock_engine
+
+    sigs = {
+        "run_backtest": set(inspect.signature(stock_engine.run_backtest).parameters),
+        "run_fund_backtest": set(inspect.signature(fund_engine.run_fund_backtest).parameters),
+    }
+    for ln, (name, kws) in _engine_calls(ROUTER.read_text(encoding="utf-8")).items():
+        unknown = kws - sigs[name]
+        assert not unknown, f"{ROUTER.name}:{ln} 传给 {name} 的未支持参数：{sorted(unknown)}"
+
+
+def test_fund_legs_honour_custom_buy_and_sell_cost():
+    """基金腿的费率必须认请求值（缺陷 FL 第二处：修前无条件吃基金默认费率）。"""
+    src = ROUTER.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    calls = [
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and (getattr(n.func, "id", None) or getattr(n.func, "attr", None)) == "run_fund_backtest"
+    ]
+    assert len(calls) == 3, f"预期 3 处基金腿调用，实际 {len(calls)}"
+    for node in calls:
+        text = ast.get_source_segment(src, node) or ""
+        assert "FUND_BUY_COST if fund_cost else req.buy_cost" in text, (
+            f"run_fund_backtest@{node.lineno} 没按 fund_cost 判定费率，自定义成本会静默不生效"
+        )
+        assert "FUND_SELL_COST if fund_cost else req.sell_cost" in text
+
+
 def test_quantstats_passes_execution_cost_four():
     """四项执行成本此前一个都没传（研判：报告与页面成本口径不同）。"""
     stock = _stock_calls()

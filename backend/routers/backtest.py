@@ -701,6 +701,10 @@ def backtest_compare(req: CompareRequest):
                     if is_fund and len(data["fund_nav"])
                     else str(panel["date"].max().date()))
     etf_cost = _is_etf(req.universe) and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
+    # 基金费率与主入口同源判定（缺陷 FL）：修前对比页的基金腿无条件吃
+    # `FUND_BUY_COST/FUND_SELL_COST`，用户自定义的 buy_cost/sell_cost 静默不生效，
+    # 而同一页的股票腿是认这两个字段的。
+    fund_cost = is_fund and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
     nm = services.get_name_map()
     if is_fund:
         nm = {**nm, **services.get_fund_name_map()}
@@ -719,8 +723,12 @@ def backtest_compare(req: CompareRequest):
                 warmup_days=req.warmup_days, cash_mode=req.cash_mode,
                 limit_flags=False, slippage_bps=req.slippage_bps,
                 max_participation=req.max_participation,
+                # 执行成本四参数里 spread_bps / min_commission 在基金腿**结构性不支持**
+                # （`run_fund_backtest` 签名无此二参数，传了会 TypeError）⇒ 不传，
+                # 与主入口基金腿一致；见 §70.90 遗留项。
                 max_weight=req.max_weight, lot_size=1,
-                buy_cost=trading_config.FUND_BUY_COST, sell_cost=trading_config.FUND_SELL_COST,
+                buy_cost=trading_config.FUND_BUY_COST if fund_cost else req.buy_cost,
+                sell_cost=trading_config.FUND_SELL_COST if fund_cost else req.sell_cost,
                 fund_names=services.get_fund_name_map(),
                 # 调仓规则（缺陷 FB）：基金腿与股票腿同口径。
                 buffer_ratio=req.buffer_ratio,
@@ -1372,6 +1380,7 @@ def backtest_quantstats(req: BacktestRequest):
                                                  start=calc_start, end=req.end,
                                                  codes=codes)
     if is_fund:
+        fund_cost = req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
         res = run_fund_backtest(
             nav=data["fund_nav"], codes=codes,
             factor="composite" if is_composite else strat["factor"],
@@ -1383,7 +1392,9 @@ def backtest_quantstats(req: BacktestRequest):
             limit_flags=False, slippage_bps=req.slippage_bps,
             max_participation=req.max_participation,
             max_weight=req.max_weight, lot_size=1,
-            buy_cost=trading_config.FUND_BUY_COST, sell_cost=trading_config.FUND_SELL_COST,
+            # 费率与主入口同源（缺陷 FL）：修前无条件取基金默认费率。
+            buy_cost=trading_config.FUND_BUY_COST if fund_cost else req.buy_cost,
+            sell_cost=trading_config.FUND_SELL_COST if fund_cost else req.sell_cost,
             analyze=req.analyze,
             factor_weights=req.composite_weights,
             factor_directions=req.composite_directions,
