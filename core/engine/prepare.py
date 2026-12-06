@@ -213,9 +213,17 @@ def _prepare_backtest(cfg) -> dict:
             #   ② qfq 口径（`core.data.load_panel` → `_finalize_stock_df(adj="qfq")`，
             #      UI 回测走的就是这条路）⇒ 价格本身已含企业行为，无需再记账。
             # 两种情况都不需要/不应该在此报错退出，但读数不能互比（见 §70.65）。
-            print("警告: 面板无 adjfactor，除权除息记账被跳过"
-                  "（raw 口径下净值会被低估，前复权 qfq 面板无需该记账）",
-                  file=sys.stderr)
+            if getattr(profile, "asset_type", "") == "fund_nav":
+                # 场外基金腿：净值面板已在 core.assets.repair_fund_nav_payouts
+                # 里按前复权对齐（缺陷 ES / §70.70），分红/份额折算跳空不再被
+                # 当成真实亏损 ⇒ 没有 adjfactor 是**正确形态**，不是降级，
+                # 不能报「净值会被低估」（那会把人引到错的方向上）。
+                print("提示: 场外基金净值已前复权对齐（分红/折算跳空已修，"
+                      "缺陷 ES），无需 adjfactor 记账", file=sys.stderr)
+            else:
+                print("警告: 面板无 adjfactor，除权除息记账被跳过"
+                      "（raw 口径下净值会被低估，前复权 qfq 面板无需该记账）",
+                      file=sys.stderr)
         else:
             adjf = pivot("adjfactor").reindex(columns=close.columns)
             if adjf.notna().any().any():

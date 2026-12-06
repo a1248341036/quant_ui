@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+import numpy as np
 import pandas as pd
 
 from . import trading_config
@@ -121,11 +122,81 @@ class OHLCVAdapter(AssetAdapter):
         return data.copy()
 
 
+# ---- 场外基金净值除权（分红 / 份额折算）修复参数 ----
+# 单位净值 = 份额净值，**不含**现金分红：除权当天净值直接跳空，而回测引擎把
+# ``shares × nav`` 当市值 ⇒ 分红被记成真实亏损、永不回补（缺陷 ES，与股票腿
+# 的 EC 同源：那条腿的除权/送转在引擎里按股数缩放，这条腿连 adjfactor 都没有）。
+#
+# 判定用「相对自身近期波动的 z 分数 + 单日跌幅下限」双条件：
+#   · 分红/折算是**单只基金孤立**的净值跳空（实测多集中在年末分红季，2026-11-03
+#     单日 18 只同跳）；
+#   · 真实暴跌会同时抬高该基金近期波动率 ⇒ z 反而变小（2015-07、2020-02、
+#     2024-08 那类全面下跌实测 z<5），8σ 门槛不误伤。
+# 调小 Z 会开始把真实暴跌当分红（**掩掉风险**，比现在的偏差更危险）；调大会漏掉
+# 小额分红。10% 的单日跌幅下限保证只在「权益类基金一天不可能跌这么多」的区间
+# 动手。改这两个数 = 改口径，必须重跑基金回测。
+FUND_PAYOUT_Z = 8.0
+FUND_PAYOUT_MIN_DROP = 0.10
+FUND_PAYOUT_VOL_WINDOW = 60
+FUND_PAYOUT_VOL_MIN_PERIODS = 20
+
+
+def repair_fund_nav_payouts(
+    mat: pd.DataFrame, label: str = "fund"
+) -> tuple[pd.DataFrame, int, float]:
+    """把场外基金单位净值的分红/份额折算跳空改写成「净值不变」。
+
+    ``mat``: index=交易日, columns=基金代码, values=单位净值（已 ffill）。
+    返回 ``(修复后矩阵, 修复次数, 最大单日跳空)``。
+
+    修复语义：除权日之后整段净值按累积比例**前复权**（除权当天与前一天连续），
+    等价于「分红按除权前净值再投资」，即总回报序列。
+
+    为什么这里不用股票腿那套「只动股数不动成交」（EC）：基金腿 ``lot_size=1``、
+    ``limit_flags=False``、无参与率约束，价格整体缩放不打乱任何成交路径；而基金
+    份额是整数份，改股数反而会在每次除权处引入取整误差。
+
+    局限：**小额分红识别不出来**（z 与 10% 下限都够不着），因此修完仍然是
+    绝对收益的**下界**；彻底解决要在 CNE 里落 `累计净值` 或基金 `adjfactor`。
+    """
+    if mat.empty or mat.shape[1] == 0:
+        return mat, 0, 0.0
+    rets = mat.pct_change()
+    vol = rets.rolling(
+        FUND_PAYOUT_VOL_WINDOW, min_periods=FUND_PAYOUT_VOL_MIN_PERIODS
+    ).std().shift(1)
+    hit = (rets <= -FUND_PAYOUT_MIN_DROP) & (rets <= -FUND_PAYOUT_Z * vol)
+    hits = hit.to_numpy()
+    if not hits.any():
+        return mat, 0, 0.0
+    raw = mat.to_numpy(dtype="float64", copy=True)
+    prev = np.vstack([np.full((1, raw.shape[1]), np.nan), raw[:-1]])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(hits, prev / raw, 1.0)
+    # 除权日之后整段序列按累积倍数前复权，否则「只回填当天」会在次日
+    # 造出一个反向跳空（−26% 那种），比原缺陷更糟。
+    adj = raw * np.cumprod(ratio, axis=0)
+    fixed = pd.DataFrame(adj, index=mat.index, columns=mat.columns)
+    n = int(hits.sum())
+    worst = float(rets.where(hit).min().min())
+    print(
+        f"[{label}] 场外基金净值跳空 {n} 次（最大单日 {worst:.1%}），"
+        f"按分红/份额折算前复权对齐（单位净值不含分红，缺陷 ES / §70.70）；"
+        f"小额分红不可识别 -> 基金回测绝对收益仍是下界",
+        flush=True,
+    )
+    return fixed, n, worst
+
+
 class FundNavAdapter(AssetAdapter):
     """场外基金 NAV → 统一面板的兼容适配器。
 
     交易时点和费用仍由后续 NAV execution adapter 完善；这里保留当前
     可复现的近似模型，避免改变既有回测结果。
+
+    **价格口径**：面板里的 ``close`` 是**修过分红/折算跳空的单位净值**
+    （见 :func:`repair_fund_nav_payouts`），不是原始单位净值，也不是官方
+    复权净值。小额分红仍不可识别，绝对收益只到下界。
     """
 
     profile = FUND_NAV_PROFILE
@@ -145,6 +216,7 @@ class FundNavAdapter(AssetAdapter):
         mat = df.pivot_table(index="date", columns="code", values="nav",
                              aggfunc="last", observed=True).reindex(cal).ffill()
         mat.index.name = "date"
+        mat, _, _ = repair_fund_nav_payouts(mat)
         long = mat.stack(future_stack=True).rename("nav").reset_index()
         long = long.dropna(subset=["nav"]).sort_values(["code", "date"])
         panel = long.rename(columns={"nav": "close"}).copy()
