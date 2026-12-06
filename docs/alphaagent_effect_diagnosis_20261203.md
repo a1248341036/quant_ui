@@ -19462,3 +19462,101 @@ test_backtest_report_tag.py` 全绿。
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **FO** | 对比页缺 12 个引擎旋钮（决策面 ≠ 执行面） | 已修（`fix/compare-endpoint-caliber`；12 字段 + 股票腿 12 项 / 基金腿 3 项透传 + `industry_map` 判据补齐 + ETF `risk_neutral` 前置拒绝；回归 `tests/test_compare_router_knobs.py` 6 项，默认口径与修前逐项相同） |
+
+### §70.94 缺陷 FR：模拟盘的 `regime_scale=0.0`（弱市清仓）被 `or` 静默改成半仓（2026-12-06）
+
+#### 一、现象
+
+`core/paper/rebalance.py` 因子腿建引擎配置时写的是：
+
+```python
+regime_scale=float(risk.get("regime_scale", 0.5) or 0.5),
+```
+
+`or` 把 **0.0 判成假值**，于是「弱市 ADX 门触发时**清仓**」的配置在模拟盘里变成「弱市**半仓**」。
+这是 AGENTS 红线 2（`... or 1.0` 把清仓变满仓）的**第三次同族命中**，前两次都是 `equity_weight`
+（`allocation.resolve_position_scale` 的 docstring 里写着「本仓库已经踩过两次」）。
+
+链路是通的，不是纸面问题：
+
+| 环节 | 行为 |
+|---|---|
+| 策略注册表配置 `regime_scale: 0.0` | 允许 |
+| `backend/routers/paper.py:258-262` 建账户 | `risk[k] = float(s[k])` ⇒ **0.0 正确落库** |
+| `core/paper/rebalance.py` 因子腿 | `... or 0.5` ⇒ **0.5**（缺陷点） |
+| 回测页 `backend/routers/backtest.py:624/856/1568` | `regime_scale=req.regime_scale` 直接透传 ⇒ **0.0** |
+
+⇒ **同一个 `regime_scale=0.0`，回测页读到清仓、模拟盘读到半仓**。这是纪律 62/90 的同型
+（同族入口给了不同净值），只是这条藏在「配置 → 账户 → 每日重放」三跳之后，页面不会报错。
+
+#### 二、取证（`artifacts/_tmp/probe_fr_regime.py`）
+
+旧表达式 vs 新解析器，同一组 `risk_config`：
+
+| risk_config | 旧（`or 0.5`） | 新 | 结论 |
+|---|---|---|---|
+| 缺键（历史账户） | 0.5000 | 0.5000 | 一致 |
+| 显式 `None` | 0.5000 | 0.5000 | 一致 |
+| **显式 `0.0`（弱市清仓）** | **0.5000** | **0.0000** | **静默改写** |
+| 显式 `0.3` | 0.3000 | 0.3000 | 一致 |
+| 显式 `1.0` | 1.0000 | 1.0000 | 一致 |
+
+差异**只在 0.0 这一格**——这正是 `or` 家族的指纹：凡不是 0.0 的值都不受影响，所以它能在
+仓库里静默待很久（历史账户的 risk_config 里没有这个键，回落值恰好是 0.5 ⇒ 存量重放逐位不变）。
+
+引擎侧后果（两只票 / `top_n=2` / ADX 门 50 / 当前市场 ADX 10 ⇒ 门触发）：
+
+| `regime_scale` | 目标权重 | 合计仓位 |
+|---|---|---|
+| 0.00 | `0:0.000, 1:0.000` | **0.000**（清仓） |
+| 0.50 | `0:0.250, 1:0.250` | 0.500（半仓） |
+
+机制在 `core/selection.py::scale_for_regime` → `build_targets:378-379`
+（`scale != 1.0` ⇒ 全部目标权重乘 `scale`）+ `sell_down_to_target`（把超目标的持仓减到目标）。
+⇒ **0.0 是合法且完整的清仓语义**，不是「无效值」。纪律 63 的反向应用：判「参数是否生效」
+必须先确认它的**语义在引擎里写得出来**，这里写得出来。
+
+#### 三、修复
+
+1. `core/paper/allocation.py` 新增 `resolve_regime_scale(risk)` —— 与 `resolve_position_scale`
+   同一条纪律的第二个 resolver：缺键 / `None` → `DEFAULT_REGIME_SCALE`，越界夹到 `[0, 1]`，
+   **显式 0.0 原样保留**。
+2. `DEFAULT_REGIME_SCALE = 0.5` 带注释指向**两处真源**（`core.selection.SelectionPolicy.regime_scale`
+   与 `core.engine.config.BacktestConfig.regime_scale`），并用 parity 测试锁住三处相等
+   —— 这是「配置中心唯一真源」纪律在 paper 层的落点（paper 不能 import 引擎 config 造成环）。
+3. `core/paper/rebalance.py:415` 改为 `regime_scale=resolve_regime_scale(risk)`。
+4. **同族顺带**：两处 `slippage_bps=float(risk.get(..., trading_config.SLIPPAGE_BPS) or trading_config.SLIPPAGE_BPS)`
+   改成显式 `None` 判定。它的回落值本身是 0.0 ⇒ **当前读数零变化**，改的是「显式
+   `slippage_bps=0.0`（零滑点）将来不会被配置中心的新默认值顶掉」。
+
+#### 四、处置边界（明确不做的）
+
+- **不改 `DEFAULT_RISK`**：`regime_scale` 仍**不写进默认 risk_config**。写进去会让
+  「历史账户重放逐位不变」这条保护失效（默认 0.5 与引擎默认 0.5 相同，但一旦有人改这个常量
+  就改写了所有存量账户）。缺键回落才是正确形态。
+- **不改 `buffer_ratio` / `no_trade_band` 的 `or 0.0`**：回落值**就是** 0.0，`or` 当前无害
+  （FC 有意让模拟盘默认停在 0.0）。但已在纪律 92 里记下判据——**回落值一旦变成非零，它就立刻
+  变成同一个缺陷**，届时必须一起换成 resolver。
+- **不动前端**：`regime_scale` 从来没有输入框，本次只修「配置能表达但被抹掉」这条链路。
+
+#### 五、新纪律
+
+- **92 `or <默认>` 的判定条件是「回落值是否等于 0.0」，不是「这个旋钮重不重要」**。
+  回落值 = 0.0 时 `or` 无害（0.0 → 0.0）；回落值 ≠ 0.0 时 `or` 必然吃掉「0.0 有语义」的配置。
+  扫这类缺陷不用理解业务，只需两列：**这个键的 0.0 有没有语义** × **它的回落值是不是 0.0**。
+  本仓库已知「0.0 有语义」的键：`equity_weight`、`position_scale`、`regime_scale`、
+  `slippage_bps`、`spread_bps`、`min_commission`、`weight_band`、`no_trade_band`、`buffer_ratio`。
+- **93 同一个旋钮出现在两个入口，口径必须由同一个 resolver 解析**。`regime_scale` 在回测页是
+  `req.regime_scale` 直传、在模拟盘曾是内联 `or` —— 两处都"看起来对"，差集却不写在任何地方。
+  resolver 化的意义不是复用三行代码，是让「这个键怎么解释」只有一个定义点，A/B 才可能对齐。
+
+#### 六、回归
+
+`tests/test_paper_regime_scale.py`（7 项）：默认值与两处引擎真源 parity、缺键 / `None` 回落、
+**显式 0.0 存活**（核心回归）、越界夹取、`regime_scale` 与 `position_scale` 互不干扰、
+引擎侧 `regime_scale=0.0` 目标权重全 0（清仓语义取证）、结构守卫
+（`rebalance.py` 非注释代码里 `regime_scale` / `slippage_bps` 不许再出现 `or` 回落）。
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **FR** | 模拟盘 `regime_scale=0.0` 被 `or 0.5` 抹成半仓（`or` 家族第三次） | 已修（`fix/weight-mode-exposure`；新增 `allocation.resolve_regime_scale` + `DEFAULT_REGIME_SCALE` parity 守卫，`rebalance.py` 因子腿改走 resolver，同族 `slippage_bps` 两处改显式 `None` 判定；默认口径与修前逐位相同，回归 `tests/test_paper_regime_scale.py` 7 项） |

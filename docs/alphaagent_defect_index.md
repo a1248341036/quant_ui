@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**141 个缺陷编号**、**24 条复核问**。
+当前收录：**142 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -162,6 +162,7 @@
 | **FM** | 报告文件名的「口径指纹」是手写白名单，换池/换分位/开关限价都写同一个文件（2026-12-06） | — | [:L19008](alphaagent_effect_diagnosis_20261203.md#L19008) |
 | **FN** | 归档快照是手挑的 20 键白名单，14 个真旋钮改了净值却不进记录（2026-12-06） | — | [:L19144](alphaagent_effect_diagnosis_20261203.md#L19144) |
 | **FO** | 对比页缺 12 个引擎旋钮（决策面 ≠ 执行面） | 已修（fix/compare-endpoint-caliber；12 字段 + 股票腿 12 项 / 基金腿 3 项透传 + industry_map 判据补齐 + ETF risk_neutral 前置拒绝；回归 tests/test_compare_router_knobs.py 6 项，默认口径与修前逐项相同） | [:L19464](alphaagent_effect_diagnosis_20261203.md#L19464) |
+| **FR** | 模拟盘 regime_scale=0.0 被 or 0.5 抹成半仓（or 家族第三次） | 已修（fix/weight-mode-exposure；新增 allocation.resolve_regime_scale + DEFAULT_REGIME_SCALE parity 守卫，rebalance.py 因子腿改走 resolver，同族 slippage_bps 两处改显式 None 判定；默认口径与修前逐位相同，回归 tests/test_paper_regime_scale.py 7 项） | [:L19562](alphaagent_effect_diagnosis_20261203.md#L19562) |
 
 ## 复核清单（§36.7）
 
