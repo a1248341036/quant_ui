@@ -45,6 +45,10 @@ def st_dataset(tmp_path, monkeypatch):
     root = tmp_path / "stock_st" / "trade_date=2024-01"
     root.mkdir(parents=True)
     df.to_parquet(root / "part-merged.parquet", index=False)
+    # `dataset_dir` 的注入白名单以仓库根为界（缺陷 GY），而 pytest 的 tmp_path 在
+    # pytest basetemp 下、basetemp 是否落在仓库内取决于本机配置 ⇒ 显式把仓库根指到
+    # tmp_path，让本夹具走生产同一段白名单判定，而不是依赖临时目录碰巧在哪。
+    monkeypatch.setattr(st_mask, "_repo_root", lambda: tmp_path)
     monkeypatch.setenv("ALPHA_ST_MASK_PATH", str(tmp_path / "stock_st"))
     monkeypatch.delenv("ALPHA_ST_MASK", raising=False)
 

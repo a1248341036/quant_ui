@@ -249,6 +249,41 @@ def test_dataset_unavailable_does_not_raise_in_info(tmp_path, monkeypatch) -> No
     assert info["available"] is False and info["st_row_share"] == 0.0
 
 
+# ── 注入白名单：仓库内任意位置放行、仓库外拒绝 ────────────────────────
+
+
+def _write_one_row_dataset(root: Path) -> Path:
+    return _write_st_dataset(root, [("000001.SZ", "2024-01-02")])
+
+
+def test_env_path_inside_repo_but_outside_cnequity_is_accepted(tmp_path, monkeypatch) -> None:
+    """缺陷 GY：白名单曾收窄到 ``<repo>/CNEquity``，数据湖迁走后路径被静默拒绝。"""
+    repo = tmp_path / "repo"
+    root = _write_one_row_dataset(repo / "data" / "quant_dataset" / "stock_st")
+    monkeypatch.setattr(st_mask, "_repo_root", lambda: repo)
+    monkeypatch.setenv("ALPHA_ST_MASK_PATH", str(root))
+    assert st_mask.dataset_dir() == root
+
+
+def test_env_path_outside_repo_is_rejected(tmp_path, monkeypatch, caplog) -> None:
+    """仓库外路径仍必须被拒（注入防线不能因为放宽前缀而消失）。"""
+    outside = _write_one_row_dataset(tmp_path / "outside" / "stock_st")
+    monkeypatch.setattr(st_mask, "_repo_root", lambda: tmp_path / "repo")
+    monkeypatch.setenv("ALPHA_ST_MASK_PATH", str(outside))
+    with caplog.at_level(logging.WARNING):
+        assert st_mask.dataset_dir() is None
+    assert any("ALPHA_ST_MASK_PATH" in rec.getMessage() for rec in caplog.records)
+
+
+def test_env_path_equal_to_repo_root_is_accepted(tmp_path, monkeypatch) -> None:
+    """边界：路径等于仓库根本身（调用方可能直接给根目录）也应放行。"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(st_mask, "_repo_root", lambda: repo)
+    monkeypatch.setenv("ALPHA_ST_MASK_PATH", str(repo))
+    assert st_mask.dataset_dir() == repo
+
+
 # ── 三段（train / val / 盲测）口径一致 ────────────────────────────────
 
 
