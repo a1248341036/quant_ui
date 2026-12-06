@@ -14,6 +14,65 @@ import pandas as pd
 # （年化 0%、超额 −28%），读起来像「策略大幅跑输」而不是「没有信号」。
 PRED_MIN_DAY_COVERAGE = 0.5
 
+# 缺陷 HG（§70.159）：占比够 ≠ 两端对齐。`pred_demo.parquet` 实测覆盖
+# 2024-07-01~2026-11-27，而「3 年窗」2023-05-01~2026-06-30 的有分数日占比是
+# 484/765 = **63.3%**（过 50% 线 ⇒ 一条告警都不打），缺口全部在**前 281 个交易日**
+# （约 1.15 年）——那段组合从不建仓、净值是一条平线，指标却与真实交易期混在一起
+# 按整窗年化。同理推分停在旧日期（pred 右端早于面板右端）会让**最后几天**冻结在
+# 旧持仓上，而这几天正是「本周名单」被读的那几天。⇒ 两端各自单独设线：
+# 允许 5 个交易日（放假/停牌级），超过就点名告警并把覆盖写进读数。
+PRED_MAX_HEAD_GAP_DAYS = 5
+PRED_MAX_TAIL_GAP_DAYS = 5
+
+
+def pred_coverage(pred: pd.DataFrame,
+                  reading_start=None) -> dict:
+    """pred 分数矩阵相对回测窗口的覆盖画像（含两端缺口）。
+
+    `reading_start`：读数起点（预热段之后的第一个净值日）。给了就只量**会被读数
+    用到的那一段**——预热段缺分数无害（pred 不需要历史窗口），把它算进缺口会让
+    「窗口内缺 281 天」被写成「缺 446 天」，两段混在一起（纪律 161：同一窗口）。
+
+    返回的键就是落进 `result["pred_coverage"]` 的那一份（纪律 79：读数要能自带
+    「这段有没有信号」）：
+      `window_start` / `window_end` 量覆盖用的首末交易日
+      `covered_days` / `total_days` / `ratio` 有分数的交易日个数与占比
+      `first_covered` / `last_covered` 首末有分数日（全 NaN 时为 None）
+      `head_gap_days` / `tail_gap_days` 窗口首/末到首个/末个有分数日之间的交易日数
+      `warmup_excluded_days` 因早于 `reading_start` 而未计入的交易日数
+    """
+    warmup_excluded = 0
+    if reading_start is not None and len(pred.index):
+        mask = pred.index >= pd.Timestamp(reading_start)
+        if not mask.all():
+            warmup_excluded = int((~mask).sum())
+            pred = pred.loc[mask]
+    idx = pred.index
+    total = int(len(idx))
+    has = pred.notna().any(axis=1) if total else pd.Series(dtype=bool)
+    covered = int(has.sum()) if total else 0
+    out = {
+        "window_start": None if not total else idx[0],
+        "window_end": None if not total else idx[-1],
+        "covered_days": covered,
+        "total_days": total,
+        "ratio": (covered / total) if total else 0.0,
+        "first_covered": None,
+        "last_covered": None,
+        "head_gap_days": total,
+        "tail_gap_days": total,
+        "warmup_excluded_days": warmup_excluded,
+    }
+    if not covered:
+        return out
+    good = idx[has.to_numpy()]
+    out["first_covered"] = good[0]
+    out["last_covered"] = good[-1]
+    # 缺口按**交易日**数，不按日历天：年化与 SE 都按交易日算（纪律 BB）。
+    out["head_gap_days"] = int((idx < good[0]).sum())
+    out["tail_gap_days"] = int((idx > good[-1]).sum())
+    return out
+
 
 def _compute_atr(high: pd.DataFrame, low: pd.DataFrame, close: pd.DataFrame,
                  period: int = 14) -> pd.DataFrame:
@@ -183,12 +242,63 @@ def build_factor_frames(close: pd.DataFrame, am20: pd.DataFrame,
     return frames
 
 
+def _warn_pred_coverage(cov: dict) -> None:
+    """把覆盖缺口打成可见告警（缺陷 HG：此前只在「基本不重叠」时打一条）。"""
+    total = cov["total_days"]
+    if not total:
+        return
+    cov_pct = cov["ratio"]
+    if cov["covered_days"] == 0:
+        print(
+            f"警告: pred 分数在回测窗口 {cov['window_start'].date()}~"
+            f"{cov['window_end'].date()} 内**没有任何一天**有分数"
+            f"（{total} 个交易日全为 NaN）——本次回测将从不交易、净值恒 1.0，指标无意义。"
+            "请先确认 data/stock/pred_demo.parquet 的覆盖区间"
+            "（单日 predict 会把它覆盖成只剩几天）。",
+            file=sys.stderr)
+        return
+    first, last = cov["first_covered"], cov["last_covered"]
+    if cov_pct < PRED_MIN_DAY_COVERAGE:
+        print(
+            f"警告: pred 分数只覆盖回测窗口 {cov['covered_days']}/{total} 个交易日"
+            f"（{cov_pct:.1%} < {PRED_MIN_DAY_COVERAGE:.0%}，"
+            f"有效区间 {first.date()}~{last.date()}）——"
+            "其余交易日无信号，组合会退化为「不换仓/不建仓」，读数不可直接当策略表现。",
+            file=sys.stderr)
+    # 两端缺口单列：占比够高也可能整段没有信号（占 63.3% 但前 1.15 年全空）。
+    if cov["head_gap_days"] > PRED_MAX_HEAD_GAP_DAYS:
+        print(
+            f"警告: pred 分数在窗口开头缺 {cov['head_gap_days']} 个交易日"
+            f"（{cov['window_start'].date()} ~ {first.date()} 之前无分数，"
+            f"阈值 {PRED_MAX_HEAD_GAP_DAYS}）——这段组合不建仓、净值是平线，"
+            f"整窗年化/超额把这段和真实交易期混在一起算。分数文件最早只有 "
+            f"{first.date()}，把回测起点改到该日或之后，或补推更早的分数。",
+            file=sys.stderr)
+    if cov["tail_gap_days"] > PRED_MAX_TAIL_GAP_DAYS:
+        print(
+            f"警告: pred 分数在窗口末尾缺 {cov['tail_gap_days']} 个交易日"
+            f"（{last.date()} 之后到 {cov['window_end'].date()} 无分数，"
+            f"阈值 {PRED_MAX_TAIL_GAP_DAYS}）——这段组合冻结在最后一份名单上，"
+            "而「最近一周名单」正的就在这几天。请重推 data/stock/pred_demo.parquet。",
+            file=sys.stderr)
+
+
 def _inject_pred_factor(factors: dict, close: pd.DataFrame,
                         factor: str, factor_weights: dict | None,
-                        external_scores: pd.DataFrame | None = None) -> dict:
-    """外部 ML 预测分数因子：读 data/pred_demo.parquet 注入 factors['pred']。"""
+                        external_scores: pd.DataFrame | None = None,
+                        coverage_out: dict | None = None,
+                        reading_start=None) -> dict:
+    """外部 ML 预测分数因子：读 data/pred_demo.parquet 注入 factors['pred']。
+
+    `coverage_out`（可选，就地写入）：覆盖画像，供 result/页面把「这段有没有信号」
+    随读数一起带出去（缺陷 HG）。不传时行为与修前一致，只有 stderr 告警。
+    `reading_start`：读数起点，覆盖画像只量这一段（预热段不计缺口，纪律 161）。
+    """
     needs_pred = factor == "pred" or (factor_weights and "pred" in factor_weights)
     if not needs_pred:
+        if coverage_out is not None:
+            # 结构性缺项要显式（纪律 79）：本次读数根本没用 pred。
+            coverage_out["used"] = False
         return factors
     if external_scores is not None:
         pred = external_scores.reindex(index=close.index,
@@ -202,25 +312,13 @@ def _inject_pred_factor(factors: dict, close: pd.DataFrame,
             "scripts/qweave_research.py --train-model")
     pred = pred.reindex(index=close.index, columns=close.columns)
     # 覆盖区间守卫：reindex 之后「全 NaN」不会报错，只会让组合从不交易。
-    total = len(pred.index)
-    covered = int(pred.notna().any(axis=1).sum()) if total else 0
-    if total and covered == 0:
-        print(
-            f"警告: pred 分数在回测窗口 {pred.index[0].date()}~{pred.index[-1].date()} "
-            f"内**没有任何一天**有分数（{total} 个交易日全为 NaN）——"
-            "本次回测将从不交易、净值恒 1.0，指标无意义。"
-            "请先确认 data/stock/pred_demo.parquet 的覆盖区间"
-            "（单日 predict 会把它覆盖成只剩几天）。",
-            file=sys.stderr)
-    elif total and covered / total < PRED_MIN_DAY_COVERAGE:
-        first = pred.notna().any(axis=1)
-        idx = first[first].index
-        print(
-            f"警告: pred 分数只覆盖回测窗口 {covered}/{total} 个交易日"
-            f"（{covered / total:.1%} < {PRED_MIN_DAY_COVERAGE:.0%}，"
-            f"有效区间 {idx[0].date()}~{idx[-1].date()}）——"
-            "其余交易日无信号，组合会退化为「不换仓/不建仓」，读数不可直接当策略表现。",
-            file=sys.stderr)
+    # 缺陷 HG：守卫必须分三段——完全没有 / 总占比太低 / **两端各有缺口**，
+    # 并且把画像交给调用方随读数带出去（stderr 告警在页面上看不见）。
+    cov = pred_coverage(pred, reading_start=reading_start)
+    _warn_pred_coverage(cov)
+    if coverage_out is not None:
+        coverage_out.update(cov)
+        coverage_out["used"] = True
     factors["pred"] = pred
     return factors
 

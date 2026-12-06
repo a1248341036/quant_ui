@@ -63,7 +63,12 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
 
     builder = factor_builder or _default_builder
     factors = builder(close, am20, turn20)
-    _inject_pred_factor(factors, close, factor, factor_weights, external_scores)
+    # 缺陷 HG（§70.159）：pred 覆盖画像随读数走——`used=False` 表示本次读数没有用
+    # pred，与「用了但全覆盖」可区分（纪律 134）。
+    pred_cov: dict = {"used": False}
+    _inject_pred_factor(factors, close, factor, factor_weights, external_scores,
+                        coverage_out=pred_cov,
+                        reading_start=prep.get("start_ts"))
     _ensure_ma_cross_factor(factors, close, factor, adjfactor=adjf)
     if factor_weights:
         # 多因子自由组合：权重合成后的得分矩阵
@@ -166,6 +171,7 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
             "_X_risk": None,
             "_risk_names": [],
             "screener_log": screener_log,
+            "pred_coverage": pred_cov,
         }
 
     if factor_weights:
@@ -267,4 +273,5 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
         "_X_risk": _X_risk,
         "_risk_names": _risk_names,
         "screener_log": [],
+        "pred_coverage": pred_cov,
     }

@@ -61,6 +61,9 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
     _risk_names = fctx.get("_risk_names") or []
     quality = fctx.get("quality")
     screener_log = fctx.get("screener_log", [])
+    # 缺陷 HG（§70.159）：pred 分数相对窗口的覆盖画像（两端缺口/占比）。
+    # 缺键 ⇒ None（老调用方/老 fctx 没这一项），与「用了 pred 且全覆盖」可区分。
+    pred_coverage = fctx.get("pred_coverage")
 
     exec_in_out = sorted(e for e in exec_set if e > 0)
     last_signal_date = dates[exec_in_out[-1] - 1] if exec_in_out else None
@@ -230,6 +233,9 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         "asset_type": profile.asset_type,
         "execution_profile": profile,
         "screener_log": screener_log,
+        # 缺陷 HG（§70.159）：pred 覆盖画像随读数走。`None` = 本引擎版本没产出
+        # （不是「全覆盖」）；`used=False` = 本次读数没用 pred。
+        "pred_coverage": pred_coverage,
     }
 
 
@@ -241,7 +247,8 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
                    short_n: int | None = None,
                    use_financial: bool = False,
                    adx_filter: float | None = None,
-                   asset_type: str = "stock") -> pd.DataFrame:
+                   asset_type: str = "stock",
+                   coverage_out: dict | None = None) -> pd.DataFrame:
     sub = panel[panel["code"].isin(codes)].copy()
 
     cal = pd.DatetimeIndex(sorted(sub["date"].unique()))
@@ -291,7 +298,11 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
                                   asset_type=asset_type,
                                   volume=volume_sig,
                                   adjfactor=adjf)
-    _inject_pred_factor(factors, close, factor, factor_weights)
+    # 缺陷 HG（§70.159）：「最新名单」这条链路最容易撞上推分停在旧日期——
+    # 名单读的是最后一个有分数的截面，若 pred 右端比面板右端早若干天，
+    # 交出去的是陈名单。覆盖画像就地交给调用方，随名单一起走到页面上。
+    _inject_pred_factor(factors, close, factor, factor_weights,
+                        coverage_out=coverage_out)
     _ensure_ma_cross_factor(factors, close, factor, adjfactor=adjf)
     last_date = close.index[-1]
     if factor_weights:

@@ -1065,6 +1065,9 @@ def backtest(req: BacktestRequest):
         "last_signal_date": last_signal,
         "factor_quality": quality,
         "screener_log": res.get("screener_log", []),
+        # 缺陷 HG（§70.159）：pred 分数覆盖画像（两端缺口/占比）。修前覆盖守卫只打
+        # stderr，「占比 63.3% 但前 1.15 年全空」这类读数在页面上完全看不出来。
+        "pred_coverage": res.get("pred_coverage"),
     }
 def backtest_compare(req: CompareRequest):
     if not req.strategies:
@@ -1473,6 +1476,9 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
             print(f"[signals] 流式面板加载失败，回退普通加载: {exc}", file=sys.stderr)
             panel = _load_panel_for(universe, codes=codes)
     _asset_type = "fund_nav" if _is_fund(universe) else ("etf" if _is_etf(universe) else "stock")
+    # 缺陷 HG（§70.159）：这份名单可能来自陈旧的 pred（右端比面板早几天），
+    # 覆盖画像与名单同响应下发，页面才能标出「名单日期」与「面板日期」的差。
+    sig_cov: dict = {"used": False}
     sig, sig_date = latest_signals(
         panel, codes,
         "composite" if is_composite else strat["factor"],
@@ -1484,6 +1490,7 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         short_n=short_n,
         use_financial=use_financial,
         asset_type=_asset_type,
+        coverage_out=sig_cov,
     )
     nm = services.get_name_map()
     if _is_fund(universe):
@@ -1496,6 +1503,7 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         "factor": "composite" if is_composite else strat["factor"],
         "ascending": False if is_composite else strat["ascending"],
         "composite": is_composite,
+        "pred_coverage": sig_cov,
         "items": items,
     }, None
 
