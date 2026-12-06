@@ -131,6 +131,15 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
 
     nav = np.ones(T)
     bench = np.ones(T)
+    # 缺陷 HJ（§70.135）：**第二套基准参照**——「策略真能排上名」的子集等权。
+    # 修前 `bench` 是**全池**等权（`elig_c` 只问「有没有收盘价」），而超额分子是
+    # `exclude_st` / `board` / `min_am20_yuan` 收窄后的可买集合（自 GG 起还剔 ST）。
+    # 分子可买、分母全池 ⇒ 超额被系统性地读歪（实测主板口径下基准年化差 −2.3~−8.0pp）。
+    # 语义与选股的候选掩码完全同源（均为 `~isnan(fmat[sig])`，纪律 116），
+    # 因此这不是「另造一把尺子」，而是同一判据在分母侧的落地。
+    # 双参照**分开报**、不合成一个「是否一致」（纪律 125）；`bench` 一步不改，
+    # 存量读数逐位不变。
+    bench_cand = np.ones(T)
     hold = np.zeros(K)
     holdings_history = []
     trades: list[dict] = []
@@ -228,6 +237,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 positions.clear()
                 cash = float(capital)
                 bench[t] = 1.0
+                bench_cand[t] = 1.0
             elig = valid_close[prev] & valid_open[prev] & valid_open[t]
             # 基准估值边界必须与净值一致（缺陷 EJ）：本支路 `nav[t]` 用 close 估值
             # ⇒ 基准取收盘对收盘 c2c。旧口径取 o2o，两者日内腿错开一天，
@@ -237,6 +247,14 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 bench_ret = float(np.nanmean(np.where(elig_c, c2c[t], np.nan))) if elig_c.any() else 0.0
             else:
                 bench_ret = float(np.nanmean(np.where(elig, o2o[t], np.nan))) if elig.any() else 0.0
+            # 缺陷 HJ（§70.135）：候选池参照。掩码 = 基准可交易/可估值掩码
+            # `& ~isnan(fmat[prev])`——`fmat` 里已被 `exclude_st` / `board` /
+            # `min_am20_yuan` 写成 NaN 的票天然落选，与选股候选掩码同一判据。
+            _hj_base = elig_c if _bench_close else elig
+            _hj_ret_mat = c2c[t] if _bench_close else o2o[t]
+            _hj_mask = _hj_base & ~np.isnan(fmat[prev])
+            bench_cand_ret = (float(np.nanmean(np.where(_hj_mask, _hj_ret_mat, np.nan)))
+                              if _hj_mask.any() else 0.0)
 
             if t in exec_set:
                 sig = prev
@@ -348,6 +366,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
             nav[t] = eq / capital
             if t != start_idx:
                 bench[t] = bench[t - 1] * (1.0 + bench_ret)
+                bench_cand[t] = bench_cand[t - 1] * (1.0 + bench_cand_ret)
 
         hold = np.zeros(K)
         final_eq = float(cash)
@@ -395,6 +414,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 hold = np.zeros(K)
                 nav[t] = 1.0
                 bench[t] = 1.0
+                bench_cand[t] = 1.0
                 holdings_history.append(hold.copy())
                 cash_history.append(float(capital))
                 positions_history.append({})
@@ -442,6 +462,10 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
 
             elig = valid_close[prev] & valid_open[prev] & valid_open[t]
             bench_ret = float(np.nanmean(np.where(elig, rr, np.nan))) if elig.any() else 0.0
+            # 缺陷 HJ（§70.135）：候选池参照（本支路行情矩阵是 `rr = o2o[t]`）。
+            _hj_mask = elig & ~np.isnan(fmat[prev])
+            bench_cand_ret = (float(np.nanmean(np.where(_hj_mask, rr, np.nan)))
+                              if _hj_mask.any() else 0.0)
 
             if t in exec_set:
                 sig = prev
@@ -639,6 +663,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
 
             nav[t] = nav[t - 1] * (1.0 + raw)
             bench[t] = bench[t - 1] * (1.0 + bench_ret)
+            bench_cand[t] = bench_cand[t - 1] * (1.0 + bench_cand_ret)
             holdings_history.append(hold.copy())
             # 缺陷 GD（§70.106）：修前这里落的是 `capital * nav[t]`，也就是**权益**，
             # 不是现金。同一个键在现金支路落的是真实现金（`_record_holdings` 的
@@ -700,6 +725,9 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
 
     return {
         "nav": nav, "bench": bench, "trades": trades,
+        # 缺陷 HJ（§70.135）：第二套基准参照（候选池等权），供上层**并行**报出
+        # 「全池超额」与「候选池超额」。两者都在，绝不由本层替调用方二选一。
+        "bench_candidates": bench_cand,
         "trades_detail": trades_detail, "holdings_history": holdings_history,
         "cash_history": cash_history, "positions_history": positions_history,
         # 缺陷 GC（§70.105）：`positions_history` 的单位从修起固定为**股数**

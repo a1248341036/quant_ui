@@ -43,6 +43,9 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
     capital = prep["capital"]
     nav = sim["nav"]
     bench = sim["bench"]
+    # 缺陷 HJ（§70.135）：候选池等权基准（第二套参照）。老调用方/老 sim 字典里没有这个键
+    # ⇒ 只有明确拿到才报，绝不拿全池值冒充（纪律 79：结构性缺项要显式）。
+    bench_cand = sim.get("bench_candidates")
     trades = sim["trades"]
     trades_detail = sim["trades_detail"]
     holdings_history = sim["holdings_history"]
@@ -67,6 +70,10 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         # 兜底：基准必须从窗口起点归 1，避免前端 capital*bench 起点偏差
         if len(bench) and not np.isclose(bench[0], 1.0):
             bench = bench / bench[0]
+        if bench_cand is not None:
+            bench_cand = bench_cand[start_idx:]
+            if len(bench_cand) and not np.isclose(bench_cand[0], 1.0):
+                bench_cand = bench_cand / bench_cand[0]
         dates_out = dates[start_idx:]
         trades = [t for t in trades if t["date"] >= start_ts]
         holdings_history = holdings_history[start_idx - 1:] if start_idx > 0 else holdings_history
@@ -98,6 +105,10 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
 
     nav_s = pd.Series(nav, index=dates_out, name="nav")
     bench_s = pd.Series(bench, index=dates_out, name="bench")
+    # 缺陷 HJ（§70.135）：候选池基准序列 + 它与全池基准的**年化差**。
+    # 两个口径分别报（纪律 125）：「是否一致」这种合成判断不由本层给。
+    bench_cand_s = (pd.Series(bench_cand, index=dates_out, name="bench_candidates")
+                    if bench_cand is not None else None)
     trades_df = pd.DataFrame(trades)
 
     last_hold = pd.Series(hold, index=codes_used)
@@ -135,6 +146,10 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
     return {
         "nav": nav_s,
         "bench": bench_s,
+        # 缺陷 HJ（§70.135）：候选池等权基准；`None` 表示本引擎版本没产出（不是「一致」）。
+        "bench_candidates": bench_cand_s,
+        "bench_candidates_metrics": (compute_metrics(bench_cand_s)
+                                     if bench_cand_s is not None else None),
         "drawdown": drawdown_series(nav_s),
         "metrics": metrics,
         "bench_metrics": compute_metrics(bench_s),

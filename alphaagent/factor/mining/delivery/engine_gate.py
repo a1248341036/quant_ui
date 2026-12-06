@@ -22,7 +22,8 @@ from alphaagent.factor.mining.memory.constants import (
 )
 from core import boards as boards_mod
 from core import trading_config
-from core.metrics import compute_excess_profile, compute_metrics
+from core.metrics import (compute_excess_metrics, compute_excess_profile,
+                          compute_metrics)
 from core.panel_schema import alpha_panel_to_engine_frame as panel_to_engine_frame
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,55 @@ def turnover_caliber_diag(trades: Any, n_days: int) -> dict[str, Any]:
     out[LEGACY_ENGINE_TURNOVER_KEY] = round(float(to.mean()), 4)
     out[f"{LEGACY_ENGINE_TURNOVER_KEY}_source"] = "legacy_per_rebalance"
     out[f"{LEGACY_ENGINE_TURNOVER_KEY}_flag"] = "per_rebalance"
+    return out
+
+
+def bench_scope_diag(nav: Any, bench: Any, bench_cand: Any) -> dict[str, Any]:
+    """基准**分母口径**双参照对照（缺陷 HJ，docs §70.135）。
+
+    背景：超额分子是「可买集合」（`exclude_st` / `board` / `min_am20_yuan` 收窄，
+    自 GG 起还剔 ST），而 `core/engine/simulate.py` 的基准是**全池**等权
+    （`elig_c` 只问「有没有收盘价」）。分子可买、分母全池 ⇒ 头条超额被系统性读歪，
+    实测主板口径下基准年化差 −2.30 / +0.79 / −8.01 / −7.01 pp（四窗，符号随窗翻）。
+
+    本函数只做**并列陈述**，不产出「两者是否一致」这种合成判断（纪律 125）：
+      - `pool`       = 现行（全池等权）口径，与既有 `超额年化` 逐位同源；
+      - `candidates` = 候选池等权口径（`~isnan(fmat[sig])` 子集）；
+      - `delta_pp`   = `candidates − pool`：**正数表示现行全池口径低估了超额**。
+    `nav` 两条口径共用 ⇒ Δ超额年化 恒等于 −Δ基准年化，故只报基准侧差值。
+    """
+    out: dict[str, Any] = {
+        "pool": None,
+        "candidates": None,
+        "delta_pp": None,
+        "nav_annual": None,
+        "excess_annual_pool": None,
+        "excess_annual_candidates": None,
+        "note": "全池等权 vs 可买集合等权；正 delta = 全池口径低估超额",
+    }
+    if nav is None or bench is None or bench_cand is None:
+        return out
+    try:
+        nav_s = pd.Series(np.asarray(nav, dtype=np.float64)).reset_index(drop=True)
+        pool_s = pd.Series(np.asarray(bench, dtype=np.float64)).reset_index(drop=True)
+        cand_s = pd.Series(np.asarray(bench_cand, dtype=np.float64)).reset_index(drop=True)
+        n = min(len(nav_s), len(pool_s), len(cand_s))
+        if n < 2:
+            return out
+        nav_s, pool_s, cand_s = nav_s.iloc[:n], pool_s.iloc[:n], cand_s.iloc[:n]
+        pool_a = compute_metrics(pool_s).get("年化收益")
+        cand_a = compute_metrics(cand_s).get("年化收益")
+        out["pool"] = None if pool_a is None else round(float(pool_a), 4)
+        out["candidates"] = None if cand_a is None else round(float(cand_a), 4)
+        if out["pool"] is not None and out["candidates"] is not None:
+            out["delta_pp"] = round((out["candidates"] - out["pool"]) * 100.0, 2)
+        out["nav_annual"] = round(float(compute_metrics(nav_s).get("年化收益")), 4)
+        out["excess_annual_pool"] = round(
+            float(compute_excess_metrics(nav_s, pool_s).get("超额年化")), 4)
+        out["excess_annual_candidates"] = round(
+            float(compute_excess_metrics(nav_s, cand_s).get("超额年化")), 4)
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {exc}"
     return out
 
 
@@ -796,6 +846,10 @@ def run_engine_gate(
         bench_bt = result.get("bench")
         if nav_bt is not None and bench_bt is not None:
             diag["excess_profile"] = compute_excess_profile(nav_bt, bench_bt)
+        # 缺陷 HJ（§70.135）：基准分母口径双参照 —— 「全池等权」与「可买集合等权」
+        # 并列报出，**不合成一个数**（纪律 125）。`bench_bt` 一步不改，存量读数逐位不变。
+        diag["bench_scope_compare"] = bench_scope_diag(
+            nav_bt, bench_bt, result.get("bench_candidates"))
     except Exception as exc:  # noqa: BLE001
         diag["error"] = f"{type(exc).__name__}: {exc}"
 
@@ -995,6 +1049,12 @@ def run_engine_gate(
     _ruler["bench_annual"] = (
         _bench_metrics.get("年化收益") if _bench_metrics else None
     )
+    # 缺陷 HJ（§70.135）：分母口径差必须与 `bench_annual` 同框落盘，否则 rollup 时
+    # 读得到「基准年化多少」却读不到「这个基准是不是可买集合」（与 exclude_st / board
+    # / bench_basis 同一性质，纪律 76/84）。
+    _scope = (diag.get("bench_scope_compare") or {}) if isinstance(diag, dict) else {}
+    _ruler["bench_annual_candidates"] = _scope.get("candidates")
+    _ruler["bench_scope_delta_pp"] = _scope.get("delta_pp")
 
     # 夏普的抽样误差与可判定性（docs §60，缺陷 CS）。
     #
@@ -1032,6 +1092,8 @@ def run_engine_gate(
         "diagnostics": diag,
         "ruler": _ruler,
         "bench_metrics": _bench_metrics,
+        # 缺陷 HJ（§70.135）：候选池基准自己的指标也随读数走（缺则 None，不冒充）。
+        "bench_candidates_metrics": result.get("bench_candidates_metrics"),
         "n_folds": n_folds,
         "metrics": {
             "annual_return": annual,
