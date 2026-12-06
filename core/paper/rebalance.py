@@ -404,6 +404,17 @@ def _run_one_factor(
         print(f"[paper] 账户 {acc.get('id')}「{acc.get('name')}」口径与回测页默认不一致"
               f"（{_diff_txt}，缺陷 GI/GJ）"
               f"——该账户净值与同参数回测不可同表", flush=True)
+    if not caliber["matches_prod_caliber"]:
+        # 缺陷 HI（§70.134）：`amount_q` 的**生产口径**（AGENTS 定调 `--gate-amount-q 0`）
+        # 与页面默认 0.2 是两个候选域。这一行与上面那条是**两套参照**：上面比「回测页默认」，
+        # 这里比「生产 ML 门禁」。两处都要报，因为「与回测页一致」不等于「与生产一致」。
+        _prod_txt = "、".join(
+            f"{k} {v['account']} vs 生产 {v['prod']}"
+            for k, v in caliber["prod_differences"].items())
+        print(f"[paper] 账户 {acc.get('id')}「{acc.get('name')}」口径与**生产门禁**不一致"
+              f"（{_prod_txt}，缺陷 HI）：am20 分位下限不同 ⇒ 候选域不同，"
+              f"该账户净值与生产门禁读数不可同表（实测 20% 分位线切掉 ~430 只，"
+              f"全序 top10 与保留域 top10 重合 0~3/10）", flush=True)
     # 缺陷 FV：`int(risk.get("warmup_days", 400) or 400)` 把显式 warmup_days=0
     # （不预热、直接按起始日取数）抹成 400 天 ⇒ 账户重放的起点被静默前移。
     warmup_days = 400 if risk.get("warmup_days") is None else max(0, int(risk["warmup_days"]))
@@ -433,7 +444,9 @@ def _run_one_factor(
             buy_cost=float(risk.get("buy_cost", trading_config.BUY_COST)),
             sell_cost=float(risk.get("sell_cost", trading_config.SELL_COST)),
             lot_size=int(risk.get("lot_size", trading_config.LOT_SIZE)),
-            amount_q=float(risk.get("amount_q", trading_config.AMOUNT_Q)),
+            # 缺陷 HI：走 `caliber`（= PAPER_CALIBER_KEYS 的生效值）而不是再写一遍
+            # `risk.get(...)`——同一判据的第二份副本必然漏第 N+1 个键（纪律 116/123）。
+            amount_q=float(caliber["amount_q"]),
             warmup_days=warmup_days,
             cash_mode=True,
             limit_flags=bool(risk.get("limit_flags", True)) and not is_etf,

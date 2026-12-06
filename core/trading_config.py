@@ -60,6 +60,22 @@ LOT_SIZE: int = 100                # 整手股数
 # 调小（如 0.0）：超额升到 +1.59%，代价是容量收缩。
 # 改本值 = 改全局回测口径，必须同步更新单测与 docs。
 AMOUNT_Q: float = 0.2
+# ── 生产（ML 组合）口径：am20 分位下限（缺陷 HI，docs §70.134）─────────────
+# AGENTS.md 定调「**ML 门禁必须带 `--gate-amount-q 0`**」：ML 组合的 alpha 尾部全在
+# am20 最低那一档（top10 的 am20 中位 0.12~0.45 亿，全市场 20% 分位阈值约 0.5 亿），
+# 用全局默认 AMOUNT_Q=0.2 会把整条 alpha 尾部剔掉（同窗口、top10 日频、10 万：
+# 超额夏普 `0.2 → ≈0`、`0.05 → 1.24`、`0.0 → 1.88`）。但那是**命令行**上的约定，
+# 代码里 `train_ml_composite --gate-amount-q` 的默认值是 **None**（= 不改引擎默认），
+# 而模拟盘 `DEFAULT_RISK["amount_q"]` 取自 `AMOUNT_Q` ⇒ 「按 AGENTS 的命令训练的
+# 那份分数」与「模拟盘/回测页重放它的口径」是两个候选域，且此前没有任何地方能看见。
+# 本常量是**生产/门禁口径的唯一真源**（不要再在别处写字面量 0.0，纪律 116）：
+#   · `core.paper.NEW_ACCOUNT_RISK_CALIBER` **不**采用它——新账户的默认参照仍是
+#     「回测页默认」，把生产特例写进通用默认会静默改掉非 ML 账户的读数；
+#   · 但 `storage.risk_caliber()` 会把「账户生效 amount_q vs 本常量」的差异
+#     （`prod_differences`）随读数返回，模拟盘回放时也打印可见告警（纪律 79）。
+# 改本值 = 改生产口径，必须同步 docs §70.134 与
+# `tests/test_paper_amount_q_caliber.py`、`tests/test_paper_caliber.py`。
+PROD_AMOUNT_Q: float = 0.0
 WARMUP_DAYS: int = 400            # 因子预热天数
 CASH_MODE: bool = True             # 现金/整手执行模型
 LIMIT_FLAGS: bool = True            # 涨跌停过滤

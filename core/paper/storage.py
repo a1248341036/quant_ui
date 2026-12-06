@@ -55,6 +55,12 @@ PAPER_CALIBER_KEYS: tuple[str, ...] = (
     # 登记进口径表的第二个理由同 GJ：账户想显式写 `"all"` 复现老读数时，缺登记就
     # 连告警都没有（纪律 63「有值 ≠ 生效」的反向：没入口 = 值被丢）。
     "board",
+    # 缺陷 HI（§70.134）：**am20 流动性分位下限**。`DEFAULT_RISK["amount_q"]` 一直是
+    # `trading_config.AMOUNT_Q=0.2`，而 AGENTS.md 定调的 ML 生产链路是
+    # `--gate-amount-q 0`（alpha 尾部全在 am20 最低 20% 里）⇒ 模拟盘重放生产分数时
+    # **每天把模型最爱的那一档剔掉**。此前 `PAPER_CALIBER_KEYS` 里没有这个键
+    # ⇒ 按纪律 123，缺登记等于「这条差异永远不可能被报出来」。
+    "amount_q",
 )
 
 # 回测页/交付门禁的参照口径（唯一真源在 trading_config，不在这里重写字面量）。
@@ -67,6 +73,20 @@ BACKTEST_REFERENCE_CALIBER: dict[str, Any] = {
     # 缺陷 HF：交付门禁/回测页的可买板块集合，真源只有 `trading_config.GATE_BOARD`
     # （它自己从 `core.boards.BOARD_SETS` 取），这里不重写字面量（纪律 116）。
     "board": str(trading_config.GATE_BOARD),
+    # 缺陷 HI：回测页 `/api/backtest/*` 的默认值同样是 `trading_config.AMOUNT_Q`
+    # （三处请求模型都写 `amount_q: float = trading_config.AMOUNT_Q`）⇒ 参照值是 0.2，
+    # 与 `DEFAULT_RISK["amount_q"]` 同值 ⇒ **登记它不改变任何存量账户的读数**。
+    # 生产 ML 链路的 0.0 是**另一套参照**，见下面的 `PROD_REFERENCE_CALIBER`。
+    "amount_q": float(trading_config.AMOUNT_Q),
+}
+
+# 生产（ML 组合）链路的参照口径（缺陷 HI，§70.134）：只登记**与页面/门禁默认刻意不同**
+# 的那几个键，页面默认见 `BACKTEST_REFERENCE_CALIBER`。`amount_q` 的取值来自
+# AGENTS.md 定调的 `--gate-amount-q 0`（真源 `trading_config.PROD_AMOUNT_Q`）。
+# 一旦账户的生效值与这里不同，`risk_caliber()` 的 `prod_differences` 会显式带出
+# 「这条净值曲线不是生产门禁的那套候选域」——纪律 79，差异只能显式 + 随读数走。
+PROD_REFERENCE_CALIBER: dict[str, Any] = {
+    "amount_q": float(trading_config.PROD_AMOUNT_Q),
 }
 
 # 新建账户默认写入的口径 = 回测页默认（存量账户不受影响，见上面 ①）。
@@ -151,12 +171,22 @@ def risk_caliber(risk_config: dict | None, engine: str = "paper_replay") -> dict
         for k in PAPER_CALIBER_KEYS
         if effective[k] != BACKTEST_REFERENCE_CALIBER[k]
     }
+    # 与**生产 ML 链路**的差异（缺陷 HI）：参照只有 `PROD_REFERENCE_CALIBER` 那几个键，
+    # 因为它们才是「页面默认 ≠ 生产口径」的地方；其余键两边同源，报了也是噪声。
+    prod_differences = {
+        k: {"account": effective[k], "prod": v}
+        for k, v in PROD_REFERENCE_CALIBER.items()
+        if k in effective and effective[k] != v
+    }
     return {
         "engine": engine,
         **effective,
         "backtest_default": dict(BACKTEST_REFERENCE_CALIBER),
         "matches_backtest_default": not differences,
         "differences": differences,
+        "prod_default": dict(PROD_REFERENCE_CALIBER),
+        "matches_prod_caliber": not prod_differences,
+        "prod_differences": prod_differences,
     }
 
 
