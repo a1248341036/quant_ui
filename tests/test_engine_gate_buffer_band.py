@@ -556,13 +556,18 @@ def test_turnover_gate_default_disabled_and_property_inf():
 
 
 def test_delivery_checker_turnover_gate_default_disabled():
-    """stage_one 组合换手预检默认禁用：turn 1.5 不产生 fail；enforce=True 恢复拦截。"""
+    """stage_one 组合换手预检默认禁用：turn 1.5 不产生 fail；enforce=True 恢复拦截。
+
+    缺陷 GT（2026-12-09）：判定读数必须是**日频** `avg_daily_side_turnover`（门槛
+    分档表是日频刻度）。只有调仓口径 `avg_rebalance_side_turnover` 时视为不可判定
+    （跳过，而非拿 2.8 倍量纲的量去撞门槛），见下面第二条断言。
+    """
     from alphaagent.factor.mining.delivery.delivery_checker import DeliveryChecker
     from alphaagent.factor.mining.delivery_criteria import DeliveryCriteria
 
     metrics = {
         "ic": 0.05, "icir": 0.5, "coverage": 0.95, "cs_pearson_autocorr": 0.9,
-        "quantile_portfolio": {"avg_rebalance_side_turnover": 1.5},
+        "quantile_portfolio": {"avg_daily_side_turnover": 1.5},
     }
     checker = DeliveryChecker(DeliveryCriteria.defaults())
     res = checker.stage_one_stats(metrics, rebalance_freq="daily")
@@ -575,6 +580,29 @@ def test_delivery_checker_turnover_gate_default_disabled():
     res2 = DeliveryChecker(enabled).stage_one_stats(metrics, rebalance_freq="daily")
     assert res2.passed is False
     assert any("turnover" in r for r in res2.fail_reasons), res2.fail_reasons
+    assert any("avg_daily_side_turnover" in r for r in res2.fail_reasons), res2.fail_reasons
+
+
+def test_delivery_checker_turnover_gate_unknown_daily_is_conservative_fail():
+    """只有调仓口径（缺日频）时：开门则保守拒绝，且**不拿调仓口径的值**去撞门槛。
+
+    缺陷 GT：两口径不可互换，`1.5 > 0.5` 这种比较没有意义；开门语义是「未验证 ≠ 通过」，
+    与 `harness_mine._flags` / `mcp_server._gate_fails` 同构。
+    """
+    from alphaagent.factor.mining.delivery.delivery_checker import DeliveryChecker
+    from alphaagent.factor.mining.delivery_criteria import DeliveryCriteria
+
+    metrics = {
+        "ic": 0.05, "icir": 0.5, "coverage": 0.95, "cs_pearson_autocorr": 0.9,
+        "quantile_portfolio": {"avg_rebalance_side_turnover": 1.5},
+    }
+    enabled = DeliveryCriteria.from_spec({
+        "candidate": {"enforce_turnover_gate": True, "turnover_thresholds_by_freq": {"daily": 0.5}}
+    })
+    res = DeliveryChecker(enabled).stage_one_stats(metrics, rebalance_freq="daily")
+    reasons = " | ".join(res.fail_reasons)
+    assert "avg_daily_side_turnover 不可判定" in reasons, reasons
+    assert "1.50 > 0.50" not in reasons, reasons
 
 
 def test_turnover_gate_spec_roundtrip_and_validation():

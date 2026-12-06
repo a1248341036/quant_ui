@@ -77,6 +77,11 @@ def test_stage_one_turnover_gate():
     组合层消化），所以本测试必须显式开启——它验证的是「门开着时能拦」，
     不是「门默认开着」。用 `DeliveryCriteria.defaults()` 会拿到关闭态，
     三条断言全部失效（且不报错，只表现为「恶样本也通过」）。
+
+    2026-12-09（缺陷 GT）改口径：缺日频换手读数时**按不可判定保守拒绝**，不再「不误伤」。
+    理由是三处消费者（本处 submit 路径 / `harness_mine._flags` / `mcp_server._gate_fails`）
+    必须同构，且门的语义是「未验证 ≠ 通过」；同时判定读数固定为日频
+    `avg_daily_side_turnover`，只有调仓口径 `avg_rebalance_side_turnover` 时同样不可判定。
     """
     from alphaagent.factor.mining.delivery_checker import DeliveryChecker
 
@@ -87,9 +92,15 @@ def test_stage_one_turnover_gate():
     base = {"ic": 0.03, "icir": 0.4, "factor_coverage": 0.95, "cs_pearson_autocorr": 0.8}
     ok = checker.stage_one_stats({**base, "quantile_portfolio": {"avg_daily_side_turnover": 0.35}})
     bad = checker.stage_one_stats({**base, "quantile_portfolio": {"avg_daily_side_turnover": 1.2}})
-    no_data = checker.stage_one_stats(dict(base))  # 无换手数据不误伤
+    no_data = checker.stage_one_stats(dict(base))  # 无换手数据 = 不可判定 ⇒ 保守拒绝
+    reb_only = checker.stage_one_stats(
+        {**base, "quantile_portfolio": {"avg_rebalance_side_turnover": 0.35}}
+    )  # 只有调仓口径也判不了（两口径不可互换）
 
     assert ok.passed
     assert not bad.passed
-    assert any("avg_daily_side_turnover" in r for r in bad.fail_reasons)
-    assert no_data.passed or not any("avg_daily_side_turnover" in r for r in no_data.fail_reasons)
+    assert any("avg_daily_side_turnover=1.20 > " in r for r in bad.fail_reasons), bad.fail_reasons
+    assert not no_data.passed
+    assert any("不可判定" in r for r in no_data.fail_reasons), no_data.fail_reasons
+    assert not reb_only.passed
+    assert any("不可判定" in r for r in reb_only.fail_reasons), reb_only.fail_reasons

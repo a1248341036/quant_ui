@@ -159,6 +159,10 @@ class TestFlagsUseRealTurnover:
     （此前无条件判，与 `delivery_checker` 不一致，且会印出 `turnover>inf`）。
     因此「超门要报 fail」「换手未知要 fail」这两条机制断言必须显式给一个**开了门**的 spec；
     同时补一条默认口径（门禁用）下不报换手门的断言，锁住当前交付真值。
+
+    2026-12-09（缺陷 GT）：判据读数改回**日频** `turnover_daily`（= 
+    `avg_daily_side_turnover`），因为门槛分档表是日频刻度；`turnover_rebalance`
+    （每次调仓，实测为日频的 2.8 倍中位）只作诊断，不再参与判定。
     """
 
     @staticmethod
@@ -172,31 +176,43 @@ class TestFlagsUseRealTurnover:
         """换手有值且在门内 → 不再报 turnover 门。"""
         hm = _load_harness_mine()
         row = {"ic": 0.08, "icir": 0.9, "coverage": 0.95,
-               "cs_autocorr": 0.95, "turnover_rebalance": 0.10}
+               "cs_autocorr": 0.95, "turnover_daily": 0.10}
         fails = hm._flags("technical_monthly", row, self._gated_spec())
         assert not any("turnover" in f for f in fails), fails
 
     def test_flags_fail_turnover_above_limit(self):
         hm = _load_harness_mine()
         row = {"ic": 0.08, "icir": 0.9, "coverage": 0.95,
-               "cs_autocorr": 0.95, "turnover_rebalance": 5.0}
+               "cs_autocorr": 0.95, "turnover_daily": 5.0}
         fails = hm._flags("technical_monthly", row, self._gated_spec())
-        assert any(f.startswith("turnover>") for f in fails), fails
+        assert any(f.startswith("avg_daily_side_turnover>") for f in fails), fails
         # 文案里不得出现 inf 魔法值
         assert not any("inf" in f for f in fails), fails
+
+    def test_flags_ignore_rebalance_only_metric(self):
+        """只有每次调仓口径时按「未知」保守拒绝，不拿它当分子（缺陷 GT）。
+
+        `turnover_rebalance=0.05` 在门内（0.8）——若判据把它当日频读，这里会是 pass；
+        实测仍 fail ⇒ 证明判定读的确实是 `turnover_daily`。
+        """
+        hm = _load_harness_mine()
+        row = {"ic": 0.08, "icir": 0.9, "coverage": 0.95,
+               "cs_autocorr": 0.95, "turnover_rebalance": 0.05}
+        fails = hm._flags("technical_monthly", row, self._gated_spec())
+        assert any(f.startswith("avg_daily_side_turnover>") for f in fails), fails
 
     def test_flags_still_fail_when_turnover_unknown(self):
         """取不到换手时仍应 fail（保守：不能把"未验证"当"通过"）。"""
         hm = _load_harness_mine()
         row = {"ic": 0.08, "icir": 0.9, "coverage": 0.95,
-               "cs_autocorr": 0.95, "turnover_rebalance": None}
+               "cs_autocorr": 0.95, "turnover_daily": None}
         fails = hm._flags("technical_monthly", row, self._gated_spec())
-        assert any(f.startswith("turnover>") for f in fails), fails
+        assert any(f.startswith("avg_daily_side_turnover>") for f in fails), fails
 
     def test_flags_skip_turnover_when_gate_disabled(self):
         """默认口径（门禁用）：超门/未知都不报换手门，且不留 `turnover>inf` 这种文案。"""
         hm = _load_harness_mine()
         base = {"ic": 0.08, "icir": 0.9, "coverage": 0.95, "cs_autocorr": 0.95}
         for turn in (5.0, None):
-            fails = hm._flags("technical_monthly", {**base, "turnover_rebalance": turn})
+            fails = hm._flags("technical_monthly", {**base, "turnover_daily": turn})
             assert not any("turnover" in f for f in fails), (turn, fails)
