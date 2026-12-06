@@ -17959,3 +17959,139 @@ band 0.25、buffer 0.50、`slippage=0`、资本 10 万、top10 日频（主力�
    （修前名单里同行业 3 只，修后 `[1,3,5]`）；
 7. `test_buffer_zone_unprofitable_keeps_old_holding`：上限不生效时 buffer 的老持仓优先语义不变；
 8. `test_industry_capped_single_implementation`：`rank_select` 与 `build_targets` 不许各写一份。
+
+
+## §70.82 缺陷 FE：行业字典的键空间与覆盖率双错，`industry_cap` 退化成「全组合 2 只」（2026-12-06）
+
+FD 把 `industry_cap` 的三条消费路径接通之后，紧接着要问纪律 63 的下半句：**接通了，
+数据对吗？** 答案是错的，而且是两层错叠在一起 —— 建字典的人和查字典的人用的不是同一套
+代码空间，且字典本身只覆盖 3.5% 的可选池。
+
+### 一、取证：命中率 0.0%
+
+`core/engine/prepare.py` 的面板 `instrument` 是 `000001.SZ`（α/引擎面板原样），
+而 UI 链路 `backend/services.get_industry_map()` 的键是 6 位 `000001`（来自
+`data/stock/tech.csv`，185 行、只挑科技 TMT 池），`core/selection.py` 修前是
+`self.industry_map.get(str(c))`。两套空间直接 `dict.get`：
+
+| 窗口 | 可选池只数 | UI 字典直接命中 | 按前 6 位命中 | 面板 `industry_sw_l1` 覆盖 | 行业数 |
+|---|---|---|---|---|---|
+| 2024H2 | 5073 | **0（0.0%）** | 184（3.6%） | **5073（100.0%）** | 31 |
+| 2024-07~2026-06 | 5198 | **0（0.0%）** | 184（3.6%） | **5198（100.0%）** | 31 |
+
+两层错：
+
+- **FE-A（键空间）**：全码查 6 位键 ⇒ 命中 0.0%，每一只票都落进 `"?"` 一个桶
+  ⇒ `industry_cap=2` 的语义变成「全组合最多 2 只」。这不是"约束偏紧"，是把资产配置
+  规则换成了完全不同的东西。
+- **FE-B（覆盖率）**：即使补上一层 `code[:6]` 的容错，字典也只有 185/5,249 = **3.5%**，
+  96.5% 的票仍然未知 ⇒ 同一个退化。**修键空间而不修覆盖率，等于什么都没修。**
+
+连带效应（同一份字典的其它消费者）：`industry_neutral` 退化为「对全市场去均值」
+（市场中性而非行业中性）；`risk_model.build_exposures` 与 `attribution` 把所有票归到
+`"其他"` 一个行业哑变量里 ⇒ 行业暴露与 Brinson 行业格全部无意义
+（`attribution` 的行业格退化成单一格，「三效应加总 ≈ 超额」这条唯一可信度检查随之失效）。
+
+### 二、修前修后 A/B（探针 `artifacts/_tmp/probe_fe_industry_map.py`）
+
+同一份分数、同一块面板、同一窗口，只改「喂进 `industry_cap=2` 的那份字典」：
+
+| 窗口 | 臂 | 名数 | 换手 | 年化 | 超额 | 单行业最大名数 | 超 2 天数占比 |
+|---|---|---|---|---|---|---|---|
+| 2024H2 | `cap=None` | 9.94 | 0.203 | +134.88% | +48.72% | 2.39 | 6.0% |
+| 2024H2 | `cap=2` 修前（UI 字典） | **2.00** | 0.286 | +32.23% | −16.28% | 1.06 | 0.0% |
+| 2024H2 | `cap=2` 修后（UI 字典） | 9.94 | 0.204 | +129.91% | +45.57% | 2.31 | 4.7% |
+| 2024H2 | `cap=2` 面板列字典 | 10.27 | 0.206 | +145.47% | +55.42% | 2.04 | 0.9% |
+| 2024-07~2026-06 | `cap=None` | 9.99 | 0.089 | +62.33% | +23.33% | 2.62 | 8.5% |
+| 2024-07~2026-06 | `cap=2` 修前（UI 字典） | **2.00** | 0.171 | +33.28% | +1.26% | — | — |
+| 2024-07~2026-06 | `cap=2` 修后（UI 字典） | 10.00 | 0.089 | +60.13% | +21.66% | 2.60 | 8.0% |
+| 2024-07~2026-06 | `cap=2` 面板列字典 | 10.09 | 0.094 | +67.45% | +27.22% | 1.96 | 0.4% |
+
+差值序列（纪律 ㊽ 只看差值）：
+
+- 修前 UI − `cap=None`：**−26.56% 累计 / −56.08% 年化**（HAC t=−1.15，n=124）、
+  **−32.24% / −16.95%**（t=−0.80，n=466）—— 名数被压到 2.00 的那两行；
+- 修后 UI − `cap=None`：**−1.14% / −2.23%**（t=−0.80）、**−2.72% / −1.41%**（t=−0.80）；
+- 面板列字典 − 修后 UI：**+3.15% / +6.23%**（t=+0.69）、**+8.31% / +4.33%**（t=+1.04）。
+
+四个读数要点：
+
+1. **最硬的证据是名数 2.00**。两条窗口、四条臂，只有「UI 字典 + 修前」这一格是 2.00，
+   其余都在 9.9~10.3。这条不靠净值判读：`industry_cap=2` 的正确语义是「每个行业最多
+   2 只」（31 个行业 ⇒ 理论上限 62 只），实测把它执行成「整个组合最多 2 只」。
+2. **修后 UI 字典与面板列字典的量级差（+6.23pp / +4.33pp，0/2 过 t）来自字典粒度**，
+   不是缺陷：UI 字典走 Tushare `stock_basic.industry`（**110 个细分行业**），面板列是
+   **申万一级 31 个**。细分桶更小 ⇒ 上限更少触发 ⇒ 组合更接近无约束臂
+   （超 2 天数占比 4.7%/8.0% 是按申万一级统计的，两套粒度不必相等）。**两份字典都
+   "生效"，只是约束的行业口径不同**；想让 UI 口径与交付门禁一致，应当把字典换回申万一级
+   （面板列已优先），而不是把上限调小。
+3. **净值差额方向不稳（−2.23pp / −1.41pp，0/2 过 t）** ⇒ 本条与 FD/FB/FC 同性质：
+   判据是**「约束必须真的生效」**，不是「改完收益更高」。
+4. **默认口径零影响**：`industry_cap` 默认 `None`、`industry_neutral` / `risk_neutral`
+   默认 `False` ⇒ §70.62 基线与 §70.53 四窗表**不需要重跑**。探针面板缺 `adjfactor`
+   （EC 未生效，日志有可见警告），四臂同缺，不影响对照。
+
+### 三、修复：让字典有覆盖率，让查找不认键空间
+
+1. **新增 `core/industry.py`（单一真源）**：
+   - `INDUSTRY_COLUMN_CANDIDATES = ("industry_sw_l1", "industry_l1", "industry")`
+     面板行业列候选名，按优先级；`INDUSTRY_COVERAGE_WARN = 0.95`（只作可见告警线，
+     不改任何选股行为）；`UNKNOWN_INDUSTRY = "?"`。
+   - `lookup_industry(map, code)`：**两种方向都容忍** —— 字典键全码/查询给 6 位走
+     6 位索引（`_six_digit_index`，带 8 份缓存，避免每次 O(N) 扫描），字典键 6 位/
+     查询给全码走 `code[:6]`；`""`/`nan`/`none`/`null`/`-` 一律当查不到。
+   - `industry_map_from_panel(panel, codes)`：从长表取「最后一条非空」建
+     `{code: 行业}`；没有行业列 ⇒ 空字典（不打印，由调用方告警）。
+   - `resolve_industry_map(provided, panel, codes)`：**调用方字典优先**（覆盖语义，
+     让既有 A/B 探针与单测能钉死字典），面板补缺口，返回**以全码为键**的字典。
+   - `coverage(map, codes)`：命中率。
+2. **`prepare.py` 自建字典**：`codes_used` 定下来之后，只有显式请求了行业类功能
+   （`industry_map or industry_cap or industry_neutral or risk_neutral`）才调
+   `resolve_industry_map(...)`；覆盖率 < 95% 时打一行可见告警（纪律①）。
+   这同时修掉了 `scripts/performance_report.py:63` 那处「传 `industry_map=None` 却
+   同时传活着的 `industry_cap`」——现在 prepare 自己从面板补，参数不再空转
+   （该处仍留一条 doc 注记，属于调用方可见的一致性欠账，不改行为）。
+3. **四个消费者全部改走 `lookup_industry`**（纪律 ㊻ 横扫）：`core/selection.py`
+   （`industry_capped`）、`core/risk_model.py`（`build_exposures`）、
+   `core/engine/factor_matrix.py`（`industry_neutral`）、`core/attribution.py`
+   （行业格归属）。未知行业的**语义按消费方定**：选股是「不限制它」（不占额度），
+   风险模型/归因是落 `"其他"`，中性化是**只对有行业的票去均值**。
+4. **`core/panel_schema.alpha_panel_to_engine_frame` 带出行业列**：面板 `industry_sw_l1`
+   覆盖率 100% 却从不带出（与 ED 的 `is_st`、EQ 的 `is_st` 值覆盖是三连同一族），
+   现在按候选名写出 `out["industry"]`（首个命中优先）。
+5. **`backend/services/common.py::get_industry_map()` 换主源**：
+   `data/pg_parquet/stock_basic.parquet`（5546 行 / 110 个行业 / 12 空值 / 带后缀
+   `ts_code`，可选池命中 **1800/1800 = 100.0%**），同时写全码与 6 位两种键；
+   `data/stock/tech.csv`（185 行）降为 `setdefault` 兜底；文件缺失时安全退化。
+
+### 四、纪律
+
+- **66 「列有值」之后要问「键对得上吗」**：ED/EQ 是「列覆盖 ≠ 值覆盖」，本条是
+  **「字典有值 ≠ 查得到」**。凡跨模块传 `{code: 某属性}` 这类字典，验收时先打一行
+  `命中率 / 覆盖率`（本条的 0.0% 一打就出来），不要等读到一个荒谬的净值再回头查。
+- **67 键空间的容错只写一处**：`lookup_industry` 是唯一实现，调用方不需要知道自己
+  拿到的是 6 位还是全码。四个消费者各写一份 `.get(str(c))` 就是本条的成因。
+- **68 未知值的语义由消费方决定，别在底层替它决定**：同是「查不到行业」，选股要
+  「不限制」、归因要「其他」、中性化要「剔除」。把 `"?"` 写死在 `lookup` 里，就把
+  三个语义强行统一成一个，本条的第一版正是这样退化成「2 只组合」。
+
+### 五、回归
+
+`tests/test_engine_industry_map.py`（12 项）：
+
+1. `test_lookup_tolerates_six_digit_and_suffixed_keys`：两个方向 4 组组合全命中；
+2. `test_lookup_returns_none_for_unknown_and_dirty_values`：`None`/空字典/`"nan"`/`""`/
+   真未知码一律 `None`；
+3. `test_map_from_panel_uses_index_level_and_filters_codes`：索引级 `code` 也能建表，
+   且只保留 `codes` 内的票；
+4. `test_map_from_panel_missing_column_returns_empty`：无行业列 ⇒ 空字典；
+5. `test_resolve_prefers_provided_then_fills_from_panel`：调用方覆盖优先、面板补缺口；
+6. `test_coverage_reports_hit_rate`：0.5 / 0.0 / 空池；
+7. `test_unknown_industry_does_not_consume_cap`：**全部查不到时上限失效而不是压成 2 只**
+   （修前 `[0,1]`，修后 `[0,1,2,3,4,5]`）；
+8. `test_known_industry_still_capped_next_to_unknown`：已知行业仍受上限、未知票不占额度；
+9. `test_six_digit_map_works_with_suffixed_codes`：6 位字典 + 全码票；
+10. `test_alpha_frame_carries_industry_column` / 11. `..._stays_absent`：转换层带出
+    `industry`，面板没有时**不许**凭空造列；
+12. `test_industry_cap_effective_when_panel_has_industry`：端到端 —— 面板带行业列时
+    `cap=1` 任何一天最多 1 只，面板无行业列时上限不生效且**不把组合压成 1 只**。
