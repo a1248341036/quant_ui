@@ -22449,3 +22449,140 @@ def _num(params: dict[str, Any], key: str, default: float) -> float:
 
 | 编号 | 描述 | 最终状态 |
 | **HB** | `backend/stacking_service.py` 三处用 `float(params.get("max_corr") or 0.6)` 拼命令行，`--max-corr` 的合法值 0.0（`abs(corr) > max_corr` 判据下 = 只留约 1 个因子）被当「没给」吃掉 ⇒ `params.json` 记 0.0、子进程收 0.6，口径不一致且无法从产物复盘；同形态含 `--purge-days`（0 = 不做 purge）与 `--warmup-days`（0 = 不吃前置历史） | 已修：新增 `_num(params, key, default)`，只在 `None` / 空串（含全空白）回落，0.0 与 `"0"` 原样透传；三处调用点 × 三键全改；`k` 保持原样（0 无意义且下游已钳制）；回归 `tests/test_stacking_service_params.py`（3 项，含 monkeypatch `Popen` 截获命令行）；默认部署逐位不变 |
+
+## §70.130 缺陷 HC：板块前缀判据有四处手写副本，其中两处漏了 302
+
+> 定位 2026-12-09；修复同轮。前序：纪律 102（手挑字段/白名单必漏第 N+1 个）、
+> §70.109（GG，引擎选股从不排除 ST——同族「可买集合」错位）、纪律 76/79。
+
+### 一、病征
+
+「哪些票是沪深主板」这条判据在仓库里曾经有**四份手写副本**，前缀集合各不相同：
+
+| 位置 | 修前集合 | 结果 |
+|---|---|---|
+| `backend/stacking_ops_service.py` | `600/601/603/605/000/001/002/003` | 正确（8 个前缀） |
+| `scripts/push_pred_scores.py` | 同上 | 正确，但**注释里写了 302 而集合没体现** |
+| `backend/services/common.py`（`build_codes`） | `startswith(("300","301","688","689"))` | **漏 302** |
+| `alphaagent/.../delivery/engine_gate.py` | —— | **一个都没有**（见 §70.131） |
+
+302 不是理论上存在的段：本库面板（`panel_v11_3af83473db603745_all`，5370 只标的）前缀普查
+实测 **302 段 864 行真实存在**（对照 300 = 814,916 / 301 = 356,140 / 688 = 499,218 / 689 = 863），
+另有 003 段 36,260 行、001 段 86,334 行——都是 2019 年以后上市的新段，
+**任何手写于更早年份的前缀表都会漏掉其中几个**。
+
+后果是 `build_codes(exclude_kechuang=True)`（回测页「剔除科创/创业」开关）对 302 开头的票
+完全失效：用户勾了开关，名单里照样出现创业板新段。这不是数值偏差，是**开关没接上**
+（纪律 63 的形态）。
+
+### 二、修法
+
+新增 `core/boards.py` 作为唯一真源：四档板块（`main` / `chinext` / `star` / `bse`）前缀表 +
+`norm6` / `board_of` / `is_mainboard` / `resolve_boards` / `filter_codes` / `mainboard_mask`。
+`board_of` 判不出返回 **`None`** 而不是猜成主板（不猜）；`resolve_boards` 只接受
+`BOARD_SETS` 里的组合名或板块元组，未知值与空集合**一律报错**。
+
+四处消费者全部改指向它（`MAINBOARD_PREFIXES = boards.MAINBOARD_PREFIXES` 这类薄别名，
+不再各自持有字面量），`services/common.build_codes` 的两个排除分支也从
+`startswith(...)` 改成 `boards.board_of(c) not in (...)`。
+
+**行为变化一处，明写出来**：`build_codes(exclude_kechuang=True)` 开始正确剔除 302 段
+（约 864 行面板数据）。这是修漏项，不是调参。
+
+### 三、纪律
+
+- **116**：**同一判据出现第二份副本时必须收口**。判据「有没有第二份」的方法是 grep 字面量
+  （`"600"` / `"300"` / `startswith`），不是靠记忆；收口后每个消费者只允许持有**别名**。
+- **117**：**「注释/文档写了」≠「集合里有」**。`push_pred_scores.py` 的注释长期写着 302，
+  集合里却没有——注释与集合必须是同源派生（`MB_PREFIX = boards.MAINBOARD_PREFIXES`），
+  否则下一个人读到的是谎言。
+
+### 四、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **HC** | 「沪深主板/科创/创业/北交所」前缀判据在仓库里有四处手写副本，`backend/services/common.py::build_codes` 的 `startswith(("300","301","688","689"))` **漏 302**（面板实测 302 段 864 行）⇒「剔除科创/创业」开关对创业板新段完全失效；`scripts/push_pred_scores.py` 注释写了 302 而集合没体现 | 已修：新增 `core/boards.py` 唯一真源（四档前缀表 + `norm6`/`board_of`/`is_mainboard`/`resolve_boards`/`filter_codes`/`mainboard_mask`，判不出返回 `None`），`stacking_ops_service` / `push_pred_scores` / `services/common` / `core.data.panel` / `cnequity` 适配器全部改为薄别名或从真源派生；`build_codes` 的排除分支改用 `board_of` ⇒ 302 段（约 864 行）从此被正确剔除；回归 `tests/test_boards.py`（15 项，含跨模块单源守卫与 302 判定） |
+
+## §70.131 缺陷 HD：交付门禁的候选域零过滤——在实盘买不到的名字上建仓
+
+> 定位 2026-12-09；修复同轮。前序：§70.109（GG，ST 可买集合）、§70.130（HC，板块真源）、
+> 纪律 76（可买集合两侧一致）/ 79（结构性不支持要显式返回）。
+
+### 一、病征
+
+`run_engine_gate` 的候选域是「分数里出现的所有名字」：
+
+```python
+wide = scores.unstack("instrument")
+codes = [str(c) for c in wide.columns]      # 修前：到此为止，没有任何板块过滤
+```
+
+而**生产侧三条链路全是主板口径**：每周名单（`stacking_ops_service._is_mainboard`）、
+推分（`push_pred_scores --board main`）、回测页（`exclude_kechuang=True`）。
+⇒ 门禁在给一只**实盘交付不出去的组合**计量：读数的主语错了，不是数值偏了几个 pp。
+
+同分数四窗实测（主力模型 `20260914_123346`、top10 日频、资本 10 万、`band=0.25`、
+`exclude_st=True`，两臂**只改 `codes`**）——门禁前 10 名的板块构成：
+
+| 窗口 | main | chinext | star |
+|---|---|---|---|
+| 2024H2 | 60.2% | 26.5% | 13.4% |
+| 2023-05~2025-04 | 45.1% | 29.8% | 25.1% |
+| 2024-07~2026-06 | 40.4% | 41.0% | 18.6% |
+| 2023-05~2026-06 | 40.0% | 37.7% | 22.3% |
+
+对照三臂超额（A = 全板池 / B = 仅主板 / C = 主板+创业板）：
+
+| 窗口 | A(all) | B(main) | C(main_chinext) | **A−B** | HAC t | A−C |
+|---|---|---|---|---|---|---|
+| 2024H2 | +7.58% | +9.29% | +26.17% | **+4.33pp** | +0.22 | −15.05pp |
+| 2023-05~2025-04 | +4.88% | +2.87% | +7.67% | **+4.17pp** | +0.43 | −2.68pp |
+| 2024-07~2026-06 | +4.32% | +7.54% | +14.62% | **+4.63pp** | +0.46 | −6.15pp |
+| 2023-05~2026-06 | +1.00% | +0.00% | +5.36% | **+5.53pp** | +0.72 | −2.81pp |
+
+两臂**名数（9.6~10.0）与换手（0.08~0.21）几乎不动** ⇒ 差别全在「**买谁**」。
+A 臂与 §70.109 的残余超额（+8.66/+7.17/+5.42/−0.48%）同量级，说明探针接对了变量。
+
+**判据不是「改完更好」**：A−B 四窗同向为正但 `|t|` 全 <1，量级**判不动**（纪律⑨的通路）。
+改默认的理由是**主语**——门禁必须量「交付得出去的那只组合」（纪律 76/79），
+而这个默认此前从未被任何地方声明过「要全板池」。
+
+### 二、修法
+
+三件套 + 一条过滤，全部从 `core.boards` 派生：
+
+1. **默认值真源**：`core/trading_config.GATE_BOARD = "main"`，进 `defaults()` 与 `gate_policy()`。
+   `resolve_boards(None)` 返回 `("main",)` 是**故意的**——要「不筛」必须显式写 `"all"`，
+   缺键不能静默退回全板池（这正是本缺陷的成因，纪律 118）。
+2. **配置面**：`EngineGateCriteria.board`（默认取 `GATE_BOARD`）⇒ `engine_gate_dict()`
+   自动继承（`fields()` 派生，纪律 66 的红利）；`research_spec` 加取值校验，
+   **合法值从 `boards.BOARD_SETS` 派生**而不是另抄一份（HC 的同一条纪律）。
+3. **判定落点**：`engine_gate._filter_codes_by_board(codes, policy)` 唯一实现，
+   过滤后空池**直接报错**（不静默退回全板池）；并把
+   `_ruler["board"] / ["boards"] / ["n_codes_after_board"]` 写进 ruler——
+   否则「主板池 vs 全板池」两条读数在 report 里长得一样（CY/CR 的形态）。
+4. **CLI**：`train_ml_composite --gate-board {main,main_chinext,all}`，
+   同时落 `ruler.gate_board_arg`（用户传了什么）与 `ruler.board`（实际生效的口径）——
+   纪律 115「写进产物与真正执行必须是同一个值」。
+
+### 三、判读规则
+
+- **对账**：`--gate-board all` 可逐位复现 2026-12-09 之前的门禁读数（零过滤），
+  旧 run 与新 run **不得同表**；存量 run 的 `ruler` 里没有 `board` 键，
+  一律视为「旧口径 = 全板池」。
+- **本次改动的量级**：超额 −4.3~−5.5pp（四窗同向），名数/换手/成本不变。
+  这条不是「效果变差」，是**把记在 alpha 名下的那部分收回去**（与 ED 同性质）。
+- 引擎 dataclass 的板块相关默认值不动；`EngineGateCriteria.board` 显式传 `"all"` 即回到旧行为，
+  判据代码一行没删。
+
+### 四、纪律
+
+- **118**：**「缺键」的默认值必须是「最保守/与实盘同源」的那个，不是「什么都不做」。**
+  本仓库已踩三次：`no_trade_band=0.0`（FB）、`exclude_st=False`（GG）、`codes` 零过滤（本条）。
+  凡是「不设就不过滤」的旋钮，都要问一句「不设时读数是关于谁的」。
+- **119**：**换口径必须随读数落盘**。任何影响「可买集合/候选域」的旋钮都要进 ruler
+  （`board` + 展开后的板块元组 + 过滤后名数），否则两个 run 的 report 无法区分。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **HD** | `run_engine_gate` 的候选域是 `scores.unstack()` 的全部列，**没有任何板块过滤**，而生产侧（周名单 `_is_mainboard` / 推分 `--board main` / 回测页 `exclude_kechuang`）全是主板口径 ⇒ 门禁量的是「交付不出去的组合」：同分数四窗前 10 名里 40~60% 非主板，换成主板池后超额四窗同向变动 4.17~5.53pp（HAC t +0.22~+0.72，量级判不动，名数/换手几乎不变） | 已修：`trading_config.GATE_BOARD="main"`（三件套之一）+ `EngineGateCriteria.board` 由 `fields()` 派生 + `research_spec` 取值校验（合法值从 `boards.BOARD_SETS` 派生）+ `engine_gate._filter_codes_by_board` 唯一落点（空池报错）+ `ruler{board,boards,n_codes_after_board}` 随读数落盘 + `train_ml_composite --gate-board`（同时落 `gate_board_arg` 与生效值）；`--gate-board all` 逐位复现旧口径；回归 `tests/test_boards.py`（含「设 vs 不设必须不同」与口径进 ruler 的结构守卫） |
