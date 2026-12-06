@@ -23,6 +23,11 @@ def build_fund_panel(nav: pd.DataFrame) -> pd.DataFrame:
     净值、海外基金周末仍更新。这里先按全市场交易日历逐代码 ffill，
     保证任一代码在 union 日历上都有可估值净值，避免引擎把缺净值日
     的持仓按 0 估值导致净值曲线跳变。
+
+    价格口径：面板 ``close``/``open`` 是**已按分红/份额折算前复权对齐的
+    单位净值**（``core.assets.repair_fund_nav_payouts``，缺陷 ES / §70.70），
+    不是原始单位净值——原始单位净值不含分红，直接当价格会把除权跳空记成
+    真实亏损。小额分红仍不可识别 ⇒ 基金腿的绝对收益只到下界。
     """
     return FUND_NAV_ADAPTER.build_panel(nav)
 
@@ -52,11 +57,23 @@ def run_fund_backtest(
     factor_weights: dict[str, float] | None = None,
     factor_directions: dict[str, bool] | None = None,
     fund_names: dict[str, str] | None = None,
+    position_scale: float = 1.0,
+    no_trade_band: float = 0.0,
+    max_swaps: int = 0,
+    reject_fallback: bool = False,
+    sell_down_to_target: bool = False,
+    weight_band: float = 0.15,
 ) -> dict:
     """场外基金回测。
 
     fund_names: {code: 基金简称}，用于识别 A/C 类决定申购费率。
     传入时构建 share_classes 传给执行适配器；不传时全部按 A 类处理。
+
+    ``position_scale`` / ``no_trade_band`` / ``max_swaps`` / ``reject_fallback`` /
+    ``sell_down_to_target`` / ``weight_band`` 是股票腿已实证过的调仓旋钮，
+    此前**没有**在场外基金入口暴露（缺陷 ET 的同族问题：执行器支持、入口不透传），
+    导致基金腿无法做降仓位/免调带实验。``position_scale < 1`` 时引擎会自动
+    打开 ``sell_down_to_target``（AGENTS.md 红线 1），这里不重复判断。
     """
     panel = build_fund_panel(nav)
 
@@ -95,4 +112,10 @@ def run_fund_backtest(
         factor_directions=factor_directions,
         execution_profile=FUND_NAV_PROFILE,
         share_classes=share_classes,
+        position_scale=position_scale,
+        no_trade_band=no_trade_band,
+        max_swaps=max_swaps,
+        reject_fallback=reject_fallback,
+        sell_down_to_target=sell_down_to_target,
+        weight_band=weight_band,
     )

@@ -440,6 +440,10 @@ class FundNavExecutionAdapter(_CashExecutionAdapter):
         slippage_bps: float,
         max_participation: float,
         share_classes: dict[str, str] | None = None,
+        spread_bps: float = 0.0,
+        min_commission: float = 0.0,
+        impact_coef: float = 0.0,
+        impact_vol: float = 0.02,
     ) -> None:
         super().__init__(
             codes=codes, open_mat=open_mat, valid_open=valid_open,
@@ -447,7 +451,22 @@ class FundNavExecutionAdapter(_CashExecutionAdapter):
             limit_up=limit_up, limit_down=limit_down, dates=dates,
             buy_cost=buy_cost, sell_cost=sell_cost, lot_size=lot_size,
             slippage_bps=slippage_bps, max_participation=max_participation,
+            spread_bps=spread_bps, min_commission=min_commission,
+            impact_coef=impact_coef, impact_vol=impact_vol,
         )
+        # 引擎把成本模型的四个参数无条件传给所有执行器（缺陷 ET：本类没跟上，
+        # 曾直接 TypeError 让场外基金回测整条路径 100% 不可用）。场外基金按
+        # 净值申赎，价差/最低佣金/平方根冲击都不存在，滑点也不适用（成交价就是
+        # 当日净值），这些参数**接受但不参与定价**；被显式设成非 0 时必须可见，
+        # 否则用户以为成本已计入（纪律⑭）。
+        if any(float(x) > 0 for x in (spread_bps, min_commission,
+                                      impact_coef, slippage_bps)):
+            print(
+                "[fund] 场外基金按净值申赎，slippage_bps/spread_bps/"
+                "min_commission/impact_coef 不参与定价、已忽略（成本只走申购"
+                "费与赎回费阶梯，缺陷 ET / §70.71）",
+                flush=True,
+            )
         # share_classes: {基金代码: 'A'/'C'/'AC'/''}，None 时全部按 A 类处理
         self.share_classes = share_classes or {}
         # 持仓的买入批次：{列索引: [(份额, 买入日期索引), ...]}
@@ -560,8 +579,15 @@ class FundNavExecutionAdapter(_CashExecutionAdapter):
         max_weight: float | None = None,
         sell_down_to_target: bool = False,
         weight_band: float = 0.15,
+        fallback_list: list[int] | None = None,
+        reject_fallback: bool = False,
     ) -> ExecutionResult:
         """基金申赎执行：先赎回非目标持仓，后申购目标持仓。
+
+        ``fallback_list`` / ``reject_fallback`` 与股票腿同义（缺陷 ET）：引擎
+        无条件透传这两个参数，本类曾漏掉它们导致场外基金回测执行日直接
+        TypeError。基金没有整手约束，触发顺延的只剩「现金不足/预算过小」与
+        「份额不足 0.01」两种，语义仍是「静默换下一位候选，不记拒单」。
 
         sell_down_to_target=True 时启用双向调仓：名单内基金若当前市值
         高于目标市值且超出 weight_band，按金额差额部分赎回（份额精度
@@ -645,8 +671,20 @@ class FundNavExecutionAdapter(_CashExecutionAdapter):
                     "status": "rebalanced", "reason": "sell_down",
                 })
 
-        # 后申购：按目标权重分配预算
-        for k in chosen_list:
+        # 后申购：按目标权重分配预算。
+        # reject_fallback 开启时把候选全序接到 chosen_list 之后做顺延补位（与股票腿
+        # 同一套语义，缺陷 ET）；关闭时 queue 恒等于 chosen_list。
+        target_n = len(targets)
+        _tsum = float(sum(v for v in targets.values() if v > 0))
+        fallback_eq_pct = (_tsum / target_n) if target_n > 0 else 0.0
+        queue = list(chosen_list)
+        if reject_fallback and fallback_list:
+            seen = {k for k in chosen_list}
+            queue += [k for k in fallback_list if k not in seen and k not in targets]
+        bought_n = 0
+        for k in queue:
+            if reject_fallback and bought_n >= target_n:
+                break
             if not self.valid_open[exec_idx, k]:
                 result.rejections.append({
                     "date": exec_date, "signal_date": signal_date,
@@ -655,7 +693,9 @@ class FundNavExecutionAdapter(_CashExecutionAdapter):
                 })
                 continue
             nav = float(self.open_mat[exec_idx, k])
-            pct = targets[k]
+            pct = targets.get(k, fallback_eq_pct)
+            if pct <= 0:
+                continue
             if max_weight:
                 pct = min(pct, float(max_weight))
             # 预算按「目标市值 − 当前市值」补足，无条件生效（2026-12-06，§70.31）。
@@ -668,6 +708,8 @@ class FundNavExecutionAdapter(_CashExecutionAdapter):
                     continue  # 已在目标之上/恰在目标：买 0，不做负申购
             budget = min(budget, result.cash)
             if budget < nav * 0.01:
+                if reject_fallback:
+                    continue  # 顺延补位：静默换下一位候选，不记拒单
                 result.rejections.append({
                     "date": exec_date, "signal_date": signal_date,
                     "code": self.codes[k], "side": "buy",
@@ -676,6 +718,8 @@ class FundNavExecutionAdapter(_CashExecutionAdapter):
                 continue
             shares, fee = self._subscribe(budget, nav, k, exec_idx)
             if shares <= 0:
+                if reject_fallback:
+                    continue
                 result.rejections.append({
                     "date": exec_date, "signal_date": signal_date,
                     "code": self.codes[k], "side": "buy",
@@ -689,6 +733,7 @@ class FundNavExecutionAdapter(_CashExecutionAdapter):
             # 记录买入批次
             self._lots.setdefault(k, []).append((shares, exec_idx))
             result.bought_codes.append(self.codes[k])
+            bought_n += 1
             result.trades_detail.append({
                 "date": self.dates[exec_idx], "signal_date": self.dates[signal_idx],
                 "code": self.codes[k], "side": "buy", "shares": float(shares),
