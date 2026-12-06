@@ -19864,3 +19864,114 @@ kwargs 与修前逐位相同 ⇒ §70.62 基线与 §70.53 四窗表不用重跑
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **FW** | 参数扫描请求模型 16 个字段 vs 引擎 70 个：`position_scale`/`max_swaps`/`industry_cap`/`weight_mode` 等 44 个旋钮在扫描与页面上不可达，「唯一有效回撤控制」做不了 A/B | 已修（`fix/weight-mode-exposure`；`engine_passthrough` 从 `dataclasses.fields(BacktestConfig)` 派生白名单，未知/冲突键显式抛错；`SweepRequest.engine_overrides` + 3 处引擎调用点全部透传 + 归档写入口径；`tests/test_engine_override_passthrough.py` 10 项，含 3 个调用点的 AST 结构守卫；默认 `{}` ⇒ 净值逐位不变） |
+
+### §70.100 缺陷 FX：向量化支路的「名数硬门」让整条腿静默空仓，且丢掉两个权重旋钮（2026-12-06）
+
+#### 一、定位
+
+引擎有两条互斥的建仓支路（`core/engine/prepare.py:367`）：
+
+```python
+use_cash = bool(cash_mode) and not long_short     # 现金撮合支路
+# 否则走向量化支路（long_short=True 或 cash_mode=False）
+```
+
+两条支路吃同一套 `BacktestConfig`，但**对同一批旋钮的响应完全不同**。修前向量化支路
+`core/engine/simulate.py` 的选股段是：
+
+```python
+if len(ordered_sel) >= min_cand:            # ← 硬门
+    chosen = ordered_sel[:long_n]
+```
+
+`min_cand = long_n + short_count`（多空腿合计名数）。问题在**左边的 `len(ordered_sel)` 不是
+「池里有多少票」，而是「过完所有收缩环节后还剩多少可投名数」**：`industry_cap` 会把每个行业
+截到上限、`SelectionPolicy.gate` 会按流动性/ST/停牌与 `max_positions` 过滤，两者都会让
+`len(ordered_sel) < min_cand` 成为常态。
+
+一旦成真，`chosen` 从不被赋值 ⇒ **整条腿空仓**：`nav` 恒 `1.0`、`trades` 为空、`拒单` 为 0、
+**没有任何告警**。这与现金支路「有几只持几只」的语义正好相反——现金支路同一份配置会老老实实
+按可投名数建仓。
+
+第二处：向量化支路的权重是写死的等权
+
+```python
+new_hold[chosen] = remain_long / len(chosen)
+```
+
+⇒ `weight_mode`（`core/selection.py` 的 `rank_weights` 只在现金支路被调用）与 `max_weight`
+（`core/execution.py::execute_targets` 的形参，只在现金支路被传入）在这个支路**逐位不生效**，
+且同样无告警。
+
+判据不是「改完更好」，而是**纪律 63：参数必须生效，或必须可见告警**。
+
+#### 二、取证（`artifacts/_tmp/probe_fx_vector.py`，合成面板 6 只票 / 2 行业 / 180 交易日）
+
+面板：`银行` = 000001~000003、`医药` = 000004~000006；`industry_map` 用**带后缀的字符串键**
+（`lookup_industry` 对 int 键返回 None，键空间错会让 `industry_cap` 静默空转——这是 FE 的旧坑）。
+`BASE = top_n=4, freq=monthly, amount_q=0, buffer_ratio=0, no_trade_band=0`，资本 100 万，
+`industry_cap=1`（两个行业 ⇒ 可投名数上限 2 < `top_n=4`）。
+
+| 臂 | 修前 nav | 修后 nav | 末态名数 | 说明 |
+|---|---|---|---|---|
+| `cash/equal` | 81.161704622327 | **81.161704622327** | 4（`{医药:2, 银行:2}`） | 现金支路基线，逐位不变 |
+| `cash/score` | 80.697803061980 | **80.697803061980** | 3 | `weight_mode="score"` 生效 |
+| `cash/cap1` | 79.085005803500 | **79.085005803500** | **2** | `industry_cap` 生效，按实际名数建仓 |
+| `cash/maxw0.2` | 80.933417813988 | **80.933417813988** | 4 | `max_weight` 生效 |
+| `ls/equal` | 86.101964999412 | **86.101964999412** | 6 | 名数够 ⇒ 与修前逐位相同 |
+| `ls/cap1` | **80.000000000000（恒 1.0）** | 80.000000000000（恒 1.0）**+ 告警** | 0 | 多空腿凑不齐，语义保持「跳过」，但不再是哑的 |
+| `vec/equal` | 81.179580234788 | **81.179580234788** | 4 | 名数够 ⇒ 逐位不变 |
+| `vec/cap1` | **80.000000000000（恒 1.0）** | **79.082274523784** | **2** | **本缺陷头条**：修前整条腿空仓，修后按可投名数建仓 |
+
+对照最干净的一对是 `cash/cap1` 与 `vec/cap1`：**同一份配置、同一个 `industry_cap=1`**，修前
+一个持 2 只（nav 79.085）、一个恒 1.0；修后两者都持 2 只（nav 79.085 vs 79.082，差异来自
+多空支路的空腿与基准口径）。`vec/equal` 修前修后**逐位相同**⇒ 这次改动只在「可投名数不足」
+的那条路径上生效，不是把整条支路换掉。
+
+旋钮生效性矩阵（修后）：
+
+| 旋钮 | 现金支路 | 向量化（`cash_mode=False`） | 向量化（`long_short=True`） |
+|---|---|---|---|
+| `weight_mode` | 生效（nav 变） | 空转 **+ 告警** | 空转 **+ 告警** |
+| `industry_cap` | 生效 | **生效（本次修复）** | 生效（仅缩名单，凑不齐则跳过 + 告警） |
+| `max_weight` | 生效（nav 变） | 空转 **+ 告警** | 空转 **+ 告警** |
+
+#### 三、修复
+
+`core/engine/simulate.py` 向量化支路：
+
+1. **硬门改成「按实际可投名数建仓」**：`long_take = min(long_n, n_avail)`，
+   门改成 `if long_take > 0 and (not long_short or n_avail >= min_cand):`，`chosen =
+   ordered_sel[:long_take]`。`n_avail >= min_cand` 时 `long_take == long_n` ⇒ **默认口径
+   与修前逐位相同**（上表 `ls/equal` / `vec/equal` / 全部 `cash/*` 已验）。
+2. **多空腿凑不齐时保留「跳过」语义，但留痕**：`long_short and n_avail < min_cand` 独立打一条
+   `警告: 多空腿可投名数 N 不足以同时建 长腿 L + 空腿 S，本次调仓跳过（缺陷 FX）`。
+   **不改成「只建长腿」**——那会悄悄把市场中性组合变成多头组合，是比空仓更坏的静默。
+3. **两个丢弃的旋钮各打一条告警**（每进程一次，避免逐日刷屏）：
+   `weight_mode != "equal"` 或 `0 < max_weight < 1` 时提示「向量化支路只做等权，weight_mode /
+   max_weight 在此支路不生效」。**不实现它们**：该支路的权重是向量化矩阵一次算完的，
+   塞进按名数分配 + 上限裁剪需要重写整段（EC 之后还没做），先把「有值不生效」变成可见事实。
+
+`tests/test_engine_vector_thin_universe.py`（8 项）：可投名数不足时按 2 只建仓且 `nav` 不再恒 1.0、
+告警文本、现金支路同配置仍持 2 只（口径基准）、多空腿凑不齐仍空仓但**必须告警**、
+`weight_mode`/`max_weight` 两个参数化告警项、`weight_mode` 在现金支路上必须真的改变净值
+（否则告警失去意义）、名数够时两条支路都建满 `top_n`。
+
+**默认口径零影响**：`industry_cap=None` + 默认 `cash_mode=True` ⇒ 走现金支路，本次改动不触碰；
+向量化支路在名数充足时 `long_take == long_n` ⇒ 逐位相同。⇒ **§70.62 基线表不用重跑**。
+
+#### 四、新纪律
+
+- **100 别用「收缩后的长度」当门。** 凡是「数量 ≥ 请求量才执行」的判据，都要先问这个
+  `len()` 是在**哪个环节之后**取的：上游有 `industry_cap` / `gate` / 流动性 / ST 过滤时，
+  它已经不是「池子有多大」，而是「被削完还剩多少」。正确形状是 **`min(请求量, 可投量)` 建仓 +
+  不足时告警**，而不是「要么满额、要么零」——后者在退化时给出的是**空仓且无痕**，
+  读数上是「策略从不交易」，看起来像策略失效而不是参数冲突。
+- **101 两条支路吃同一套配置时，「参数生效性」必须逐支路列表。** 修前没有任何一处文档能回答
+  「`weight_mode` 在哪些支路生效」；FB/FC/FD/FW 修的都是「页面传不进来」，这一条是
+  **引擎内部按支路分叉**的同族缺陷。验收方法固定为**同一份配置的 A/B 矩阵**（上表），
+  逐位相同就是空转，空转就必须有告警。
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **FX** | 向量化支路（`cash_mode=False` / `long_short=True`）用「收缩后可投名数 ≥ 请求名数」当硬门：`industry_cap` / `gate` 一收缩就**整条腿静默空仓**（`nav` 恒 1.0、无成交、无拒单、无告警），与现金支路「有几只持几只」语义相反；同时该支路丢弃 `weight_mode` / `max_weight` 且无任何提示 | 已修（默认路径逐位不变；`vec/cap1` 由恒 1.0 → 79.082 并持 2 只，`cash/*` 四臂与 `ls/equal`/`vec/equal` 全部逐位复现；多空腿凑不齐保留跳过但告警；两个丢弃的旋钮改打每进程一次告警；`tests/test_engine_vector_thin_universe.py` 8 项） |
