@@ -25121,3 +25121,95 @@ ef = ef.dropna(subset=["code"])
   与写侧行为一致但不保证唯一。真要多市场需要一张「代码命名空间登记表」，属另一条线。
 - 复现：`tests/test_pred_code_norm.py`（4 项）+ 上面那张「269 vs 0」的两行对撞
   （`load_pred_scores(['000001','600000'])` vs `load_pred_scores(['000001.SZ','600000.SH'])`）。
+
+## §70.161 最终分数矩阵的覆盖没人量：长窗口因子前 1.35 年全空，引擎一条告警都不打（缺陷 JA）
+
+**日期**：2026-12-13　**缺陷编号**：JA（跳 I 段：IC/IF/IH/IM 是股指期货合约代码、IC/ID 又是指标名，放进来会与索引生成器的两字母列冲突）　**状态**：已修（`matrix_coverage` 单一实现 + 四段告警 + 随读数下发）　
+**关联**：§70.159（HG，只量 pred 素材层）、§70.160（HH，整份 NaN）、纪律 63（有值≠生效）、纪律 79、纪律 134
+
+### 一、缺陷
+
+HG 量的是 `pred` **素材**：`pred_demo.parquet` 有没有分数、两端够不够。但引擎真正下单看的是
+**最终分数矩阵** `fmat`，而 `fmat` 在任何因子路径上都会被整段置 NaN：
+
+1. **因子窗口比预热长**：`_ensure_ma_cross_factor` 的正则允许 `ma_cross(\d{1,3})_(\d{1,3})`
+   （`1 <= fast < slow <= 500`），`ma_cross10_500` 就是 500 日窗口；`warmup_days` 默认 `None`
+   ⇒ 读数窗口开头 `slow-1` 个交易日**一只票都没有分数**；
+2. **可买集合掩码**：`exclude_st` / `price_ceiling` / 流动性分位 / 中性化后全 NaN 的列，
+   按纪律 76 这几条都是「落点层」的剔除法，和 pred 无关。
+
+引擎把 NaN 读作「不可选」⇒ 这段时间**不建仓、净值恒 1.0**，而 `年化` / `超额年化` / `夏普` /
+`回撤` 全部**把平线段和真实交易段混在一起算**。修前这条**完全不可见**：`pred_coverage`
+显示 `used=False`（这个回测根本没走 pred），没有任何守卫看 `fmat` 本身。
+
+### 二、取证（`artifacts\_tmp\probe_ja_score_cov.py`，单面板加载跑两臂）
+
+面板 `panel_v11_d0ce05c81aeb1493_all`（2022-06-01 起，5,513,492 行 × 12 列 / 池 5,411 只）。
+口径：`2023-05-01 ~ 2026-06-30`、`warmup_days=250`（预热剔除 165 个交易日）、top10 日频、
+资本 10 万、`band=0.25` / `buffer=0.5` / `amount_q=0` / `slippage=0` / `max_participation=0.1`。
+
+| 因子 | 有分数日 / 窗口 | 占比 | 首个有分行 | 头缺口 | 零成交日 | 净值平线日 | 超额年化 | 夏普 |
+|---|---|---|---|---|---|---|---|---|
+| `mom20`（20 日窗口） | 765 / 765 | **100.0%** | 2023-05-04 | **0** | 228 | 196 | −65.59% | −2.919 |
+| `ma_cross10_500`（500 日窗口） | 431 / 765 | **56.3%** | **2024-09-12** | **334** | **335** | **334** | −13.56% | +0.0353 |
+
+修前第二臂**一条告警都没有**（`>>>` 横幅与结果行之间是空的）；修后打出：
+
+```
+警告: 因子 ma_cross10_500 的分数在窗口开头缺 334 个交易日（2023-05-04 ~ 2024-09-12
+之前无有效分数，阈值 5）——这段不建仓、净值是平线，整窗年化/超额把这段和真实交易期
+混在一起算。把 `warmup_days` 调到 ≥ 因子窗口（首次有分行 2024-09-12），或把回测起点
+改到该日或之后（缺陷 JA）。
+```
+
+两臂的读数**不能同表比较**：第二臂真正持仓的只有 431 个交易日，前 1.35 年是水平线，
+「夏普 +0.035」的分母里混着 334 天的零波动，「超额 −13.56%」里有 43.7% 的样本根本没建仓。
+**平线日 334 == 头缺口 334** 是这条缺陷的指纹（纪律 187 的矩阵版）。
+
+### 三、修复
+
+1. `core/engine/factors.py` 新增 **`matrix_coverage(mat, index=None, reading_start=None)`**：
+   - 接受 DataFrame（用 `mat.index`）或 `(ndarray, index)`；ndarray 不给 `index` 直接
+     `ValueError`，行列数不对齐也 `ValueError`（**不许静默按位置猜**）；
+   - 逐日判「该行是否至少有一个**有限**值」——`inf` 不算（引擎只认 `np.isfinite`）；
+   - `reading_start` 之前的预热段不计缺口，只计数到 `warmup_excluded_days`；
+   - 返回 `window_start/window_end/covered_days/total_days/ratio/first_covered/last_covered/
+     head_gap_days/tail_gap_days/warmup_excluded_days`，缺口单位是**交易日**（纪律 138）。
+2. **`pred_coverage` 改成它的薄壳**（`return matrix_coverage(pred, reading_start=...)`）
+   ——两条路一把尺子，`pred_coverage` 的键一个不变（纪律 185）。
+3. 新增 **`_warn_score_coverage(cov, label)`** 四段告警：整段为空 / 占比低于
+   `SCORE_MIN_DAY_COVERAGE=0.5` / 头缺口 > `SCORE_MAX_HEAD_GAP_DAYS=5` / 尾缺口 >
+   `SCORE_MAX_TAIL_GAP_DAYS=5`；头缺口那条**把修法写进文案**（`warmup_days` ≥ 因子窗口，
+   或起点挪到 `first_covered`）——只报「有缺口」的告警在页面上会被无视。
+4. `core/engine/factor_matrix.py` 在**两条支路各自装配完 `fmat` 之后**量一次（screener 支路
+   label `"screener"`，主支路 label 是因子名），`score_cov["used"] = True`，两个 return 字典
+   都带 `score_coverage`。
+5. `core/engine/result.py`：`_finalize_result` 透传（缺键 ⇒ `None`，与 `pred_coverage` 同义）；
+   `latest_signals(..., score_cov_out=...)` 报**落点**覆盖 = `last_row_finite/last_row_total`
+   （名单为空时页面要分得清「pred 停在旧日期」还是「当天全池被掩掉 / 因子窗口太长」）。
+6. `backend/routers/backtest.py`：主回测响应加 `score_coverage`；`/signals` 用**独立的**
+   `score_cov_out`（不往 `pred_coverage` 里混写，否则一个键两个含义 = 缺陷 GH）。
+
+语义守卫：引擎自报值与探针**独立复算逐项相同**——`431/765`、头缺口 `334`、首个 `2024-09-12`、
+预热剔除 `165`，两臂都过 `assert`（探针里写成硬断言，不靠肉眼看）。
+
+### 四、纪律
+
+- **188 「覆盖」是分层量**：素材覆盖（pred 有没有分数）≠ 落点覆盖（最终矩阵有没有分数）。
+  修完一层要问「这条链路还有哪一层会被整段置空」——`exclude_st` / `price_ceiling` / 中性化 /
+  因子窗口，四个来源都能让 `fmat` 整行为空，而它们**互不相干**。
+- **189 「某因子在某窗口表现异常差」先量头缺口，再怀疑信号**：净值前段水平线 + 零成交 +
+  指标全 0 是「没分数」的指纹，不是「因子失效」。反过来说，覆盖率 100% 也不等于能交易
+  （`mom20` 两臂之一：覆盖 765/765，仍有 228 个零成交日）——覆盖率是**必要**读数。
+- **190 覆盖画像必须随读数交出去**：只打 stderr 的守卫，页面/报告读不到。`pred_coverage` 与
+  `score_coverage` 各带 `used` 键，缺键（老调用方）与 `used=False` 可区分（纪律 134），
+  两条链（回测页 + 最新名单）都要有落点。
+
+### 五、残余
+
+- **不改 `warmup_days` 默认值**（`None` 是已定口径，见 AGENTS 红线）：这条只负责让缺口可见。
+  真要让长窗口因子可用，得让调用方显式给 `warmup_days >= slow`。
+- `matrix_coverage` 只量「当天有没有任何一只票有分数」，不量**够不够下 top_n**（例如只剩 3 只
+  有分数而 `top_n=10`）。第二层读数（`count >= top_n` 的天数）留作下一步，避免一次收两个口径。
+- 复现：`artifacts\_tmp\probe_ja_score_cov.py`（两臂 ~1 分钟，含自校验断言）；
+  回归 `tests/test_score_coverage.py`（14 项）。
