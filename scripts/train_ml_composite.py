@@ -1336,11 +1336,27 @@ def main() -> None:
                 _res_days = max((_date.fromisoformat(str(_w["end"])) - _date.fromisoformat(str(_w["start"]))).days * 244.0 / 365.25, 0.0)
             except (KeyError, ValueError):
                 _res_days = 0
+        # σ 的来源（§70.57，缺陷 EH）：旧法用 annual_return/sharpe 反解 σ，分子是几何
+        # 年化、分母是算术夏普，口径不同源——实测同一批 run 反解出 6.2%~73.6% 的波动，
+        # 而净值真实波动恒在 ~30%，SE 与 z 跟着整体失真（z 可差 3.5 倍）。
+        # 有净值序列就用超额序列的真实波动；读不到才退回旧法（并打可见告警，纪律⑭）。
+        _sigma_real = None
+        _nav_path = (gate_result.get("diagnostics") or {}).get("nav_path")
+        if _nav_path:
+            try:
+                import pandas as _pd
+                _navdf = _pd.read_parquet(_nav_path)
+                _sigma_real = _resolution.excess_sigma_ann(_navdf["nav"], _navdf["bench"])
+            except Exception as _exc:  # noqa: BLE001
+                print(f"  [warn] 分辨率 σ 读净值失败，退回 ann/sharpe 反解：{type(_exc).__name__}: {_exc}")
+        else:
+            print("  [warn] 分辨率 σ 缺净值序列（nav_path 未落盘），退回 ann/sharpe 反解（混合口径）")
         gate_resolution = _resolution.resolution_stats(
             annual_return=gm.get("annual_return") or 0.0,
             sharpe=gm.get("sharpe") or 0.0,
             n_days=float(_res_days or 0),
             excess_annual=gm.get("excess_annual"),
+            sigma_ann=_sigma_real,
         )
         print("  " + _resolution.format_line(gate_resolution, label="组合超额分辨率"))
         # 多重比较校正（缺陷 DW，docs §70.26）：DU 只判「这一条能不能读」，DW 判
