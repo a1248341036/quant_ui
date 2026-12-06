@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**166 个缺陷编号**、**24 条复核问**。
+当前收录：**167 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -187,6 +187,7 @@
 | **GP** | _portfolio_view 固定读十分位组内口径 ⇒ 因子库的「超额/年化/夏普」与交付门禁、研究总结是两套口径同一个名字（131/131 条两口径并存，中位差 −16.47pp、67.9% 符号翻面）；写侧 FactorLab 导出不带来源，导出口 CSV 列名是裸「超额年化」 | 已修：口径块从 EXCESS_CALIBERS / RETURN_CALIBERS 派生（顺序即优先级、is None 判缺、NaN 视同缺、派生指标不跨档混装）+ 三条读路径统一走 annotate_metric_calibers 落 _source/_flag + portfolio_calibers 四档原样返回 + 前端两列常驻口径标签与两列 CSV 口径列 + 实验室导出自报来源；净值主体零影响 ⇒ 基线不重跑；回归 tests/test_library_excess_caliber.py（16 项） | [:L21556](alphaagent_effect_diagnosis_20261203.md#L21556) |
 | **GQ** | _flatten_backtest_metrics 的 ("annual_turnover", qp.get("avg_daily_side_turnover")) 把日频单边换手写进「年换手」键，差 244/holding_days（top10 日频 ≈ 48.8 倍）；存量 1,817 条全部落在 0.0032~1.7959（>5 的 0 条、中位 0.33），而成本分账是 46 倍/年、8.36%/年 ⇒ 用户读成「因子几乎不换手」，与研究总结的换手排序、CSV 导出、§70.32 成本结论三处互相矛盾 | 已修：TURNOVER_CALIBERS / DAILY_TURNOVER_CALIBERS / TRADING_DAYS_PER_YEAR=244 作单一真源 + _annual_turnover_from_rebalance 折算（缺 holding_days 留空不顶替）+ 规范键只收年化值并标 annual_turnover_source、旧值打 daily_caliber 并喊一次告警 + _compact_metrics 从登记表派生存两套单位 + 排序改读年化键并新增 daily_side_turnover 键 + 前端短标签「日频旧」/悬停说明/CSV 口径列；净值主体零影响 ⇒ §70.62 基线不重跑；存量 1,817 条不可回算（分母已丢）只能重跑；回归 tests/test_memory_turnover_caliber.py（21 项） | [:L21671](alphaagent_effect_diagnosis_20261203.md#L21671) |
 | **GR** | engine_gate 的换手硬门与 stacking_service.gate_daily_turnover 都读 diag["avg_daily_turnover"] = mean(trades.turnover)，而 trades 行只在调仓日 ⇒ 拿「每次调仓」比日频门槛（weekly 档差 4.81 倍，0.5336 比 daily 门槛 0.50 直接误判 high_turnover，真实日频 0.111 只有门槛 22%）；daily 档恰好逐位相等（偏差 0.00e+00）故长期未被发现 | 已修：ENGINE_TURNOVER_CALIBERS / LEGACY_ENGINE_TURNOVER_KEY 单一真源 + turnover_caliber_diag 纯函数一次算齐三个口径（*_source 只随真值写）+ 硬门改读日频键并把口径写进 thresholds.max_avg_daily_turnover_caliber + 缺 n_days 时留空告警不顶替（纪律 95）+ stacking_service 规范键优先/退化标 per_rebalance_legacy + prompt 与 docstring 文案同口径订正；默认（daily）口径零影响 ⇒ §70.62 基线不重跑；存量 diagnostics 只有 legacy 键、不可回算只能重跑；回归 tests/test_engine_gate_turnover_caliber.py（13 项） | [:L21773](alphaagent_effect_diagnosis_20261203.md#L21773) |
+| **GS** | GR 只修了判据与落库两条链，legacy 键 avg_daily_turnover（= 每次调仓单边换手）在四个读数出口仍被当「换手」直读（全池落盘 / 训练头条 / 执行参数选择 / α158 对比表）⇒ 跨 freq 比较时拿两种刻度同表：实测同一份分数、同一窗口，legacy 读成「周频 3.30 倍」，日频口径是 0.69 倍，方向相反；第五处 analyze_overlap_slippage 的 × n_yr 本来就配套 | 已修：engine_gate.turnover_fields(diag) 单一读出口（三档原样 + turnover_caliber 标签，缺值留空、0.0 当值、保留 legacy 键向后兼容）+ 四个出口全部改走它 + 第五处补注释与回归守卫（防「改成日频键却继续乘 n_yr」）+ 兼容 shim 导出；不碰任何判定与净值，§70.62 基线不重跑；存量产物只有 legacy 键、不可反算只能重跑；回归 tests/test_turnover_outlet_labels.py（15 项） | [:L21844](alphaagent_effect_diagnosis_20261203.md#L21844) |
 
 ## 复核清单（§36.7）
 

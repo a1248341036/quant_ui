@@ -21771,3 +21771,74 @@ if t in exec_set:      # exec_set = 调仓日集合（core/engine/prepare.py:421
 
 | 编号 | 描述 | 最终状态 |
 | **GR** | `engine_gate` 的换手硬门与 `stacking_service.gate_daily_turnover` 都读 `diag["avg_daily_turnover"] = mean(trades.turnover)`，而 trades 行只在调仓日 ⇒ 拿「每次调仓」比日频门槛（weekly 档差 4.81 倍，0.5336 比 daily 门槛 0.50 直接误判 `high_turnover`，真实日频 0.111 只有门槛 22%）；daily 档恰好逐位相等（偏差 0.00e+00）故长期未被发现 | 已修：`ENGINE_TURNOVER_CALIBERS` / `LEGACY_ENGINE_TURNOVER_KEY` 单一真源 + `turnover_caliber_diag` 纯函数一次算齐三个口径（`*_source` 只随真值写）+ 硬门改读日频键并把口径写进 `thresholds.max_avg_daily_turnover_caliber` + 缺 `n_days` 时留空告警不顶替（纪律 95）+ `stacking_service` 规范键优先/退化标 `per_rebalance_legacy` + prompt 与 docstring 文案同口径订正；默认（daily）口径零影响 ⇒ §70.62 基线不重跑；存量 diagnostics 只有 legacy 键、不可回算只能重跑；回归 `tests/test_engine_gate_turnover_caliber.py`（13 项） |
+
+---
+
+## 70.120 换手读数的「出口」丢口径：legacy 键还在五个出口按「换手」直读（缺陷 GS，2026-12-09）
+
+### 一、病征
+
+§70.119（缺陷 GR）把**引擎门禁**与 `stacking_service` 换成日频口径，但它只修了「判据」和
+「落库/建议」两条链。同一批 legacy 键在**读数出口**还在被直读：全池脚本落盘、训练头条打印、
+执行参数选择、α158 对比表——四个出口+一处成本分账，全都在写 `avg_daily_turnover`。
+
+那个键的值是 `mean(trades.turnover)`，即**每次调仓**的单边换手（trades 行只在调仓日出现，
+免调日写一行 0）。单看一个 run 没问题；一旦表格里混着不同 freq 的 run，两列就**量纲不同**。
+
+### 二、实测：跨 freq 读 legacy 会读反方向
+
+同一份分数、同一 val 窗口（`artifacts/_tmp/probe_gr_turnover.py`，§70.119 二那张表）：
+
+| freq | legacy（每次调仓） | per_day（每交易日） |
+|---|---|---|
+| daily | 0.1615 | 0.1615 |
+| weekly | 0.5336 | 0.1110 |
+| 10d | 0.5336 | 0.1110 |
+
+两列给出**相反的比较结论**：
+
+- 读 legacy：weekly ÷ daily = **3.30 倍** ⇒ 「周频换手是日频的 3.3 倍，成本更高」；
+- 读 per_day：weekly ÷ daily = **0.687 倍** ⇒ 「周频每天少换 31%，成本更低」。
+
+这不是「哪个数更好看」的问题：`244 / 52 ≈ 4.7` 就是持有期本身，两个量差一个乘数。
+把 legacy 与 per_day 放进同一张跨 freq 表，等于把「频率」这个变量与「口径」混在一起
+（缺陷 91 的同族最小形态，缺陷 94 的「键名单位必须等于值的单位」）。
+
+### 三、出口清单
+
+| 出口 | 修前 | 修后 |
+|---|---|---|
+| `scripts/engine_gate_full_pool.py:307` | 只落 `avg_daily_turnover`，全池结果一跨 freq 没有共同刻度 | 落三档 + `turnover_caliber`（`**turnover_fields(d)`） |
+| `scripts/train_ml_composite.py:1342` | 头条打印 `turnover=<legacy>`，周频 run 的 0.53 与日频的 0.16 同列 | 打 `turnover_per_day` / `turnover_per_rebalance` / `turnover_legacy(caliber)` |
+| `scripts/select_ml_exec_params.py:185` | `"turnover": gd.get("avg_daily_turnover")` 写进 `exec_params.json` | 另落三档 + 口径标签，`turnover` 原键保留 |
+| `scripts/compare_alpha158_vs_selfmining.py:72` | `"turnover": r.get("avg_daily_turnover")`，两臂 freq 不同就不可比 | `turnover` = 日频键、`turnover_per_rebalance` 单列、`turnover_caliber` 标签；缺日频**不再顶 legacy**（纪律 91） |
+| `scripts/analyze_overlap_slippage.py:149` | `avg_daily_turnover × n_yr`：**本来就配套，是对的** | 不动算式，补口径注释并加回归守卫防「顺手改成日频键」 |
+
+第五处值得写清：它乘的是**年调仓次数** `n_yr`（52 / 244 / 12），所以「每次调仓 × 次数」= 年换手，
+量纲自洽。**若把它改成日频键却继续乘 `n_yr`，年成本会低估 244/n_yr 倍**——这类「半修」比不修更危险，
+因此也进了回归。
+
+### 四、修法
+
+1. **读出口收口成一个函数** `engine_gate.turnover_fields(diag)`：三档原样取 + `turnover_caliber`
+   标签（`per_trading_day` / `per_rebalance_legacy` / `unavailable`）。不重算、不四舍五入、
+   缺值留 `None`、`0.0` 当值（红线 2），并存 key 里**始终保留 legacy 键**给老读者。
+2. **出口一律走它**，`avg_daily_turnover` 的写法从「默认读数」降级为「回溯读数」；
+   新增列不进 `passed`、不改任何判定（本条只修「读数带不带标签」）。
+3. **旧文件兼容**：只有 legacy 键的存量 run，`turnover_caliber` 明确写 `per_rebalance_legacy`，
+   不许冒充日均（纪律 95）——存量数字不可反推，只能重跑。
+4. **成本分账那处显式记一笔「为什么它是对的」**，不然下一个看到 GR 的人会把它一起「修」坏。
+
+### 五、纪律
+
+- **98**：**口径标签必须随读数走，而不是随文档走**。修完一处口径缺陷要横扫「谁在读这个键」，
+  出口每多一个（落盘 / 打印 / 参数文件 / 对比表），就多一个把旧口径带进下一轮比较的机会
+  （纪律 61「页面族」的读数版）。
+- **99**：**「配套的两个量」与「混装的两个量」要分开判**。`每次调仓换手 × 年调仓次数` 是配套
+  （量纲自洽），`每次调仓换手 vs 日频门槛` 是混装（差一个持有期）。判断依据不是键名，是
+  **这次运算有没有把量纲补齐**；判错的方向恰好相反——把配套的改坏，比不改更糟。
+
+### 六、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GS** | GR 只修了判据与落库两条链，legacy 键 `avg_daily_turnover`（= 每次调仓单边换手）在四个读数出口仍被当「换手」直读（全池落盘 / 训练头条 / 执行参数选择 / α158 对比表）⇒ 跨 freq 比较时拿两种刻度同表：实测同一份分数、同一窗口，legacy 读成「周频 3.30 倍」，日频口径是 0.69 倍，**方向相反**；第五处 `analyze_overlap_slippage` 的 `× n_yr` 本来就配套 | 已修：`engine_gate.turnover_fields(diag)` 单一读出口（三档原样 + `turnover_caliber` 标签，缺值留空、0.0 当值、保留 legacy 键向后兼容）+ 四个出口全部改走它 + 第五处补注释与回归守卫（防「改成日频键却继续乘 n_yr」）+ 兼容 shim 导出；**不碰任何判定与净值**，§70.62 基线不重跑；存量产物只有 legacy 键、不可反算只能重跑；回归 `tests/test_turnover_outlet_labels.py`（15 项） |

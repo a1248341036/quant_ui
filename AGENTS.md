@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **166 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **167 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.8k 行，§1–§70.119）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.8k 行，§1–§70.120）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -696,6 +696,28 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   问一句「分母是交易日数还是行数」；97 **默认档恰好相等 ≠ 没有缺陷**（GR 在 daily 是 no-op，
   「改完一位不差」既是守卫也最容易被读成「不用改」，验收要跑一档非默认参数看倍数关系）。
   存量 diagnostics 只有 legacy 键、不可回算只能重跑；回归 `tests/test_engine_gate_turnover_caliber.py`（13 项）。
+- **换手读数的出口丢口径，跨 freq 比较读反方向（§70.120，缺陷 GS；2026-12-09 已修）**：
+  GR 只修了**判据**（硬门）与**落库/建议**（`stacking_service`）两条链，legacy 键
+  `avg_daily_turnover`（=**每次调仓**单边换手）在**读数出口**仍被当「换手」直读，共四处：
+  `engine_gate_full_pool.py:307`（全池落盘）、`train_ml_composite.py:1342`（头条打印）、
+  `select_ml_exec_params.py:185`（写 `exec_params.json`）、
+  `compare_alpha158_vs_selfmining.py:72`（两臂对比表）。**单 run 无错，跨 freq 就量纲不同**：
+  同一份分数同一窗口，legacy 读成「weekly ÷ daily = **3.30 倍**」（周频更费），
+  日频口径是 **0.687 倍**（周频每天少换 31%）⇒ **方向相反**，`244/52 ≈ 4.7` 就是持有期本身。
+  **修复**：读出口收口成 `engine_gate.turnover_fields(diag)`（三档原样取 + `turnover_caliber`
+  标签 `per_trading_day` / `per_rebalance_legacy` / `unavailable`；缺值留 `None`、`0.0` 当值，
+  并存键里**始终保留 legacy 键**给老读者）→ 四个出口全部改走它，`avg_daily_turnover` 从
+  「默认读数」降级为「回溯读数」；`compare` 表**不再「缺日频就顶 legacy」**（纪律 91），
+  而是两档各自成列。
+  **第五处相反**：`analyze_overlap_slippage.py:149` 的 `avg_daily_turnover × n_yr`（52/244/12）
+  **本来就配套**（量纲自洽 = 年换手），不动算式，只补注释 + 回归守卫——**改成日频键却继续乘
+  `n_yr` 会让年成本低估 244/n_yr 倍，半修比不修更糟**。
+  **两条纪律**：98 **口径标签必须随读数走，不是随文档走**（修完一处口径缺陷要横扫「谁在读这个
+  键」，出口每多一个就多一次把旧口径带进下一轮比较的机会，纪律 61 的读数版）；
+  99 **「配套的两个量」与「混装的两个量」要分开判**——判断依据不是键名，是这次运算有没有把量纲
+  补齐（`每次调仓 × 年调仓次数` 配套；`每次调仓 vs 日频门槛` 混装）。
+  本条不碰任何判定与净值 ⇒ §70.62 基线不重跑；存量产物只有 legacy 键、不可反算只能重跑；
+  回归 `tests/test_turnover_outlet_labels.py`（15 项）。
 - **模拟盘跑的是另一套调仓规则（§70.112，缺陷 GI；2026-12-09 已修）**：FB（§70.79）把回测页
   默认调仓规则对齐到量产口径 `buffer_ratio=0.50` / `no_trade_band=0.25`，模拟盘没跟上——
   `core/paper/storage.py::DEFAULT_RISK` 里**根本没有这两个键**（修前 10 个键），而三条读取路径
