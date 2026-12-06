@@ -15,8 +15,24 @@ def _local_market_data_available() -> bool:
         return False
 
 
+def _tech_universe_available() -> bool:
+    """`universe="科技TMT"` 还需要行业股票池 CSV（`quant_data/panel/tech_universe_sw.csv`）。
+
+    这个文件同样不进版本库，干净 worktree / 新机器上没有；缺它时 `load_tech()` 抛
+    `FileNotFoundError`，用例看起来像功能坏了（实测报「行业数据不存在」）。
+    判据直接问加载器自己的真源（`core.data.assets` 的两个候选路径），不另抄一份路径。
+    """
+    try:
+        from core.data import assets
+
+        return bool(assets.TECH_FILE.exists() or assets.TECH_PATH.exists())
+    except Exception:
+        return False
+
+
 _requires_market_data = pytest.mark.skipif(
-    not _local_market_data_available(), reason="本地无 CNE 行情 parquet（CI 环境）"
+    not (_local_market_data_available() and _tech_universe_available()),
+    reason="本地无 CNE 行情 parquet 或行业股票池 CSV（CI 环境）",
 )
 
 

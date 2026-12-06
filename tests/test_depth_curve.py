@@ -192,23 +192,28 @@ def test_tradable_mask_liquidity():
     dates = pd.bdate_range("2021-02-01", periods=6)
     insts = ["A", "D"]
     idx = pd.MultiIndex.from_product([dates, insts], names=["datetime", "instrument"])
+    # 缺陷 HA 同族：夹具的 `amount` 单位必须与阈值同口径。这里 `amount` 是**元/日**，
+    # am20 = 20 日均值（不是累计），所以「通过流动性下限」要 daily amount ≥ 阈值本身。
+    # 原夹具给 1e6 元/日却注释成「am20 = 1e9 元」，量级差了 1000 倍 ⇒ 掩码恒 False，
+    # 用例红在夹具而不是逻辑。流动性下限直接取被测函数的入参，避免第二份魔法数。
+    liquidity = 5_000_000.0  # 500 万元/日
     panel = pd.DataFrame(
         {
             "open": [10.0] * len(idx),
             "close": [10.0] * len(idx),
-            "amount": [1_000_000.0 if i == "A" else 100.0 for _, i in idx],
+            "amount": [liquidity * 2 if i == "A" else liquidity / 50 for _, i in idx],
             "turnover_rate": [1.0] * len(idx),
         },
         index=idx,
     )
     mask, diag = tradable_mask(
         panel, capital=100_000, target_count=5,
-        min_am20_yuan=5_000_000, include_affordable=False, include_limit=False,
+        min_am20_yuan=liquidity, include_affordable=False, include_limit=False,
     )
-    # A：am20 = 1e9 元 ≥ 5e6（day4 起满 5 个观测）→ True；前几日 am20 NaN → False
+    # A：am20 = 2×下限（day4 起满 5 个观测）→ True；前几日 am20 NaN → False
     assert not mask.loc[(dates[0], "A")]
     assert mask.loc[(dates[4], "A")] and mask.loc[(dates[5], "A")]
-    # D：am20 = 1e5 元 < 5e6 → 永远 False
+    # D：am20 = 下限/50 < 下限 → 永远 False
     assert not mask.loc[(dates[4], "D")]
     assert diag["coverage"] == pytest.approx(2.0 / 12.0, abs=0.01)
 
@@ -237,11 +242,14 @@ def test_quantile_portfolio_plugin_depth_lens():
     f[alpha] += 10.0
     factor = pd.Series(f, index=idx, name="f")
     label = pd.Series(np.where(alpha, 0.01, 0.0), index=idx)
+    from core import trading_config
+
+    liquid = float(trading_config.GATE_MIN_AM20_YUAN) * 2
     panel = pd.DataFrame(
         {
             "open": [10.0] * n,
             "close": [10.0] * n,
-            "amount": [1_000_000.0] * n,
+            "amount": [liquid] * n,
             "turnover_rate": [1.0] * n,
         },
         index=idx,
@@ -253,6 +261,10 @@ def test_quantile_portfolio_plugin_depth_lens():
     out = quantile_portfolio(ctx, {"cost_bps": 0.0})
     curve = out["depth_curve"]
     assert curve and curve[-1]["k"] == "Q10"
+    # 可成交域透镜用的是 `trading_config.GATE_MIN_AM20_YUAN`（元/日，20 日均值口径）。
+    # 原夹具给 100 万元/日，低于下限 ⇒ 遮罩覆盖率 0、透镜整段不可用、`depth_curve_tradable`
+    # 返回 None（不是缺陷，是夹具把单位当成了累计额）。这里从配置中心取阈值再放大，
+    # 保证「够流动」这个前提不随阈值调整而漂（缺陷 HA 同族）。
     assert out["depth_curve_tradable"] and out["depth_curve_tradable"][0]["k"] == 5
     td = out["tradable_domain"]
     assert td["available"] and 0 < td["mask_coverage"] <= 1.0
