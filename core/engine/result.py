@@ -48,6 +48,8 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
     holdings_history = sim["holdings_history"]
     cash_history = sim["cash_history"]
     positions_history = sim["positions_history"]
+    # 缺陷 GD（§70.106）：总敞口 Σ|w|，只有权重支路产出（现金支路为空列表）。
+    gross_weight_history = sim.get("gross_weight_history") or []
     rejections = sim["rejections"]
     last_chosen = sim["last_chosen"]
     hold = sim["hold"]
@@ -70,6 +72,9 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         holdings_history = holdings_history[start_idx - 1:] if start_idx > 0 else holdings_history
         cash_history = cash_history[start_idx - 1:] if start_idx > 0 else cash_history
         positions_history = positions_history[start_idx - 1:] if start_idx > 0 else positions_history
+        if gross_weight_history:
+            gross_weight_history = (gross_weight_history[start_idx - 1:]
+                                    if start_idx > 0 else gross_weight_history)
         trades_detail = [t for t in trades_detail if t["date"] >= start_ts]
         rejections = [r for r in rejections if r["date"] >= start_ts.date().isoformat()]
     else:
@@ -79,6 +84,8 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         # 补齐初始状态，使长度与 nav/weight_history 一致。
         cash_history = [float(capital)] + cash_history
         positions_history = [{}] + positions_history
+        if gross_weight_history:
+            gross_weight_history = [0.0] + gross_weight_history
 
     if quality is not None:
         from ..performance import slice_quality
@@ -145,6 +152,9 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         # 缺陷 GC（§70.105）：单位随结果一起下发（恒为 "shares"），
         # 前置切片（`[{}] + ...` / `[start_idx-1:]`）不改变单位。
         "positions_unit": sim.get("positions_unit", "shares"),
+        # 缺陷 GD（§70.106）：总敞口 Σ|w|（现金支路为空列表，多空/权重支路每日一项）。
+        # 「现金 + Σ(持仓×收盘价) = 权益」在两条支路都成立（净口径），总敞口另列。
+        "gross_weight_history": gross_weight_history,
         "rejections": rejections,
         "risk_attribution": risk_attribution,
         "asset_type": profile.asset_type,

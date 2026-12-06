@@ -97,6 +97,11 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     trades_detail: list[dict] = []
     cash_history: list[float] = []
     positions_history: list[dict[str, float]] = []
+    # 缺陷 GD（§70.106）：权重支路的**总敞口** Σ|w|。多空对冲下净权重 Σw≈0，
+    # 此时 `cash_history`（净口径）等于权益，「仓位利用率 = 1 − cash/权益」天然是 0
+    # ——那是「净敞口为 0」的正确读数，却被 `engine_gate.min_invested_ratio`（语义是
+    # 「多头打满没有」）读成「资金一天都没投出去」。缺的就是这个量，故单列一支。
+    gross_weight_history: list[float] = []
     rejections: list[dict] = []
     last_chosen = []
 
@@ -113,6 +118,9 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
         cash_history.append(float(cash_))
         positions_history.append({codes_used[k]: float(sh)
                                   for k, sh in pos.items() if abs(sh) > 1e-9})
+        # 缺陷 GD（§70.106）：总敞口 Σ|w|。两支路同一个键、同一个单位（权重），
+        # 权重支路在行情循环里另行追加（那条支路没有逐笔成交账户）。
+        gross_weight_history.append(float(np.abs(w).sum()))
         return eq
 
     if use_cash:
@@ -578,7 +586,21 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
             nav[t] = nav[t - 1] * (1.0 + raw)
             bench[t] = bench[t - 1] * (1.0 + bench_ret)
             holdings_history.append(hold.copy())
-            cash_history.append(float(capital * nav[t]))
+            # 缺陷 GD（§70.106）：修前这里落的是 `capital * nav[t]`，也就是**权益**，
+            # 不是现金。同一个键在现金支路落的是真实现金（`_record_holdings` 的
+            # `float(cash_)`）⇒ 「cash_history / 权益」在两条支路下一真一假：
+            # 现金支路给 0.02（整手零头），权重支路给 **1.00**，而 `engine_gate.py:559-572`
+            # 的公式是 `invested_ratio = 1 − cash/equity` ⇒ 权重支路恒得 **0.0**，
+            # `days_below_half_invested` 恒等于全窗天数。这条诊断不是纯记录量：
+            # `min_invested_ratio`（默认 0.8）会把它当硬门判 `execution_infeasible`
+            # （`engine_gate.py:622-627`）⇒ 满仓组合被读成「资金一天都没打满」。
+            # 权重支路没有逐笔现金账，唯一诚实的现金口径是**剩余权重**：
+            # 组合当日收益按 Σw_i·r_i 计，未投出的部分隐含零收益 ⇒ 现金权重 = 1 − Σw。
+            # 这样两支路都满足 `cash + Σ(持仓×价) = 权益`（GC 已让 positions_history
+            # 在权重支路等于 w·权益/收盘价，两者互补，纪律 51 的派生状态反查成立）。
+            _w_sum = float(np.sum(hold))
+            cash_history.append(float(capital) * float(nav[t]) * (1.0 - _w_sum))
+            gross_weight_history.append(float(np.abs(hold).sum()))
             # 缺陷 GC（§70.105）：`positions_history` 在现金支路落的是**股数**
             # （`_record_holdings` 里 `float(sh)`），修前这里直接落 `hold` 的**权重**
             # ⇒ 同一个键两种单位，且无告警。凡是「positions_history × 收盘价 = 市值」
@@ -607,6 +629,20 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 f"有 {_px_missing} 个 (票,日) 缺收盘价（停牌/未上市），这些条目在该日"
                 f"被跳过 ⇒ 该日 Σ股数·收盘价 会小于持仓权重对应的市值（缺陷 GC）",
                 file=sys.stderr)
+        # 缺陷 GD（§70.106）：多空支路的现金是**净口径** ⇒ 「仓位利用率 = 1 − cash/权益」
+        # 恒为 0（净敞口为零的正确读数），但 `engine_gate.min_invested_ratio` 的语义是
+        # 「多头打满没有」⇒ 这个门对多空臂没有意义。缺的量是总敞口，已在
+        # `gross_weight_history` 里给出，这里把它说清（纪律 105）。
+        if long_short and gross_weight_history:
+            _net_last = float(np.sum(hold))
+            _gross_last = gross_weight_history[-1]
+            if abs(_net_last) < 0.5 and _gross_last > 0.5:
+                print(
+                    f"提示: 多空支路的 `cash_history` 是**净口径**（现金 = 权益·(1−Σw)），"
+                    f"末净敞口 {_net_last:.4f}、末总敞口 {_gross_last:.4f} ⇒ "
+                    f"「仓位利用率 = 1 − 现金/权益」读到的是净敞口而不是多头仓位；"
+                    f"要用总敞口请读 `gross_weight_history`（缺陷 GD）",
+                    file=sys.stderr)
 
     return {
         "nav": nav, "bench": bench, "trades": trades,
@@ -616,5 +652,9 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
         # （现金支路是成交股数、权重支路是 w·权益/收盘价的隐含股数）。
         # 消费方（paper 回放、归因、探针）可以据此断言，别再靠猜。
         "positions_unit": "shares",
+        # 缺陷 GD（§70.106）：总敞口 Σ|w|（两支路同一单位：权重）。
+        # 多空对冲下净权重≈0 ⇒ `cash_history` 的净口径会让「仓位利用率」恒为 0，
+        # 要表达「一共用了多少仓位」只能用这个量。
+        "gross_weight_history": gross_weight_history,
         "rejections": rejections, "last_chosen": last_chosen, "hold": hold,
     }
