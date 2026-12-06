@@ -25213,3 +25213,73 @@ HG 量的是 `pred` **素材**：`pred_demo.parquet` 有没有分数、两端够
   有分数而 `top_n=10`）。第二层读数（`count >= top_n` 的天数）留作下一步，避免一次收两个口径。
 - 复现：`artifacts\_tmp\probe_ja_score_cov.py`（两臂 ~1 分钟，含自校验断言）；
   回归 `tests/test_score_coverage.py`（14 项）。
+
+
+## §70.162 「最新名单」这条链路一个可买集合开关都没有：ST 超配 2.6 倍、真隔夜单直接照着它下单（缺陷 JB）
+
+**症状**：`/api/backtest/signals` 与 `/api/backtest/signals/orders` 交出的名单，
+在 ST 剔除与 am20 分位这两件事上与回测页/交付门禁**不是同一个可买集合**。
+`signals/orders` 又是「T-1 收盘信号 → T 开盘竞价成交」的真下单清单 ⇒ 这条缺陷
+不是「读数不好看」，是**订单落在买不到/不该买的名字上**。
+
+**取证（结构 + 读数）**：
+
+- 修前 `grep -c "exclude_st\|amount_q" backend/routers/backtest.py` 在
+  `SignalsRequest` / `SignalOrderRequest` 两个模型里命中 **0**（`_compute_signals`
+  也不往下传）；`core/engine/result.py::latest_signals` 的候选掩码只有
+  `am20 notna & turnover > 0 & close notna`（+ 可选 ADX）。而同一批开关在
+  `BacktestRequest` / `CompareRequest` / `SweepRequest` 里都在（缺陷 FB/FC/GG 已修那边）
+  ⇒ **纪律 76 的第三次复现：开关只在两条链路的一条上**（纪律 122 的按链路清点没做完）。
+- 生产推分链路 `predict_ml_composite._apply_st_mask` **恒剔 ST**，回测页默认
+  `BACKTEST_EXCLUDE_ST=True` ⇒ 页面「最新名单」是唯一一条不剔 ST 的链路。
+- 真实面板切片（2025-03-03~2026-11-25，5,272 只票，六个月内 6 个调仓日，`mom20` top10）：
+
+  | 日期 | 票池 | A 名单 | **A 里 ST** | A 最低 am20 | 池内 ST | D 阈值 am20 | A∩D |
+  |---|---|---|---|---|---|---|---|
+  | 2026-11-25 | 5,214 | 10 | **1** | 5,692 万 | 189 | 4,395 万 | 9 |
+  | 2026-10-28 | 5,212 | 10 | 0 | 10,822 万 | 192 | 4,797 万 | 10 |
+  | 2026-09-22 | 5,200 | 10 | **1** | 28,007 万 | 197 | 4,931 万 | 9 |
+  | 2026-08-25 | 5,200 | 10 | **1** | 8,935 万 | 203 | 5,028 万 | 9 |
+  | 2026-07-28 | 5,190 | 10 | **1** | **3,798 万** | 203 | 5,176 万 | 8 |
+  | 2026-06-30 | 5,179 | 10 | 0 | 41,442 万 | 208 | 5,719 万 | 10 |
+
+  ⇒ **ST 命中 4/6 个调仓日，名单占比 6.7% vs 池内 3.8% = 1.75 倍超配**
+  （与 §70.44 的 5.7 倍同族：`mom20` 抓「最近涨得多」，而 ST 的 5% 涨停带
+  恰好把小步连涨做成稳定的高动量读数）；**流动性那一档只 1/6 命中**
+  （2026-07-28 名单里最差那只 3,798 万 < 阈值 5,176 万）。
+- **两个旋钮的效应量不对等，必须分开报**（纪律 125）：ST 是**常常**生效的那个，
+  am20 分位在这 6 个日期上对 top10 基本是空转（top10 的动量票天然落在流动性上半区）。
+  修完仍保留 `amount_q` 旋钮，但页面上不能读成「加了流动性过滤名单变干净了」。
+- 阈值侧的口径旁证：本探针算出的 20% 分位 ≈ **0.44~0.57 亿元/日**，与 AGENTS
+  「全市场 20% 分位阈值约 0.5 亿」逐项吻合 ⇒ `am20` 的单位（元）与截面分位算法
+  （`np.quantile` 全截面、NaN 视为不可买）与引擎 `_liquidity_buyable` 同口径。
+
+**修复**：
+
+1. `core/engine/result.py::latest_signals` 增 `exclude_st` / `amount_q` / `caliber_out`，
+   在**得到最后一个截面 `row` 之后、`dropna()` 之前**就地掩码（与引擎「候选域裁剪」
+   同一位置语义）；`is_st` 取 `panel["is_st"]`（EQ/FA 已把本地表回填进这条 loader）；
+   `amount_q` 阈值用**全截面分位**、`am20` 缺失按不可买处理（与 `_liquidity_buyable` 一致）。
+2. 收窄结果写进 `caliber_out`（`exclude_st` / `amount_q` / `st_applied` /
+   `st_in_universe` / `st_dropped` / `am_threshold_yuan` / `amount_q_dropped`），
+   由 `_compute_signals` 以 `"caliber"` 键**随名单下发**（纪律 190）。
+3. `SignalsRequest` / `SignalOrderRequest` / GET `signals` 三个入口补两个字段，
+   默认取配置中心（`trading_config.BACKTEST_EXCLUDE_ST` / `AMOUNT_Q`）⇒ 页面
+   与隔夜单列表从此默认与回测页/门禁同口径（缺陷 FB 的「默认对齐」做法）。
+4. 面板缺 `is_st` 列或整列为空时**打 stderr 告警并置 `st_applied=False`**，
+   不静默通过（纪律 79/①：`return None` 式降级必须可见）。
+
+**语义守卫**：`exclude_st` 打开前后名单差异**逐只可解释**（剔掉的正是在 `is_st` 里
+>0.5 的那只）；`amount_q=0` 与 `amount_q=0.2` 的 `am_threshold_yuan` 分别是 `None`
+与分位值 ⇒ 路由层传 `0` 不会被 `or` 吃掉（红线 2 的第六次复现点）。
+
+### 五、残余
+
+- `latest_signals` 返回的 `signal_date` 仍是**面板右端**（`close.index[-1]`）而不是
+  「最后一个有分数的截面」；pred 停在旧日期时名单被贴上错的日期标签（§70.159 只治了
+  「覆盖画像」，没治「日期主语」）。这一步单独做，避免与本次掩码收窄混成一个变量（纪律 65）。
+- `board` 这一档在名单链路上其实**已被 `build_codes(universe, True)` 覆盖**（科创/创业
+  在取池时就剔掉了，见 `backend/services/common.py:269`），所以本次不新增 `board` 字段
+  ——但那条 `True` 是硬编码实参，`exclude_kechuang` 没有随请求走，仍属同族残余。
+- 复现：`artifacts\_tmp\probe_jb_signals.py`（四臂 × 6 个调仓日，~2 分钟）；
+  回归 `tests/test_signals_buyable_caliber.py`（9 项）。

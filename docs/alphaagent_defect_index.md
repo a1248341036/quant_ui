@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**206 个缺陷编号**、**24 条复核问**。
+当前收录：**207 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -227,6 +227,7 @@
 | **IA** | gate["ruler"] 的引擎旋钮是七行手写（GG/HD/HS/GK/GN/EC 各补一次），新增旋钮不会自动进归档，而 rollup/统计脚本读的是 ruler | 已修：从 eval_params 派生（只补缺键、保 bench_basis_cash 别名）+ AST 结构守卫；tests/test_engine_gate_eval_params.py 9 项、门禁相关 81 项全绿 | [:L24309](alphaagent_effect_diagnosis_20261203.md#L24309) |
 | **IB** | 归档记的是费用参数，扣的钱是费用生效值（缺陷 IB） | — | [:L24375](alphaagent_effect_diagnosis_20261203.md#L24375) |
 | **JA** | 最终分数矩阵的覆盖没人量：长窗口因子前 1.35 年全空，引擎一条告警都不打（缺陷 JA） | — | [:L25125](alphaagent_effect_diagnosis_20261203.md#L25125) |
+| **JB** | 「最新名单」这条链路一个可买集合开关都没有：ST 超配 2.6 倍、真隔夜单直接照着它下单（缺陷 JB） | — | [:L25218](alphaagent_effect_diagnosis_20261203.md#L25218) |
 
 ## 复核清单（§36.7）
 
