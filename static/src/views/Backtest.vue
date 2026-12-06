@@ -327,8 +327,9 @@ export default {
       this.bt.min_score = (s.min_score != null ? s.min_score : null);
     },
     // 回测页与「QuantStats 绩效报告」必须用同一份请求体（缺陷 FL / §70.90）。
-    // 报告按钮此前自己拼一个白名单 payload，漏掉 composite_weights / alpha_factor_id /
-    // 成本四项 / analyze … ⇒ 报告跑的是另一套信号与另一套成本，且页面上看不出差别。
+    // 报告按钮此前自己拼一个 18 键白名单，漏掉 min_score / analyze 与 AlphaAgent 三件套
+    // ⇒ 因子模式下页面跑的是 AlphaAgent 因子、报告跑的是 `bt.strategy` 那条单策略，
+    // 同一页面两个按钮给出两套信号。后端另有一份平行实现（见后端注释）。
     buildBacktestPayload() {
       const payload = {
         ...this.bt,

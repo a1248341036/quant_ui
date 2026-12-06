@@ -7,18 +7,25 @@
   （股票腿连 `factor_weights` 都没传；基金腿传了 weights 但 `factor` 仍取单策略名，
   引擎因此不切 composite 路径），AlphaAgent 因子模式下 `strat` 解析不到直接返回
   「未知策略:」，`spread_bps`/`min_commission`/`impact_coef`/`impact_vol` 四项执行成本
-  **一个都没传**；
-* 前端 `genReport()` 自己拼了一个白名单 payload，`composite_weights`/`composite_directions`/
-  `alpha_factor_id`/`analyze` 等全被丢掉。
+  **一个都没传**（股票腿），`analyze`/`min_score`/`external_scores`/`screener_*` 同缺；
+  基金腿的 `buy_cost`/`sell_cost` 又被写死成基金默认费率；
+* 前端 `genReport()` 自己拼了一个 18 键白名单 payload，`min_score`/`analyze` 与
+  AlphaAgent 三件套（`alpha_factor_id`/`alpha_library`/`alpha_ascending`）全被丢掉
+  ⇒ 因子模式下页面跑 AlphaAgent 因子、报告跑 `bt.strategy` 那条单策略。
 
 ⇒ 同一页面相邻两个按钮给出两套信号、两套成本，且报告文件名 `strategy_start_end` 不含
 口径，后一次覆盖前一次，打开的报告看不出是哪套参数跑出来的。本文件的守卫：
 
 1. 两个入口传给引擎的 kwarg **集合必须相同**（结构守卫，将来任一侧漏传会直接红）；
-2. 复合模式下 `factor=="composite"` 且 `factor_weights` 真的传下去、`ascending=False`；
-3. AlphaAgent 因子模式下 `factor=="pred"` 且 `external_scores` 真的算出来并传下去；
-4. 报告文件名带口径指纹（不同 top_n 不互相覆盖）；
-5. 前端两个按钮共用同一份请求体。
+2. 传给引擎的 kwarg 必须都在引擎签名里（防止照着股票腿抄参数到基金腿）；
+3. 复合模式下 `factor=="composite"` 且 `factor_weights` 真的传下去、`ascending=False`；
+4. AlphaAgent 因子模式下 `factor=="pred"` 且 `external_scores` 真的算出来并传下去；
+5. 报告文件名带口径指纹（不同 top_n 不互相覆盖）；
+6. 前端两个按钮共用同一份请求体。
+
+注：`composite_weights` 在回测页两份 payload 里都没有（复合模式是 `Composite.vue`
+的独立入口，只调 `/api/backtest`），所以「报告漏 composite」在 UI 层不存在，
+缺口在 **API 层**——本文件的 fixture 用例直接打 API 覆盖它。
 """
 
 from __future__ import annotations
