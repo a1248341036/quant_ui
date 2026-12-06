@@ -18095,3 +18095,112 @@ FD 把 `industry_cap` 的三条消费路径接通之后，紧接着要问纪律 
     `industry`，面板没有时**不许**凭空造列；
 12. `test_industry_cap_effective_when_panel_has_industry`：端到端 —— 面板带行业列时
     `cap=1` 任何一天最多 1 只，面板无行业列时上限不生效且**不把组合压成 1 只**。
+
+---
+
+## §70.83 缺陷 FF：`POST /api/sweep` 读了请求模型里从未声明的字段，「参数稳健性」页四个模式全 500（2026-12-06）
+
+**定位**：`backend/routers/backtest.py:1101`（`def sweep(req: SweepRequest)`，修后 `:1110`）
+＋ 同文件 `SweepRequest`（修后 `:790-828`）＋ `static/src/views/Backtest.vue` 的
+`sweep` 默认状态与 `runSweep()`。
+
+### 一、现象
+
+回测页「参数稳健性」分页，四个模式（`event` / `rolling_event` / `rolling` / `factor`）
+**一个都跑不出结果**：点「运行扫描」后进度条转完，页面只多一行红色错误文本
+（`sweepError`），没有任何摘要 / 热力图 / 窗口表。这不是「读数不对」，是**端点恒 500**：
+
+```python
+def sweep(req: SweepRequest):
+    """参数稳健性扫描（同步执行，event 模式可能耗时 1-2 分钟）。"""
+    codes = services.build_codes("科技TMT", True)          # ← 池写死
+    calc_start = _calc_start(req.start, req.warmup_days)   # ← req.warmup_days 不存在
+```
+
+`sweep()` 的**第二行**就抛 `AttributeError`，发生在任何 `if req.mode == ...` 之前
+⇒ 与模式、参数、股票池全都无关，整页不可用。
+
+### 二、根因（两处，同一族但不同层）
+
+1. **请求模型缺字段**：`SweepRequest.model_fields` 实测只有 **13 个键**
+   （`buffer_ratio / capital / end / folds / freq_list / long_list / mode /
+   no_trade_band / short_list / start / strategy / top_n / top_n_list`），
+   **没有 `warmup_days`、也没有 `universe`**，而函数体同时读了这两个：
+
+   ```python
+   SweepRequest(start="2024-01-01", end="2024-12-31").warmup_days
+   # AttributeError: 'SweepRequest' object has no attribute 'warmup_days'
+   ```
+
+   两个字段都由 `2b238127`（2026-08-17「依赖补全、路径配置化」）与 `d8cdbfa7` 引入／
+   删改，之后**没有任何测试覆盖这个端点**，所以缺陷活了三个多月。
+2. **股票池写死**：`codes = services.build_codes("科技TMT", True)` —— 而同一函数又用
+   `_is_etf(req.universe)` / `need_heavy=_is_etf(req.universe)` 决定面板口径。
+   即便把字段补齐，`universe` 也只影响「拿哪种面板」，不影响「买哪些票」
+   ⇒ 任何非科技TMT 的池都会变成「池 = TMT，面板 = ETF/基金」的错配，
+   而且**不报错**（面板里有行、codes 也对不上十几只，指标照样算得出来）。
+
+### 三、修复
+
+1. `SweepRequest` 补 `universe: str = "科技TMT"`、`exclude_kechuang: bool = True`、
+   `warmup_days: int | None = trading_config.WARMUP_DAYS`（默认值取主回测同一套，
+   同一页面的两个分页不该跑在不同池 / 不同预热上）；
+2. `codes` 改 `services.build_codes(req.universe, req.exclude_kechuang)`；
+3. `end` 增加 `field_validator`：空串补成今天。原因是前端该分页的默认值曾是
+   `sweep.end = ''`，而 `end: str` 是必填 ⇒ 空串**能通过校验**，要到
+   `services.load_data(end='')` / `split_windows(start, '')` 才炸（第二个静默坑，
+   同一分页）。前端同步改成 `today()` 并显式带上 `universe/warmup_days/exclude_kechuang`。
+
+### 四、为什么这一类缺陷能长期潜伏（三个观察点）
+
+1. **前端 `catch` 把 500 降级成一行文本**：`runSweep()` 的 `catch (e) { this.sweepError = e.message }`
+   ⇒ 页面看起来「功能存在、就是没数据」，不像坏掉；用户不会截图报 bug。
+2. **既有守卫只盯「引擎调用点」，不盯「端点入口」**：FB/FC 的回归是
+   「每一处 `run_backtest(...)` 必须带 `buffer_ratio`/`no_trade_band`」（AST 查
+   keyword），`sweep()` 里一个 `run_backtest` 都没有 ⇒ 结构守卫全绿。
+   **缺陷类不同**：FB/FC 是「参数没往下传」，FF 是「函数往上取了一个不存在的字段」。
+3. **同一路由族只有主路径被反复使用**：`/api/backtest`（单次回测）是日常入口，
+   `/api/sweep` 是「偶尔查一下参数稳健性」的旁路，长期没人跑 ⇒ 死代码状态。
+
+### 五、处置边界（有意不做）
+
+- **不给 `SweepRequest` 加 `amount_q` / `limit_flags`**：这两个旋钮在 `sweep()` 里
+  **从来没被读过**，不存在「接受即忽略」的空转，加字段属于新增能力，不属于修缺陷
+  （纪律 65：别把两个旋钮塞进同一次改动）。真要暴露，需同时把
+  `golden_cross_sweep` / `rolling_train_test_event` / `walk_forward_factor` 四条链路
+  的透传补齐（这些函数签名**已经**接受 `limit_flags`/`amount_q`，见 §70.84）。
+- **不动 `top_n_list` / `freq_list` 的默认值**、不动 `capital` 默认 5 万：
+  它们与主回测的差异是「扫描页给的小额默认」，不是口径缺陷。
+
+### 六、纪律
+
+- **69 「端点入口」和「引擎调用点」是两类守卫**：FB/FC 的 AST 守卫查 keyword 透传，
+  查不到 `req.<attr>` 读了一个不存在的字段。凡有 pydantic 请求模型的路由，
+  都应有一条「函数体里读到的 `req.<attr>` ⊆ `model_fields`」的结构测试
+  （本次落地为通用版，覆盖 4 个请求模型端点）。
+- **70 必填字段的「空串」不是缺失**：`end: str` 让 `''` 合法通过校验，错误被推迟到
+  下游 `load_data` / `split_windows`。凡是「前端有一个可能为空的输入」，判定要在
+  模型层做（`field_validator`），不要在 6 个调用点各写一次 `if not x`。
+- **71 端点全 500 与读数错不是一个量级**：读数错会被「多点几次」「换个窗口」掩盖，
+  500 会被当成「数据没准备好」。巡检页面族时先确认**每个分页能出数**，
+  再去读数字 —— 顺序反了会把「功能死了」误诊成「效果差」。
+
+### 七、回归
+
+`tests/test_backtest_sweep_request.py`（4 项）：
+
+1. `test_route_bodies_only_read_declared_request_fields`：**通用结构守卫** —— 扫描
+   `BacktestRequest` / `CompareRequest` / `SweepRequest` / `AttributionRequest`
+   四个端点，函数体里出现的 `req.<attr>` 必须全部在对应 `model_fields` 里
+   （修前本项直接给出 `{'warmup_days', 'universe'}`）；
+2. `test_sweep_request_declares_pool_and_warmup`：三个新字段存在，且
+   `universe` / `warmup_days` 与 `BacktestRequest` 同默认值；
+3. `test_sweep_does_not_hardcode_universe`：`sweep()` 里不许再出现字面量 `"科技TMT"`；
+4. `test_sweep_endpoint_reaches_walkforward`：monkeypatch `build_codes` /
+   `load_data` / `walk_forward_factor`，断言 `sweep(req)` 能跑到底、
+   `build_codes` 收到的是 `req.universe`、`load_data(start=...)` 等于
+   `start − warmup_days`（2024-01-01 − 400 天 = 2022-11-27）。
+
+> **未做的一次性冒烟**：真跑 `POST /api/sweep`（会触发面板加载）没在本轮执行，
+> 理由是内存红线（见 AGENTS「重型 panel 重建一律分批」）；等价覆盖已由第 4 项
+> 的行为测试提供，`AttributeError` 这一类不需要真实面板才能复现。
