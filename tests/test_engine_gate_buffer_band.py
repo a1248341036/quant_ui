@@ -176,7 +176,9 @@ def test_engine_gate_turnover_gate_derived():
     dc_on = DeliveryCriteria.from_spec({
         "candidate": {"enforce_turnover_gate": True, "turnover_thresholds_by_freq": {"daily": 0.5}}
     })
-    assert "调仓口径单边换手 <= 0.5" in dc_on.to_prompt_text()
+    # 缺陷 GR（§70.119）：判据比的是**日均**单边换手（`avg_daily_side_turnover`），
+    # 文案必须与判据同口径——修前渲染「调仓口径单边换手」，低频档会误导模型。
+    assert "回测日均单边换手 <= 0.5" in dc_on.to_prompt_text()
 
 
 def test_engine_gate_criteria_dict_includes_new_fields():
