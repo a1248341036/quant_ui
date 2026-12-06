@@ -39,6 +39,8 @@ def test_reference_caliber_comes_from_config_center():
         "exclude_st": bool(trading_config.BACKTEST_EXCLUDE_ST),
         "adjust_corporate_actions": bool(trading_config.BACKTEST_ADJUST_CORPORATE_ACTIONS),
         "bench_basis_cash": str(trading_config.BACKTEST_BENCH_BASIS_CASH),
+        # 缺陷 HF：可买板块集合的真源是 `trading_config.GATE_BOARD`（它取自 core.boards）
+        "board": str(trading_config.GATE_BOARD),
     }
     assert storage.NEW_ACCOUNT_RISK_CALIBER == storage.BACKTEST_REFERENCE_CALIBER
 
@@ -48,7 +50,8 @@ def test_reference_caliber_comes_from_config_center():
 def test_legacy_account_is_reported_as_not_comparable():
     cal = storage.risk_caliber(None)
     assert cal["matches_backtest_default"] is False
-    assert set(cal["differences"]) == {"buffer_ratio", "no_trade_band", "exclude_st"}
+    assert set(cal["differences"]) == {"buffer_ratio", "no_trade_band", "exclude_st",
+                                       "board"}
     assert cal["differences"]["no_trade_band"]["account"] == 0.0
     assert cal["differences"]["no_trade_band"]["backtest_default"] == pytest.approx(0.25)
     # GJ：历史模拟盘不剔 ST，页面/门禁剔 —— 这是最贵的那一条差异
@@ -175,7 +178,8 @@ def test_gj_explicit_false_and_open_are_values_not_missing():
     assert cal["bench_basis_cash"] == "open"
     assert cal["exclude_st"] is True
     assert set(cal["differences"]) == {"buffer_ratio", "no_trade_band",
-                                       "adjust_corporate_actions", "bench_basis_cash"}
+                                       "adjust_corporate_actions", "bench_basis_cash",
+                                       "board"}
 
 
 def test_gj_new_account_persists_buyable_set_caliber():
