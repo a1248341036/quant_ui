@@ -22942,8 +22942,13 @@ slippage 0、资本 10 万、top10 日频、`adjust_corporate_actions=True`、`e
 被引用）。所以本条**不改编 `bench` 的定义**，只是把「策略真能排上名的那个子集」也等权算一遍：
 
 1. `simulate.py`：新增 `bench_cand = np.ones(T)`，两支路同一判据
-   `elig_c & ~np.isnan(fmat[prev])`（与选股候选掩码**逐字同源**，纪律 116），
-   `start_idx` 处与 `bench` 一起归 1，结果字典新增 `"bench_candidates"`。
+   `elig_c & ~np.isnan(fmat[prev])`，`start_idx` 处与 `bench` 一起归 1，
+   结果字典新增 `"bench_candidates"`。
+   > **订正（§70.136 / 缺陷 HK）**：这里原来写的是「与选股候选掩码**逐字同源**」，
+   > **不成立**——选股候选掩码是七项与，另有三项来自流动性侧
+   > （`~isnan(am20)` / `am20 >= nanquantile(am20, amount_q)` / `turn > 0`），
+   > 本条只补了 `fmat` 那一半。§70.136 已补齐；**本节「候选基准 / 候选超额」两列的
+   > 数字是「只带 `fmat`」的旧判据读数，整列作废**（`nav`、全池基准、全池超额三列不受影响）。
 2. `result.py`：同一 `start_idx` 切片、同一归 1 兜底，新增 `"bench_candidates"` 与
    `"bench_candidates_metrics"`；拿不到就报 `None`（不拿全池值冒充，纪律 79）。
 3. `engine_gate.py`：`bench_scope_diag()` 并列报 `pool` / `candidates` / `delta_pp` /
@@ -22975,3 +22980,107 @@ slippage 0、资本 10 万、top10 日频、`adjust_corporate_actions=True`、`e
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HJ** | `core/engine/simulate.py` 的基准判据只有 `valid_close[prev] & valid_close[t]`（全池等权），而选股候选掩码是七项与（含 `~isnan(fmat[sig])`，即 `exclude_st` / `board` / `min_am20_yuan` 收窄后的可买集合）⇒ 分子可买、分母全池。板块走 `codes` 收窄时（门禁/模拟盘形态 C）量级 −0.32~−2.12pp；走分数掩码时（形态 D）−0.96~−9.70pp，**最长 3.07 年窗超额由 −3.82% 变 +0.36%（符号翻面）** | 已修（加性）：`simulate.py` 新增 `bench_candidates`（判据 `elig_c & ~isnan(fmat[prev])`，两支路同步）；`result.py` 同名序列 + `bench_candidates_metrics`（缺则 `None`）；`engine_gate.bench_scope_diag()` 并列报两套分母与 `delta_pp`，落 `diag["bench_scope_compare"]` 与 `ruler["bench_annual_candidates"/"bench_scope_delta_pp"]`；**既有 `bench`/`nav`/`metrics` 一行未动（存量读数逐位不变）**；回归 `tests/test_engine_bench_scope.py`（7 项）；复现 `artifacts\_tmp\probe_hj_engine.py`（4 窗 × 3 形态）、`probe_hj_bench_scope.py`（宽截面普查） |
+
+## §70.136 候选池基准只补了分数那一半：`am20` 分位下限与停牌从未进掩码（缺陷 HK，2026-12-09）
+
+### 一、定位
+
+HJ（§70.135）给 `bench_candidates` 的判据是
+
+```python
+_hj_mask = elig_c & ~np.isnan(fmat[prev])
+```
+
+正文写的是「与选股候选掩码**逐字同源**」。**这句话不成立**：同一段里选股候选掩码是七项与
+（`simulate.py` L265-270），其中三项**不来自 `fmat`**：
+
+```python
+& ~isnan(am20_mat[sig]) & (am20_mat[sig] >= am_thr) & (turn_mat[sig] > 0)
+```
+
+`am_thr = np.nanquantile(am20_mat[sig], amount_q)`，`amount_q` 的引擎默认是 **0.2**
+（生产门禁走 `--gate-amount-q 0`，`PROD_AMOUNT_Q=0.0`）⇒ 引擎每天还会按流动性分位再砍掉
+**五分之一名数**，而 `bench_candidates` 完全看不见这一刀。
+
+⇒ HJ 只把分母收窄了「分数那一半」（`exclude_st` / 分数载体上的 `board` / `min_am20_yuan`），
+流动性那一半（`amount_q` 分位下限、`am20` 缺失、`turn>0` 停牌）**照旧全在分母里**。
+这正是纪律 126 问的那个问题的第三个答案：同一个「收窄可买集合」的开关族里，
+`amount_q` 与 `exclude_st` **对分母的作用方向相反**（下节实测），用一个 `delta_pp` 概括不了。
+
+### 二、修复：单一实现 + 两条支路共用同一个阈值（纪律 116）
+
+`core/engine/simulate.py` 新增模块级 `_liquidity_buyable(am_row, turn_row, amount_q)`，
+返回 `(mask, thr)`：
+
+```python
+finite = am_row[~np.isnan(am_row)]
+thr = float(np.nanquantile(am_row, amount_q)) if finite.size else float("nan")
+mask = ~np.isnan(am_row) & (turn_row > 0)
+if not np.isnan(thr):
+    mask &= am_row >= thr
+```
+
+1. `bench_candidates` 的掩码改成 `elig_c & ~np.isnan(fmat[prev]) & _liq_mask`（现金支路）、
+   `elig & ~np.isnan(fmat[prev]) & _liq_mask`（权重支路）；
+2. 选股块**不再自己算分位**——它此前有一份 `np.nanquantile(am_vals, amount_q)` 副本，
+   现在直接用 `_am_thr_prev`（全文件 `np.nanquantile(` 只剩 **1 处**，回归钉住）；
+3. **刻意不收进去的三项**（写进 docstring）：`valid_open[t]` / `limit_up[t]` 是**同日执行**
+   约束（`bench` 也不带，方向已知偏乐观，§70.44），`adx_filter` 是择时门，
+   `min_am20_yuan` 已经在 `fmat` 里变成 NaN 了。
+
+`bench` / `nav` / `metrics` / `bench_metrics` **一行未动**，`bench_candidates` 是本轮新加、
+未发布的字段 ⇒ 旧 `report.json` 不受影响。
+
+### 三、四窗读数：两个分量**符号相反**
+
+`artifacts\_tmp\probe_hk_candidate_bench.py`（同 HJ 的面板/分数/band，只多跑一个 `amount_q` 臂）。
+全部是**基准侧**量（掩码只看 `am20`/`turn`/`fmat`，与组合无关）⇒ 可以跨 `amount_q` 直接比：
+
+| 窗口 | 臂 | `nav`（守卫） | 全池基准 | 候选(q=0) | Δ(q=0) | 候选(q=0.2) | Δ(q=0.2) | 其中 `amount_q` 分量 |
+|---|---|---|---|---|---|---|---|---|
+| 2024H2 | A 全池可买 | +71.90% | 59.88 | 66.82 | **+6.94pp** | 60.63 | +0.74pp | **−6.19pp** |
+| 2024H2 | C 主板可买 | +67.98% | 53.81 | 58.63 | **+4.82pp** | 51.70 | −2.11pp | **−6.93pp** |
+| 2023-05~2025-04 | A | +9.47% | 4.39 | 5.09 | +0.70pp | 0.46 | −3.92pp | −4.63pp |
+| 2023-05~2025-04 | C | +6.73% | 3.75 | 4.05 | +0.30pp | −0.85 | −4.60pp | −4.89pp |
+| 2024-07~2026-06 | A | +41.27% | 35.42 | 37.00 | +1.58pp | 33.34 | −2.08pp | −3.66pp |
+| 2024-07~2026-06 | C | +36.12% | 26.59 | 27.47 | +0.88pp | 23.50 | −3.09pp | −3.97pp |
+| 2023-05~2026-06 | A | +14.47% | 13.34 | 13.85 | +0.51pp | 10.37 | −2.96pp | −3.48pp |
+| 2023-05~2026-06 | C | +9.52% | 9.52 | 9.66 | +0.15pp | 5.92 | −3.60pp | −3.74pp |
+
+**口径守卫两条，都过**：①`nav` 列与 §70.135 表**逐位相同**（+71.90/+67.98、+9.47/+6.73、
++41.27/+36.12、+14.47/+9.52）⇒ 只动了基准侧；②`bench` 不含 `amount_q`，两臂 `pool` 年化差
+**0.000e+00**（四窗八格）。
+
+读法：
+
+- **`am20` 缺失 + `turn>0` 这一档把候选基准抬高**：q=0 下 **8/8 为正、+0.15~+6.94pp**。
+  被剔掉的是「窗口内不足 20 个交易日成交」的名字（新股、长停），它们在 2024H2 这种反弹窗口里
+  等权收益显著低于老票。⇒ HJ 表里「候选基准」列（−1.74~−0.22pp）**整列作废**：
+  那是「只带 `fmat`」的读数，符号是反的。HJ 的 `nav` / 全池基准 / 全池超额三列**不受影响**。
+- **`amount_q` 这一档把候选基准压低**：**8/8 为负、−3.48~−6.93pp**，四窗同号、量级最大。
+  机制：剔掉的是流动性最差的那 20%——它们正是池等权的高 β 尾部。
+- **合起来的方向由 `amount_q` 决定**：生产门禁口径（`--gate-amount-q 0`）下候选基准**高于**全池
+  ⇒ 真实超额比 §70.135 记的**更低**；引擎默认 0.2 下候选基准**低于**全池 ⇒ 超额被高估。
+  两条都不是「修正后变好」，是「口径差多少要说清楚」。
+
+### 四、口径名随读数走（纪律 79）
+
+`bench_scope_diag()` 的返回字典与 `ruler` 各增一个
+`candidates_scope = "fmat_nan+am20_nonnan+turn_gt0+amount_q"`
+（`ruler["bench_candidates_scope"]`）。判据改过了，**存量 run 的 `bench_annual_candidates`
+是旧判据的读数**；没有这个标签，rollup 时两张表会被当成同一把尺子直接相减。
+
+### 五、纪律
+
+- **128**：**「逐字同源」是断言，要能被 grep 证伪。** 凡在注释/文档里写「与 X 同源」，
+  必须同时钉住 X 的**判据清单**（本条是七项与），否则下一次改动只会补上写的人记得的那几项。
+  机械判据：`grep -c np.nanquantile(` 全文件应为 1，`_liquidity_buyable(` 的调用点应为 2。
+- **129**：**同族开关必须逐个答「分母是不是也跟着动」，不能合并成一个 `delta_pp`。**
+  `exclude_st` / 分数载体上的 `board` / `min_am20_yuan` 把分母抬高，`amount_q` 把分母压低，
+  合成值可以任意符号；报「候选基准比全池差多少」必须同时报 `amount_q` 取值。
+
+### 六、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HK** | HJ 的 `bench_candidates` 判据只有 `elig_c & ~isnan(fmat[prev])`，漏了引擎自己的流动性收窄（`~isnan(am20)`、`am20 >= nanquantile(am20, amount_q)`、`turn > 0`），而 `amount_q` 引擎默认 0.2 ⇒ 「分母」只收到分数那一半。四窗实测两个分量**符号相反**：`am20/turn` 一档 +0.15~+6.94pp（8/8 正），`amount_q` 一档 −3.48~−6.93pp（8/8 负）；生产口径（q=0）下候选基准高于全池 ⇒ §70.135 表的「候选基准 / 候选超额」两列作废（`nav`、全池基准、全池超额不受影响） | 已修：`simulate.py` 新增 `_liquidity_buyable()` 单一实现（判据 116），两条支路的 `bench_candidates` 与选股块共用同一 `am_thr`（`np.nanquantile(` 全文件只剩 1 处）；**刻意不含** 同日执行约束与择时门（写进 docstring）；`bench`/`nav`/`metrics` 一行未动；`bench_scope_diag()` 与 `ruler` 增 `candidates_scope` 标签（纪律 79）；回归 `tests/test_engine_candidate_bench_liquidity.py`（7 项）；复现 `artifacts\_tmp\probe_hk_candidate_bench.py`（4 窗 × 2 臂 × `amount_q` {0, 0.2}） |
