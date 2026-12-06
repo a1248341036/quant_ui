@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .industry import lookup_industry
+
 
 # ---------- 暴露矩阵 ----------
 
@@ -92,7 +94,11 @@ def build_exposures(
 
     names = list(style_names)
     if industry_map and codes:
-        ind_arr = np.array([industry_map.get(str(c), "其他") for c in codes])
+        # 键空间容忍全码/6 位（缺陷 FE：调用方字典键是 6 位、这里 codes 是
+        # `000001.SZ`，直接 dict.get 命中率 0.0% ⇒ 全池并成一格「其他」，
+        # 行业哑变量退化成常数项、risk_neutral 只剩风格中性）。
+        ind_arr = np.array([
+            (lookup_industry(industry_map, c) or "其他") for c in codes])
         inds = sorted({str(i) for i in ind_arr})
         ref = inds[0]
         ind_names = [f"ind_{i}" for i in inds if i != ref]

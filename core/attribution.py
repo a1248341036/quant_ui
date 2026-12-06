@@ -29,7 +29,7 @@ import sys
 import numpy as np
 import pandas as pd
 
-
+from .industry import lookup_industry
 
 def _month_edges(dates: pd.DatetimeIndex) -> list[tuple[pd.Timestamp, list[int]]]:
     """按自然月分组：返回 (month_start, 月内索引列表)。"""
@@ -98,7 +98,11 @@ def brinson_attribution(
     if adjf is not None:
         adjf_mat = adjf.reindex(index=dates, columns=cols).ffill().to_numpy(dtype=float)
 
-    industries = sorted({industry_map.get(c, "其他") for c in cols})
+    # 行业键空间容忍全码/6 位（缺陷 FE）：归因拿到的权重历史代码是 `000001.SZ`，
+    # 而 `backend.services.get_industry_map()` 的键是 6 位 ⇒ 直接 dict.get 会
+    # 把整张归因表并成一行「其他」。
+    _ind_of = {c: (lookup_industry(industry_map, c) or "其他") for c in cols}
+    industries = sorted(set(_ind_of.values()))
     detail_rows: list[dict] = []
     # 该行是否至少有一只票有有效价（数据缺失日整行 NaN）：区间的两端只取有价的日子，
     # 否则「月初头两天全池无数据」会把整月吞掉。
@@ -133,8 +137,7 @@ def brinson_attribution(
         bench_weights[valid] = 1.0 / n_valid
 
         for ind in industries:
-            members = [col_idx[c] for c in cols
-                       if industry_map.get(c, "其他") == ind]
+            members = [col_idx[c] for c in cols if _ind_of[c] == ind]
             if not members:
                 continue
             # 组合行业权重 / 收益

@@ -9,6 +9,8 @@ import pandas as pd
 from .factors import _compute_adx, _compute_atr
 from .. import trading_config
 from ..assets import STOCK_PROFILE
+from ..industry import (INDUSTRY_COVERAGE_WARN, coverage,
+                        resolve_industry_map)
 from ..limit import build_limit_flags
 from ..selection import PortfolioBuilder, SelectionPolicy
 
@@ -195,6 +197,27 @@ def _prepare_backtest(cfg) -> dict:
     if low is not None:
         low = low.reindex(columns=close.columns)
     codes_used = close.columns.tolist()
+
+    # ── 行业字典解析（缺陷 FE）──
+    # 只有在真的要用行业信息时才解析（默认路径 industry_cap=None、
+    # industry_neutral=False、risk_neutral=False ⇒ 零成本、零告警）。
+    #
+    # 修前：`industry_map = cfg.industry_map` 直接用调用方字典，而调用方给的是
+    # `backend.services.get_industry_map()`——键是 6 位、只覆盖科技 TMT 池 185 只，
+    # 引擎面板的 code 是 `000001.SZ` ⇒ **命中率 0.0%**，每个票都落到 `"?"` 一个桶
+    # ⇒ `industry_cap=2` 退化成「全组合最多 2 只」（实测名数 9.94→2.00、
+    # 年化 −56.08pp），`industry_neutral` 退化成市场中性。
+    # 正解不是修那个 6 位字典（它本来就只有 TMT 池），而是**面板自己带着行业列**
+    # （`industry_sw_l1`，实测覆盖 100%、31 个申万一级行业）——与缺陷 ED 的
+    # `is_st` 同构：源面板里有、转换层/引擎没接。
+    if industry_map or industry_cap or industry_neutral or risk_neutral:
+        industry_map = resolve_industry_map(industry_map, sub, codes_used)
+        cov = coverage(industry_map, codes_used)
+        if (industry_cap or industry_neutral or risk_neutral) \
+                and cov < INDUSTRY_COVERAGE_WARN:
+            print(f"警告: 行业字典只覆盖可选池 {cov:.1%}（{len(codes_used)} 只），"
+                  f"industry_cap / industry_neutral 会近似失效"
+                  f"（缺陷 FE：先查面板 industry_sw_l1 列）", file=sys.stderr)
 
     # ── 除权除息比值矩阵（缺陷 EC 正解）──
     # 面板 close 是**未复权**原始价，adjfactor 是后复权因子（adj_close = close×adjfactor），

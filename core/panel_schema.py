@@ -57,7 +57,7 @@ ENGINE_PANEL_SPEC = PanelSpec(
     name="engine",
     required_columns=("date", "code", "open", "close", "turnover", "amount",
                       "turn20", "am20"),
-    optional_columns=("high", "low", "volume", "is_st", "adjfactor"),
+    optional_columns=("high", "low", "volume", "is_st", "adjfactor", "industry"),
     index=("date", "code"),
     units={"open": "元", "close": "元", "high": "元", "low": "元",
            "amount": "元", "am20": "元",
@@ -165,4 +165,13 @@ def alpha_panel_to_engine_frame(
     for opt in ("is_st", "adjfactor"):
         if opt in df.columns:
             out[opt] = pd.to_numeric(df[opt], errors="coerce").to_numpy()
+    # 行业列（缺陷 FE）：CNE 面板的 `industry_sw_l1` 覆盖率实测 100%（31 个申万
+    # 一级行业），是 `industry_cap` / `industry_neutral` / `risk_neutral` 的**唯一
+    # 可信素材**；修前转换层不带走它，调用方只能拿 `backend.services` 那个 6 位、
+    # 只覆盖科技 TMT 池 185 只的字典 ⇒ 命中率 0.0%，每个票都落进 `"?"` 一个桶，
+    # `industry_cap=2` 退化成「全组合最多 2 只」。列名在引擎侧统一成 `industry`。
+    for opt in ("industry_sw_l1", "industry_l1", "industry"):
+        if opt in df.columns:
+            out["industry"] = df[opt].astype("object").to_numpy()
+            break
     return out

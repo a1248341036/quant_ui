@@ -10,11 +10,13 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 
+from .industry import lookup_industry
 from .portfolio import portfolio_vol
 
 
@@ -115,6 +117,8 @@ class PortfolioBuilder:
     # 这是执行期旁路信息，不参与选股决策，故不改 build_targets 返回值签名
     # （避免破坏既有调用方与测试）。
     last_ordered: list[int] = field(default_factory=list, init=False, repr=False, compare=False)
+    # 「行业字典查不到」只告警一次（每次回测成千上万个调仓日，逐日打印会淹掉日志）。
+    _unknown_industry_warned: bool = field(default=False, init=False, repr=False, compare=False)
 
     def rank_select(
         self,
@@ -156,20 +160,36 @@ class PortfolioBuilder:
         只做门控 + 排序，不看行业上限，于是 ``reject_fallback`` 一旦打开，
         被拒单顺延进来的名字可以把行业上限顶穿（缺陷 FD，§70.81）。
         未配置上限时原样返回（保持旧行为逐位不变）。
+
+        **行业未知的代码不占任何行业额度**（缺陷 FE，§70.82）：修前它们全被塞进
+        ``"?"`` 一个桶，字典键空间对不上时（实测命中率 0.0%）``cap=2`` 就退化成
+        「全组合最多 2 只」。行业未知 = **该票的行业约束无从判断**，正确处置是
+        「不限制它」，而不是「把它当成一个巨型行业」。覆盖率不足由 ``prepare``
+        与下面的告警各自留痕，不靠改变选股行为来"修数据"。
         """
         if not (self.industry_cap and self.industry_map):
             return list(ordered)
         cap = int(self.industry_cap)
         out: list[int] = []
         counts: dict[str, int] = {}
+        unknown = 0
         for k in ordered:
-            industry = self.industry_map.get(str(self.codes[k]), "?")
-            if counts.get(industry, 0) >= cap:
-                continue
-            counts[industry] = counts.get(industry, 0) + 1
-            out.append(k)
+            industry = lookup_industry(self.industry_map, self.codes[k])
+            if industry is None:
+                unknown += 1
+                out.append(k)
+            else:
+                if counts.get(industry, 0) >= cap:
+                    continue
+                counts[industry] = counts.get(industry, 0) + 1
+                out.append(k)
             if limit_count is not None and len(out) >= limit_count:
                 break
+        if unknown and not self._unknown_industry_warned:
+            self._unknown_industry_warned = True
+            print(f"警告: {unknown}/{len(ordered)} 只候选查不到行业，"
+                  f"industry_cap 对这些票不生效"
+                  f"（缺陷 FE：行业字典键空间/覆盖率不匹配）", file=sys.stderr)
         return out
 
     @staticmethod

@@ -23,9 +23,9 @@ from core.data import (data_status, load_etf, load_etf_panel, load_fund,
                        load_tech, load_universe)
 from core.run_log import finish_run, start_run
 from core.updater import refresh_all
-from core.store import (ETF_FILE, ETF_PANEL_FILE, FUND_FILE, FUND_NAV_FILE,
-                        FUND_PANEL_FILE, INDEX_FILE, PANEL_FILE, TECH_FILE,
-                        UNIVERSE_FILE, normalize_universe)
+from core.store import (DATA_DIR, ETF_FILE, ETF_PANEL_FILE, FUND_FILE,
+                        FUND_NAV_FILE, FUND_PANEL_FILE, INDEX_FILE, PANEL_FILE,
+                        TECH_FILE, UNIVERSE_FILE, normalize_universe)
 
 
 DATA_CACHE: dict[tuple, dict] = {}
@@ -171,11 +171,69 @@ def get_fund_name_map() -> dict[str, str]:
 
 
 def get_industry_map() -> dict[str, str]:
-    """股票代码 -> 申万行业（来自科技TMT缓存表，科技池全覆盖）。"""
-    data = load_data(need_panel=False, need_heavy=False)
-    tech = data["tech"]
-    return {str(c).zfill(6): str(ind)
-            for c, ind in zip(tech["code"], tech["industry"])}
+    """股票代码 -> 行业（全市场优先，科技池兜底）。
+
+    **口径（缺陷 FE，§70.82）**：修前这里只返回 ``data/stock/tech.csv`` 的行业，
+    那是**科技 TMT 池 185 只**——而 UI 回测的可选池是 1800 只全市场 ⇒ 行业字典
+    只覆盖 **3.5%**，其余全部落进 ``"?"`` 一个桶：``industry_cap=2`` 退化成
+    「全组合最多 2 只」，``industry_neutral`` 退化成市场中性，Brinson 归因并成
+    一行「其他」。同一份字典的键还是 6 位，而引擎面板代码是 ``000001.SZ``，
+    α 链路命中率实测 **0.0%**（探针 ``probe_fe_industry_map.py``）。
+
+    现在按「覆盖全 + 键空间一致」两条件选素材：
+
+    1. ``data/pg_parquet/stock_basic.parquet``（``ts_code`` / ``industry``，
+       实测 5546 只、110 个细分行业、对 universe 覆盖 **100%**）——主源，
+       键是带后缀的 ``000001.SZ``，与引擎代码空间一致；
+    2. ``data/stock/tech.csv``（6 位键、185 只）——兜底/补齐，
+       主源缺失该代码时才用。
+
+    两种键形态都写进同一个字典（全码 + 6 位），查询侧统一走
+    ``core.industry.lookup_industry``，不要求调用方知道键空间。
+    """
+    mapping: dict[str, str] = {}
+    basic = _load_stock_basic_industry()
+    for code, ind in basic.items():
+        mapping[code] = ind
+        mapping.setdefault(code[:6], ind)
+    try:
+        data = load_data(need_panel=False, need_heavy=False)
+        tech = data.get("tech")
+    except Exception:  # noqa: BLE001 —— 兜底源不可用不影响主源
+        tech = None
+    if tech is not None and len(tech) and "industry" in tech:
+        for c, ind in zip(tech["code"], tech["industry"]):
+            if not ind or pd.isna(ind):
+                continue
+            mapping.setdefault(str(c).zfill(6), str(ind))
+    return mapping
+
+
+# Tushare 基础信息表：全市场行业（`ts_code` 带交易所后缀、`industry` 为细分行业）。
+# 键不写死路径，按「数据目录 → 仓库根 → 上一层仓库根」依次探测，与
+# `core/data/panel.py::_backfill_is_st` 的缓存探测同一套顺序（纪律㊻）。
+STOCK_BASIC_RELATIVE = "pg_parquet/stock_basic.parquet"
+
+
+def _load_stock_basic_industry() -> dict[str, str]:
+    """从本地 ``stock_basic.parquet`` 读 ``{ts_code: industry}``；不可用返回空。"""
+    roots = []
+    env_root = os.getenv("QUANT_UI_DATA_DIR") or os.getenv("QUANT_UI_DATA")
+    if env_root:
+        roots.append(Path(env_root))
+    roots.extend([Path(DATA_DIR), ROOT / "data", ROOT.parent.parent / "data"])
+    for root in roots:
+        path = Path(root) / STOCK_BASIC_RELATIVE
+        if not path.exists():
+            continue
+        try:
+            frame = pd.read_parquet(path, columns=["ts_code", "industry"])
+        except Exception:  # noqa: BLE001 —— 坏文件等同缺文件，落到下一个根
+            continue
+        frame = frame.dropna(subset=["industry"])
+        return {str(c): str(i) for c, i in zip(frame["ts_code"], frame["industry"])
+                if str(c).strip() and str(i).strip()}
+    return {}
 
 
 def build_codes(universe: str, exclude_kechuang: bool,

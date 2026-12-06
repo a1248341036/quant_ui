@@ -1,6 +1,8 @@
 """阶段 2 因子矩阵：财务帧、因子构建、pred 注入、composite 与中性化。"""
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pandas as pd
 
@@ -10,6 +12,7 @@ from .factors import (
     _ensure_ma_cross_factor,
     build_composite_factor,
 )
+from ..industry import lookup_industry
 from ..screener import screen_factors, ScreenerConfig
 
 
@@ -188,9 +191,18 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
             quality = factor_quality(fmat_frame, close, horizon=20, groups=5,
                                      min_n=10, adjfactor=adjf)
     elif industry_neutral and industry_map:
-        ind_arr = np.array([industry_map.get(str(c), "?") for c in codes_used])
+        # 键空间容忍全码/6 位（缺陷 FE）。查不到行业的票**不参与组内去均值**：
+        # 修前它们全落进 `"?"` 一个桶（调用方字典命中率 0.0% 时就是全池），
+        # 于是「行业中性化」静默退化成「市场中性化」——看起来做了中性化、
+        # 实际上换掉的是另一个因子。降级必须可见。
+        ind_arr = np.array([lookup_industry(industry_map, c) for c in codes_used],
+                           dtype=object)
+        known = np.array([v is not None for v in ind_arr])
+        if not known.all():
+            print(f"警告: {int((~known).sum())}/{len(known)} 只票查不到行业，"
+                  f"industry_neutral 对这些票不生效（缺陷 FE）", file=sys.stderr)
         raw_fmat = np.array(fmat, dtype=float, copy=True)
-        for ind in np.unique(ind_arr):
+        for ind in {v for v in ind_arr if v is not None}:
             mask = ind_arr == ind
             if mask.sum() == 0:
                 continue
