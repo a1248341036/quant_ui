@@ -18204,3 +18204,97 @@ def sweep(req: SweepRequest):
 > **未做的一次性冒烟**：真跑 `POST /api/sweep`（会触发面板加载）没在本轮执行，
 > 理由是内存红线（见 AGENTS「重型 panel 重建一律分批」）；等价覆盖已由第 4 项
 > 的行为测试提供，`AttributeError` 这一类不需要真实面板才能复现。
+
+---
+
+## §70.84 事件引擎旋钮审计：22 个形参全部被消费；sweep 事件族是「能力缺口」不是空转（2026-12-06）
+
+**结论先行**：`run_event_backtest` 的 22 个形参**没有一个是死旋钮**（每个形参在函数体内
+至少被引用 1 次）；事件族三条 walkforward 函数**签名里本来就带** `limit_flags` / `amount_q`
+并逐层透传。真正的缺口在**端点**：`SweepRequest` 没有这两个字段 ⇒ 「参数稳健性」页的
+`event` / `rolling_event` 两个模式**永远按引擎默认** `amount_q=0.2` / `limit_flags=True` 跑。
+这不是「接受即忽略」（端点 grep 命中 0），是**能力缺口**——想扫这两个旋钮只能走脚本。
+本节**不改变任何净值数字**，纯粹是把 §70.83 的前向引用补齐并留下审计方法。
+
+### 一、起因与判据
+
+FB/FC/FF 三次栽在同一个原型上（参数**有值** ≠ 参数**生效**）：FB 是请求模型缺字段、
+FC 是 walkforward 少了形参、FF 是端点读了不存在的字段。三者共同点是「读代码看不出来」，
+只有跑 A/B 或读 `model_fields` 才暴露。于是对事件族做一次**全旋钮横扫**。
+
+判据沿用纪律 63，但换一个不需要跑回测的静态版本：
+
+- 取 `inspect.signature(fn)` 的形参列表，用 `re.findall(r"\b<name>\b", inspect.getsource(fn))`
+  数它在**函数体内**的出现次数；
+- 出现次数 == 1（只有签名那一行）= **死旋钮**，该参数进了日志、进了 `save_run`、
+  就是不改变任何结果；
+- 出现次数 ≥ 2 只能证明「被读到了」，**不证明「读到的值影响结果」**——后者仍需 A/B。
+  本节因此只下「不是死旋钮」的结论，不下「生效」的结论。
+
+### 二、读数：`run_event_backtest`（`core/event_engine/runner.py:58`）
+
+| 形参 | 引用次数 | 形参 | 引用次数 |
+|---|---|---|---|
+| panel | 3 | warmup_days | 5 |
+| codes | 3 | amount_q | 3 |
+| strategy_class | 2 | limit_flags | 2 |
+| start | 2 | slippage_bps | 3 |
+| end | 2 | max_participation | 4 |
+| capital | 9 | short_rate | 5 |
+| buy_cost | 7 | min_commission | 3 |
+| sell_cost | 7 | buy_tax | 3 |
+| lot_size | 4 | sell_tax | 3 |
+| execution_profile | 2 | bench_basis | 5 |
+| adjust_corporate_actions | 3 | progress | 6 |
+
+22 个形参，最低 2 次，**没有一个是死旋钮**。三个最容易出问题的执行类旋钮都被真正消费：
+`amount_q` 3 次、`limit_flags` 2 次、`max_participation` 4 次；EC（§70.52）加进来的
+`adjust_corporate_actions` 3 次、EJ（§70.62）加进来的 `bench_basis` 5 次，都已接线。
+
+### 三、事件族透传链（引擎层不是缺口）
+
+| 函数 | 位置 | limit_flags | amount_q |
+|---|---|---|---|
+| `walk_forward_event` | `core/walkforward.py:54` | 有（默认 True） | 有（默认 AMOUNT_Q） |
+| `golden_cross_sweep` | `core/walkforward.py:314` | 有 | 有 |
+| `rolling_train_test_event` | `core/walkforward.py:230` | 有 | 有 |
+
+⇒ 想要「不同 `amount_q` 下的金叉稳健性」，在脚本里直接传即可，引擎与 walkforward 两层
+都通。缺口只在 HTTP 端点这一层。
+
+### 四、端点缺口与「有意不适用」
+
+- **缺的两个**：`SweepRequest.model_fields` 实测 16 键（FF 修复后），
+  **不含** `amount_q` / `limit_flags`。四个模式（event / rolling_event / rolling / factor）
+  共用同一个请求模型，因此只有后两个模式能通过 `top_n_list` / `freq_list` 间接调参，
+  事件两个模式的执行螺旋钮**不可从页面配置**。
+  处置：**本次不加**（§70.83 五已说明——新增能力不属于修缺陷，且纪律 65 要求一次只动一件事）。
+- **反过来：接受但不生效的两个**。FC（§70.80）给 `SweepRequest` 补了
+  `buffer_ratio` / `no_trade_band`，但 `sweep()` 只在 `rolling` / `factor` 两个分支里把它们
+  传给 walkforward；`event` / `rolling_event` 分支不传，而 `walk_forward_event` /
+  `golden_cross_sweep` **签名里也没有这两个参数**。这是**有意的语义**：事件策略
+  （金叉）自己决定买卖时点，不存在「当期 top-N 名单」这个对象，缓冲位与免调带
+  无所依附（同 FB 对 `lab_runner` / `qweave_runner` 的处置）。
+  ⇒ 记为「字段在该模式下无意义」，**不删字段**（同一模型服务四个模式，删了前端另外两个
+  分页会直接 422）；判读事件族读数时**不要**把这两个值当成「已按 0.50 / 0.25 跑」。
+- 事件族与 top-N 族的其余差异都属设计选择，不是缺陷：事件族没有 `reject_fallback`
+  顺延、没有 `weight_band`、没有 `position_scale`。
+
+### 五、纪律
+
+- **72 「引擎签名接受」与「端点暴露」是两层**：审计一个旋钮能不能从页面扫到，要一路
+  grep 到**请求模型**。停在签名层会得出反向结论——本节如果只看到
+  `walk_forward_event(amount_q=...)`，就会误报「sweep 已支持 amount_q」。
+  反向的同型错误是 FB 那种「只改引擎默认值、调用点不传参」（纪律 59）。
+- **73 死旋钮可以用静态引用计数先筛一遍**：`refs == 1` 必然空转，先扫掉这一类
+  （成本 1 秒），再对 `refs ≥ 2` 的做 A/B。两段顺序不能反——FB/FD 都是「参数进了日志
+  和归档、读数逐位相同」，先看引用计数能省掉大量无意义的回测。
+  但**`refs ≥ 2` 不等于生效**：FD 的 `industry_cap` 在 `build_targets` 里也「被读到」，
+  真正的问题是它读到的队列不是实际下单队列。
+
+### 六、复现
+
+`artifacts\_tmp\audit_dead_params.py`（形参引用计数横扫，同时覆盖
+`run_backtest` / `run_fund_backtest` / `run_event_backtest` 与 walkforward 六函数）。
+本节全部读数由它 + `git show HEAD:backend/routers/backtest.py` 的 `model_fields`
+对账得出，未加载任何面板。
