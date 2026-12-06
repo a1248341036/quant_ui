@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**181 个缺陷编号**、**24 条复核问**。
+当前收录：**182 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -202,6 +202,7 @@
 | **HE** | 因子库/研究总结的组合层四项指标里，「换手」在 engine_gate 口径下没有对应物：run_engine_gate 的换手落在同级 diagnostics，而读侧只查 metrics ⇒ 131/152（86.2%）候选行出现「超额＝引擎组合净值、换手＝十分位组内宽截面」的混表（纪律 91）；存量 133 条 engine_gate_diagnostics 覆盖 0，无法回填 | 已修：_PV_CALIBER_FIELDS["engine_gate"] 登记 turnover_alt="engine_gate_diagnostics"（键名从 ENGINE_TURNOVER_CALIBERS 派生，不手写第二份）+ _portfolio_caliber_blocks 增加同级字典解析；写侧键名由 _gate_caliber_patch 产物在单测里钉死；缺 diagnostics 时回落仍带来源标签；回归 tests/test_portfolio_view_turnover_caliber.py（7 项，含 0.0 是值、两种嵌套形态） | [:L22669](alphaagent_effect_diagnosis_20261203.md#L22669) |
 | **HF** | 交付门禁自 HD 起默认 GATE_BOARD="main"，而模拟盘执行的生产分数通道（predict_ml_composite → pred_demo.parquet → paper 因子回放）两个环节都不过滤板块：pred_demo 最后一日 2,077 只里 435 只非主板（20.9%）、区间并集 739 只（25.1%）⇒ 门禁读数与模拟盘净值不是同一个可买集合，且差的这批是 20% 涨跌停带 | ≥2（判据是「参数生效」，不是「改完更好」）；回归 tests/test_pred_board_caliber.py（11 项） | [:L22767](alphaagent_effect_diagnosis_20261203.md#L22767) |
 | **HI** | 模拟盘 DEFAULT_RISK["amount_q"] 与回测页默认都是 trading_config.AMOUNT_Q=0.2，而生产 ML 门禁按 AGENTS 定调用 --gate-amount-q 0（该 flag 默认 None）；predict_ml_composite 三个掩码里没有流动性过滤 ⇒ pred_demo 保留着低流动性尾部，模拟盘每天把模型 top10 里那一档剔掉（2025 截面：保留域 top10 与全序 top10 重合 0/10、头名第 11 名），而 PAPER_CALIBER_KEYS 无此键 ⇒ 差异结构性不可见 | ≥2（判据是口径可见性，不是改完更好）；回归 tests/test_paper_amount_q_caliber.py（13 项） | [:L22872](alphaagent_effect_diagnosis_20261203.md#L22872) |
+| **HJ** | core/engine/simulate.py 的基准判据只有 valid_close[prev] & valid_close[t]（全池等权），而选股候选掩码是七项与（含 ~isnan(fmat[sig])，即 exclude_st / board / min_am20_yuan 收窄后的可买集合）⇒ 分子可买、分母全池。板块走 codes 收窄时（门禁/模拟盘形态 C）量级 −0.32~−2.12pp；走分数掩码时（形态 D）−0.96~−9.70pp，最长 3.07 年窗超额由 −3.82% 变 +0.36%（符号翻面） | 已修（加性）：simulate.py 新增 bench_candidates（判据 elig_c & ~isnan(fmat[prev])，两支路同步）；result.py 同名序列 + bench_candidates_metrics（缺则 None）；engine_gate.bench_scope_diag() 并列报两套分母与 delta_pp，落 diag["bench_scope_compare"] 与 ruler["bench_annual_candidates"/"bench_scope_delta_pp"]；既有 bench/nav/metrics 一行未动（存量读数逐位不变）；回归 tests/test_engine_bench_scope.py（7 项）；复现 artifacts\_tmp\probe_hj_engine.py（4 窗 × 3 形态）、probe_hj_bench_scope.py（宽截面普查） | [:L22977](alphaagent_effect_diagnosis_20261203.md#L22977) |
 
 ## 复核清单（§36.7）
 

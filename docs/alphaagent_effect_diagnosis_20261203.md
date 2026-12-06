@@ -22870,3 +22870,108 @@ A = 模拟盘/页面口径（0.2）、B = 生产门禁口径（0.0）：
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HI** | 模拟盘 `DEFAULT_RISK["amount_q"]` 与回测页默认都是 `trading_config.AMOUNT_Q=0.2`，而生产 ML 门禁按 AGENTS 定调用 `--gate-amount-q 0`（该 flag 默认 `None`）；`predict_ml_composite` 三个掩码里**没有流动性过滤** ⇒ `pred_demo` 保留着低流动性尾部，模拟盘每天把模型 top10 里那一档剔掉（2025 截面：保留域 top10 与全序 top10 重合 **0/10**、头名第 **11** 名），而 `PAPER_CALIBER_KEYS` 无此键 ⇒ 差异结构性不可见 | 已修：`trading_config.PROD_AMOUNT_Q=0.0`（真源）+ `PAPER_CALIBER_KEYS`/`BACKTEST_REFERENCE_CALIBER` 登记 `amount_q`（存量读数逐位不变）+ 新增 `PROD_REFERENCE_CALIBER` 与 `risk_caliber()` 的 `prod_differences`/`matches_prod_caliber`（两套参照分开报）+ `rebalance` 改读 `caliber["amount_q"]` 并与生产口径不一致时告警；四窗 Δ超额 −14.73~+16.75pp、0/4 `|t|≥2`（判据是口径可见性，不是改完更好）；回归 `tests/test_paper_amount_q_caliber.py`（13 项） |
+
+## §70.135 超额的分子可买、分母全池：基准从不看可买集合（缺陷 HJ，2026-12-09）
+
+### 一、定位
+
+`core/engine/simulate.py` 的基准只有一处判据（现金支路 L246-247、权重支路 L463-464）：
+
+```python
+elig_c = valid_close[prev] & valid_close[t]          # 只问「有没有收盘价」
+bench_ret = float(np.nanmean(np.where(elig_c, c2c[t], np.nan)))
+```
+
+同一段代码里**选股的候选掩码**却是七项与（L265-270）：
+
+```python
+valid = valid_close[sig] & valid_open[t] & ~isnan(fmat[sig]) & ~isnan(turn_mat[sig]) \
+      & ~isnan(am20_mat[sig]) & (am20_mat[sig] >= am_thr) & (turn_mat[sig] > 0)
+```
+
+`fmat` 里的 NaN 来自三条已改默认的可买集合收窄：`exclude_st=True`（GG，§70.109）、
+`board`（HD，§70.131，**只在 `codes` 上生效**）、`min_am20_yuan`（脚本层把分数掩成 NaN）。
+于是同一段回测里**分子只算买得到的票、分母算全市场**，超额被这个差系统性地读歪。
+
+三种调用形态必须分开说，因为**收窄载体不同、分母是否跟着动也不同**：
+
+| 形态 | 怎么收窄 | 分母（`bench`）是否同步 | 谁在用 |
+|---|---|---|---|
+| A 不缩 | 只 `exclude_st` + `min_am20_yuan` | 否（只差 ST + 低流动性尾部） | 直接调引擎的探针 |
+| C 缩 `codes` | `boards_mod.filter_codes(codes, board)` | **是**（`codes` 就是分母的域） | `engine_gate`（`_filter_codes_by_board`，§70.131）、`core/paper/rebalance.py:391` |
+| D 缩分数 | 把分数矩阵按板块掩成 NaN，`codes` 仍给全池 | **否** | `scripts/predict_ml_composite.py` 的 `_apply_board_mask` 一族、多数诊断探针 |
+
+⇒ **HD 修完并没有把 HJ 修完**：HD 走的是形态 C（分母跟着收窄），而形态 D 的分母仍是全池；
+且无论哪种形态，`exclude_st` / `amount_q` / `min_am20_yuan` 都是**引擎自己的收窄**，
+分母永远看不见。
+
+### 二、四窗取证（同一份分数、同一面板，只换分母）
+
+`artifacts\_tmp\probe_hj_engine.py`（主力模型 `20260914_123346/scores.parquet`、band 0.25、
+slippage 0、资本 10 万、top10 日频、`adjust_corporate_actions=True`、`exclude_st=True`）。
+每臂只报两个分母下的年化与超额，`nav` 完全共用：
+
+| 窗口 | 天数 | 年化 | 形态 A：全池基准 → 候选基准（Δ） | 形态 C：全池 → 候选（Δ） | 形态 D：全池 → 候选（Δ） |
+|---|---|---|---|---|---|
+| 2024H2 | 125 | +71.90% / +67.98% / +67.98% | 59.88→58.14（**−1.74pp**） | 53.81→51.69（**−2.12pp**） | 59.88→51.69（**−8.20pp**） |
+| 2023-05~2025-04 | 484 | +9.47% / +6.73% / +6.73% | 4.39→4.13（−0.26pp） | 3.75→3.43（−0.32pp） | 4.39→3.43（−0.96pp） |
+| 2024-07~2026-06 | 467 | +41.27% / +36.12% / +36.12% | 35.42→34.86（−0.56pp） | 26.59→25.72（−0.87pp） | 35.42→25.72（**−9.70pp**） |
+| 2023-05~2026-06 | 748 | +14.47% / +9.52% / +9.52% | 13.34→13.12（−0.22pp） | 9.52→9.16（−0.36pp） | 13.34→9.16（**−4.18pp**） |
+
+对应的头条超额（同一 `nav`，只换分母）：
+
+| 窗口 | 形态 C 全池 → 候选 | 形态 D 全池 → 候选 |
+|---|---|---|
+| 2024H2 | +14.18% → **+16.30%** | +8.10% → **+16.30%** |
+| 2023-05~2025-04 | +2.98% → +3.30% | +2.34% → +3.30% |
+| 2024-07~2026-06 | +9.53% → +10.40% | +0.69% → **+10.40%** |
+| 2023-05~2026-06 | 0.00% → +0.36% | **−3.82% → +0.36%** |
+
+⇒ **最长 3.07 年窗在形态 D 下符号翻面**（−3.82% / +0.36%）：同一份净值、同一条曲线，
+换个分母就从「跑输」变成「跑赢」。这不是量级问题，是**判读方向**问题。
+形态 C（门禁/模拟盘现行路径）的量级小一个档（−0.32~−2.12pp），因为 `codes` 已经收过板块，
+只剩 ST 与流动性尾部；形态 A 更小（−0.22~−1.74pp）。
+
+宽截面普查同向（`artifacts\_tmp\probe_hj_bench_scope.py`，全池等权年化）：2024H2
+**60.01 / 58.20 / 53.00**（全池 / 剔 ST / 主板+剔 ST）、2024-07~2026-06 **31.47 / 31.32 / 23.46**、
+2023-05~2026-06 **8.27 / 8.76 / 5.97** ⇒ 与引擎读数同号同阶（普查多一口气把 `board` 也算进去）。
+
+### 三、处置：只增加第二套参照，不动既有分母
+
+`core/engine/*` 在「不得再开」清单里，且 `bench` 是 §70.62 对账基线的分母（连同 σ/SE/z 一起
+被引用）。所以本条**不改编 `bench` 的定义**，只是把「策略真能排上名的那个子集」也等权算一遍：
+
+1. `simulate.py`：新增 `bench_cand = np.ones(T)`，两支路同一判据
+   `elig_c & ~np.isnan(fmat[prev])`（与选股候选掩码**逐字同源**，纪律 116），
+   `start_idx` 处与 `bench` 一起归 1，结果字典新增 `"bench_candidates"`。
+2. `result.py`：同一 `start_idx` 切片、同一归 1 兜底，新增 `"bench_candidates"` 与
+   `"bench_candidates_metrics"`；拿不到就报 `None`（不拿全池值冒充，纪律 79）。
+3. `engine_gate.py`：`bench_scope_diag()` 并列报 `pool` / `candidates` / `delta_pp` /
+   两个口径各自的超额年化，落 `diag["bench_scope_compare"]`；`ruler` 增
+   `bench_annual_candidates` 与 `bench_scope_delta_pp`（与 `bench_annual` 同框，纪律 76/84）。
+   **不产出「两者是否一致」这种合成判断**（纪律 125）。
+
+**存量读数逐位不变**：`bench` / `nav` / `metrics` / `bench_metrics` 一行未动；
+新键缺省行为是 `None`，`engine_gate` 诊断字典里的键在旧 run 上要么没有、要么 `None`
+⇒ 旧 `report.json` 不受影响，也没有「新版才有的字段被读成 0」这种坑。
+
+**语义守卫**（`tests/test_engine_bench_scope.py`，7 项）：全票可排名时两套基准**逐位相同**
+（`atol=0`）；被 `fmat` 置 NaN 的票不进候选基准，且方向随该票收益翻面；源头子串守卫钉住
+「`bench` 仍用 `elig_c`」。⇒ 新字段量到的差异只可能来自分母收窄，不是新噪声。
+
+### 四、纪律
+
+- **126**：**凡「收窄可买集合」的开关，必须同时回答「分母是否也收窄」。**
+  收窄有两条载体：改 `codes`（分母跟着动）与改分数掩码（分母不动）——前者安全、后者危险，
+  而两者在调用处长得几乎一样。判据：**在 `run_backtest` 的 `codes=` 上 grep 板块/ST 过滤**，
+  没走 `codes` 的那条链路必须报双参照。（与纪律 76「两条链路都要有」互补：那条管开关有没有
+  落地，这条管落地后分母认不认。）
+- **127**：**同一份净值可以配两个分母、给出符号相反的结论 ⇒「超额」这个词必须带分母口径。**
+  不许因为「换成可买集合分母更好看」就把它改成默认（那是拿读数挑口径）；也不许把两套合成
+  一个「是否一致」。正确做法是把两套并列落盘，让每次判读都能看到差多少。
+
+### 五、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HJ** | `core/engine/simulate.py` 的基准判据只有 `valid_close[prev] & valid_close[t]`（全池等权），而选股候选掩码是七项与（含 `~isnan(fmat[sig])`，即 `exclude_st` / `board` / `min_am20_yuan` 收窄后的可买集合）⇒ 分子可买、分母全池。板块走 `codes` 收窄时（门禁/模拟盘形态 C）量级 −0.32~−2.12pp；走分数掩码时（形态 D）−0.96~−9.70pp，**最长 3.07 年窗超额由 −3.82% 变 +0.36%（符号翻面）** | 已修（加性）：`simulate.py` 新增 `bench_candidates`（判据 `elig_c & ~isnan(fmat[prev])`，两支路同步）；`result.py` 同名序列 + `bench_candidates_metrics`（缺则 `None`）；`engine_gate.bench_scope_diag()` 并列报两套分母与 `delta_pp`，落 `diag["bench_scope_compare"]` 与 `ruler["bench_annual_candidates"/"bench_scope_delta_pp"]`；**既有 `bench`/`nav`/`metrics` 一行未动（存量读数逐位不变）**；回归 `tests/test_engine_bench_scope.py`（7 项）；复现 `artifacts\_tmp\probe_hj_engine.py`（4 窗 × 3 形态）、`probe_hj_bench_scope.py`（宽截面普查） |
