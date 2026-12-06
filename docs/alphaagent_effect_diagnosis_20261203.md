@@ -18835,3 +18835,172 @@ IC / 分层 / 换手。用户请求一个窗口，实际得到的是**每个因�
 
 `tests/test_qweave_warmup.py + test_cli_flags_wired.py + test_backtest_router_knobs.py +
 test_walkforward_knobs.py` 共 **31 项通过**。
+
+### §70.90 缺陷 FL：同一页面的「跑回测」与「QuantStats 报告」跑的是两套回测（2026-12-06）
+
+#### 一、现象
+
+回测页（`static/src/views/Backtest.vue`）并排两个按钮：「跑回测」打 `/api/backtest`，
+「QuantStats 绩效报告」打 `/api/backtest/quantstats`。两个端点**共用同一个
+`BacktestRequest`**（`backend/routers/backtest.py:193`），页面上也没有第二套参数面板
+—— 用户完全有理由认为它们回测的是同一件事。实际不是：
+
+1. **因子模式下两条腿跑的不是同一个信号。** 选 AlphaAgent 因子时「跑回测」发
+   `alpha_factor_id` + `strategy=""`，页面上是因子净值和因子持仓；「QuantStats 报告」
+   只发 `strategy=bt.strategy`，报告里是那条**单策略**的绩效。两个数字都对、都自洽，
+   就是不是一回事。
+2. **报告端点根本不支持复合 / AlphaAgent 模式。** 即使 API 直接调用：
+   `composite_weights` 只参与入参校验（`_validate_composite_for_universe`）就丢掉，
+   股票腿连 `factor_weights` 都没传；基金腿传了 weights 但 `factor` 仍取
+   `strat["factor"]`；AlphaAgent 模式则因为 `strategy=""` 解析不到策略，直接返回
+   `{"error": "未知策略: "}`。
+3. **成本口径不同。** 主入口股票腿传全四项 `spread_bps` / `min_commission` /
+   `impact_coef` / `impact_vol`，报告端点**一项都没传**（报价价差与最低佣金直接为 0）。
+   基金腿方向相反：主入口按 `*(req.buy_cost == BUY_COST and req.sell_cost == SELL_COST)`
+   回落基金默认费率、用户填的费率生效；报告端点与对比页**无条件写死**
+   `trading_config.FUND_BUY_COST` / `FUND_SELL_COST`，用户填的费率静默不生效。
+4. **报告产物无口径标识。** 文件名叫 `quantstats_{strategy}_{start}_{end}.html`，
+   标题只有策略名+区间 ⇒ 换个 `top_n` 或换个资本重跑，**静默覆盖**上一份，事后打开
+   看不出是哪套参数跑出来的。
+
+这是「参数有值 ≠ 生效」的第 17 次复现（前 16 次：FD / FB / FC / EQ / FA / FE / FF /
+FG / FH / FI / FJ / FK …）。新意在于：**这一次不是字段被丢，而是同一份请求模型背后
+有两条各自演化的实现**，两条都不报错，读数都自洽。
+
+#### 二、根因（三层）
+
+1. **复制粘贴出来的平行实现。** `backtest()` / `compare()` / `backtest_quantstats()`
+   是三个函数，各自手写一长串引擎 kwarg。每次给引擎加参数（FB 的 7 个调仓旋钮、
+   DY 的买入预算、EJ 的基准口径……）只改到「当时被想起来的那几处」。
+   修前实测三处股票腿调用的 kwarg 数：**主入口 55、对比 38、报告 41**。
+2. **校验层的存在制造了「复合模式可用」的假象。** 报告端点有
+   `_validate_composite_for_universe(...)`，会让调用方以为复合模式是支持的；
+   校验完 `composite_weights` 就再没有消费者。
+3. **前端又抄了一份白名单。** `genReport()` 里手写 18 个键，`runBacktest()` 是
+   `{...this.bt, <6 个别名>}`。`this.bt` 有 25 个键 ⇒ 任何新增 UI 参数都只进「跑回测」，
+   报告按钮永久落后一格（`min_score` / `analyze` 就是这么丢的）。
+
+#### 三、修复
+
+**后端（`backend/routers/backtest.py`）**
+
+- 策略解析改为按模式短路：`is_composite = bool(req.composite_weights)`、
+  `is_alpha = bool(req.alpha_factor_id)`，两者都不成立才 `_resolve_strategy(req.strategy)`，
+  否则 `strat = None`；未知策略的报错只在前者都不成立时出现。策略缺省合并统一走
+  `_merge_strategy_params(req, strat)`（该函数已容忍 `strat=None`）。
+- 股票腿：`factor = "pred" if is_alpha else ("composite" if is_composite else strat["factor"])`、
+  `ascending = req.alpha_ascending if is_alpha else (False if is_composite else strat["ascending"])`
+  —— 与主入口 L504-505 **逐字符相同**；补齐 `spread_bps` / `min_commission` /
+  `impact_coef` / `impact_vol` / `analyze` / `external_scores` / `factor_weights` /
+  `factor_directions` / `screener_factors` / `screener_lookback` / `screener_min_ic` /
+  `screener_max_corr` / `use_screener` / `min_score` 共 14 项（修前一个都没有）。
+  AlphaAgent 因子走与主入口同一个 `_eval_alpha_factor(factor_id, library, panel, calc_start, end)`，
+  失败返回 `{"error": f"AlphaAgent 因子求值失败：{exc}"}`（纪律⑭：不静默吞）。
+- 基金腿：`factor = "composite" if is_composite else strat["factor"]`、
+  `ascending = False if is_composite else strat["ascending"]`。这里修前是**更隐蔽的一种错**
+  —— 引擎 `core/engine/factor_matrix.py:171-172` 是 `if factor_weights: factor = "composite"`，
+  所以 weights 传进基金腿时 factor 会被引擎**自动改**成 composite，而 `ascending`
+  仍是 `strat["ascending"]`。反向策略（`ascending=True`）的复合回测于是「按复合分排序、
+  取最低名次」，净值看起来正常、方向整个反了。
+- 基金腿费率按 `fund_cost` 判定（与主入口 L453/476-477 同源）；对比页原来只定义了
+  `etf_cost`，一并补上 `fund_cost`。
+- `industry_cap` 改取 `req.industry_cap`（修前取 `strat.get("industry_cap")`，
+  页面填的值不生效）；`industry_map` 的注入条件补 `req.industry_cap or ...`。
+- 产物带口径：`caliber` 字典（factor/top_n/capital/freq/start/end/band/buffer/slippage/
+  spread/min_comm/impact/buy_cost/sell_cost/scale/swaps）→ md5 前 8 位作 `tag`，
+  文件名 `quantstats_{label}_{start}_{end}_{tag}.html`；标题追加
+  `top{n} / {capital} / {freq} / band {band}`，`label` 在复合/因子模式下分别是
+  `composite-Nf` / `alpha-{id}`。
+
+**前端（`static/src/views/Backtest.vue`）**
+
+- 抽出 `buildBacktestPayload()`（L332），`runBacktest()` 与 `genReport()` 都 `const payload = this.buildBacktestPayload()`。
+  两个按钮从此物理上不可能再分叉。
+
+**结构性限制（不修，加注释 + 结构守卫）**：`run_fund_backtest` 签名里
+**没有** `spread_bps` / `min_commission` / `impact_coef` / `impact_vol`（基金腿只吃
+`buy_cost`/`sell_cost`）⇒ 基金 universe 上这四个请求字段**结构性不支持**，照股票腿
+抄过去会 `TypeError`。因此基金腿不传，`_archive_caliber` 里标「端点不支持」同一处理。
+
+#### 四、取证
+
+修前修后同一份文件的 AST 对撞（`ast.Call` 的 `keywords` 集合，脚本见回归第 1 项）：
+
+| 调用点 | 修前 kwarg 数 | 修后 | 修前缺（相对主入口 55） |
+|---|---|---|---|
+| 主入口股票腿 | 55 | 55 | — |
+| 报告端点股票腿 | 41 | **55** | `analyze, external_scores, factor_directions, factor_weights, impact_coef, impact_vol, min_commission, min_score, screener_factors, screener_lookback, screener_max_corr, screener_min_ic, spread_bps, use_screener` |
+| 对比端点股票腿 | 38 | 38 | 17 项（含 `max_swaps`/`position_scale`/`reject_fallback`/`risk_neutral`/`use_financial` —— 这些 `CompareRequest` 里**没有字段**，见遗留项） |
+| 主入口基金腿 | 31 | 31 | — |
+| 对比端点基金腿 | 31 | 31 | 数量相同，但费率写死（见下） |
+| 报告端点基金腿 | 31 | 31 | 数量相同，但费率写死 |
+
+费率是**值层**分歧，集合守卫看不出，单独用源码片段对撞：修前三处基金腿里，
+主入口是 `buy_cost=trading_config.FUND_BUY_COST if fund_cost else req.buy_cost`，
+另两处是 `buy_cost=trading_config.FUND_BUY_COST`。⇒ 同一页面填自定义费率，
+股票 universe 生效、基金 universe 不生效。
+
+**读数影响边界**（重要，别把这次修复读成「策略变好了」）：
+
+- **不改变任何引擎语义**：只改「哪个入口把哪些参数送进引擎」。§70.62 四窗基线、
+  §70.53 净值链、全部 A/B 探针都走 `run_backtest` 直调，逐位不受影响。
+- **存量报告产物一律视为旧口径**：`artifacts/` 下已生成的 `quantstats_*.html`
+  文件名里没有 `tag`，无法反推是用哪套参数跑的 ⇒ 不与新报告同表比较，需要时重跑。
+- **一个新的对账事实**：此后「页面净值」与「报告净值」在**同一份 payload** 下必须
+  逐位相同（同一引擎、同一参数）。若两者仍不同，说明分叉还在——这就是本节的验收判据。
+
+#### 五、处置边界
+
+- **不把 `CompareRequest` 补齐成 `BacktestRequest` 的子集**：对比页是「同参数下比几个
+  策略名」，`position_scale`/`reject_fallback`/`risk_neutral`/`use_financial`/`max_swaps`
+  这些是单策略页的旋钮；给它加字段会顺手改掉对比页的口径。缺口留在 `_archive_caliber`
+  的「端点不支持」清单里。
+- **不给 `run_fund_backtest` 加 `spread_bps`/`min_commission`**：基金申赎没有报价价差
+  与最低佣金的概念，加参数等于给一个「有值但不该有语义」的字段——正是这条缺陷的病根。
+  基金腿的成本只有 `buy_cost`/`sell_cost` 两个费率。
+- **不给报告端点单独做一套参数校验**：校验一律走 `BacktestRequest` + 现有的
+  `_validate_composite_for_universe` / `_resolve_strategy`，多一层就会再多一个分叉点。
+
+#### 六、新纪律
+
+77. **同一份请求模型背后只许有一条实现。** 凡「同一个 `*Request` 被 N 个端点读」，
+   引擎 kwarg 必须由**同一个构造器**产出（或至少被同一组结构守卫逐键对齐）；
+   N 份手写 kwarg 列表在第 N+1 次加参数时必然分叉，而且两边都不报错。
+78. **校验代码的存在会制造能力假象。** `_validate_composite_for_universe` 让调用方以为
+   复合模式可用，实际参数校验完就被丢掉 ⇒ 校验器与消费者必须成对出现，
+   「校验了但没人用」等于「没实现」，且更难发现。
+79. **集合守卫只覆盖「传没传」，值层分叉要单独验。** kwarg 集合相同的两处调用，
+   仍可能一处 `= req.x`、一处 `= 常量`（本次基金费率）。凡「默认值 + 条件回落」形状的
+   参数，守卫要落到**源码片段**（`if fund_cost else`）而不是键名。
+80. **参数有默认值 + 引擎会自动改写 = 双重隐式。** `factor_matrix.py` 凭 `factor_weights`
+   自动把 `factor` 改成 `"composite"`，调用方却仍按单策略传 `ascending` ⇒
+   净值正常、方向可能反。凡是引擎侧存在「看到 A 就改 B」的隐式规则，调用方必须
+   把**被改写的那个参数**一起对齐。
+
+#### 七、回归
+
+`tests/test_backtest_quantstats_parity.py`（**8 项**）：
+
+- `test_quantstats_forwards_exactly_the_same_kwargs_as_main_backtest`：三处股票腿调用，
+  两处全参数集（55）必须**逐键相同**（`sets[0] ^ sets[1]` 为空）；
+- `test_engine_calls_only_pass_kwargs_the_engine_accepts`：路由里传给
+  `run_backtest` / `run_fund_backtest` 的 kwarg 必须都在函数签名里——这条挡的是
+  「照着股票腿把 `spread_bps` 抄到基金腿」这种运行期才炸的错；
+- `test_fund_legs_honour_custom_buy_and_sell_cost`：三处基金腿调用的源码片段必须含
+  `FUND_BUY_COST if fund_cost else req.buy_cost`（纪律 79 的落地形态）；
+- `test_quantstats_passes_execution_cost_four`：四项执行成本齐备；
+- `test_frontend_report_button_reuses_the_backtest_payload`：`buildBacktestPayload`
+  被三处引用、`genReport` 体内不许再出现 `start: this.bt.start` 式手写字段；
+- `test_composite_mode_actually_runs_the_composite`：`composite_weights` 入参 →
+  `factor=="composite"`、`factor_weights` 传下去、`ascending is False`；
+- `test_alpha_mode_runs_the_alpha_factor`：`alpha_factor_id` 入参 → `factor=="pred"`、
+  `external_scores` 真的算出来并传下去（且 `strategy=""` 不再报「未知策略」）；
+- `test_report_filename_carries_caliber_tag`：同区间不同 `top_n` 写到**不同文件**、
+  各自标题含 `top10` / `top20`。
+
+`test_backtest_quantstats_parity.py + test_backtest_router_knobs.py +
+test_walkforward_knobs.py + test_fund_nav_payout.py + test_paper_position_shares.py +
+test_selection_industry_cap.py` 共 **41 项通过**；
+扩到 `test_engine_st_mask.py + test_qweave_warmup.py + test_cli_flags_wired.py +
+test_engine_corporate_actions.py + test_engine_bench_basis.py + test_attribution_ep.py`
+共 **66 项通过**。
