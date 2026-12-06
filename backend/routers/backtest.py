@@ -259,6 +259,11 @@ class BacktestRequest(BaseModel):
     # `scripts/predict_ml_composite.py` 默认把 ST 的 (date, code) 分数置 NaN，实盘买不到 ST。
     # 引擎 dataclass 默认仍是 False（历史逐位可比）——双口径是故意的（纪律 58）。
     exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
+    # 选股池价格上界（缺陷 HS，docs §70.143）。默认 = 生产推分口径（close ≤ 10 元），
+    # 与 `exclude_st` 同一性质：实盘池不是全市场，页面读数的「主语」必须与之一致。
+    # 引擎 dataclass 默认仍是 0.0（不过滤，历史逐位可比）——双口径是故意的（纪律 58）。
+    # 传 0 即回到 2026-12-12 之前的全市场读数。
+    price_ceiling: float = trading_config.GATE_PRICE_CEILING
     slippage_bps: float = trading_config.SLIPPAGE_BPS
     max_participation: float = trading_config.MAX_PARTICIPATION
     max_weight: float | None = None
@@ -550,6 +555,11 @@ class CompareRequest(BaseModel):
     # 与 `BacktestRequest` 同源（缺陷 GG / §70.109）：对比页也是选股决策面，
     # 若这里不剔 ST，两页的「哪个策略好」是在不同可买集合上比出来的。
     exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
+    # 选股池价格上界（缺陷 HS，docs §70.143）。默认 = 生产推分口径（close ≤ 10 元），
+    # 与 `exclude_st` 同一性质：实盘池不是全市场，页面读数的「主语」必须与之一致。
+    # 引擎 dataclass 默认仍是 0.0（不过滤，历史逐位可比）——双口径是故意的（纪律 58）。
+    # 传 0 即回到 2026-12-12 之前的全市场读数。
+    price_ceiling: float = trading_config.GATE_PRICE_CEILING
     slippage_bps: float = trading_config.SLIPPAGE_BPS
     max_participation: float = trading_config.MAX_PARTICIPATION
     max_weight: float | None = None
@@ -851,6 +861,9 @@ def backtest(req: BacktestRequest):
             limit_flags=req.limit_flags and not _is_etf(req.universe),
             # 选股池剔除 ST（缺陷 GG / §70.109）：ETF 无 ST 概念，与 limit_flags 同闸。
             exclude_st=req.exclude_st and not _is_etf(req.universe),
+            # 选股池价格上界（缺陷 HS / §70.143）：ETF 无「低价池」业务语义（价格量级
+            # 与个股不可比），与 exclude_st 同闸。
+            price_ceiling=req.price_ceiling if not _is_etf(req.universe) else 0.0,
             slippage_bps=req.slippage_bps,
             max_participation=req.max_participation,
             max_weight=req.max_weight,
@@ -1142,6 +1155,9 @@ def backtest_compare(req: CompareRequest):
                 limit_flags=req.limit_flags and not _is_etf(req.universe),
                 # 选股池剔除 ST（缺陷 GG / §70.109）：对比页与单策略页同口径。
                 exclude_st=req.exclude_st and not _is_etf(req.universe),
+            # 选股池价格上界（缺陷 HS / §70.143）：ETF 无「低价池」业务语义（价格量级
+            # 与个股不可比），与 exclude_st 同闸。
+            price_ceiling=req.price_ceiling if not _is_etf(req.universe) else 0.0,
                 slippage_bps=req.slippage_bps,
                 max_participation=req.max_participation,
                 max_weight=req.max_weight,
@@ -1298,6 +1314,10 @@ class SweepRequest(BaseModel):
     # （生产名单口径）。本分页走 `core/walkforward.py`，旋钮经 `engine_overrides`
     # 透传（白名单从 `BacktestConfig` 派生，不在这里手写）——所以只在调用处合并。
     exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
+    # 选股池价格上界（缺陷 HS / §70.143）：与主回测/对比/quantstats 同一默认
+    # （生产推分口径 close ≤ 10 元）。本分页走 `core/walkforward.py`，同样经
+    # `engine_overrides` 透传（白名单从 `BacktestConfig` 派生）。
+    price_ceiling: float = trading_config.GATE_PRICE_CEILING
     # 引擎旋钮开放透传（缺陷 FW，§70.99）：本模型只有 16 个字段，而主回测页
     # `BacktestRequest` 有 54 个、引擎 `BacktestConfig` 有 70 个 ⇒ 修前「参数稳健性」
     # 分页连 `position_scale`（AGENTS 红线 1 里唯一实证有效的回撤控制手段）都传不进来。
@@ -1794,6 +1814,7 @@ def sweep(req: SweepRequest):
             # （walkforward 两段都走同一份 passthrough），否则会变成「用 A 口径挑
             # 参数、用 B 口径报指标」（FC 踩过的同型坑）。显式 override 优先。
             engine_overrides={"exclude_st": req.exclude_st,
+                              "price_ceiling": req.price_ceiling,
                               **req.engine_overrides},
         )
         run_id = backtest_archive.save_run(
@@ -1805,6 +1826,7 @@ def sweep(req: SweepRequest):
                 "buffer_ratio": req.buffer_ratio,
                 "no_trade_band": req.no_trade_band,
                 "exclude_st": req.exclude_st,
+                "price_ceiling": req.price_ceiling,
                 "engine_overrides": req.engine_overrides,
                 "universe": req.universe, "warmup_days": req.warmup_days,
                 "exclude_kechuang": req.exclude_kechuang,
@@ -1835,7 +1857,9 @@ def sweep(req: SweepRequest):
         panel, codes, strat["factor"], strat["ascending"],
         req.start, req.end, req.capital, top_n=req.top_n, n_folds=req.folds,
         buffer_ratio=req.buffer_ratio, no_trade_band=req.no_trade_band,
-        engine_overrides={"exclude_st": req.exclude_st, **req.engine_overrides},
+        engine_overrides={"exclude_st": req.exclude_st,
+                          "price_ceiling": req.price_ceiling,
+                          **req.engine_overrides},
     )
     run_id = backtest_archive.save_run(
         kind="sweep",
@@ -1846,6 +1870,7 @@ def sweep(req: SweepRequest):
             "buffer_ratio": req.buffer_ratio,
             "no_trade_band": req.no_trade_band,
             "exclude_st": req.exclude_st,
+            "price_ceiling": req.price_ceiling,
             "engine_overrides": req.engine_overrides,
             "universe": req.universe, "warmup_days": req.warmup_days,
             "exclude_kechuang": req.exclude_kechuang,
@@ -1997,6 +2022,9 @@ def backtest_quantstats(req: BacktestRequest):
             limit_flags=req.limit_flags and not _is_etf(req.universe),
             # 选股池剔除 ST（缺陷 GG / §70.109）：quantstats 报告与回测页同口径。
             exclude_st=req.exclude_st and not _is_etf(req.universe),
+            # 选股池价格上界（缺陷 HS / §70.143）：ETF 无「低价池」业务语义（价格量级
+            # 与个股不可比），与 exclude_st 同闸。
+            price_ceiling=req.price_ceiling if not _is_etf(req.universe) else 0.0,
             slippage_bps=req.slippage_bps,
             max_participation=req.max_participation,
             max_weight=req.max_weight,

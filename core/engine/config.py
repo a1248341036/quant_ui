@@ -54,6 +54,13 @@ class BacktestConfig:
     # 旋钮）：超额 4/4 下降 −29.19/−12.22/−18.13/−13.86 pp，最长 3.07 年窗
     # HAC t=−2.49 ⇒ **门禁那张表里约一半的超额来自实盘买不到的名字**。
     exclude_st: bool = False
+    # 选股池价格上界（缺陷 HS，§70.143）。默认 0.0 = 不约束（历史口径）。
+    # 生产推分只留当日 close ≤ `trading_config.GATE_PRICE_CEILING` 的票
+    # （`predict_ml_composite._apply_low_price_floor`），引擎/门禁此前完全没有这一层
+    # ⇒ 门禁读数的「主语」不是实盘能买的那个池：raw top10 中 97.8% 的行被该掩码剔掉，
+    # 530 个共同交易日 top10 名单重合度中位 0.000。三窗 A/B 超额差 −38.04/−5.59/−5.87 pp。
+    # 与 `exclude_st` 同一形态、同一落点（`factor_matrix` 装配后置 NaN）。
+    price_ceiling: float = 0.0
     slippage_bps: float = trading_config.SLIPPAGE_BPS
     max_participation: float = trading_config.MAX_PARTICIPATION
     max_weight: float | None = None
@@ -248,6 +255,7 @@ def run_backtest(
     cash_mode: bool = True,
     limit_flags: bool = True,
     exclude_st: bool = False,
+    price_ceiling: float = 0.0,
     slippage_bps: float = trading_config.SLIPPAGE_BPS,
     max_participation: float = trading_config.MAX_PARTICIPATION,
     max_weight: float | None = None,
@@ -342,6 +350,9 @@ def run_backtest(
     exclude_st: 是否把 ST 从**可选股票池**里剔除（分数置 NaN）。默认 False 保持
     历史口径；生产名单（`scripts/predict_ml_composite.py`）恒为 True，页面/
     门禁要复现实盘可买集合时必须传 True（缺陷 GG，§70.109）。
+    price_ceiling: 选股池价格上界（元）。>0 时当日 close 高于该值的票分数置 NaN。
+    默认 0.0 保持历史口径；生产推分只留 close ≤ 10 元，页面/门禁要复现实盘池时必须
+    传 `trading_config.GATE_PRICE_CEILING`（缺陷 HS，§70.143）。
     slippage_bps: 固定滑点（基点），买入价=开盘×(1+bps/1e4)，卖出反向。
     max_participation: 流动性约束，单笔买入金额 <= 20日均成交额 × 该比例。
     max_weight: 单票权重上限（占组合市值比例），None 表示不限制。
@@ -357,6 +368,7 @@ def run_backtest(
         amount_q=amount_q, affordable=affordable, lot_size=lot_size,
         warmup_days=warmup_days, cash_mode=cash_mode, limit_flags=limit_flags,
         exclude_st=bool(exclude_st),
+        price_ceiling=float(price_ceiling if price_ceiling is not None else 0.0),
         slippage_bps=slippage_bps, max_participation=max_participation,
         max_weight=max_weight, industry_map=industry_map,
         industry_cap=industry_cap, factor_builder=factor_builder,

@@ -587,6 +587,11 @@ def run_engine_gate(
     _exclude_st_raw = policy.get("exclude_st")
     _exclude_st = bool(trading_config.BACKTEST_EXCLUDE_ST
                        if _exclude_st_raw is None else _exclude_st_raw)
+    # 选股池价格上界（缺陷 HS，docs §70.143）。与 `exclude_st` 同一性质：`0.0` 是
+    # 有意义的取值（不过滤，复现 2026-12-12 之前的门禁读数），不能用 `or` 回落。
+    _price_ceiling_raw = policy.get("price_ceiling")
+    _price_ceiling = float(trading_config.GATE_PRICE_CEILING
+                           if _price_ceiling_raw is None else _price_ceiling_raw)
     # 调仓口径两个旋钮（缺陷 GK，docs §70.114）：缺键 = 量产口径（配置中心常量），
     # 不是字面 0.0。`None` 判缺、`0.0` 是值——不用 `or`。
     _buffer_ratio = float(
@@ -633,6 +638,11 @@ def run_engine_gate(
             # 就等于在量「实盘买不到的组合」。缺键回落配置中心默认（当前 True）。
             # 注意不用 `policy.get(...) or 默认`：`False` 是**有意义的取值**（缺陷 AT/DY）。
             exclude_st=_exclude_st,
+            # 选股池价格上界（缺陷 HS，docs §70.143）。实盘推分只留当日 close ≤ 10 元的
+            # 票（`predict_ml_composite._apply_low_price_floor`），门禁此前没有这一层
+            # ⇒ 门禁超额的主语不是实盘池：raw top10 中 97.8% 的行被这条掩码剔掉，
+            # 530 个共同交易日 top10 重合度中位 0.000。缺键回落配置中心默认（当前 10.0）。
+            price_ceiling=_price_ceiling,
             # 基准估值边界与除权记账（缺陷 GN，docs §70.115）：显式传，不再靠引擎形参
             # 默认值「碰巧一致」。`bench_basis_cash="close"` ⇒ 基准与净值同边界（c2c）；
             # 传 "open" 即复现 §70.53 的 o2o 旧口径。
@@ -1025,6 +1035,10 @@ def run_engine_gate(
     _ruler["board"] = _board
     _ruler["boards"] = list(_allowed_boards)
     _ruler["n_codes_after_board"] = int(len(codes))
+    # 选股池价格上界（缺陷 HS，docs §70.143）：与 `exclude_st` / `board` 同一性质——
+    # 改「可买集合」的开关必须随读数落盘，否则「低价池 vs 全市场」两条读数在 report
+    # 里长得一样（实盘池只留 close ≤ 10 元，两者 top10 名单重合度中位 0.000）。
+    _ruler["price_ceiling"] = _price_ceiling
     # 调仓口径两个旋钮必须与超额同框落盘（缺陷 GK，docs §70.114；与 exclude_st /
     # bench_basis 同一性质，纪律 76/84）：`eval_params` 是「一次性评估参数」，
     # `ruler` 是「这把尺子长什么样」，两者都要有，否则 rollup 时读不到。

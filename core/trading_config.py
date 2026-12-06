@@ -141,6 +141,21 @@ BACKTEST_BENCH_BASIS_CASH: str = "close"  # "close"=收盘对收盘（与净值�
 # 实盘能买的那个组合。同分数四窗实测：门禁前 10 名里 **40~60% 非主板**
 # （创业板 26.5~41.0%、科创板 13.4~25.1%），超额差 4/4 窗同号为 4.17~5.53pp（HAC t<1）。
 GATE_BOARD: str = "main"
+# 低价池上界（缺陷 HS，§70.143）：实盘推分只留 **当日 close ≤ 10 元** 的票
+# （`scripts/predict_ml_composite.py::_apply_low_price_floor`，`--low-price-floor`
+# 默认 10.0），而门禁/回测页此前**没有任何价格约束**（`core/` 全目录
+# `min_price|price_floor|低价` 命中 0）⇒ 门禁报的超额描述的是一个实盘买不到的组合。
+# 量级不是「边缘差异」：raw 分数 top10 里 **97.8% 的行**被这条掩码剔掉，
+# 530 个共同交易日里 top10 与 pred 名单的重合度**中位 0.000、0/530 天完全一致**
+# （池子：pred 1680 只 / close 分位 [1.17, 6.06, 9.05, 10.00]，raw 5543 只 / 中位 14.42 元）。
+# 三窗 A/B（同分数、同面板、只多这条掩码，`probe_lowprice_pool.py`）：
+# 超额差 A(全市场)−B(低价池) = **−38.04 / −5.59 / −5.87 pp**（3/3 同号为负，
+# 即低价池更高；差值 HAC |t| 0.33~0.93 判不动 ⇒ 只说明「不是同一个组合」，
+# 不构成「低价池更好」的裁决）。与 2026-11-26 的 2×2 归因同向（+2.1pp / +1.0pp）。
+# 取值 10.0 来自推分链路的默认值，这里是它的**唯一真源**（纪律 142）；
+# `0`/`None` = 不过滤（复现 2026-12-12 之前的门禁读数）。
+# 引擎 `BacktestConfig.price_ceiling` 默认仍是 0.0（双口径故意，同 FB/FC/GG）。
+GATE_PRICE_CEILING: float = 10.0
 
 # ── ETF / 基金覆盖（当用户未显式指定时）──
 ETF_BUY_COST: float = 0.0003       # ETF 买入费率（万3）
@@ -334,6 +349,7 @@ def defaults() -> dict:
         "gate_freq": GATE_FREQ,
         "gate_max_swaps": GATE_MAX_SWAPS,
         "gate_board": GATE_BOARD,
+        "gate_price_ceiling": GATE_PRICE_CEILING,
     }
 
 
@@ -356,4 +372,5 @@ def gate_policy() -> dict:
         "freq": GATE_FREQ,
         "max_swaps": GATE_MAX_SWAPS,
         "board": GATE_BOARD,
+        "price_ceiling": GATE_PRICE_CEILING,
     }

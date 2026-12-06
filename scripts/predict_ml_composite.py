@@ -69,8 +69,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                          "多通道互不覆盖：训练/实验可用独立通道，生产仍走 demo")
     ap.add_argument("--append", action="store_true",
                     help="与现有 pred 合并（同 date+code 以本次为准）；不加则整体覆盖")
-    ap.add_argument("--low-price-floor", type=float, default=10.0,
-                    help="低价池掩码：当日 close 高于该值的置 NaN（0=关闭；默认 10 与 11-08 pred 口径一致）")
+    ap.add_argument("--low-price-floor", type=float, default=None,
+                    help="低价池掩码：当日 close 高于该值的置 NaN（0=关闭）。"
+                         "默认取 core.trading_config.GATE_PRICE_CEILING（当前 10），"
+                         "该常量同时是回测页/交付门禁的同一口径（缺陷 HS，docs §70.143）")
     ap.add_argument("--keep-st", action="store_true",
                     help="保留 ST 股（默认剔除：处于风险警示板的 (date,code) 分数置 NaN）")
     ap.add_argument("--board", default=None,
@@ -228,6 +230,14 @@ def _write_pred(frame: pd.DataFrame, out_path: Path, append: bool) -> tuple[int,
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    # 低价池上界的唯一真源是 `core.trading_config.GATE_PRICE_CEILING`（缺陷 HS，
+    # docs §70.143）：这条链路过去把 10.0 写死在 argparse 里，而门禁/回测页那侧
+    # 一个字都没有 ⇒ 「实盘池」与「读数池」不是同一个池。现在两边读同一个常量，
+    # 显式 `--low-price-floor 0` 仍可关闭（0 是有意义的取值，不做 `or` 回落）。
+    if args.low_price_floor is None:
+        from core import trading_config
+
+        args.low_price_floor = float(trading_config.GATE_PRICE_CEILING)
     started = datetime.now()
 
     model_path = _resolve_model_path(args)

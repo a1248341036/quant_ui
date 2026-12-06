@@ -243,6 +243,18 @@ class EngineGateCriteria:
     # （HAC t +0.22~+0.72，量级判不动；判据是「读数的主语必须是实盘能买的组合」）。
     # `"all"` = 复现 2026-12-09 之前的门禁口径（仅供历史读数对账）。
     board: str = trading_config.GATE_BOARD
+    # ── 选股池价格上界（缺陷 HS，docs §70.143）────────────────────────────────
+    # 取 `trading_config.GATE_PRICE_CEILING`（当前 10.0 元）。为什么必须有这项：
+    # 实盘推分 `predict_ml_composite._apply_low_price_floor` **默认把 close > 10 元的
+    # (date, code) 分数置 NaN** ⇒ 实盘名单只含 ≤10 元的票；而门禁此前只有
+    # `amount_q` / `board` / `exclude_st` 三层收窄，**没有任何价格约束**
+    # （`core/` 全目录 `min_price|price_floor|低价` 命中 0）⇒ 门禁读数的「主语」
+    # 不是实盘能买的那个组合。量级：raw 分数 top10 有 **97.8% 的行**被这条掩码剔掉，
+    # 530 个共同交易日 top10 与 pred 名单重合度**中位 0.000**（0/530 天完全一致）。
+    # 同分数三窗 A/B（只多这条掩码）：超额差 −38.04 / −5.59 / −5.87 pp（低价池更高，
+    # 差值 HAC |t| 0.33~0.93 判不动 ⇒ 结论只是「不是同一个组合」，不构成优劣裁决）。
+    # 0.0 = 回到 2026-12-12 之前的全市场口径（仅供复现历史读数）。
+    price_ceiling: float = trading_config.GATE_PRICE_CEILING
     min_am20_yuan: float = trading_config.GATE_MIN_AM20_YUAN
     # 流动性**分位**下限（2026-12-03 审计，docs 12.14/12.15）：剔掉当日在册股票中
     # am20 最低的 amount_q 比例。与 min_am20_yuan（**绝对金额**下限）互相独立——

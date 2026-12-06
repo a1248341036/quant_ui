@@ -236,6 +236,31 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
             blocked = np.asarray(st_arr.fillna(False).to_numpy(), dtype=bool)
             fmat = np.where(blocked, np.nan, np.array(fmat, dtype=float, copy=True))
 
+    # 选股池价格上界（缺陷 HS，§70.143）。与上面 `exclude_st` 同一形态、同一落点：
+    # 所有支路把 fmat 装配完之后一次性置 NaN，与生产链路
+    # `scripts/predict_ml_composite.py::_apply_low_price_floor` 同语义
+    # （那份实现是 `blocked = close > floor` 后 `dropna`，等价于把高分格置 NaN）。
+    #
+    # 为什么要这个开关：生产推分的股票池**只留当日 close ≤ 10 元的票**，而门禁/回测
+    # 此前没有任何价格约束 ⇒ 门禁读数的「主语」不是实盘能买的那个组合。量级：
+    # raw top10 中 97.8% 的行被该掩码剔掉，530 个共同交易日 top10 名单重合度中位 0.000
+    # （0/530 天完全一致），池子 raw 5543 只 / pred 1680 只。三窗同分数 A/B 超额差
+    # −38.04/−5.59/−5.87 pp（低价池更高，|t| 0.33~0.93 判不动 ⇒ 只是「不是同一个组合」）。
+    #
+    # 价格用**原始 close**（不是 `close × adjfactor`）：实盘的「10 元」是成交价口径，
+    # 推分链路读的也是原始 `close`，这里必须同源（纪律 138：单位是读数的一部分）。
+    _pc = getattr(cfg, "price_ceiling", 0.0)
+    price_ceiling = float(_pc if _pc is not None else 0.0)
+    if price_ceiling > 0.0:
+        px = close.reindex(index=close.index, columns=codes_used)
+        if px.isna().all().all():
+            print(f"警告: price_ceiling={price_ceiling:g} 但 close 与选股列无交集 ⇒ "
+                  f"价格上界不生效（缺陷 HS）", file=sys.stderr)
+        else:
+            too_pricey = np.asarray(px.to_numpy(dtype=float) > price_ceiling,
+                                    dtype=bool)
+            fmat = np.where(too_pricey, np.nan, np.array(fmat, dtype=float, copy=True))
+
     return {
         "fmat": fmat,
         "quality": quality,

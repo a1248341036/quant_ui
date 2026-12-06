@@ -1017,6 +1017,15 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
                 f"engine_gate.board 只能是 {sorted(_BOARD_CHOICES)} 之一，收到 {eg.get('board')!r}"
             )
         eg["board"] = _board_raw
+    # 选股池价格上界（2026-12-12，docs §70.143 / 缺陷 HS）。默认值唯一真源是
+    # `trading_config.GATE_PRICE_CEILING`（10.0 元），`EngineGateCriteria` 直接引用它；
+    # 这里只做范围校验，不写默认——写默认会让「缺键」与「显式 0（不过滤）」不可区分，
+    # 而这两者含义正好相反（缺键 = 实盘低价池口径，0 = 复现 2026-12-12 之前的全市场读数）。
+    # 上限 1000 元 = A 股最高价票的量级边界；下限 0 = 关闭掩码（合法取值）。
+    if eg.get("price_ceiling") is not None:
+        eg["price_ceiling"] = _bounded_number(
+            eg.get("price_ceiling"), "engine_gate.price_ceiling", 0.0, 1000.0
+        )
 
     # ── label 与调仓频率强制一致（2026-10-04 用户定调，fail-closed）──────────────
     # 规则：engine_gate.freq 的持有期 == label 的持有期（daily↔1d、weekly↔5d、monthly↔20d）。
