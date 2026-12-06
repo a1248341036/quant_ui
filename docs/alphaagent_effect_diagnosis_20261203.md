@@ -19004,3 +19004,139 @@ test_selection_industry_cap.py` 共 **41 项通过**；
 扩到 `test_engine_st_mask.py + test_qweave_warmup.py + test_cli_flags_wired.py +
 test_engine_corporate_actions.py + test_engine_bench_basis.py + test_attribution_ep.py`
 共 **66 项通过**。
+
+### §70.91 缺陷 FM：报告文件名的「口径指纹」是手写白名单，换池/换分位/开关限价都写同一个文件（2026-12-06）
+
+#### 一、现象
+
+FL 刚给 QuantStats 报告加了口径指纹（`quantstats_{label}_{start}_{end}_{tag}.html`），
+看起来解决了「不同参数互相覆盖」。实际只解决了一小半 —— `tag` 来自一份 **18 键手写
+dict**，而同一函数里两个引擎调用点分别传了 **55 / 31** 个 kwarg。下面这些全部在指纹之外：
+
+```text
+universe（换股票池）        amount_q（流动性分位）     limit_flags（涨跌停判定开关）
+cash_mode（现金管理）       affordable（买不起一手是否放弃）  max_participation（参与率上限）
+max_weight（单票权重上限）  lot_size（整手股数）       industry_cap / industry_neutral / risk_neutral
+long_short / short_n / short_cost_rate（多空）        regime_adx / regime_scale（状态门）
+use_screener / screener_lookback / screener_min_ic / screener_max_corr（因子筛选）
+analyze（附加分析）         min_score（分数下限）      adx_filter / chandelier_mult / chandelier_period
+sell_down_to_target / weight_band / reject_fallback（调仓细节）  use_financial（财务因子）
+warmup_days（预热长度）
+```
+
+⇒ 三条都能直接复现「两个不同口径的报告写到同一个文件」：
+
+1. 同一个策略、同一个区间、同一份 `top_n/资本/频率/band`，只把 `universe` 从
+   `科技TMT` 换到 `沪深300` —— 文件名**逐字相同**，后跑的那份静默覆盖前一份；
+2. 只改 `amount_q`（`0` vs `0.2`，这是 ML 门禁的头号旋钮，见 AGENTS「ML 门禁必须带
+   `--gate-amount-q 0`」）—— 同样逐字相同；
+3. 只开关 `limit_flags` / `cash_mode` / `industry_cap` —— 同样逐字相同。
+
+标题行也救不了：`{label} · {universe} · {start}~{end} · top{n} / {capital} / {freq} / band {b}`
+里没有任何一项能区分上面三种情况。
+
+家族定位：这是「参数有值 ≠ 生效」的第 18 次复现，形态与 FB/FC/FD 略有不同 ——
+**值真的进了引擎（净值确实变了），只是不进「身份」** ⇒ 文件互相覆盖、历史产物无法归因。
+
+#### 二、根因（三层）
+
+1. **指纹是手写白名单，与真实入参没有任何结构联系。** `caliber = {...}` 那 18 个键是
+   凭记忆挑的，写的时候引擎调用点就在 30 行下面、手里就有全部 kwarg。手写清单与实参
+   之间没有「必须相等」的约束 ⇒ 第 N+1 个参数自然不会进来，而且不报错、不告警。
+2. **调用点是内联 kwarg 长列表，函数里从来不存在「这份入参」这个对象。** 想让指纹跟着
+   实参走，先得让实参成为一个可被遍历的 dict（`f(**d)`），否则只能再抄一份。
+3. **只有一道防线。** 产物身份只有文件名这一处，标题不带这些量 ⇒ 一旦碰撞，人工也无法
+   从报告本身反推口径（纪律 54 的镜像：身份必须能自己解释自己）。
+
+#### 三、修复
+
+`backend/routers/backtest.py`：
+
+- 两个引擎调用改成先落 dict 再展开：`engine_kw = dict(panel=..., codes=..., ...)` +
+  `res = run_backtest(**engine_kw)`（基金腿同理）⇒ 从此函数内**存在**一个「本次实参」对象。
+- 新增三个模块级工具：
+
+  | 名字 | 作用 |
+  |---|---|
+  | `_TAG_IGNORE_KWARGS = frozenset({"fund_names", "industry_map"})` | 两张查表不进指纹：内容由数据源/全库决定，不是口径旋钮 |
+  | `_tag_value(v)` | 把 kwarg 值规约成稳定可比对象：标量原样；dict 按键排序；list/tuple 保序；set 排序；DataFrame/ndarray/ExecutionProfile 只留 `<类型:形状:列名>` |
+  | `_report_tag(engine_kw, *, label, universe, start, end)` | `payload = engine_kw（去查表） + _signal/_universe/_span` → `md5(json(payload, sort_keys=True))[:8]` |
+
+- 删掉旧的 18 键 `caliber` dict 与就地 md5；`tag = _report_tag(engine_kw, label=..., universe=req.universe, start=..., end=...)`。
+- 新增 kwarg 自动进入指纹，**不需要再维护任何白名单**。
+
+#### 四、取证
+
+修前指纹覆盖 vs 真实入参（AST 扫 `engine_kw = dict(...)` 的字面量键，与旧 18 键清单取交集）：
+
+| 调用点 | 引擎 kwarg 数 | 旧指纹覆盖 | 不在指纹里 | 其中「真旋钮」 |
+|---|---|---|---|---|
+| 报告端点股票腿 | 55 | **16** | 39 | **32** |
+| 报告端点基金腿 | 31 | **12** | 19 | **14** |
+
+「不算是旋钮」的那几项（股票腿 7 项 / 基金腿 5 项）：`factor`、`ascending`（由 `label`
+决定）、`codes`、`panel` / `nav`（由 universe + 区间决定）、`execution_profile`（由
+universe 决定）、`fund_names` / `industry_map`（数据源查表）、`external_scores`（由
+`alpha_factor_id` 决定）。修后这些仍在指纹里（只是以形状/原值参与），不影响正确性。
+
+旧指纹漏掉的具名清单（股票腿 39 项）：
+
+```text
+adx_filter, affordable, amount_q, analyze, ascending, cash_mode, chandelier_mult,
+chandelier_period, codes, execution_profile, external_scores, factor, factor_directions,
+factor_weights, industry_cap, industry_map, industry_neutral, limit_flags, long_short,
+lot_size, max_participation, max_weight, min_score, panel, regime_adx, regime_scale,
+reject_fallback, risk_neutral, screener_factors, screener_lookback, screener_max_corr,
+screener_min_ic, sell_down_to_target, short_cost_rate, short_n, use_financial,
+use_screener, warmup_days, weight_band
+```
+
+**读数影响边界**：
+
+- **不改变任何引擎语义**：只改「产物身份怎么算」。净值、换手、成本、指标逐位不变
+  （§70.62 四窗基线与全部 A/B 探针都不经过这条路径）。
+- **存量 `quantstats_*.html` 一律视为旧口径身份**：文件名里的 `tag` 无法反推是哪套参数，
+  与修后产物**不可同表/不可去重比较**；需要「哪个口径跑的」就重跑。
+- 此后判定「两份报告是不是同一套参数」只需比文件名 —— 这就是本节的验收判据。
+
+#### 五、处置边界
+
+- **不把 `codes` / `panel` / `nav` 的**内容**哈希进指纹**：几百到上千列的大对象，且内容由
+  `universe + 区间 + 面板缓存版本` 唯一决定；只留形状。真要区分「同参数不同数据」，应另加
+  面板缓存指纹（缓存文件名 / mtime），不要塞进这里。
+- **不把两张查表计入**：随库更新会让同一口径反复产出新文件（一次全库同步后所有报告都变新）。
+- **标题不跟着加长**：仍只放人最好认的 `top_n / 资本 / 频率 / band`，其余靠 `tag` 承担。
+- **不动报告内容与目录结构**：仍是 `results/performance/quantstats_*.html`。
+
+#### 六、新纪律
+
+81. **标签 / 指纹 / 归档字段一律由真实入参派生，不许手写白名单。** 手写清单与实参之间
+    没有结构联系，第 N+1 个参数必然漏，而且两边都不报错（FB/FC/FD/FK/FL 的同一个病根）。
+82. **要让一条性质「不可能退化」，就把它做成结构**：`f(**d)` + `tag(d)` 让「参数」与
+    「身份」物理同源；守卫再验「传进 `tag` 的就是展开给引擎的那个 `d`」（本节的 AST 检查）。
+    只写注释或只加白名单都是可退化写法。
+83. **查表不是旋钮。** 由数据源决定的映射（基金名、行业映射）不许进口径身份，否则同一
+    口径在库更新后反复生成新文件 —— 与纪律 54（「有值」与「覆盖」分开报）互为镜像。
+
+#### 七、回归
+
+- 新增 `tests/test_backtest_report_tag.py`（5 项）：
+  - `test_quantstats_engine_kwargs_are_materialised_in_a_dict`：结构守卫 —— 两处引擎调用
+    都是 `f(**engine_kw)`，且 `_report_tag` 的第一个实参就是那个 `engine_kw`（改成另拼
+    一份 dict 立刻红）；
+  - `test_every_engine_kwarg_changes_the_tag`：**逐键敏感性** —— AST 扫出的每个键单独改值
+    都必须换指纹（除两张查表），并断言「被排除的键恰好是那两张表」；
+  - `test_tag_covers_pool_liquidity_and_limits_explicitly`：`amount_q` / `limit_flags` /
+    `cash_mode` / `industry_cap` / `universe` / 区间各自换指纹；
+  - `test_lookup_tables_do_not_enter_the_tag`：查表换内容不换指纹；
+  - `test_tag_is_stable_across_dict_and_set_ordering`：dict/set 顺序无关；DataFrame 只留形状。
+- **两份既有守卫改了写法**：`test_backtest_quantstats_parity.py` 与
+  `test_backtest_router_knobs.py` 原来直接读 `ast.Call.keywords`，改成 `f(**engine_kw)`
+  之后会看到**空集合** ⇒ 守卫静默空转（`0 ⊂ 任何集合`）。两处都补了「顺着 `**Name` 找回
+  最近一次赋值的 dict 字面量」的解析。**这是「结构改了、守卫会空转」的第一手例子**：
+  守卫全绿不等于被守住。
+- 实测：`test_backtest_report_tag.py + test_backtest_quantstats_parity.py +
+  test_backtest_router_knobs.py + test_walkforward_knobs.py + test_fund_nav_payout.py +
+  test_paper_position_shares.py + test_selection_industry_cap.py +
+  test_attribution_ep.py + test_engine_corporate_actions.py + test_engine_st_mask.py`
+  共 **63 项通过**。
