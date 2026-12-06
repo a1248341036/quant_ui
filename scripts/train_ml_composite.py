@@ -1244,7 +1244,7 @@ def main() -> None:
     gate_significance = None
     first_oos = pd.Timestamp(folds[0].oos_dates.min())  # 已在折生成后赋值，此处保持原位兜底（同一值）
     if not args.no_gate and args.eval_mode != "production":
-        from alphaagent.factor.mining.engine_gate import run_engine_gate
+        from alphaagent.factor.mining.engine_gate import run_engine_gate, turnover_fields
 
         policy = default_research_spec(args.modes[0])["delivery_policy"]["production"]["engine_gate"]
         # 执行参数来源（盲测隔离纪律 v2）：
@@ -1337,9 +1337,18 @@ def main() -> None:
         )
         gm = gate_result.get("metrics") or {}
         print(f"gate passed={gate_result.get('passed')} fail_reasons={gate_result.get('fail_reasons')}")
+        # 换手读数带口径（缺陷 GS，docs §70.120）：修前这里打的是
+        # `turnover=avg_daily_turnover`，而那个键是**每次调仓**的单边换手——
+        # 头条一行把周频 run 的 0.53 与日频 run 的 0.16 摆在同一列，读成「周频更费 3.3 倍」，
+        # 按日频口径其实是 0.1110 vs 0.1615（方向相反）。日频是门槛刻度，调仓是成本刻度，
+        # 两个都打，旧键留作回溯。
+        _tf = turnover_fields(gate_result.get("diagnostics") or {})
         print(
             f"  excess_annual={gm.get('excess_annual')} excess_sharpe={gm.get('excess_sharpe')} "
-            f"daily_overlap={gm.get('daily_overlap')} turnover={gate_result.get('diagnostics', {}).get('avg_daily_turnover')}"
+            f"daily_overlap={gm.get('daily_overlap')} "
+            f"turnover_per_day={_tf['avg_daily_side_turnover']} "
+            f"turnover_per_rebalance={_tf['avg_rebalance_side_turnover']} "
+            f"turnover_legacy={_tf['avg_daily_turnover']}({_tf['turnover_caliber']})"
         )
         # 组合层读数有没有分辨力（缺陷 DQ 的同型件，docs §70.25）。历史 86 个 run 实测
         # 84/86 的 |z|<2 —— 换句话说「效果太差」这句话在过去一直是从噪声里读出来的。

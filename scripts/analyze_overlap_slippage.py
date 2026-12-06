@@ -146,6 +146,10 @@ def main() -> int:
         parts = []
         for g in ("rejected", "kept"):
             rs = per_group[g]
+            # 口径说明（缺陷 GS / GR，docs §70.119-120）：`avg_daily_turnover` 是**每次调仓**
+            # 的单边换手，所以这里必须乘**年调仓次数** `n_yr` 才能得到年换手——两个量
+            # 当下是配套的，不构成混装。**不要**把它改用日频键（`avg_daily_side_turnover`）
+            # 却继续乘 `n_yr`，那会把年成本低估 244/n_yr 倍。
             to = np.array([r["avg_daily_turnover"] for r in rs
                            if r.get("avg_daily_turnover") is not None], dtype=float)
             if not to.size:

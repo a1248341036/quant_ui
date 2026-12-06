@@ -39,7 +39,7 @@ from alphaagent.factor.stacking import (  # noqa: E402
 )
 from alphaagent.factor.stacking.dataset import _to_utc_naive  # noqa: E402
 from alphaagent.factor.mining.research_spec import default_research_spec  # noqa: E402
-from alphaagent.factor.mining.engine_gate import run_engine_gate  # noqa: E402
+from alphaagent.factor.mining.engine_gate import run_engine_gate, turnover_fields  # noqa: E402
 from core import trading_config  # noqa: E402
 
 
@@ -183,6 +183,10 @@ def main() -> None:
                 "max_drawdown": gm.get("max_drawdown"),
                 "daily_overlap": gm.get("daily_overlap"),
                 "turnover": gd.get("avg_daily_turnover"),
+                # 缺陷 GS（docs §70.120）：上面 `turnover` 是**每次调仓**的单边换手，
+                # 名字容易当日频读。三档 + 口径标签一起写进 exec_params.json，
+                # 下游算成本用 per_rebalance，比门槛用 per_trading_day。
+                **turnover_fields(gd),
                 "hold": gd.get("avg_num_hold"),
                 "invested": gd.get("avg_invested_ratio"),
                 "rejections": gd.get("n_rejections"),

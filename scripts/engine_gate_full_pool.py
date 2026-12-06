@@ -134,7 +134,7 @@ def main() -> int:
     args = ap.parse_args()
 
     from alphaagent.dsl.eval import eval_factor
-    from alphaagent.factor.mining.delivery.engine_gate import run_engine_gate
+    from alphaagent.factor.mining.delivery.engine_gate import run_engine_gate, turnover_fields
     from alphaagent.factor.mining.research_spec import DEFAULT_RESEARCH_SPEC
     from alphaagent.factor.window_config import DEFAULT_VAL_START, DEFAULT_VAL_END
     from core.panel_schema import alpha_panel_to_engine_frame
@@ -304,7 +304,11 @@ def main() -> int:
                 "avg_names": d.get("avg_num_hold"),
                 "invested_ratio": d.get("avg_invested_ratio"),
                 "n_rejections": d.get("n_rejections"),
-                "avg_daily_turnover": d.get("avg_daily_turnover"),
+                # 换手三档随行落盘（缺陷 GS，docs §70.120）：修前这里只写
+                # `avg_daily_turnover`（=**每次调仓**的单边换手），全池结果一跨 freq
+                # 就没有共同刻度；现在把日频/调仓/存量三档 + `turnover_caliber`
+                # 一起落，下游不用再猜哪个是日均。
+                **turnover_fields(d),
                 # 口径标签随行落盘（docs §33.7 待办 1）：没有它，未来任何
                 # 「全池 vs registry 数字不一致」的排查都只能靠猜。
                 "ruler": r.get("ruler"),

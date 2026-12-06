@@ -65,6 +65,43 @@ def turnover_caliber_diag(trades: Any, n_days: int) -> dict[str, Any]:
     return out
 
 
+def turnover_fields(diag: Any) -> dict[str, Any]:
+    """把诊断里的三档换手**原样**取出并附口径标签，供落盘/打印/对比出口统一使用。
+
+    缺陷 GS（§70.120）：GR 修了引擎门禁与 `stacking_service`，但同一批 legacy 键还有
+    多处出口按「换手」直接读（全池脚本落盘、训练头条打印、执行参数选择、α158 对比表）
+    ——`avg_daily_turnover` 是**每次调仓**的单边换手，跨 freq 比较时两边刻度不同
+    （weekly 0.5336 vs daily 0.1615 会读成「周频更费 3.3 倍」，而日频口径是
+    0.1110 vs 0.1615，方向相反），这类表格一跨频率就没有共同语言（缺陷 91/94 同族）。
+
+    返回三件套 + 一个口径标签，不重算任何数字：
+      - `avg_daily_side_turnover`        日频口径（门槛刻度）
+      - `avg_rebalance_side_turnover`    调仓口径（成本刻度）
+      - `avg_daily_turnover`             存量键，原值照搬（旧表可比，但名字仍在说谎）
+      - `turnover_caliber`               本次读数的口径：`per_trading_day` /
+        `per_rebalance_legacy`（只有存量键 ⇒ 该行不能当日频读）/ `unavailable`
+
+    缺值一律留 `None`，不拿相邻口径顶替（纪律 95）；`0.0` 是值，不许被 `or` 吃掉
+    （AGENTS 红线 2）。
+    """
+    src = diag if isinstance(diag, dict) else {}
+    per_day = src.get("avg_daily_side_turnover")
+    per_reb = src.get("avg_rebalance_side_turnover")
+    legacy = src.get(LEGACY_ENGINE_TURNOVER_KEY)
+    if per_day is not None:
+        caliber = "per_trading_day"
+    elif legacy is not None:
+        caliber = "per_rebalance_legacy"
+    else:
+        caliber = "unavailable"
+    return {
+        "avg_daily_side_turnover": per_day,
+        "avg_rebalance_side_turnover": per_reb,
+        LEGACY_ENGINE_TURNOVER_KEY: legacy,
+        "turnover_caliber": caliber,
+    }
+
+
 def rolling_drawdown_stats(
     nav: Any,
     *,

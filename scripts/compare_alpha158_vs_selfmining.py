@@ -69,7 +69,17 @@ def _norm(rows: list[dict]) -> list[dict]:
             "invested": (r.get("invested_ratio") if r.get("invested_ratio") is not None
                          else r.get("avg_invested_ratio")),
             "names": r.get("avg_names"),
-            "turnover": r.get("avg_daily_turnover"),
+            # 缺陷 GS（docs §70.120）：`avg_daily_turnover` 是**每次调仓**的单边换手，
+            # 两臂 freq 不同就没有共同刻度。这里不再「缺日频就顶 legacy」地混装（纪律 91），
+            # 而是两档各自成列 + 一个口径标签，缺值就留 None。
+            "turnover": r.get("avg_daily_side_turnover"),
+            "turnover_per_rebalance": r.get("avg_rebalance_side_turnover"),
+            "turnover_legacy": r.get("avg_daily_turnover"),
+            "turnover_caliber": (
+                "per_trading_day" if r.get("avg_daily_side_turnover") is not None
+                else ("per_rebalance_legacy" if r.get("avg_daily_turnover") is not None
+                      else "unavailable")
+            ),
         })
     return out
 
