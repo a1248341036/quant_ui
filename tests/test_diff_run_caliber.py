@@ -33,6 +33,7 @@ def _report(**over) -> dict:
     gate = {
         "ruler": {"exclude_st": True, "price_ceiling": 10.0, "buffer_ratio": 0.5},
         "eval_params": {"top_n": 10, "capital": 100000.0},
+        "fee_caliber": {"sell_cost_basis": "statutory_schedule", "fee_split": True},
         "thresholds": {"min_excess_annual": None},
         "metrics": {"超额年化": 0.2138},
         "bench_metrics": {"夏普": 1.03},
@@ -124,3 +125,104 @@ def test_json_mode_is_machine_readable(tmp_path: Path, capsys) -> None:
 def test_resolve_rejects_unknown_run(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         D.resolve_report("no_such_run", tmp_path)
+
+
+def test_absent_caliber_section_is_unknown_not_same() -> None:
+    """两侧都缺 `fee_caliber` ⇒ 口径未知（纪律 163）。
+
+    存量 96 份 report 正是这个形状（§70.152 之前没落过费用生效值）。逐键做差得到
+    「无差异」，若不单独判未知，工具会把「没人记过」判成「两边一致 ⇒ 可直接同表」，
+    那正是本工具要治的病（纪律 161）。
+    """
+    a = _report()
+    b = _report(metrics={"超额年化": 0.0656})
+    a["gate"].pop("fee_caliber")
+    b["gate"].pop("fee_caliber")
+    diff = D.build_diff(a, b)
+    assert diff["verdict"] == "unknown_caliber"
+    assert diff["absent"] == ["fee_caliber"]
+    assert any("口径未知" in n for n in diff["notes"])
+    assert any("不得同表" in n for n in diff["notes"])
+
+
+def test_one_side_absent_is_different_caliber() -> None:
+    """只有一侧缺 ⇒ 有差 ⇒ 不同口径（「缺记」本身就是一个口径差）。"""
+    a = _report()
+    b = _report()
+    b["gate"].pop("fee_caliber")
+    assert D.build_diff(a, b)["verdict"] == "different_caliber"
+
+
+def test_unknown_caliber_exit_code_3(tmp_path: Path, capsys) -> None:
+    for name in ("runA", "runB"):
+        rep = _report()
+        rep["gate"].pop("fee_caliber")
+        d = tmp_path / name
+        d.mkdir()
+        (d / "report.json").write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
+    assert D.main([str(tmp_path / "runA"), str(tmp_path / "runB")]) == 3
+    assert "口径未知" in capsys.readouterr().out
+
+
+def test_unknown_caliber_is_visible_in_json(tmp_path: Path, capsys) -> None:
+    for name in ("runA", "runB"):
+        rep = _report()
+        rep["gate"].pop("fee_caliber")
+        d = tmp_path / name
+        d.mkdir()
+        (d / "report.json").write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
+    D.main([str(tmp_path / "runA"), str(tmp_path / "runB"), "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["verdict"] == "unknown_caliber"
+    assert payload["absent"] == ["fee_caliber"]
+
+
+def test_fee_caliber_difference_blocks_comparison() -> None:
+    """费用生效值差一位就是「参数相同、钱不同」（IB / §70.152）。"""
+    a = _report()
+    b = _report(fee_caliber={"sell_cost_basis": "flat", "fee_split": False})
+    diff = D.build_diff(a, b)
+    assert diff["verdict"] == "different_caliber"
+    assert any("fee_caliber" in n for n in diff["notes"])
+
+
+def test_window_difference_is_its_own_verdict() -> None:
+    """窗口不同 ≠ 口径漂移：结论要分开，否则「每次对比都说口径不同」（纪律 164）。"""
+    a = _report()
+    b = _report()
+    a["gate"]["ruler"] = {**a["gate"]["ruler"], "window_start": "2024-07-01",
+                          "nav_days": 124}
+    b["gate"]["ruler"] = {**b["gate"]["ruler"], "window_start": "2023-01-30",
+                          "nav_days": 469}
+    diff = D.build_diff(a, b)
+    assert diff["verdict"] == "different_window"
+    assert diff["diffs"]["window"], "窗口键必须落进 window 段"
+    assert diff["diffs"]["ruler"] == [], "窗口键不许留在 ruler 里"
+    assert any("不同裁决窗口" in n for n in diff["notes"])
+
+
+def test_ruler_path_and_derived_readings_do_not_decide_caliber() -> None:
+    """`nav_path` / 4 个派生读数不是口径旋钮（存量 96 run 的 ruler 里混着它们）。"""
+    a = _report()
+    b = _report()
+    a["gate"]["ruler"] = {**a["gate"]["ruler"], "nav_path": r"D:\runs\a\nav.parquet",
+                          "bench_annual": 0.714, "excess_sharpe_se": 1.4273}
+    b["gate"]["ruler"] = {**b["gate"]["ruler"], "nav_path": r"D:\runs\b\nav.parquet",
+                          "bench_annual": -0.0137, "excess_sharpe_se": 0.7347}
+    diff = D.build_diff(a, b)
+    assert diff["verdict"] == "same_caliber"
+    assert diff["diffs"]["ruler"] == []
+    keys = {k for k, _, _ in diff["diffs"]["ruler_derived"]}
+    assert keys == {"bench_annual", "excess_sharpe_se"}
+    assert not any("nav_path" in k for k, _, _ in diff["diffs"]["ruler_derived"])
+
+
+def test_window_exit_code_4(tmp_path: Path, capsys) -> None:
+    for name, days in (("runA", 124), ("runB", 469)):
+        rep = _report()
+        rep["gate"]["ruler"] = {**rep["gate"]["ruler"], "nav_days": days}
+        d = tmp_path / name
+        d.mkdir()
+        (d / "report.json").write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
+    assert D.main([str(tmp_path / "runA"), str(tmp_path / "runB")]) == 4
+    assert "不同裁决窗口" in capsys.readouterr().out

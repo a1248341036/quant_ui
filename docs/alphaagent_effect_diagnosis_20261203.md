@@ -24445,3 +24445,97 @@ A = 20261206_121740   B = 20261206_172139
 - `core/paper/rebalance.py` 模拟盘重放同样没有法定日程；它消费的是 `risk_caliber` 与
   `engine_caliber_kwargs`（`PAPER_CALIBER_KEYS`），补 `fee_caliber` 属于模拟盘口径的
   独立一节（与 LB 系列的 `PAPER_CALIBER_KEYS` 扩展一起做），不在本条内。
+
+## §70.153 口径对比器把「窗口」「读数」「旋钮」装在同一格，第一次用就会判「什么都不同」（缺陷 GL）
+
+§70.151 建了 `scripts/diff_run_caliber.py`，§70.152 给它加了 `fee_caliber` 段。
+两节都没回答一个更基础的问题：**`ruler` 这一段里装的到底是什么？**
+
+### 一、缺陷
+
+拿存量 96 份 `report.json` 清点 `gate.ruler` 的键（每份 30~31 个）：真正属于「口径旋钮」
+的只有 20 个上下，其余是三类完全不同的东西：
+
+| 类别 | 键 | 为什么不能当口径 |
+|---|---|---|
+| 窗口描述 | `window_start` / `window_end` / `window_days` / `nav_days` / `short_window` | 两次实验的裁决窗口本来就不一样；这是「问的不是同一个问题」，不是口径漂移 |
+| 派生读数 | `bench_annual` / `excess_sharpe` / `excess_sharpe_se` / `excess_sharpe_noise_floor` | 它们是 `metrics` 的副本，被 `_ruler` 顺手记进来的**输出**；拿它们做差等于把读数的差异记成口径的差异 |
+| 机器路径 | `nav_path` | 两个 run 的目录永远不同 |
+
+后果不是「提示不够漂亮」，而是**工具的结论失效**。取仓库里最近两份 run 实测
+（`20261206_172139` vs `20261206_130000`）：
+
+```
+[ruler] 14 处不同
+  amount_q … bench_annual … excess_sharpe … excess_sharpe_se … nav_path … window_start …
+· 结论：**口径不同** ⇒ 两条读数可以记录，不可同表比较
+```
+
+14 个键里 9 个（窗口 5 + 派生读数 4）根本不该算口径，`nav_path` 更是必然不同。
+⇒ **任何两次对比都会判「口径不同」**，而结论里列着的第一个键往往是 `bench_annual`
+—— 一个读数。用户第一次用就会得出「这工具什么都说不同」，然后不再用它，
+于是又回到 §70.151 记的那个病根：靠肉眼比 `run_id` 和记忆。这是纪律 161
+「工具必须给出结论」的第二次命中，也是纪律 121「手挑字段必然漏第 N+1 个」的变体
+——**这回漏的不是字段，是把字段按性质分类**。
+
+同一条毛病在 §70.152 加 `fee_caliber` 之后又长出一个新分支：两侧都缺时逐键做差得到
+「无差异」，于是被判 `same_caliber` ——把「没人记过」读成「两边一致」。存量 96 份
+report 的 `fee_caliber` 恒缺，所以这条新分支是**默认路径**，不是边角情况。
+
+### 二、修复
+
+1. `_flat` 把 `ruler` / `eval_params` 按性质拆成三段：旋钮留在原段，窗口键进 `window`，
+   派生的 `metrics` 副本进 `ruler_derived`，`nav_path` 直接丢弃（`PATH_KEYS`）。
+   分类表是模块常量（`WINDOW_KEYS` / `DERIVED_READING_KEYS` / `PATH_KEYS`），
+   附存的清点证据，不是猜的。
+2. `verdict` 的结论代码从 3 个扩到 5 个，按「不可比的原因」分开：
+   `different_caliber`（旋钮差）/ `unknown_caliber`（口径段两侧都缺）/ `different_window`
+   （窗口差）/ `different_threshold`（判定线差）/ `same_caliber`。
+   退出码同步：0 / 2 / 3 / 4 ——**`unknown_caliber` 与 `different_window` 各自一个码**，
+   因为它们的排查方向完全相反（前者回去重跑落口径，后者本来就不该同表）。
+3. `unknown_sections()` 只对**口径段**判缺（`unknown_sections` 单列），
+   `format_report` 在对应段打印「两侧都缺 ⇒ 口径未知」而不是「无差异（0）」。
+4. 判 `same_caliber` 时若 `ruler_derived` 仍有差，附一行提示：同窗口同口径下派生读数
+   本该相同，不同说明**两次用的不是同一份分数**（本工具不判分数同一性，这一行只负责
+   把「可疑」标出来，不越界下结论）。
+
+### 三、验收
+
+`tests/test_diff_run_caliber.py` 从 11 项扩到 **18 项**，全部通过。新增 7 项：
+
+| 测试 | 守的是什么 |
+|---|---|
+| `test_absent_caliber_section_is_unknown_not_same` | 两侧都缺 ⇒ `unknown_caliber`（存量 96 份的形状） |
+| `test_one_side_absent_is_different_caliber` | 只有一侧缺 ⇒ 不同口径（「缺记」本身是口径差） |
+| `test_unknown_caliber_exit_code_3` | 退出码分开，脚本化才判得动 |
+| `test_unknown_caliber_is_visible_in_json` | `--json` 带 `absent` 字段 |
+| `test_fee_caliber_difference_blocks_comparison` | 费用生效值差一位就拦（IB 那条路的守卫） |
+| `test_window_difference_is_its_own_verdict` | 窗口键落进 `window`、不许留在 `ruler` |
+| `test_ruler_path_and_derived_readings_do_not_decide_caliber` | `nav_path` 不参与、派生读数不判口径 |
+
+真实 run 对撞（同一对 `20261206_172139` / `20261206_130000`）：`ruler` 从 **14 处不同
+降到 5 处**（`amount_q` / `gate_amount_q_arg` / `gate_top_n_arg` / `isolation` / `n_folds`），
+另出 `window` 4 处、`ruler_derived` 4 处、`fee_caliber` 「两侧都缺 ⇒ 口径未知」。
+结论仍是「口径不同」（那 5 个是真旋钮），但现在**读得出来是哪一类不同**。
+
+### 四、纪律
+
+- **164**：**记录口径的容器必须按「性质」分段**——旋钮 / 窗口 / 读数 / 路径四类不许同格。
+  同一个 `ruler` 里装了三类东西时，任何「拿这一段做差」的工具都会判错，
+  且错的方向永远是「判得太多」（把常态差异也当口径漂移）。
+- **165**：**「不可比」必须分原因**。判「不同」只是第一步，还要说清是「口径不同」
+  「口径未知」还是「窗口不同」；三者混成同一个结论时，最需要处理的那一类（未知）
+  会被最常见的另一类（窗口）淹没。
+
+### 五、残余
+
+- 存量 96 份 report 的 `ruler` 里仍是混装的（`nav_path` / 派生读数 / 窗口键同居一格）。
+  本条的修复在**读取侧**：工具不再被它们误导；**写入侧不回填**（同 DL/CY）。
+  下一版 `_ruler` 若要把这三类真正拆成 `ruler` / `ruler_window` / `ruler_readings`，
+  属于口径落盘结构的变更，要单独一节 + 单测。
+- `thresholds` 段也有同类混装（`max_drawdown` / `min_daily_overlap` / `min_excess_annual`
+  等 92 份、`max_excess_drawdown` / `min_folds` / `n_folds` 等 8~21 份），
+  新老两代门槛键共存 ⇒ 判 `different_threshold` 时列出的键可能只是**新旧键名并存**。
+  这一节的清点留给 LB 系列（门槛登记表），不在本条内。
+- 本条的结论代码目前只被 `main()` 用于退出码，`train_ml_composite` / UI 尚未消费；
+  「跨 run 比读数」在 UI 上仍是两张表并排看，工具化落点与 §70.151 的残余一致。

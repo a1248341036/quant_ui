@@ -13,8 +13,13 @@
 判读规则（唯一真源，别在别处再写一份）
     · `ruler` / `eval_params` / `fee_caliber` 有差 ⇒ **口径不同**：读数可记录、
       不可同表、不可换算。
+    · 某个口径段**两侧都缺** ⇒ **口径未知**（不是「相同」）：存量 run 不回填，
+      只能重跑；判未知时同样禁止同表（纪律 163）。
     · 只有 `bench_metrics` / `metrics` 有差 ⇒ **口径相同**：差异是读数差异，可直接比。
     · `thresholds` 有差 ⇒ 口径相同但**判定线不同**，`passed` 不可直接比。
+    · **窗口**（`window_start` / `nav_days` / `short_window` …）有差 ⇒ **不同裁决窗口**：
+      读数同样不可同表，但成因是两次实验问的不是同一个问题（§70.153 / 纪律 164）。
+      `ruler` 里的 `nav_path`（机器路径）与 4 个 `metrics` 副本不参与口径比较。
 
     `fee_caliber` 为什么单列一段（缺陷 IB，§70.152）：`ruler` / `eval_params` 里的
     `sell_cost` 是**入参**（万12.5 常数），而引擎在 `statutory_stamp_duty=True` 时
@@ -30,7 +35,8 @@
     `<runA>` 可以是 run_id（相对 `artifacts/alphaagent/stacking/`）、run 目录、
     或任意 `report.json` 路径。
 
-退出码：0 = 口径相同（可直接比）；2 = 口径不同（禁止同表）；1 = 输入有问题。
+退出码：0 = 口径相同（可直接比）；2 = 口径不同（禁止同表）；
+3 = 口径未知（两侧都缺口径段，禁止同表）；1 = 输入有问题。
 """
 from __future__ import annotations
 
@@ -47,6 +53,12 @@ DEFAULT_ROOT = ROOT / "artifacts" / "alphaagent" / "stacking"
 CALIBER_SECTIONS = ("ruler", "eval_params", "fee_caliber")
 # 判定线段：口径相同但门槛不同 ⇒ `passed` 不可直接比
 THRESHOLD_SECTION = "thresholds"
+# 窗口段：裁决窗口不同 ⇒ 读数不可同表，但成因是「不同的窗口」不是「口径漂移」。
+# 不单列出来的后果：任意两次 run 都会被判「口径不同」（每个 run 的 val 窗口本来不同），
+# 工具第一次用就会被读成「什么都说不同」然后被忽略（§70.153 / 纪律 164）。
+WINDOW_SECTION = "window"
+# 派生读数段：`ruler` 里混着的 `metrics` 副本（证据见 DERIVED_READING_KEYS 注释）
+DERIVED_SECTION = "ruler_derived"
 # 读数段：这些键有差是**正常**的，就是我们要看的差异
 READING_SECTIONS = ("metrics", "bench_metrics")
 # run 级元数据（决定「同一批数据、同一份分数」的前提）
@@ -55,7 +67,37 @@ META_KEYS = (
     "panel_start", "panel_end", "mining_end", "isolation",
 )
 
+# `ruler` / `eval_params` 里混着三类东西，必须分类后再做差（§70.153 / 纪律 164）。
+# 证据：96 份存量 report 的 `ruler` 每个 run 有 30~31 个键，其中
+#   · 窗口描述 5 个（window_start / window_end / window_days / nav_days / short_window）
+#   · 派生读数 4 个（bench_annual / excess_sharpe / excess_sharpe_se /
+#     excess_sharpe_noise_floor —— 这些是 `metrics` 的副本，被 `_ruler` 顺手记进来的）
+#   · 机器路径 1 个（nav_path，两个 run 永远不同）
+# 只有剩下的 ~20 个才是**口径旋钮**。混在一起做差的后果：任意两个窗口不同的 run
+# 都会被判「口径不同」，提示里还列着 `bench_annual`（一个读数）——工具第一次用就
+# 会被读成「这工具什么都说不同」，然后被忽略（与本工具要治的病同型）。
+WINDOW_KEYS = frozenset({
+    "window_start", "window_end", "window_days", "nav_days", "short_window",
+})
+# 派生读数：`metrics` 的副本，混在 `ruler` 里；它们的差异属于读数差异，不是口径差异
+DERIVED_READING_KEYS = frozenset({
+    "bench_annual", "excess_sharpe", "excess_sharpe_se", "excess_sharpe_noise_floor",
+    "annual_return", "max_drawdown", "sharpe", "avg_daily_turnover",
+})
+# 机器路径：跨 run 永远不同，参与比较只会制造噪声
+PATH_KEYS = frozenset({"nav_path"})
+
 _MISSING = object()
+
+# 结论代码 → 进程退出码。`unknown_caliber` 必须与「不同口径」分开（纪律 163：
+# 「没记过」与「记了且不同」是两件事），两者都禁止同表，但排查方向相反。
+_EXIT_CODES = {
+    "same_caliber": 0,
+    "different_threshold": 2,
+    "different_caliber": 2,
+    "different_window": 4,
+    "unknown_caliber": 3,
+}
 
 
 def resolve_report(target: str, root: Path = DEFAULT_ROOT) -> Path:
@@ -86,18 +128,52 @@ def _gate(rep: dict[str, Any]) -> dict[str, Any]:
     return gate if isinstance(gate, dict) else {}
 
 
+def _split_mixed(sec: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """把 `ruler` / `eval_params` 拆成 `(旋钮, 窗口, 派生读数)`，路径键丢弃。
+
+    不拆的后果（§70.153）：`nav_path` 跨 run 永远不同、`bench_annual` 本身就是读数
+    ⇒ 任何两次对比都"有口径差"，提示里还列着读数键 ⇒ 工具会被读成"什么都说不同"。
+    """
+    knobs: dict[str, Any] = {}
+    window: dict[str, Any] = {}
+    derived: dict[str, Any] = {}
+    for key, value in sec.items():
+        if key in PATH_KEYS:
+            continue
+        if key in WINDOW_KEYS:
+            window[key] = value
+        elif key in DERIVED_READING_KEYS:
+            derived[key] = value
+        else:
+            knobs[key] = value
+    return knobs, window, derived
+
+
 def _flat(rep: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """把两份 report 压成同一层：段名 -> {键: 值}。
 
     `ruler` / `eval_params` / `fee_caliber` / `thresholds` / `metrics` /
     `bench_metrics` 都在 `gate` 段里；run 级元数据单独成段 `meta`。缺段返回空字典，
     **不返回 None**（否则下游要判两种「没有」）。
+
+    `ruler` / `eval_params` 里的窗口描述与派生读数被拆到 `window` / `ruler_derived`
+    两段（§70.153，纪律 164）：前者的差异是「不同裁决窗口」，后者的差异是「读数」，
+    两者都不是口径旋钮，混在 `ruler` 里会让工具的结论失真。
     """
     gate = _gate(rep)
     out: dict[str, dict[str, Any]] = {}
     for name in (*CALIBER_SECTIONS, THRESHOLD_SECTION, *READING_SECTIONS):
         sec = gate.get(name)
         out[name] = dict(sec) if isinstance(sec, dict) else {}
+    window: dict[str, Any] = {}
+    derived: dict[str, Any] = {}
+    for name in ("ruler", "eval_params"):
+        knobs, win, der = _split_mixed(out[name])
+        out[name] = knobs
+        window.update(win)
+        derived.update(der)
+    out[WINDOW_SECTION] = window
+    out[DERIVED_SECTION] = derived
     out["meta"] = {k: rep[k] for k in META_KEYS if k in rep}
     return out
 
@@ -128,11 +204,25 @@ def _fmt(value: Any) -> str:
     return text if len(text) <= 40 else text[:37] + "…"
 
 
-def verdict(diffs: dict[str, list[tuple[str, Any, Any]]]) -> tuple[str, list[str]]:
+def unknown_sections(flat_a: dict[str, dict[str, Any]],
+                     flat_b: dict[str, dict[str, Any]]) -> list[str]:
+    """两侧**都缺**的口径段：口径未知，不是「口径相同」（纪律 163）。
+
+    为什么必须单独一条：存量 96 份 report 里 `fee_caliber` 恒缺（§70.152 之前没落过），
+    两侧都是 `{}` ⇒ 逐键做差得到「无差异」⇒ 判成 `same_caliber`，
+    把「没人记过」读成「两边一致」。这正是本工具存在的那个病（纪律 161）。
+    """
+    return [s for s in CALIBER_SECTIONS if not flat_a.get(s) and not flat_b.get(s)]
+
+
+def verdict(diffs: dict[str, list[tuple[str, Any, Any]]],
+            flat_a: dict[str, dict[str, Any]] | None = None,
+            flat_b: dict[str, dict[str, Any]] | None = None) -> tuple[str, list[str]]:
     """判读：口径是否相同。返回 `(结论代码, 说明行)`。
 
-    结论代码是机读的（`same_caliber` / `different_caliber` / `different_threshold`），
-    说明行是给人看的。**口径不同时不给「谁更好」**——那不是本脚本能回答的问题。
+    结论代码是机读的（`same_caliber` / `different_caliber` /
+    `different_threshold` / `unknown_caliber`），说明行是给人看的。
+    **口径不同时不给「谁更好」**——那不是本脚本能回答的问题。
     """
     notes: list[str] = []
     caliber_diff = {s: diffs.get(s) or [] for s in CALIBER_SECTIONS}
@@ -144,12 +234,34 @@ def verdict(diffs: dict[str, list[tuple[str, Any, Any]]]) -> tuple[str, list[str
             "结论：**口径不同** ⇒ 两条读数可以记录，不可同表比较、不可换算"
             "（§70.62 纪律；换算会把窗口内送转/ST/基准边界混成常数偏移）")
         return "different_caliber", notes
+    absent = unknown_sections(flat_a or {}, flat_b or {})
+    if absent:
+        notes.append(f"口径段两侧都缺：{', '.join(absent)} ⇒ **口径未知**，"
+                     "既不能判同口径也不能判不同口径")
+        notes.append(
+            "结论：**口径未知** ⇒ 不得同表、也不得下「哪个更好」的结论；"
+            "存量 run 不回填（§70.152 / 纪律 163），要判只能重跑并落全口径段")
+        return "unknown_caliber", notes
+    window_rows = diffs.get(WINDOW_SECTION) or []
+    if window_rows:
+        notes.append(f"窗口不同：{', '.join(r[0] for r in window_rows)}"
+                     "（裁决窗口是读数的主语之一，窗口不同 ⇒ 年化/夏普不可同表）")
+        notes.append(
+            "结论：**不同裁决窗口** ⇒ 读数可记录、不可同表；"
+            "这不是口径缺陷，是两次实验问的不是同一个问题")
+        return "different_window", notes
     if diffs.get(THRESHOLD_SECTION):
         rows = diffs[THRESHOLD_SECTION]
         notes.append(f"thresholds 有 {len(rows)} 处不同：{', '.join(r[0] for r in rows)}")
         notes.append("结论：口径相同、**判定线不同** ⇒ 读数可直接比，`passed` 不可直接比")
         return "different_threshold", notes
     notes.append("结论：口径与判定线均相同 ⇒ 读数差异可直接比较")
+    derived_rows = diffs.get(DERIVED_SECTION) or []
+    if derived_rows:
+        notes.append(
+            f"注意：`ruler` 里那 {len(derived_rows)} 个派生读数也不同"
+            f"（{', '.join(r[0] for r in derived_rows)}）——同窗口同口径下它们本该相同，"
+            "除非两次用的不是同一份分数（本工具不判分数是否同一份）")
     return "same_caliber", notes
 
 
@@ -157,15 +269,18 @@ def build_diff(rep_a: dict[str, Any], rep_b: dict[str, Any]) -> dict[str, Any]:
     flat_a, flat_b = _flat(rep_a), _flat(rep_b)
     sections = sorted(set(flat_a) | set(flat_b))
     diffs = {name: diff_section(flat_a.get(name, {}), flat_b.get(name, {})) for name in sections}
-    code, notes = verdict(diffs)
-    return {"verdict": code, "notes": notes, "diffs": diffs}
+    code, notes = verdict(diffs, flat_a, flat_b)
+    return {"verdict": code, "notes": notes, "diffs": diffs,
+            "absent": unknown_sections(flat_a, flat_b)}
 
 
 def format_report(diff: dict[str, Any], name_a: str, name_b: str) -> str:
     lines = [f"A = {name_a}", f"B = {name_b}", ""]
+    absent = set(diff.get("absent") or ())
     for section, rows in diff["diffs"].items():
         if not rows:
-            lines.append(f"[{section}] 无差异（{0}）")
+            lines.append(f"[{section}] " + ("两侧都缺 ⇒ 口径未知" if section in absent
+                                            else "无差异（0）"))
             continue
         lines.append(f"[{section}] {len(rows)} 处不同")
         for key, va, vb in rows:
@@ -222,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = {
             "a": str(path_a), "b": str(path_b), "verdict": diff["verdict"],
             "notes": diff["notes"],
+            "absent": diff.get("absent") or [],
             "diffs": {s: [[k, None if va is _MISSING else va,
                            None if vb is _MISSING else vb] for k, va, vb in rows]
                       for s, rows in diff["diffs"].items()},
@@ -230,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(_escape_pipes(format_report(diff, path_a.parent.name, path_b.parent.name)))
 
-    return 0 if diff["verdict"] == "same_caliber" else 2
+    return _EXIT_CODES.get(diff["verdict"], 2)
 
 
 if __name__ == "__main__":

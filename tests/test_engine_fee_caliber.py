@@ -165,6 +165,13 @@ def test_caliber_diff_detects_fee_change():
 def test_same_caliber_when_fee_identical():
     from scripts.diff_run_caliber import build_diff
 
-    a = {"gate": {"ruler": {"source": "submit"}, "fee_caliber": _run().get("fee_caliber")}}
-    b = {"gate": {"ruler": {"source": "submit"}, "fee_caliber": _run().get("fee_caliber")}}
-    assert build_diff(a, b)["verdict"] == "same_caliber"
+    # 口径段必须**两侧都在**：`eval_params` 缺一侧就是「口径未知」不是「相同」
+    # （缺陷 GL / 纪律 163），所以这里显式带上它。
+    def _rep(**kw):
+        return {"gate": {"ruler": {"source": "submit"},
+                         "eval_params": {"amount_q": 0.2, "top_n": 10},
+                         "fee_caliber": _run(**kw).get("fee_caliber")}}
+
+    out = build_diff(_rep(), _rep())
+    assert out["absent"] == [], out
+    assert out["verdict"] == "same_caliber", out
