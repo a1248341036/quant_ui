@@ -9541,7 +9541,7 @@ materialize:"full"})`。耗时约 9 秒（面板 1.6s + 求值 + 回测 9.4s）�
 | **DF** | `collapse_ratio` 只在「已判不可用」分支返回 ⇒ 两处写着 30% 的门槛实际生效于 50% | 已修（`c1e6c99`）：成功分支也返回 `collapse_ratio`；`tests/test_decile_collapse_ratio_contract.py` 5 个契约测试 |
 | **DG** | `annualized_long_group_excess_return` 用 `duplicates="drop"` + `rank(method="first")` 把常数簇伪造成十分位，报出 59.3% | 已修（`c1e6c99`）：加塌缩检测，`collapse_ratio>0.5` 或 `k < n_deciles` 即返回 `nan`；6 个测试 |
 | **DI** | `collapse_ratio` 的「10 组」与 stage_one 的「8 组」是两个口径，文案混用 | 已部分修（`20b95ae`）：`_collapse_hint` 同时点名两个口径，不再把逐日组数推成「stage_one 必然失败」；两个阈值的统一属口径决策，未动 |
-| **DH** | 前端「年化超额」列 COALESCE 恒回退到毛值十分组多头超额（0/152 有主键） | 未修（记录在案）：需前端排序列改用 `engine_gate.excess_annual`，属独立改动 |
+| **DH** | 前端「年化超额」列 COALESCE 恒回退到毛值十分组多头超额（0/152 有主键） | **已修（§70.111，2026-12-09）**：根因不是前端排序列，而是 `schema._flatten_backtest_metrics` 用 `setdefault` 决定胜者（十分位组内口径永远第一、`None` 还会占位挡住后来源）、引擎腿键名写成 `excess_annual`（插件真键 `annualized_excess_return`）**恒为 None 形同死码**。改 `constants.EXCESS_CALIBERS`/`RETURN_CALIBERS` 口径登记表作单一真源 + `_pick`（`is None` 判缺）+ 三来源显式键 + `*_source` 随读数落库 + 补活引擎腿 + 爆表只标记不裁剪；`_compact_metrics` 白名单与 `advisory` 排序链均从登记表派生；回归 `tests/test_memory_metric_caliber.py` 12 项 |
 | **DC** | 池里存着当前代码无法求值的表达式（`threshold=0.9` 越界） | 未修（记录在案）：待决策「静默跳过 or 报错」 |
 | **DL** | 交付落盘丢掉口径标签：`submit.py:1373-1379` 把 `ruler` 写进 `test_report`，但 `:1396-1401` 只取 `.get("metrics")` 入库 ⇒ registry 的 `engine_gate` / `engine_gate_test` 各只有 9 个指标，没有窗口/频率/`top_n`/`amount_q`/`st_mask`/`materialize` | **已修（§70.10，2026-12-05）**：根因比原记录更窄也更严重——不是单纯「忘了写」，而是**三条退出路径与入库路径不是同一段代码**。实测 `candidate_main` 152 条里 `engine_gate` 覆盖 **133**、`engine_gate_ruler` 覆盖 **0**、`engine_gate_test` 覆盖 **0**；`production_main` 那 1 条 `ingest_metrics.engine_gate` / `_test` 都有、两个 `ruler` 都没有。133 条走的是 `set_candidate_promotion(metrics_patch=_eg_metrics_patch(...))`，而该函数只打包真值；入库路径的 test 段也只搬 `.get("metrics")`，把已写好 `ruler` 丢掉。修法：新增纯函数 `_gate_caliber_patch(gate, prefix=...)` 统一打包 `ruler`/`thresholds`/`diagnostics`，退出路径、val 入库段、test 入库段三处调用 ⇒ 从此每条记录都带尺子。**存量 133+1 条不回填**（`ruler` 不可从 9 个数字反推、按时间戳推得到的是混合口径、`artifacts/` 不进 git 无法 revert），处置是让「不知道」可查询：`engine_gate_ruler` 缺失 = 口径未知。顺带发现并修正一条**过期测试**（`test_eg_patch_none_and_empty` 仍断言 AA 修复前的 `is None`），新增 3 条锁 |
 | **DM** | `GATE_MAX_DRAWDOWN = 0.30` 是绝对阈值，**位置错在支撑集之外**：val 中位回撤 −0.4669、p95 已是 −0.314，连 95 分位都过不了；OOS 中位 −0.3576、p75 −0.301 | **已定量、未改默认（§70.11，2026-12-05）**。三条实测结论：①**我原来那句「量的不是因子而是窗口」说过头了**——方差分解窗口只解释 **12.8%**、因子之间 **87.2%**，跨窗 Spearman **+0.2510**，回撤其实是这批因子里样本外最稳的量（比 `excess_annual` 的 +0.14~+0.22 还高），错的是阈值位置不是被量的对象；②净贡献只有 **3/151**，且两窗这 3 个**互不相交**；③**它也不是当时的主约束**——`hold_overlap` 才是（那份产物里 OOS 净增量 21/151，被它拒的 119 个超额中位 **+9.79%**、留下的 32 个 **−4.52%**，p=0.0037），但**那条门槛已在 `e29a81a`（2026-12-05 05:30）关掉**，我读的是它关掉前三小时的快照（§70.11 七已订正；该结论本身由本轮滑点实验独立验证：20bps 下差额不缩，仍 +15.2pp）。另外原记录的「42 倍」**在盘产物里复现不出来**（V0 OOS 产物已不在盘，同窗口同口径给 6.3 倍）。处置见 §70.11 六：先并入 AF 的八格重跑（滑点 0/10/20bps × aq 0/0.2 × 两窗口）再定阈值；`excess_annual` 净贡献为 0（被 `excess_sharpe` 吞，φ=+0.63/+0.69）也应一并摘 |
@@ -20896,3 +20896,139 @@ spec 拒非布尔、`from_spec` 保住显式 False、三个请求模型暴露该
 复现 `artifacts/_tmp/probe_gh_event_knobs.py`（三臂，~25 秒）。
 
 | **GH** | 事件腿（Brinson 归因入口）静默丢弃 4 个旋钮：`max_weight` 其实是**策略类的类属性**、不在 `run_event_backtest` 签名里 ⇒「输入框改了、归因表一位不变」；`amount_q`/`affordable`/`cash_mode` 结构性无对应物且**读数不带这条信息**（`amount_q` 的 stderr 告警不进落盘结果） | 已修（`_event_strategy_with_knobs` 动态子类落地 `max_weight`（不改原类）+ `EVENT_LEG_UNSUPPORTED_KNOBS` 常量表逐项原因 + `EVENT_LEG_APPLIED_KNOBS` 与引擎形参同源单测 + 响应新增 `caliber` 随读数走 + 请求要了做不到时可见告警；语义守卫 覆盖==默认 0.000e+00 / 0.10 vs 0.30 = 4.765e-02；存量归因表无法回算只能重跑；tests/test_event_leg_knobs.py 11 项） |
+
+## §70.111 「年化超额」一列里混着三个量：`setdefault` 让十分位口径永远胜出（缺陷 DH）
+
+**结论先行**：研究总结（`memory_recent` 列表）里的「年化超额」此前由
+`_flatten_backtest_metrics` 的 **`setdefault`** 决定胜者，而 `setdefault` 是「谁先写谁赢」：
+
+```
+flat.setdefault("annualized_excess_return", qp.get("top_group_annualized_excess_return"))  # ← 第一个写
+flat.setdefault("annualized_excess_return", tp.get("annualized_excess_return"))            # ← 永远轮不到
+flat.setdefault("annualized_excess_return", m.get("excess_annual"))                        # ← 键根本不存在
+```
+
+两个独立错：
+
+1. **优先级反了**：`quantile_portfolio` 是**十分位组内**的宽截面口径（十分位等权、
+   无整手取整、无拒单），而交付门禁/实盘名单用的是 `engine_backtest`（引擎组合净值，
+   含成本/拒单/整手）。研究总结把「最不可交易的那个」放在第一优先。
+2. **第三条腿是死的**：`engine_backtest` 插件的输出键是 **`annualized_excess_return`**
+   （`plugins.py:412`，`_run(freq)` 里 `m.get("excess_annual")` 已经在插件内部取过一遍），
+   而这里又对插件输出写了 `m.get("excess_annual")` ⇒ **恒为 `None`**。所以
+   `engine_backtest` 这一路从来没有贡献过任何数值，只有一行看起来正确的代码。
+3. **`setdefault` 还会被 `None` 占位**：来源给了 `None` 也算「已存在」，后面的来源
+   一律被挡住——「这个来源没给」与「这个来源给了 None」在落库层不可区分。
+
+结果：**同一列混着三个互不相同的量，且没有任何来源标记**。
+
+### 一、取证 A：存量库里签名的缺失
+
+`artifacts/alphaagent/research_memory.db`（`memory_entries` 68,584 行，2026-12-09 只读清点）：
+
+| 键 | 命中 | 说明 |
+|---|---|---|
+| `annualized_excess_return` | **1,817** | 规范键（来源未知） |
+| `long_group_annual_excess_return` | **861** | `ingest.compute_ingest_metrics` 的毛值十分组超额 |
+| `excess_annual` | **0** | 那条死腿要找的键，全库不存在 |
+| `excess_annual_engine_gate` / `_topn_portfolio` / `_quantile_top_group` | **0 / 0 / 0** | 本次新增，存量全无 |
+| 嵌套 `engine_backtest` / `quantile_portfolio` / `topn_portfolio` | **0** | 落库时被压平成标量，来源信息当场丢失 |
+| `*_source` 标签 | **0** | 全库没有任何一条记录能自证「这个超额是哪个口径」 |
+
+按 stage 分（`annualized_excess_return` / `long_group` 各命中数）：`train` 57,471 行里
+1,133 / 0；`evaluate_factor` 8,549 行 0 / 0；`submit_factor` 1,038 行 **375 / 861**；
+`val` 1,336 行 287 / 0；`night_summary` 152 行 0 / 0；`full` 38 行 22 / 0。
+
+**375 条两者并存的记录**给出直接的量级差：`flat − long_group` 均值 **−8.99pp**、
+中位 **−2.65pp**、375/375 全不为零 ⇒ 规范键里的那个数**系统性高于**毛值十分组，
+与「它是十分位扣成本后的净超额」这一判断一致；486 条只有 `long_group` 的记录则
+读到的是**毛值**（无成本、最乐观）——同一列里同一个键名对应两种量。
+
+### 二、取证 B：同一批候选，引擎口径与十分位口径差 14.5pp
+
+候选库 152 条里有 **131 条同时带** `engine_gate.metrics.excess_annual` 与
+`quantile_portfolio.top_group_annualized_excess_return`（133 / 146 各自覆盖）：
+
+- `gate − decile` 均值 **−14.49pp**、中位 **−16.47pp**；
+- Spearman **+0.18**（几乎不单调同向）；**符号不一致 89/131**（68%）。
+
+⇒ 「按这一列排序」在两套口径之间**没有共同语言**：排在前面的可能是「十分位组内
+（不可交易）」而不是「组合净值（可交付）」，而这正是用户看到的「效果太差 / 读不懂」的
+一半来源（另一半是 §70.44/§70.52/§70.62 那三条口径缺陷）。
+
+### 三、取证 C：17 条爆表读数是**退化**，不是单位混用
+
+1817 条里有 **17 条** `|annualized_excess_return| > 300%`（最大 **2400%**）。用同记录
+其它键反查即可定性：
+
+| stage | factor | excess | long_group | annual_return | mdd | sharpe |
+|---|---|---|---|---|---|---|
+| submit | `illiq_x_roe_grprank` | 24.00 | 36.36 | 253.3% | 0.996 | 4.52 |
+| submit | `illiq_x_roe_grprank` | 17.07 | 23.32 | 185.4% | 0.996 | 4.31 |
+| submit | `turnover_szres_rbst` | 8.62 | 8.80 | 106.5% | 0.993 | 4.98 |
+| train | `pred_chg_x_quiet_gate` | 7.11 | — | 75.2% | 0.972 | 5.43 |
+
+两个键**同量级**、`max_drawdown ≈ 0.99`（净值几乎归零后又爬回来）、`sharpe 4~5`
+⇒ 不是「小数 vs 百分数」，而是**短窗口年化把几天极端涨幅放大**的退化读数。
+这类格子照样参与排序就会霸榜（按超额降序第一屏全是它）。
+
+### 四、修复：口径登记表 + 显式来源 + 只标记不裁剪
+
+`alphaagent/factor/mining/memory/constants.py` 新增**单一真源**：
+
+```python
+EXCESS_CALIBERS = (  # 顺序即优先级：越靠前越接近「可交易组合净值」
+    ("excess_annual_engine_gate",        "engine_gate",       "引擎组合净值超额（含成本/拒单/整手）"),
+    ("excess_annual_topn_portfolio",     "topn_portfolio",    "top-N 组合超额（含成本）"),
+    ("excess_annual_quantile_top_group", "quantile_top_group", "十分位组内超额（宽截面，不可当净值读）"),
+    ("long_group_annual_excess_return",  "long_group",        "毛值十分组超额（无成本，最乐观）"),
+)
+RETURN_CALIBERS = (...同族三档，无 long_group 对应物...)
+METRIC_SANITY_ABS_MAX = 3.0   # 只标记不裁剪
+```
+
+| 位置 | 改动 |
+|---|---|
+| `schema._flatten_backtest_metrics` | `setdefault` 全部换成 `_pick`（**`is None` 判缺，不用 `or`**——AGENTS 红线 2，0.0 是合法读数）；三来源各写**显式键**（键名与顺序都从 `EXCESS_CALIBERS`/`RETURN_CALIBERS` 派生，不再手挑） |
+| 同上 | 规范键按登记表顺序落**一次**，并写 `annualized_excess_return_source = engine_gate/topn_portfolio/quantile_top_group/long_group/payload`（`payload` = 上游自带、来源未知，**不覆盖**只补标签） |
+| 同上 | 修掉死腿：引擎腿改成 `_pick(eb_m["excess_annual"], eb_m["annualized_excess_return"])`，先认 `run_engine_gate` 的原始键、再认插件的别名 ⇒ 这条路**第一次真正拿到数** |
+| 同上 | `|值| > METRIC_SANITY_ABS_MAX` 时写 `annualized_excess_return_flag = "outlier"` + 每个进程**一次** `logger.warning`（不裁剪、不排序屏蔽） |
+| `schema._compact_metrics` | 白名单从两张登记表**派生**（新增来源只要进表就自动落库）；`_source` / `_flag` 是字符串会被 `_safe_float` 全过滤 ⇒ 单独透传（与 `rebalance_freq` 元数据同一条通路） |
+| `advisory._RECENT_SORT_EXPRS` | 排序 `COALESCE` 链也从 `EXCESS_CALIBERS` 派生（手写的第二份 COALESCE 必漏第 N+1 个来源），规范键排第一 |
+| 同上 | 其余派生指标（sharpe / 回撤 / 换手 / 重叠）**保持原优先级**（qp→tp→eb），只把 `setdefault` 换成「缺值或 `None` 才填」——缩小 blast radius，本次只改收益/超额两列的口径优先级 |
+
+**为什么规范键不直接把 `quantile` 那条删掉**：`quantile_portfolio` 是宽截面读数里最有
+信息量的一个（§70.36–§70.42 的池减尾系列都建立在它上面），删掉会丢掉诊断能力；
+正确做法是**它有自己的键**，只不许冒充「组合超额」。
+
+### 五、影响面
+
+- **向前生效**：此后每条 evaluate / submit 记录都带 `*_source` 与四个分源显式键，
+  研究总结再按超额排序时，「这一格量的是什么」随读数返回。
+- **存量不回填**：`_source` 与显式键在存量里命中 0，而嵌套 `profile_metrics` 落库时
+  已被压平 ⇒ **无法反推来源，只能重跑**（与 DL/CQ 的「口径落库缺失」同一处置）。
+- **净值主体不受影响**：本次只改**记忆层的读数标注**，不碰 `run_backtest` /
+  `run_engine_gate` / `train_ml_composite`，§70.62 四窗基线与 §70.53 旧表都不用重跑。
+- **语义守卫**（`artifacts/_tmp/probe_dh_guard.py`，真实库只读）：新旧排序表达式
+  可解析条数**都是 2303 / 68,584**（`ORDER BY` 可用、无 SQL 错），差值 0
+  ⇒ 新链只是把「显式键」加进 COALESCE，不改存量可读数；
+  分源键与 `*_source` 存量命中 **0**（符合预期，修复后才写）。
+
+### 六、纪律（新增两条 + 一条复用）
+
+- **80** 同名列有多个生产者时，**先建口径登记表**（名字 + 语义 + 优先级 + 单一真源
+  位置），再写落库与排序；手写第二份映射必漏第 N+1 个来源（本条两个消费点已全部从
+  一张表派生）。
+- **81** 「`setdefault` 决定胜者」= 缺陷形态：它同时表达「第一优先」和「先到先得」，
+  而这两件事在数据里几乎从不重合；且它把「来源没给」与「来源给了 None」压成同一状态。
+  多来源同义字段一律 `_pick`（`is None` 判缺）+ 显式来源标签。
+- 复用 **79**：爆表读数（`|值| > 300%/年`）不裁剪、不屏蔽，而是**随读数返回 flag**
+  ——裁剪会把它变成一条看起来正常的记录，比留着更难查。
+
+**回归**：`tests/test_memory_metric_caliber.py`（12 项：规范键优先级 = 引擎口径、
+三来源各留显式键、缺引擎腿时落到 topN 再落到十分位、只剩毛值时落 `long_group` 并标注、
+上游已给时不覆盖但补 `payload` 标签、`None` 不占位、**0.0 是值不是缺**、
+派生指标保持原优先级、`_compact_metrics` 保住 `_source`/`_flag` 字符串、
+白名单从登记表派生、爆表只标记不裁剪、排序链覆盖每个来源且规范键排第一）。
+复现 `artifacts/_tmp/probe_dh_guard.py` / `probe_dh_units.py`（真实库只读，~2 秒）。
+

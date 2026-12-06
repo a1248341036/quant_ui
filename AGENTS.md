@@ -250,7 +250,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（20.9k 行，§1–§70.110）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.0k 行，§1–§70.111）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -627,6 +627,27 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   回答「有没有落点」）；79 结构性不支持只能「显式不支持 + 随读数返回」，静默忽略的后果是用户
   会得出「这个旋钮没用」并据此改研究路线。
   回归 `tests/test_event_leg_knobs.py`（11 项）。
+- **研究总结的「年化超额」一列混着三个量，且 `engine_backtest` 那条腿是死码（§70.111，缺陷 DH；2026-12-09 已修）**：
+  `schema._flatten_backtest_metrics` 用 **`setdefault`** 决定胜者 ⇒ `quantile_portfolio`（十分位**组内**、
+  不可交易）永远第一，`topn_portfolio` / `engine_backtest` 轮不到；而引擎腿写的是
+  `m.get("excess_annual")`，插件真键是 **`annualized_excess_return`**（`plugins.py:412`）⇒ **恒为 None**。
+  `setdefault` 还会被 `None` 占位把后来源全挡掉。**存量签名**（`memory_entries` 68,584 行）：
+  规范键 1,817 条 / 只有毛值 `long_group_annual_excess_return` **861** 条 / `excess_annual` **0** /
+  `*_source` **0** / 嵌套插件字典 **0**（落库当场压平）；375 条并存记录里规范键**恒高 8.99pp**（中位 2.65pp），
+  候选库 131 条同时带两口径者 `gate − decile` **−14.49pp**、Spearman **+0.18**、符号不一致 **89/131**
+  ⇒ 「按这一列排序」在两套口径间没有共同语言。
+  另 **17 条爆表**（`|超额|` 最大 **2400%**、`mdd` 0.996、`sharpe` 4.3~5.5、同记录 `long_group` 同量级）
+  是**短窗口年化放大**的退化读数，不是小数/百分数单位混用。
+  **修复**：`constants.EXCESS_CALIBERS` / `RETURN_CALIBERS` 作**口径登记表单一真源**（名字+语义+优先级）
+  → `_pick` 换掉 `setdefault`（**`is None` 判缺，0.0 是值**，AGENTS 红线 2）+ 三来源各写显式键 +
+  `annualized_excess_return_source` 随读数落库（`payload` = 上游自带、不覆盖只补标签）+ 补活引擎腿 +
+  `METRIC_SANITY_ABS_MAX=3.0` **只打 flag 不裁剪**；`_compact_metrics` 白名单与 `advisory._RECENT_SORT_EXPRS`
+  的 COALESCE 链**全部从登记表派生**（手写第二份必漏第 N+1 个来源）；派生指标（sharpe/回撤/换手）
+  **保持原优先级**只修 None 占位。**语义守卫**：新旧排序表达式可解析条数都是 **2303/68,584**、SQL 可用。
+  **存量来源不可反推，只能重跑**；净值主体零影响（不碰 `run_backtest`/`run_engine_gate`）。
+  **两条纪律**：80 同名列有多个生产者时**先建口径登记表再写落库与排序**；81 「`setdefault` 决定胜者」
+  是缺陷形态（它同时表达「第一优先」与「先到先得」，还把「没给」与「给了 None」压成同一状态）。
+  回归 `tests/test_memory_metric_caliber.py`（12 项）；复现 `artifacts/_tmp/probe_dh_guard.py`。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；
