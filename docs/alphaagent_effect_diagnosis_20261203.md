@@ -23084,3 +23084,96 @@ if not np.isnan(thr):
 | 编号 | 描述 | 最终状态 |
 |---|---|---|
 | **HK** | HJ 的 `bench_candidates` 判据只有 `elig_c & ~isnan(fmat[prev])`，漏了引擎自己的流动性收窄（`~isnan(am20)`、`am20 >= nanquantile(am20, amount_q)`、`turn > 0`），而 `amount_q` 引擎默认 0.2 ⇒ 「分母」只收到分数那一半。四窗实测两个分量**符号相反**：`am20/turn` 一档 +0.15~+6.94pp（8/8 正），`amount_q` 一档 −3.48~−6.93pp（8/8 负）；生产口径（q=0）下候选基准高于全池 ⇒ §70.135 表的「候选基准 / 候选超额」两列作废（`nav`、全池基准、全池超额不受影响） | 已修：`simulate.py` 新增 `_liquidity_buyable()` 单一实现（判据 116），两条支路的 `bench_candidates` 与选股块共用同一 `am_thr`（`np.nanquantile(` 全文件只剩 1 处）；**刻意不含** 同日执行约束与择时门（写进 docstring）；`bench`/`nav`/`metrics` 一行未动；`bench_scope_diag()` 与 `ruler` 增 `candidates_scope` 标签（纪律 79）；回归 `tests/test_engine_candidate_bench_liquidity.py`（7 项）；复现 `artifacts\_tmp\probe_hk_candidate_bench.py`（4 窗 × 2 臂 × `amount_q` {0, 0.2}） |
+
+---
+
+## §70.137 成本进了净值、不进读数（缺陷 HL，2026-12-06）
+
+### 一、现象
+
+同一份分数、同一窗口（2024-07-01~2025-06-30、日频、`top_n=10`、资本 10 万、band 0.25、
+`slippage_bps=0`），把 `cash_mode` 从 `True` 改成 `False`（走权重向量撮合），探针读到的
+**年成本 = 0.00%、拒单 = 0**，而净值比零成本对照臂低 **4.4pp**：
+
+| 臂 | 末净值 | `Σ trades_detail.fee` | 年费率读数 |
+|---|---|---|---|
+| A 现金支路 `cash_mode=True` | 1.785000 | 5,629.78 元 | 5.68% |
+| B 权重支路 `cash_mode=False` | 1.984855 | **0（空表）** | **0.00%** |
+| D 权重支路 + 零成本对照 | 2.072152 | 0 | 0.00% |
+
+B 与 D 差 4.4pp 是实打实的成本，读数却说免费。
+
+### 二、机制：不是「成本没进净值」，是「成本没进读数」
+
+权重支路按**权重向量**撮合（`core/engine/simulate.py`），成本在记账那一刻内联扣减：
+
+```
+_cost_trade = buy*(buy_cost + transfer_fee + _side_cost) + sell*(sell_rate_here + transfer_fee + _side_cost)
+raw = raw - _cost_trade
+# 多空腿另有 per-day short_notional * short_cost_rate / 252
+```
+
+`raw` 是**收益率**，所以这条支路的成本从来没有出现在任何按日表里，且它**不产
+`trades_detail`**（没有整手、没有逐笔成交，结构上就没有 `fee` 字段）。于是下游一切
+「事后分账」——`scripts/probe_trade_cost.py`、`core/metrics.py:137-160` 的回合盈亏回放、
+UI 成交明细、以及 `docs` 里所有以 `Σ trades_detail.fee` 定义成本的读数——在这条支路上
+**恒为 0**。现金支路则相反：成本逐笔在 `trades_detail` 里，但 `trades` 那张**按日**表
+没有成本列，要按日看成本得自己跨表 join。
+
+⇒ 这不是 §70.43 那类「漏算成本导致净值偏高」，净值一直是扣过的；这是**读数侧缺列**，
+后果是「哪条支路更省成本」「年成本几个点」这类问题在权重支路上会得到 0.00% 这个
+**看起来合法、实则结构性无值**的答案。
+
+### 三、修复
+
+1. **两支路都发 `trades[*]["fee"]`**（单位统一为**元**）：
+   - 现金支路：新增 `_fee_since(start)`，从 `trades_detail[start:]` 切片求和（当日窗口内的
+     逐笔费用），免调记录与调仓记录各带一份 ⇒ 与 `trades_detail` **逐日、全窗**对账相等；
+   - 权重支路：`_cost_trade` / `_borrow_today` 是**占权益比例**，上报时乘当期权益
+     `_eq_prev = capital * nav[t-1]` 换成元。**这一步不能省**：漏乘时报出来的数是
+     `0.0432`（万分之一量级的比例），量级差 5 个数量级，正是 §70.111 记的「同名列不同量纲」。
+2. **融券费单列**：`fee` **不含**融券费（融券按日计、与调仓无关），只进
+   `sim["borrow_fee_total"]`；否则 `fee_total + borrow_fee_total` 双算。
+3. **汇总随结果下发**（`core/engine/result.py`）：新增 `result["cost"]`，
+   含 `fee_total` / `borrow_fee_total` / `fee_annual_pct` / `fee_annual_pct_incl_borrow` /
+   `fee_days` / `years` / `branch` / `fee_basis` / `fee_basis_note`。
+   汇总只做求和，**不重算**成本（纪律 116：成本唯一实现在 `simulate` 里）。
+4. **口径标签随读数走**（纪律 79）：现金支路的滑点/冲击折进**成交价**，不进 `fee` ⇒
+   `fee_basis = "explicit_fees_only"`；权重支路滑点/点差是显式费率项 ⇒
+   `"explicit_fees_plus_spread_and_slippage"`。两列的绝对量级**不可直接比**，
+   这条差异必须由读数自己说出来。
+
+### 四、取证（`artifacts\_tmp\probe_hl_cost.py`）
+
+| 臂 | `cost.fee_total` | `Σ trades[*].fee` | `Σ trades_detail.fee` | `borrow_fee_total` | 年费率 | 末净值 |
+|---|---|---|---|---|---|---|
+| A 现金支路 | 5,629.78 | 5,629.78 | 5,629.78 | 0 | 5.68% | 1.785000 |
+| B 权重支路 | 5,812.11 | 5,812.11 | 0（空表） | 0 | 5.86% | 1.984855 |
+| C 多空支路（`short_cost_rate=0.08`） | 16,327.81 | 16,327.81 | 0 | **5,887.70** | 16.46% / **22.40%（含融券）** | 0.689776 |
+| D 权重支路零成本对照 | 0.0000 | 0.0000 | 0 | 0 | 0.00% | 2.072152 |
+
+- **A 的年费率 5.68% 与修前「成本旋钮活性扫描」的基线逐位相同**（同窗同分数：nav 78.50%、
+  fee 5.68%/yr）⇒ 现金支路的读数口径没被改动，只多了 `trades.fee` 这一列。
+- **B 的 5.86%** 是这条支路第一次拿到成本读数；与 A 同量级 ⇒ 单位换算正确（比例版是 0.0432）。
+- **D 严格为 0**⇒「零成本臂读到 0」是**有分辨力**的零，不是「没接上」的零。
+- **C 融券 5,887.70 元**（占比 5.94pp/年）单列，成交费 16.46% 未被污染。
+- **净值零影响**：A/B/C/D 四条末净值与修前逐位相同（1.785000 / 1.984855 / 0.689776 /
+  2.072152）；`slippage 0→50bps` 的净值差 −0.687961 也与修前一致 ⇒ 本次是**纯读数改动**，
+  §70.62 四窗基线不需要重跑。
+
+### 五、纪律
+
+- **130**：**「净值扣过了」不等于「读数里有」。** 凡成本/税/费/滑点这类**符号已知**的量，
+  必须能从返回结构直接读出；只能靠「跑一遍零成本对照再相减」才知道付了多少钱，是缺列。
+- **131**：**同名列跨支路必须先对齐量纲再对齐名字。** 权重支路的成本天然是「占权益比例」，
+  现金支路天然是「元」；直接同名上报会造出 `0.0432` 这种量级陷阱。
+  机械判据：上报前必须能找到一次「× 权益」的换算，且另有一列（`fee_pct`）保留比例口径。
+- **132**：**日频计费项与调仓计费项分开报**（融券/管理费 vs 佣金/印花税）。
+  合成一个 `total_cost` 会让「盯住交易频率降本」和「减少融券敞口」两种动作无法归因，
+  也会让 `fee_total + borrow_total` 在两次汇总处双算。
+
+### 六、状态登记
+
+| 编号 | 描述 | 最终状态 |
+|---|---|---|
+| **HL** | 现金支路的成本只在 `trades_detail`（按日表缺列），权重支路（`cash_mode=False` / `long_short=True`）按权重向量撮合、**不产逐笔成交** ⇒ 下游一切 `Σ trades_detail.fee` 事后分账在该支路**恒为 0**：净值已扣佣金/印花税/滑点/点差，读数却报年成本 0.00%（实测 B 臂 5.86% → 0.00%，净值比零成本臂低 4.4pp）。融券费另需单列，否则与成交费汇总时双算 | 已修：`simulate.py` 两支路统一发 `trades[*]["fee"]`（元；权重支路乘当期权益，另留 `fee_pct` 比例列）+ `_fee_since()` 单一取数实现（纪律 116）+ `borrow_fee_total` 单列；`result.py` 新增 `result["cost"]`（`fee_total`/`fee_annual_pct`/`fee_annual_pct_incl_borrow`/`fee_days`/`branch`/`fee_basis` + 口径说明，纪律 79）；`nav`/`metrics` 逐位不变（四臂末净值与修前完全相同）；回归 `tests/test_engine_cost_reporting.py`（6 项）；复现 `artifacts\_tmp\probe_hl_cost.py` |

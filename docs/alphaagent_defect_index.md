@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**183 个缺陷编号**、**24 条复核问**。
+当前收录：**184 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -204,6 +204,7 @@
 | **HI** | 模拟盘 DEFAULT_RISK["amount_q"] 与回测页默认都是 trading_config.AMOUNT_Q=0.2，而生产 ML 门禁按 AGENTS 定调用 --gate-amount-q 0（该 flag 默认 None）；predict_ml_composite 三个掩码里没有流动性过滤 ⇒ pred_demo 保留着低流动性尾部，模拟盘每天把模型 top10 里那一档剔掉（2025 截面：保留域 top10 与全序 top10 重合 0/10、头名第 11 名），而 PAPER_CALIBER_KEYS 无此键 ⇒ 差异结构性不可见 | ≥2（判据是口径可见性，不是改完更好）；回归 tests/test_paper_amount_q_caliber.py（13 项） | [:L22872](alphaagent_effect_diagnosis_20261203.md#L22872) |
 | **HJ** | core/engine/simulate.py 的基准判据只有 valid_close[prev] & valid_close[t]（全池等权），而选股候选掩码是七项与（含 ~isnan(fmat[sig])，即 exclude_st / board / min_am20_yuan 收窄后的可买集合）⇒ 分子可买、分母全池。板块走 codes 收窄时（门禁/模拟盘形态 C）量级 −0.32~−2.12pp；走分数掩码时（形态 D）−0.96~−9.70pp，最长 3.07 年窗超额由 −3.82% 变 +0.36%（符号翻面） | 已修（加性）：simulate.py 新增 bench_candidates（判据 elig_c & ~isnan(fmat[prev])，两支路同步）；result.py 同名序列 + bench_candidates_metrics（缺则 None）；engine_gate.bench_scope_diag() 并列报两套分母与 delta_pp，落 diag["bench_scope_compare"] 与 ruler["bench_annual_candidates"/"bench_scope_delta_pp"]；既有 bench/nav/metrics 一行未动（存量读数逐位不变）；回归 tests/test_engine_bench_scope.py（7 项）；复现 artifacts\_tmp\probe_hj_engine.py（4 窗 × 3 形态）、probe_hj_bench_scope.py（宽截面普查） | [:L22982](alphaagent_effect_diagnosis_20261203.md#L22982) |
 | **HK** | HJ 的 bench_candidates 判据只有 elig_c & ~isnan(fmat[prev])，漏了引擎自己的流动性收窄（~isnan(am20)、am20 >= nanquantile(am20, amount_q)、turn > 0），而 amount_q 引擎默认 0.2 ⇒ 「分母」只收到分数那一半。四窗实测两个分量符号相反：am20/turn 一档 +0.15~+6.94pp（8/8 正），amount_q 一档 −3.48~−6.93pp（8/8 负）；生产口径（q=0）下候选基准高于全池 ⇒ §70.135 表的「候选基准 / 候选超额」两列作废（nav、全池基准、全池超额不受影响） | 已修：simulate.py 新增 _liquidity_buyable() 单一实现（判据 116），两条支路的 bench_candidates 与选股块共用同一 am_thr（np.nanquantile( 全文件只剩 1 处）；刻意不含 同日执行约束与择时门（写进 docstring）；bench/nav/metrics 一行未动；bench_scope_diag() 与 ruler 增 candidates_scope 标签（纪律 79）；回归 tests/test_engine_candidate_bench_liquidity.py（7 项）；复现 artifacts\_tmp\probe_hk_candidate_bench.py（4 窗 × 2 臂 × amount_q {0, 0.2}） | [:L23086](alphaagent_effect_diagnosis_20261203.md#L23086) |
+| **HL** | 现金支路的成本只在 trades_detail（按日表缺列），权重支路（cash_mode=False / long_short=True）按权重向量撮合、不产逐笔成交 ⇒ 下游一切 Σ trades_detail.fee 事后分账在该支路恒为 0：净值已扣佣金/印花税/滑点/点差，读数却报年成本 0.00%（实测 B 臂 5.86% → 0.00%，净值比零成本臂低 4.4pp）。融券费另需单列，否则与成交费汇总时双算 | 已修：simulate.py 两支路统一发 trades[*]["fee"]（元；权重支路乘当期权益，另留 fee_pct 比例列）+ _fee_since() 单一取数实现（纪律 116）+ borrow_fee_total 单列；result.py 新增 result["cost"]（fee_total/fee_annual_pct/fee_annual_pct_incl_borrow/fee_days/branch/fee_basis + 口径说明，纪律 79）；nav/metrics 逐位不变（四臂末净值与修前完全相同）；回归 tests/test_engine_cost_reporting.py（6 项）；复现 artifacts\_tmp\probe_hl_cost.py | [:L23179](alphaagent_effect_diagnosis_20261203.md#L23179) |
 
 ## 复核清单（§36.7）
 
