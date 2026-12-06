@@ -1263,6 +1263,14 @@ class SweepRequest(BaseModel):
 
 
 class AttributionRequest(BaseModel):
+    """事件策略回测 + Brinson 归因的请求。
+
+    注意：本模型里有 4 个字段在事件腿上**结构性不落地**（`amount_q`/`affordable`/
+    `cash_mode`/`max_weight`，逐项原因见 `EVENT_LEG_UNSUPPORTED_KNOBS`）——它们是从
+    主回测页照抄过来的字段，保留是为了前端不必分叉表单，但读数一概不含其影响；
+    响应里的 `caliber` 会把「引擎实际口径」与「原因」一起带回（缺陷 GH / §70.110）。
+    """
+
     code: str
     strategy: str
     universe: str = "科技TMT"
@@ -1281,6 +1289,78 @@ class AttributionRequest(BaseModel):
     max_participation: float = trading_config.MAX_PARTICIPATION
     buy_cost: float = trading_config.BUY_COST
     sell_cost: float = trading_config.SELL_COST
+
+
+# 事件腿（事件驱动引擎 + Brinson 归因）**结构性做不到**的旋钮（缺陷 GH / §70.110）。
+# 纪律 73：结构性不支持 = 常量表 + 逐项原因，不允许静默丢弃；纪律 63：参数有值 ≠ 生效。
+# 键=请求模型字段名，值=(引擎实际口径, 原因)。放宽任何一条前先确认真能表达，
+# 否则「输入框改了、净值一位不变」会再一次被当成「这个旋钮没用」。
+EVENT_LEG_UNSUPPORTED_KNOBS: dict[str, tuple[str, str]] = {
+    "amount_q": (
+        "不生效（候选域=传入的 codes，不做 am20 分位剔除）",
+        "事件引擎的候选域由策略类 on_bar 决定，引擎只负责执行；am20 分位剔除只在"
+        "主引擎 core/engine/simulate.py 实现（缺陷 FH / §70.86）。需要流动性过滤时，"
+        "策略里用 bar.am20 自己筛。",
+    ),
+    "affordable": (
+        "不生效（事件腿不做「一手买得起」候选域过滤）",
+        "该过滤器是主引擎 weight/signal 支路的候选域裁剪（core/engine/simulate.py:471），"
+        "事件腿没有候选域这一层；价格在策略里可见（bar.close/open），要筛就由策略筛。",
+    ),
+    "cash_mode": (
+        "恒为现金账本撮合（无法切到权重向量支路）",
+        "主引擎 cash_mode 在「现金账本撮合」与「权重向量」两条支路间切换"
+        "（core/engine/prepare.py:380）；事件引擎只有现金账本一条路"
+        "（order_target_pct → 整手撮合 → 拒单），传 False 无法表达。",
+    ),
+}
+
+# 事件腿**确实生效**的旋钮（唯一展开点就在这一张表里，新增键必须同时加进
+# `_event_leg_kwargs`，否则又是一次空转）。
+EVENT_LEG_APPLIED_KNOBS: tuple[str, ...] = (
+    "capital", "warmup_days", "limit_flags", "lot_size", "slippage_bps",
+    "max_participation", "buy_cost", "sell_cost",
+)
+
+
+def _event_strategy_with_knobs(strategy_class, max_weight: float | None = None):
+    """把请求里的策略级旋钮落到策略类上（缺陷 GH / §70.110）。
+
+    `max_weight` 不是 `run_event_backtest` 的参数，而是策略类的类属性
+    （`core/event_engine/strategies.py:14/65`，由 `on_bar` 里的 `self.max_weight`
+    读取）⇒ 修前这个输入框保存成功、归因/回测结果一位不变（纪律 63）。
+    用动态子类覆盖而不是改原类：`EVENT_STRATEGIES` 来自用户临时模块，直接改类属性
+    会把同一次请求的改动带到下一次。
+    策略类没有该属性时**不静默忽略**，由 `_event_leg_caliber` 报为不支持。
+    """
+    if max_weight is None or not hasattr(strategy_class, "max_weight"):
+        return strategy_class
+    return type(
+        f"{strategy_class.__name__}__knobs",
+        (strategy_class,),
+        {"max_weight": float(max_weight)},
+    )
+
+
+def _event_leg_caliber(req: "AttributionRequest", strategy_class) -> dict:
+    """事件腿口径清单：哪些旋钮真到了引擎、哪些被结构性丢弃（纪律 54/73）。"""
+    applied = {k: getattr(req, k) for k in EVENT_LEG_APPLIED_KNOBS}
+    applied["amount_q"] = req.amount_q  # 传了但引擎不消费，见 unsupported
+    unsupported = {
+        key: {"engine": engine_side, "reason": reason}
+        for key, (engine_side, reason) in EVENT_LEG_UNSUPPORTED_KNOBS.items()
+    }
+    if req.max_weight is None:
+        applied["max_weight"] = "未设置（沿用策略类默认）"
+    elif hasattr(strategy_class, "max_weight"):
+        applied["max_weight"] = req.max_weight
+    else:
+        unsupported["max_weight"] = {
+            "engine": f"不生效（{strategy_class.__name__} 没有 max_weight 类属性）",
+            "reason": "策略类没有该属性时引擎没有可覆盖的落点；权重完全由 on_bar "
+                      "里的 order_target_pct/optimize_* 决定，请在策略代码里限权。",
+        }
+    return {"applied": applied, "unsupported": unsupported}
 
 
 def _compute_signals(universe, strategy, top_n, composite_weights=None,
@@ -1971,11 +2051,24 @@ def backtest_attribution(req: AttributionRequest):
     data = services.load_data(start=calc_start, end=req.end, codes=codes,
                               need_heavy=False)
     panel = data["panel"]
+    # 缺陷 GH（§70.110）：修前 `req.max_weight` 从不落地（策略类属性，不是引擎参数），
+    # `affordable`/`cash_mode`/`amount_q` 三个输入框在事件腿上结构性做不到 ⇒ 静默丢弃。
+    strategy_class = _event_strategy_with_knobs(
+        EVENT_STRATEGIES[req.strategy], max_weight=req.max_weight)
+    caliber = _event_leg_caliber(req, strategy_class)
+    ignored = [k for k in caliber["unsupported"]
+               if (k == "amount_q" and req.amount_q)
+               or k == "max_weight"
+               or (k == "affordable" and not req.affordable)
+               or (k == "cash_mode" and not req.cash_mode)]
+    if ignored:
+        print(f"[attribution] 以下旋钮在事件腿不生效，读数不含其影响: {', '.join(ignored)}"
+              f"（缺陷 GH / docs §70.110）", file=sys.stderr)
     try:
         from core.assets import ETF_PROFILE, STOCK_PROFILE
         res = run_event_backtest(
             panel=panel, codes=codes,
-            strategy_class=EVENT_STRATEGIES[req.strategy],
+            strategy_class=strategy_class,
             start=req.start, end=req.end, capital=req.capital,
             warmup_days=req.warmup_days, amount_q=req.amount_q,
             limit_flags=req.limit_flags and not _is_etf(req.universe),
@@ -2003,4 +2096,6 @@ def backtest_attribution(req: AttributionRequest):
     return {
         "detail": services.clean_records(detail.to_dict(orient="records")),
         "summary": services.clean_records(summary.to_dict(orient="records")),
+        # 口径随读数走（纪律 73）：哪些旋钮真到了引擎、哪些结构性做不到 + 原因。
+        "caliber": caliber,
     }
