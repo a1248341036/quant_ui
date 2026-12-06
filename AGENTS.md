@@ -245,12 +245,12 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **161 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **162 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.3k 行，§1–§70.114）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（21.4k 行，§1–§70.115）。
   **读之前先看索引**，别从第一行读。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
@@ -710,6 +710,27 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   口径**——靠「对方默认值刚好等于我的」维持的一致性，下次改默认必然静默漂移，凡这类项
   **要么显式传参、要么在配置中心立常量**。
   回归 `tests/test_paper_caliber.py`（15 项，GJ 新增 5 项）。
+- **超额的分母没有留痕：基准口径不传、基准指标不落盘（§70.115，缺陷 GN；2026-12-09 已修）**：
+  `run_engine_gate` 调 `run_backtest` 时**不传** `bench_basis_cash` / `adjust_corporate_actions`，
+  靠引擎形参默认 `"close"` / `True`（GK 同族，纪律 85/86）；`eval_params` / `ruler` 里也没有这两个
+  标签 ⇒ 改 `trading_config.BACKTEST_BENCH_BASIS_CASH` 对门禁零影响、归档答不上「超额相对哪个
+  估值边界」。另一半：`run_engine_gate` 早就算好 `bench_metrics` 并返回，`submit._gate_caliber_patch`
+  **一个键都没打包** ⇒ 实测 `factorzoo/candidate_main` 152 条里 `engine_gate` 133 条、
+  `engine_gate_ruler` 11 条、**`engine_gate_bench_metrics` 0 条**、`ruler.bench_basis_cash` 0/11；
+  `stacking/*/report.json` 96 份里 `gate` 94 份，`bench_metrics`/`ruler`/`eval_params` 各 8 份、
+  `bench_basis_cash` 0/8（BU 只挂了 `bench_annual`，等于「只落分母的一个数字」）。
+  **量级**：o2o→c2c 让 σ(超额) 差 **32.84%/年**、`corr=+0.257`、短窗几何年化差 **13.8pp**（§70.62），
+  且不可换算 ⇒ 分母不可追溯的超额不可复核（同 DL / EH 性质）。
+  **修复**：`policy` 副本后快照 raw 值 → 缺键回落 `trading_config.BACKTEST_*` → **显式进 `bt_kwargs`**；
+  `eval_params` 无条件写两值 + `*_source`（`policy`/`config_center`）；`ruler` 同框加两键；
+  `_gate_caliber_patch` 键表加 `("bench_metrics", "bench_metrics")`（前缀变体自动得 test 段键，
+  `None`/`{}` 不写空键）。**默认值未变 ⇒ §70.62 基线不重跑**（回归断言缺键臂 == 显式默认值，
+  5 项指标 + 基准总收益 0.0 偏差）；存量记录不回填，要看基准指标只能重跑。
+  **两条纪律**：**88** ratio 型读数（超额/IR/Calmar/换手率/胜率）落盘时**分子与分母的口径与指标
+  都要同框**，只落「分母的年化」不算（㉞ 的落盘版）；**89** `_gate_caliber_patch` 这类**打包器**的
+  键表必须是显式登记表——DL 加 `ruler`、CY 加 `eval_params`、GN 加 `bench_metrics`，同一张表
+  漏了三次，每次都表现成「数字都在、尺子丢了一半」。
+  回归 `tests/test_engine_gate_bench_caliber.py`（10 项，含 kwargs 捕获与 `close` vs `open` 非空转）。
 - **Brinson 归因同时踩两个口径坑（§70.68，缺陷 EP；2026-12-06 已修）**：`core/attribution.py`
   ①**位置错位**——`dates` 被 `dates[dates.isin(cal)]` 过滤，而 `weight_history` 仍按原位置配
   `dates`（`backtest.py` 只用长度相等做守卫）⇒ 任一「全池无行」的交易日都会让权重整体前移；

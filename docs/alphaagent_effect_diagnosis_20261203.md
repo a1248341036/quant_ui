@@ -21311,3 +21311,71 @@ top-N，与交付门禁差 3~14pp，同 FB」）被探针当场否掉**：`:309`
 
 | 编号 | 描述 | 最终状态 |
 | **GK** | `run_engine_gate` 缺键回落读 `EngineGateCriteria()` 类默认（spec 渲染副本），不是配置中心常量 `BACKTEST_BUFFER_RATIO` / `BACKTEST_NO_TRADE_BAND`（FB 定的量产口径唯一真源）⇒ 改配置中心对门禁零影响（探针 D 臂空转），两处 0.50/0.25 靠碰巧相等维持（纪律 85）；同一处还有一条不可达的字面 `0.0 or 0.0` 作第三份口径；`eval_params` / `ruler` 原先只在 policy 显式带键时才留痕；`submit.py` 用单个键名当整包合并哨兵 | 已修：回落真源换配置中心 + 删死代码 + `eval_params`/`ruler` 无条件留痕并标 `config_center`/`policy` + `submit.py` 无条件 overlay + 评估插件显式传参；取证 `artifacts/_tmp/probe_gk_gate_defaults.py`（五臂，`A≡B`、`D≡E` 修前不成立/修后 0.0 偏差）；回归 `tests/test_engine_gate_caliber_defaults.py`（8 项） |
+
+## §70.115 GN：超额的分母没有留痕——基准的口径与基准的指标都不在归档里（2026-12-09 已修）
+
+### 一、症状与定位
+
+超额 = 组合 − 基准。这条链路上「基准」有三样东西该跟着裁决走，修前**一样都没有**：
+
+| 该留的 | 修前状态 | 后果 |
+|---|---|---|
+| 基准的**口径**（`bench_basis_cash` = `close` / `open`） | `run_backtest` 调用里根本没这个 kwarg，靠引擎形参默认 `"close"` | 改配置中心（页面/模拟盘读的那份）而门禁不动——GK 同族（纪律 85/86），只是这次「碰巧一致」的是基准 |
+| 除权记账开关（`adjust_corporate_actions`） | 同样不传，靠引擎默认 `True` | 同上；EC 那 0.75~6.13pp 的口径差异在归档里查不到 |
+| 基准的**指标**（`bench_metrics`：年化/夏普/回撤/总收益） | `run_engine_gate` 早就算好并返回（`compute_metrics(bench)`，随 `bench_metrics` 键回传），`ruler` 只挂了 `bench_annual` 一个数；`submit._gate_caliber_patch` **一个键都没打包** | 「这条超额是相对什么算的、对面年化多少」只能反推（缺陷 BU 的另一半） |
+
+**覆盖清点（按值清点，纪律 48）**：
+
+| 载体 | 记录数 | 有 `engine_gate` | `ruler` | `eval_params` | `bench_metrics` | `ruler.bench_basis_cash` |
+|---|---|---|---|---|---|---|
+| `factorzoo/candidate_main` 注册表 | 152 | 133 | 11 | 11 | **0** | **0 / 11** |
+| `stacking/*/report.json` | 96 | 94（顶层键 `gate`） | 8 | 8 | 8 | **0 / 8** |
+
+两行读法不同：注册表那行由 `_gate_caliber_patch` 打包（DL 加了 `ruler`、CY 加了
+`eval_params`、GN 这次加 `bench_metrics`——**同一张表漏了三次**）；`report.json` 那行是
+`train_ml_composite` 直接 dump 整个 `gate` dict，所以 `bench_metrics` 在 DL 之后的新 run
+（8 份）里本来就有，但 `bench_basis_cash` 谁都没有，因为 `run_engine_gate` 从来没产出过
+这个标签。⇒ 缺口不是「实现难」，是**没人列这张表**。
+
+**为什么这不是美观问题**：o2o → c2c 让 `σ(超额)` 差 **32.84%/年**、`corr(o2o, c2c)=+0.257`、
+最短窗几何年化差 **13.8pp**（§70.62 实测，且**不可换算**）。与 BU 记的同一根骨头：2024H2
+主评估窗口的基准等权年化 **+71.94%**，33 个 run 只有 8 个跑赢、超额中位 −17.48%，被读成
+「策略不行」；基准公允窗口（bench<20%）超额中位 **+9.18%**、56% 为正，差 **32.7pp**——
+比 freq（15.18pp）/ ST（12.78pp）/ 物化（23.79pp）都大。**分母不可追溯的超额不可复核**，
+与 DL（`ruler` 缺失）、EH（σ 与分子不同源）同一性质。
+
+### 二、修复（三处，缺一不可）
+
+1. **显式传参 + 来源快照**（`engine_gate.py`）：`policy` 副本之后先快照
+   `_bench_basis_raw` / `_adjust_ca_raw`，再解析生效值——缺键取
+   `trading_config.BACKTEST_BENCH_BASIS_CASH`（默认 `"close"`）与
+   `trading_config.BACKTEST_ADJUST_CORPORATE_ACTIONS`（默认 `True`），写回 policy 并
+   **显式进 `bt_kwargs`**（`bench_basis_cash=` / `adjust_corporate_actions=`）。`None` 视为
+   未配置；`"open"` 与 `False` 是**有意义的取值**（复现旧口径），不用 `or` 吃掉（红线 2）。
+2. **留痕**：`eval_params` 无条件写两个生效值 + `*_source`（`policy` / `config_center`）；
+   `ruler` 同框加这两键，与 `bench_annual` / `exclude_st` / `buffer_ratio` 放在一起——
+   **分母的口径不能和分母的数字分家**。
+3. **打包器补一项**（`submit._gate_caliber_patch` 键表加 `("bench_metrics", "bench_metrics")`）：
+   键表驱动，`prefix` 变体自动得到 `engine_gate_test_bench_metrics`；`None` / `{}` 不写空键，
+   所以「没量到」与「量到 0」在产物里可分辨。
+
+**存量读数零影响**：`"close"` 与 `True` 本来就是引擎形参默认值 ⇒ 缺键臂与显式传默认值
+**逐位相同**（回归里 5 项指标 + 基准总收益 0.0 偏差）⇒ §70.62 四窗对账基线、§70.53 旧表
+都不需要重跑；变的只有「改配置中心是否生效」与归档里的三个新键。存量 133+1 条记录不回填
+（`bench_metrics` 不可反推，`artifacts/` 不进 git），**要看基准指标只能重跑**。
+
+### 三、纪律
+
+- **88**：任何 **ratio 型读数**（超额、IR、Calmar、换手率、胜率）落盘时，分子与分母的
+  **口径与指标都要同框**，只落「分母的一个年化」不算。`ruler.bench_annual` 就是那个形态：
+  它让 BU 看起来修过，实际仍答不上「对面夏普/回撤多少」。这是纪律㉞（分子分母同源）
+  在**落盘层**的对应条目。
+- **89**：`_gate_caliber_patch` 这类**打包器**的键表必须是显式登记表，不许「按需手挑」。
+  DL 加 `ruler`、CY 加 `eval_params`、GN 加 `bench_metrics`，三次都表现成「数字都在、
+  尺子丢了一半」。下次往这张表加项先问一句：「这次裁决还产出了什么，是**离开这个函数就
+  再也拿不到**的？」
+
+### 四、状态登记
+
+| 编号 | 描述 | 最终状态 |
+| **GN** | `run_engine_gate` 不传 `bench_basis_cash` / `adjust_corporate_actions`（靠引擎形参默认「碰巧一致」，GK 同族），`eval_params` / `ruler` 也没有基准口径标签 ⇒ 改配置中心对门禁零影响、归档答不上「超额相对哪个估值边界」；`submit._gate_caliber_patch` 不打包 `bench_metrics` ⇒ 注册表 133 条 `engine_gate` 记录的基准指标覆盖 **0**、`ruler.bench_basis_cash` 覆盖 **0**（缺陷 BU 的另一半：只挂了年化） | 已修：两口径显式传参 + 配置中心回落 + `eval_params`/`ruler` 留痕并标来源 + `_gate_caliber_patch` 加 `bench_metrics`（前缀变体自动带 test 段）；默认值未变 ⇒ 基线不重跑；回归 `tests/test_engine_gate_bench_caliber.py`（10 项，含 kwargs 捕获与 `close` vs `open` 非空转） |

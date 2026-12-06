@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**161 个缺陷编号**、**24 条复核问**。
+当前收录：**162 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -182,6 +182,7 @@
 | **GI** | 模拟盘 DEFAULT_RISK 里没有 buffer_ratio / no_trade_band ⇒ {默认, 存档} 恒缺键 ⇒ 每次重放回落 0.0/0.0（严格 top-N 每次重排），而回测页/交付门禁默认 0.50/0.25（缺陷 FB/FC 已对齐）；同一份参数两套规则，且请求/存档/响应三方都不带这条信息，唯一症状是两条净值曲线对不上 | 已修：DEFAULT_RISK 显式登记两键（默认仍 0.0——重放式系统改默认=改历史）+ NEW_ACCOUNT_RISK_CALIBER 只对新账户写入量产口径 + storage.risk_caliber() 把生效口径与「是否与回测页一致」挂到每条账户读数与每条重放返回（含 error/skipped/dry-run），不一致打可见告警；参照值单一真源 trading_config.BACKTEST_*；事件腿显式 None + 原因；回归 tests/test_paper_caliber.py 10 项 | [:L21114](alphaagent_effect_diagnosis_20261203.md#L21114) |
 | **GJ** | core/paper/ 对 exclude_st / adjust_corporate_actions / bench_basis_cash grep 命中 0 ⇒ 模拟盘吃引擎 dataclass 默认：exclude_st=False 与回测页/门禁的 True（GG）相反 ⇒ 模拟盘在实盘买不到的名字上建仓（GG 四窗超额差 −29.19/−12.22/−18.13/−13.86pp，4/4 同号、2/4 窗 abs(t)≥2）；另两项只是「碰巧等于引擎默认」，账户显式写 False/"open" 时被静默丢弃（纪律 63） | 已修：DEFAULT_RISK 登记三键（默认 = 引擎 dataclass 默认，历史重放逐位不变）+ NEW_ACCOUNT_RISK_CALIBER 随参照口径扩到 5 键（新账户 exclude_st=True）+ risk_caliber() 按类型比较并随读数返回 + trading_config 新增 BACKTEST_ADJUST_CORPORATE_ACTIONS/BACKTEST_BENCH_BASIS_CASH 作单一真源 + 因子腿三 kwarg / 事件腿两 kwarg 显式透传（事件腿 exclude_st 记进 unsupported）；取证 artifacts/_tmp/probe_gj_paper.py 三臂；回归 tests/test_paper_caliber.py 15 项 | [:L21223](alphaagent_effect_diagnosis_20261203.md#L21223) |
 | **GK** | run_engine_gate 缺键回落读 EngineGateCriteria() 类默认（spec 渲染副本），不是配置中心常量 BACKTEST_BUFFER_RATIO / BACKTEST_NO_TRADE_BAND（FB 定的量产口径唯一真源）⇒ 改配置中心对门禁零影响（探针 D 臂空转），两处 0.50/0.25 靠碰巧相等维持（纪律 85）；同一处还有一条不可达的字面 0.0 or 0.0 作第三份口径；eval_params / ruler 原先只在 policy 显式带键时才留痕；submit.py 用单个键名当整包合并哨兵 | 已修：回落真源换配置中心 + 删死代码 + eval_params/ruler 无条件留痕并标 config_center/policy + submit.py 无条件 overlay + 评估插件显式传参；取证 artifacts/_tmp/probe_gk_gate_defaults.py（五臂，A≡B、D≡E 修前不成立/修后 0.0 偏差）；回归 tests/test_engine_gate_caliber_defaults.py（8 项） | [:L21313](alphaagent_effect_diagnosis_20261203.md#L21313) |
+| **GN** | run_engine_gate 不传 bench_basis_cash / adjust_corporate_actions（靠引擎形参默认「碰巧一致」，GK 同族），eval_params / ruler 也没有基准口径标签 ⇒ 改配置中心对门禁零影响、归档答不上「超额相对哪个估值边界」；submit._gate_caliber_patch 不打包 bench_metrics ⇒ 注册表 133 条 engine_gate 记录的基准指标覆盖 0、ruler.bench_basis_cash 覆盖 0（缺陷 BU 的另一半：只挂了年化） | 已修：两口径显式传参 + 配置中心回落 + eval_params/ruler 留痕并标来源 + _gate_caliber_patch 加 bench_metrics（前缀变体自动带 test 段）；默认值未变 ⇒ 基线不重跑；回归 tests/test_engine_gate_bench_caliber.py（10 项，含 kwargs 捕获与 close vs open 非空转） | [:L21381](alphaagent_effect_diagnosis_20261203.md#L21381) |
 
 ## 复核清单（§36.7）
 
