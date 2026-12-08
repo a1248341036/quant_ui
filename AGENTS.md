@@ -251,14 +251,26 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **257 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **258 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.1k 行，§1–§70.213）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.3k 行，§1–§70.214）。
   **读之前先看索引**，别从第一行读。
+- **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
+  `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
+  强制 `novelty=medium`、命中即**不调 LLM**）、`agentscope_factor_reviewer`(+`_repaired`)（模型，
+  **唯一能 `approve`** 的一档）、`reviewer_parse_guard`（模型给不出可解析判定时的兜底 `reject`）。
+  实测 91 run / 896 条 = **546 / 347 / 3**，于是 `approve 5/896 = 0.56%` 是错的分母
+  ⇒ 真值是 **5/347 = 1.44%**（2.57 倍），`reject 71` 里有 3 条是格式故障不是否决，
+  `novelty=medium` 546 条是被造的。读侧入口 `run_metrics.reviewer_activity()` →
+  `extended_metrics.reviewer_activity` + `integrity.reviewer_*` → `v4_aggregates.reviewer_activity`
+  → 面板「评估期裁决者」一行；`approve_rate_all_deciders` 只为与历史数字对账。
+  **纪律 236/237/238**：输出词表 ≠ 主体身份，统计前先 grep 该字段**所有生产者**；
+  规则与模型的联合否决率不是任何一个的否决率；短路（60.9% 的调用缺失）必须留下短路痕迹。
+  回归 `tests/test_reviewer_decider_attribution.py`（12 项）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

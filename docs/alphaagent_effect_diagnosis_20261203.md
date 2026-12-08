@@ -30149,3 +30149,107 @@ factor_review events = 896 {reject 71, revise 820, approve 5}, stage 字段 0/89
 回归 `tests/test_review_stage_attribution.py`（9 项：阶段词表 1 / 落库 2 / 晋升携带 1 /
 `submit.review` 计数 1 / 阶段维度 1 / reject 结构缺席 1 / reject 有样本 1 / 阶段未知不猜 1 /
 写侧词表锁 1）。
+
+## §70.214 同一个 `revise` 有两个裁决者，而读侧一个裁决都没读（缺陷 MD，2026-12-10 已修）
+
+**现象**：页面上「reviewer 校准」那一块长期只有两行数字（lift 与 stage 归属），
+`approve 5 / 896`（0.56%）、`reject 71 / 896`（7.9%）被当成「reviewer 极少放行、
+偶尔直接否掉」的证据。而 `steps.log` 侧的提交期裁决是 `approve 0 / revise 11`，
+registry 侧是 `revise 32 / pending_review 118`。三个数字互不相干，谁也解释不了谁。
+
+**取证一：`factor_review` 事件流离线**。245 个带轨迹的 run 目录里，
+`run_*.jsonl` 含 `factor_review` 的有 **91 个**、事件 **896 条**。
+`grep -n 'factor_review' alphaagent/factor/mining/**/*.py backend/*.py` 命中的**全是写侧**
+（`factor_reviewer.py:174/226` 两处 `emit`）与「工具返回值里的同名字段」
+（`tools/_analysis.py`、`memory/schema.py`、`memory/diagnostics.py` 读的是
+`result["factor_review"]` 这个 **payload 键**，不是事件）。
+⇒ **事件流本身在报表侧零消费者**：896 条评估期裁决、91 个 run，一次都没被统计过。
+`reviewer_calibration()` 读的是 registry（`review_status`），`_parse_steps()` 读的是
+`steps.log` 的 `submit.review`——两处都不碰事件流。这是缺陷 MA/MC 的上游：
+那两个缺陷讨论「这条裁决说的是哪一次」，而这条裁决本身根本没人读。
+
+**取证二：同一个 `verdict` 词有三个裁决者**（按 `factor_review.source` 分档）：
+
+| 裁决者 | `source` | 条数 | 能输出的 verdict | novelty |
+|---|---|---|---|---|
+| 规则预检 | `research_spec_metric_precheck` | **546**（60.9%） | 只有 `revise` | 强制 `medium` |
+| 模型 reviewer | `agentscope_factor_reviewer`(+`_repaired`) | **347**（38.7%） | `revise` 274 / `reject` 68 / `approve` 5 | `low` 110 / `medium` 237 |
+| 解析兜底 | `reviewer_parse_guard` | **3**（0.3%） | 只有 `reject` | `low` 3 |
+
+三条结构性事实：
+1. **`approve` 只可能来自模型档**。`5 / 896 = 0.56%` 的分母里有 546 条是规则下的
+   `revise`，规则**从不输出 approve**（`_metric_precheck` 的返回 dict 写死
+   `verdict="revise"`）⇒ 正确的通过率是 **5 / 347 = 1.44%**，差 **2.57 倍**。
+2. **`reject 71` 里有 3 条不是判断**。`reviewer_parse_guard` 是模型没给出可解析
+   verdict 时的 fail-closed 兜底（`factor_reviewer.py` 第三级回落），
+   把它算进「reviewer 否决率」等于把**格式故障**读成**质量否决**。
+3. **`novelty=medium` 有 546 条是被造的**。`_metric_precheck` 的返回 dict 里
+   `novelty` 是常量 `"medium"`，不是量出来的 ⇒ 任何「novelty 分布」/
+   「medium 占 65%」的读数里，绝大部分只是「有多少条走了预检」。
+
+**取证三：预检短路了 60.9% 的模型调用**。`_metric_precheck` 命中时
+`review()` 直接 `return metric_precheck`，**不调 LLM**（`factor_reviewer.py:172-178`）。
+且它开头就 `if stage != "validation": return None`——所以在 **pre_submit 阶段永远是模型判**。
+实测吻合：`rule_share` 的 run 级中位 **0.706**，**31/91 个 run（34.1%）一条模型裁决都没有**，
+`parse_guard` 只在 3 个 run 里各出现 1 次，
+`agentscope_factor_reviewer_repaired` 这一档在整份语料里 **0 条**（存在但从未触发）。
+**5 条 `approve` 分散在 4 个 run 里（4/91 = 4.4%）**——「reviewer 通过率」实际上是
+「4 个 run 的 5 次放行」，而 `56/91` 个 run 有模型样本、一条 approve 都没有。
+
+**根因**：`verdict` 是**输出**词汇表，`source` 是**裁决者**，两者正交。
+写侧从一开始就都写了（`source` 一直在 `emit` 的 payload 里，
+`reviewer_parse_guard` 也是显式的独立字面量），读侧从来没有这一维。
+这与缺陷 MA（同一个 verdict 词在不同来源里拼写不同）、MC（同一个 verdict 词来自不同阶段）
+构成同一个家族：**读侧用一个标量去承载多维身份**。
+
+**处置（只动读侧 + 一行日志对齐）**：
+1. `run_metrics.py` 新增裁决者词表与读回器：
+   `REVIEW_DECIDER_RULE/LLM/PARSE_GUARD/UNKNOWN`、`REVIEW_DECIDER_ALIASES`、
+   `normalize_review_decider(value)`（空/未知 ⇒ `unknown`，**不按日期猜**）、
+   `reviewer_activity(events)` 输出
+   `{total, deciders, by_decider, novelty_by_decider, rule_precheck_n, llm_reviewer_n,
+   parse_guard_n, decider_unknown_n, rule_share, llm_approve_n, llm_approve_rate,
+   llm_approve_reason, approve_rate_all_deciders, stage_known_n}`。
+   `approve_rate_all_deciders`（0.56%）**保留**只为与历史数字对账，名字里写明它含规则档。
+   `_repaired` 归模型档（判定仍来自模型文本），按**设计**而非实测归类（语料 0 条）。
+2. `bench/extended_metrics.py`：`compute_extended_metrics()` 的返回新增
+   `reviewer_activity` 顶层块，并把 11 个键装进 `integrity`
+   （`reviewer_decider_counts` / `reviewer_rule_precheck_n` / `reviewer_llm_decided_n` /
+   `reviewer_llm_approve_n` / `reviewer_llm_approve_rate` / `reviewer_llm_approve_reason` /
+   `reviewer_parse_guard_n` / `reviewer_decider_unknown_n` / `reviewer_rule_share` /
+   `reviewer_activity_total_n` / `reviewer_activity_stage_known_n`）。
+3. `backend/routers/alphaagent.py`：`summary.v4_aggregates.reviewer_activity` 做跨 run 合计
+   （`deciders` / `llm_approve_n` / `llm_approve_rate` + `llm_approve_reason` / `rule_share` /
+   `runs_with_activity`），缺样本时 `rate=None + reason`，**不印 0**。
+4. `static/src/components/alphaagent/MetricsPanel.vue`：校准区新增一行
+   「评估期裁决者：规则预检 N · 模型 N · 解析兜底 N（模型 approve x.xx%（a/b））」，
+   悬停说明三档含义；缺键印 `-`。
+5. `factor_reviewer.py`：预检分支的 `log_step("review", …)` 补 `source=` 与 `novelty=`
+   （模型分支本来就有），否则 `steps.log` 侧同样分不出是谁判的。
+
+**实测（修复后，同一份 245-run 语料）**：91 run / 896 条 →
+`rule_precheck 546 · llm_reviewer 347 · parse_guard 3 · unknown 0`；
+模型档 `approve 5 / reject 68 / revise 274`，**模型 approve 率 1.44%（5/347）**；
+`rule_share` 中位 0.706（min 0.000 / max 1.000）；
+`approve` 命中 4 个 run、`parse_guard` 命中 3 个 run、`_repaired` 0 个 run。
+**读数变更**：`reviewer approve 率` 0.56% → **1.44%**（同一批事件，只是换了分母）；
+`reviewer reject 数` 71 → **68**（扣掉 3 条格式兜底）；
+「novelty=medium 占多数」不再能读成「模型觉得新颖度中等」（546 条是被造的）。
+**跨 2026-12-10 的 `reviewer 通过率` / `reject 率` / `novelty 分布` 不可同表**。
+
+**纪律 236**：一个**输出词表**（verdict/status）与一个**主体身份**（谁判的、哪一次、
+什么条件）是两回事——凡统计量以输出词为唯一维度，先问「这个词有几个裁决者」，
+清点方式是 grep 这个字段的**所有生产者**（本次 `emit("factor_review"` 两处 +
+`_parse_verdict` 三层回落 = 4 个 `source` 字面量），再回答「读侧有没有同一维的键」。
+**纪律 237**：**规则与模型的联合否决率不是任何一个的否决率**——混算出来的
+「通过率」既不能评价模型（分母被规则撑大）也不能评价规则（分子被模型拉高）；
+分档后每一档都必须能单独回答「它的分母里每个元素是不是它判的」。
+**纪律 238**：**短路要留下短路痕迹**——`_metric_precheck` 命中就不调模型，
+那 60.9% 的调用缺失必须在读数里可辨（`rule_share` / `deciders`），
+不能让「模型没判」看起来像「模型判了 revise」。
+
+**回归**：`tests/test_reviewer_decider_attribution.py`（12 项：词表归一与未知不猜、
+三档分解、approve 率分母只能是被模型判的、无样本 `None`+原因 vs 有样本 `0.0`、
+兜底独立成桶不计入模型否决、`unknown` 单独计数且总和等于 total、
+空事件全 `None`、强制 `medium` 按档可见、非 `factor_review` 事件被忽略、
+`extended_metrics` 的 integrity 装配与空目录回落）。
