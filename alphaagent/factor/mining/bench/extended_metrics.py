@@ -41,6 +41,45 @@ def _shannon_entropy(counts: dict[str, int], total_categories: int | None = None
     return round(h / denom, 4) if denom > 0 else 0.0
 
 
+TEMPORAL_STABILITY_KEY = "share_months_ic_positive"
+"""时间稳定性唯一真源键（缺陷 MA / §70.212）。
+
+`metrics/ic.py::monthly_ic_robustness` 的返回形状是
+`{n_months, mean_monthly_ic, share_months_ic_positive, note}`——**没有** `monthly_ics`。
+同键的其它消费者（`factor_reviewer.py:111`、`infra/console.py` 的「月IC+」、
+`prompt/modules/tool_contracts.py` 的工具契约）都读这个键，只有 bench 侧读了一个
+不存在的键 ⇒ `quality.temporal_stability` 恒为 `None`。
+"""
+
+
+def _temporal_stability_sample(mcr: Any) -> tuple[float | None, str]:
+    """从一次评估的 `monthly_corr_robustness` 取「月度符号稳定性」样本。
+
+    返回 `(值, 来源标签)`，来源标签进 `n_samples_by_source` 式的分布（纪律 221：
+    「样本没有」「键没人写」「形状不对」必须分得开，不能都压成同一个 0）：
+
+      · `share_months_ic_positive` —— 现行生产形状（月均 IC>0 的月份占比）；
+      · `monthly_ics` —— 旧轨迹兼容（dict 月→IC，现场算正号占比）；
+      · `no_share_key` —— 有 `n_months` 之类的诊断件但没有可用占比；
+      · `absent` —— 这次评估根本没带月度稳健性。
+    """
+    if not isinstance(mcr, dict) or not mcr:
+        return None, "absent"
+    share = mcr.get(TEMPORAL_STABILITY_KEY)
+    if isinstance(share, (int, float)) and not isinstance(share, bool):
+        val = float(share)
+        if math.isfinite(val):
+            return val, TEMPORAL_STABILITY_KEY
+        return None, "no_share_key"
+    legacy = mcr.get("monthly_ics")
+    if isinstance(legacy, dict) and legacy:
+        vals = [float(v) for v in legacy.values()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))]
+        if vals:
+            return sum(1 for v in vals if v > 0) / len(vals), "monthly_ics"
+    return None, "no_share_key"
+
+
 def _resolve_funnel_pct(
     fn: dict[str, Any],
     pct_key: str,
@@ -302,6 +341,9 @@ def compute_extended_metrics(
 
     # 产出质量统计
     temporal_stability_samples: list[float] = []
+    # 时间稳定性的样本母体（缺陷 MA / 纪律 221–222）：三种情况必须分得开——
+    # 样本没有 / 有月度稳健性但没有可用占比键 / 从旧形状 `monthly_ics` 现算。
+    temporal_stability_sources: Counter[str] = Counter()
     novelty_max_corrs: list[float] = []
     # 每个样本取自哪个工具结果（缺陷 LL / 纪律 207）：读侧必须能回答「谁写这个键」，
     # 否则「n_samples=0」看不出是「库太干净」还是「消费的键没人生产」。
@@ -533,13 +575,15 @@ def compute_extended_metrics(
                     if b_neck:
                         bottlenecks[str(b_neck)] += 1
 
-                    # 时间稳定性 (monthly_corr_robustness)
-                    mcr = res.get("monthly_corr_robustness")
-                    if isinstance(mcr, dict) and mcr.get("monthly_ics"):
-                        m_ics = [float(v) for v in mcr["monthly_ics"].values() if v is not None]
-                        if m_ics:
-                            pos_ratio = sum(1 for v in m_ics if v > 0) / len(m_ics)
-                            temporal_stability_samples.append(pos_ratio)
+                    # 时间稳定性 / 月度符号稳定性（缺陷 MA / §70.212）
+                    # 修前读 `mcr.get("monthly_ics")`——`monthly_ic_robustness()` 从来不写这个键
+                    # （它写 `share_months_ic_positive`），于是 40 run 实测该列恒为 None，
+                    # 前端「月度稳定性」卡片与后端 `mean_temporal_stability` 永远显示 `-`。
+                    # 现在走 `_temporal_stability_sample`，并按来源逐档计数。
+                    ts_val, ts_src = _temporal_stability_sample(res.get("monthly_corr_robustness"))
+                    temporal_stability_sources[ts_src] += 1
+                    if ts_val is not None:
+                        temporal_stability_samples.append(ts_val)
 
                     # 库内相关（缺陷 LL / §70.207）：真源是**评估阶段**的
                     # `similar_existing.max_abs_corr`（agent/tools 里 `_orthogonality_check`
@@ -790,8 +834,11 @@ def compute_extended_metrics(
     claim_consistency_rate = round(claim_consistency_matches / claim_consistency_total, 4) if claim_consistency_total else None
 
     quality_block = {
+        # 缺陷 MA / §70.212：值 + 样本数 + 来源分布一起给（纪律 222）。
+        # 读侧要能分清「这次 run 没有月度稳健性」与「有但键是旧形状」。
         "temporal_stability": temp_stability,
-        "perturbation_robustness": None,
+        "temporal_stability_n": len(temporal_stability_samples),
+        "temporal_stability_source": dict(temporal_stability_sources.most_common()),
         "claim_implementation_consistency": claim_consistency_rate,
         "library_novelty": {
             "max_corr_median": max_corr_med,
@@ -802,7 +849,10 @@ def compute_extended_metrics(
             # 见 `_collect_novelty_corr` 的分支。
             "n_samples_by_source": dict(novelty_corr_sources.most_common()),
         },
-        "marginal_portfolio_contribution": None,
+        # 缺陷 MA / §70.212：`perturbation_robustness` 与
+        # `marginal_portfolio_contribution` 两个键在这里长期写死 `None`，全仓**零消费者、
+        # 零计算**（grep 只命中这一行）——声明一个永远不存在的指标，读侧只能读成「没测」。
+        # 按最小改动原则连键一起删，而不是继续挂一个恒 None 的假格子。
     }
 
     # ─────────────────────────────────────────────────────────────
@@ -897,7 +947,15 @@ def compute_extended_metrics(
         "passing_source": dict(passing_source),
         "tool_result_source": dict(tool_result_sources.most_common()),
         "reviewer_calibration_lift": None,  # 由 scorecard 顶层装配
-        "claim_vs_measured_consistency": None,
+        # 缺陷 MA / §70.212：lift 的母体与「为什么是 None」同样由顶层装配——
+        # 只给一个 `None` 无法区分「没有 approve 样本」「没有 revise 样本」「两个都缺」。
+        "reviewer_calibration_reason": None,
+        "reviewer_calibration_approve_n": None,
+        "reviewer_calibration_revise_n": None,
+        "reviewer_calibration_unknown_n": None,
+        # 缺陷 MA / §70.212：`claim_vs_measured_consistency` 与本块上方
+        # `quality.claim_implementation_consistency`（真算出来的机制算子一致率）是同一个量，
+        # 而这个键长期写死 `None` 且零消费者 ⇒ 删键，避免「两处同名量、一个有一个永远空」。
     }
 
     # ─────────────────────────────────────────────────────────────
@@ -971,6 +1029,10 @@ def compute_extended_metrics(
         "late_gain_share": late_gain,
         "cost_per_candidate_k_tokens": cost_per_cand_k,
         "temporal_stability": temp_stability,
+        # 缺陷 MA / 纪律 222：母体随读数一起给——「月度稳定性 0.62」与
+        # 「月度稳定性 0.62（n=52 次评估，来源 share_months_ic_positive）」不是同一个结论。
+        "temporal_stability_n": len(temporal_stability_samples),
+        "temporal_stability_source": dict(temporal_stability_sources.most_common()),
         "unsubmitted_passing_rate": unsub_rate,
     }
 

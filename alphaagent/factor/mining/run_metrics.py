@@ -17,6 +17,11 @@ from typing import Any
 
 from core.atomicio import atomic_write_text
 
+from alphaagent.factor.mining.infra.registry_io import (
+    REVIEW_STATUS_APPROVE,
+    REVIEW_STATUS_REVISE,
+    normalize_review_status,
+)
 from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
 
 LLM_TOKENS_PER_SECOND = 55.0  # 生成速度估计，用于把输出 tokens 折算成墙钟分钟
@@ -506,7 +511,14 @@ def generate_scorecard(
         if c_reg.exists() and p_reg.exists():
             cal = reviewer_calibration(c_reg, p_reg)
             if "integrity" in ext and isinstance(ext["integrity"], dict):
-                ext["integrity"]["reviewer_calibration_lift"] = (cal.get("calibration") or {}).get("lift")
+                _cal = cal.get("calibration") or {}
+                ext["integrity"]["reviewer_calibration_lift"] = _cal.get("lift")
+                # 母体与原因随读数一起走（缺陷 MA / 纪律 221-222）：`None` 必须能区分
+                # 「没有 approve 样本」「没有 revise 样本」「两个都缺」。
+                ext["integrity"]["reviewer_calibration_reason"] = _cal.get("lift_reason")
+                ext["integrity"]["reviewer_calibration_approve_n"] = _cal.get("approve_n")
+                ext["integrity"]["reviewer_calibration_revise_n"] = _cal.get("revise_n")
+                ext["integrity"]["reviewer_calibration_unknown_n"] = _cal.get("unknown_n")
     except Exception:
         pass
 
@@ -577,7 +589,18 @@ def generate_scorecard(
 # ── Reviewer 校准（跨 run 全局，扫两个 registry）─────────────────────
 
 def reviewer_calibration(candidate_registry: Path, production_registry: Path) -> dict:
-    """reviewer 意见（review_status）× 因子最终结局（promotion_status/所在库）。"""
+    """reviewer 意见（review_status）× 因子最终结局（promotion_status/所在库）。
+
+    2026-12-09（缺陷 MA）三处口径订正：
+    ①**词表收口**：registry 侧历史写 verdict 原值（`approve`/`revise`/`reject`），
+      而 submit payload 写 `approved`/`rejected` ⇒ 同一个 approve 在两个来源里被数成
+      两个桶。现在一律按 `registry_io.normalize_review_status` 归一。
+    ②**母体可见**：`lift` 需要 approve 与 revise 两个桶同时存在，缺一个就是 `None`。
+      只留一个 `None` 无法区分「没有 approve 样本」「没有 revise 样本」「两个都缺」
+      ——按纪律 221/222 把 `approve_n`/`revise_n`/`unknown_n` 与 `lift_reason` 一起返回。
+    ③**正式库旧条目**（本次之前晋升的）`review_status` 已丢，读侧不猜，归入 `"?"`，
+      并由 `unknown_n` 单独计数。
+    """
     def _load(path: Path) -> dict:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -585,16 +608,22 @@ def reviewer_calibration(candidate_registry: Path, production_registry: Path) ->
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _label(entry: dict) -> str:
+        raw = entry.get("review_status")
+        if raw is None or str(raw).strip() == "":
+            return "?"
+        return normalize_review_status(raw)
+
     rows: list[dict] = []
     production = _load(production_registry)
     for name, e in production.items():
-        rows.append({"name": name, "review": str(e.get("review_status") or "?"), "outcome": "promoted"})
+        rows.append({"name": name, "review": _label(e), "outcome": "promoted"})
     for name, e in _load(candidate_registry).items():
         if name in production:
             continue  # 已晋升条目以 production 侧为准
         ps = str(e.get("promotion_status") or "candidate")
         outcome = {"engine_gate_failed": "gate_failed", "stage_two_failed": "stage_two_failed"}.get(ps, "candidate_alive")
-        rows.append({"name": name, "review": str(e.get("review_status") or "?"), "outcome": outcome})
+        rows.append({"name": name, "review": _label(e), "outcome": outcome})
 
     crosstab: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -610,7 +639,18 @@ def reviewer_calibration(candidate_registry: Path, production_registry: Path) ->
         b = crosstab.get(verdict)
         return b["alive_rate"] if b else None
 
-    approve_rate, revise_rate = _rate("approve"), _rate("revise")
+    approve_rate, revise_rate = _rate(REVIEW_STATUS_APPROVE), _rate(REVIEW_STATUS_REVISE)
+    approve_n = int((crosstab.get(REVIEW_STATUS_APPROVE) or {}).get("n") or 0)
+    revise_n = int((crosstab.get(REVIEW_STATUS_REVISE) or {}).get("n") or 0)
+    unknown_n = int((crosstab.get("?") or {}).get("n") or 0)
+    if approve_rate is None and revise_rate is None:
+        lift_reason = "no_reviewed_sample"
+    elif approve_rate is None:
+        lift_reason = "no_approve_sample"
+    elif revise_rate is None:
+        lift_reason = "no_revise_sample"
+    else:
+        lift_reason = None
     return {
         "crosstab": crosstab,
         "n_total": len(rows),
@@ -618,5 +658,9 @@ def reviewer_calibration(candidate_registry: Path, production_registry: Path) ->
             "approve_alive_rate": approve_rate,
             "revise_alive_rate": revise_rate,
             "lift": round(approve_rate - revise_rate, 3) if approve_rate is not None and revise_rate is not None else None,
+            "approve_n": approve_n,
+            "revise_n": revise_n,
+            "unknown_n": unknown_n,
+            "lift_reason": lift_reason,
         },
     }

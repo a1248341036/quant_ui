@@ -29940,3 +29940,104 @@ submit.engine_gate     16 次，全部 passed=False
 
 回归 `tests/test_engine_gate_delivery_entry.py`（13 项：三态形状 ×4 / 写侧四档可 grep 锁 /
 六种终局状态可 grep 锁 / steps.log 计数与重置 ×3 / headline 并排计数 ×2 / 旧轨迹回落 ×1）。
+
+## §70.212 两个指标格子的「母体」被删在成功路径上：时间稳定度读不到、Reviewer Lift 恒 None（缺陷 MA/MB，2026-12-09 已修）
+
+### 一、同一族病根的第 14、15 次命中：读侧消费一个写侧不产的键
+
+这是那个已复现 13 次的家族的下一对：
+
+| 格子 | 读侧读的键 | 写侧真写的键 | 实测指纹（修前） |
+|---|---|---|---|
+| `quality.temporal_stability` | `monthly_corr_robustness["monthly_ics"]` | `share_months_ic_positive` | 最近 40 run：有值 **0/40**、恒 `None` |
+| `integrity.reviewer_calibration_lift` | 正式库 `review_status` | 晋升只搬 `source_runs`/`mining_metrics` | 152 条里 `lift` **恒 None**、`approve_alive_rate` **恒 None** |
+
+两个格子在页面上都表现为「这一栏一直空着」，看起来像「样本还没攒够」。
+
+### 二、时间稳定度：`monthly_ic_robustness()` 早就不返回 `monthly_ics` 了
+
+`factor/metrics/ic.py::monthly_ic_robustness` 的返回是
+`{n_months, mean_monthly_ic, share_months_ic_positive, note}`——**没有 `monthly_ics` 明细字典**。
+`extended_metrics` 却按 `mcr.get("monthly_ics")` 逐月算「IC 为正的月份占比」，于是：
+
+```
+quality.temporal_stability            有值 0 / 40 run
+quality.temporal_stability 的来源     （无）
+```
+
+更糟的是它连带把三个键变成死存根（写在 dict 里、零消费者、值恒 `None`）：
+`quality.perturbation_robustness` / `quality.marginal_portfolio_contribution` /
+`integrity.claim_vs_measured_consistency`（最后一个与 `quality.claim_implementation_consistency`
+是同一个量，后者是真算出来的）。**「同名量两处、一处永远空」比缺键更毒**。
+
+**处置**（写侧不动，读侧换成真源 + 带来源）：新增
+`TEMPORAL_STABILITY_KEY = "share_months_ic_positive"` 与
+`_temporal_stability_sample(mcr) -> (value, source)`，四个分支逐档可读：
+`share_months_ic_positive`（有限浮点，直取）/ `monthly_ics`（旧轨迹，现场折算为正占比）/
+`no_share_key`（结构里没有该键）/ `absent`（没有稳健性块）。输出加
+`quality.temporal_stability_n`、`quality.temporal_stability_source`，headline 同步两键，
+三个死存根删除。
+
+**实测（最近 40 run）**：`temporal_stability` 有值 **0 → 6**，来源分布
+`absent 38 / share_months_ic_positive 6`，取值范围 0.4458~0.8765，`_n` 覆盖 0~34；
+常量字段计数 **11 → 6**（剩下的是 `schema_version` 与几个真零）。
+
+### 三、Reviewer Lift：分子母体恰好是「晋升成功的那些」，而它们不带结论
+
+`reviewer_calibration` 的 crosstab 由两部分拼成：正式库（`outcome=promoted`）+ 候选池。
+而正式库写入 `upsert_mining_registry` **只从 `prev`（正式库自己的旧条目）搬**
+`source_runs`/`mining_metrics` ⇒ `review_status` / `review` / `reviewed_at`
+**在晋升那一刻被丢掉**。实测两个真实 registry（共享工作区）：
+
+```
+cand n=152   review_status = {pending_review: 120, revise: 32}
+prod n=2     review_status = {None: 2}，review 相关键集合 = ()
+crosstab     '?': {n:2, promoted:2, alive_rate:1.0}
+             revise: {n:32, gate_failed:6, stage_two_failed:26, alive_rate:0.0}
+             pending_review: {n:118, candidate_alive:40, ...}
+calibration  {approve_alive_rate: None, revise_alive_rate: 0.0, lift: None}
+```
+
+两张表拼起来读就是那个结构性 `None`：**approve 桶 n=0，而 approve 这类条目本来就只可能
+出现在「晋升成功」的正式库里——正是被删掉结论的那 2 条**（现在挂 `"?"`）。⇒ 不是「样本少」，
+是分母/分子在成功路径上被删除。
+
+**第二处：词表分叉**。registry 侧 `set_candidate_review` 写 verdict 原值
+（`approve`/`revise`/`reject`），而 `submit.py` 的 payload 写
+`{"approve": "approved", "reject": "rejected"}` ⇒ 同一个 approve 在两个来源里被数成两个桶，
+`_rate("approve")` 在 payload 来源上永远取不到。实测语料 896 条 reviewer 裁决：
+`revise 820 / reject 71 / approve 5`，而 `submit.review` 日志里 `approve` **0 次**
+（`revise 11 / none 5`）——5 次 approve 全发生在 validation 阶段（`review_on` 默认
+`["validation","pre_submit"]`），`_metric_precheck` 又用确定性统计理由直接短路成 `revise`
+（语料命中 546 次）⇒ **approve 到不了提交口**。
+
+**处置**（三处，缺一条这个格子就还读不出来）：
+
+1. **词表收口**：`registry_io` 新增 `REVIEW_STATUS_CANONICAL` / `REVIEW_STATUS_ALIASES` /
+   `normalize_review_status()`（`approved`/`pass`/`ok`→`approve`，`rejected`→`reject`，
+   `revised`→`revise`，空/未知→`pending_review`）；`set_candidate_review` 与正式库写入都用它。
+2. **正式库带结论**：`upsert_mining_registry` 新增 `review_status` / `review` / `reviewed_at`
+   三个可选入参（显式传入优先 → 沿用正式库旧值 → 才算 pending），`submit.py` 在 `promoted`
+   出口把 reviewer 结论随晋升一起写进去。
+3. **`None` 要能解释**：`calibration` 增 `approve_n` / `revise_n` / `unknown_n` +
+   `lift_reason`（`no_approve_sample` / `no_revise_sample` / `no_reviewed_sample` / `None`）；
+   `integrity` 同步四键；前端 `MetricsPanel` 的
+   `fmt(... ?? 0)` 改成 `calSliceText()`（缺档印 `approve: —（n=0）`，**不再把「没有读数」印成
+   `0.00`**，纪律 218），并在 `lift` 为 `None` 时直接印原因（「无 approve 样本 ⇒ lift 不可算」）。
+
+**实测（同一份真实 registry，修后）**：`{approve_n: 0, revise_n: 32, unknown_n: 2,
+lift_reason: 'no_approve_sample'}` ⇒ 页面从「0.00 − 0.00 = -」变成「两档各自带 n + 一句为什么」。
+
+### 四、两条纪律
+
+- **纪律 231**：**「成功率」类指标要先问「成功的那些条目还在不在库里」**——若统计量的分子
+  母体恰好是「成功样本」，而成功路径又只搬一部分字段，那这个指标结构上永远算不出来；
+  清点方式是**把两个库的 `review_status` 键集各打一遍**，看成功侧键集是否为空。
+- **纪律 232**：同一件事有两套字面量时（`approve` vs `approved`），**读侧按别名归一 +
+  写侧收口到一套**；只改一边等于把 bug 从「恒 None」换成「偶发 None」。
+
+**边界**：不动 reviewer 的判据与阈值（`review_on` / `_metric_precheck` / novelty floor 一字未改，
+那属于裁决口径变更，要单独 A/B）；存量 2 条正式库记录与 32 条候选 `revise` 不回填（`review`
+原文没有 stage 字段，不可反推）；不碰引擎/净值链，§70.62 四窗基线一字未动。
+回归 `tests/test_reviewer_calibration_sources.py`（10 项：词表归一 ×2 / 正式库携带 ×2 /
+可算 lift ×1 / 三种缺桶原因 ×3 / 存量 `?` 计数 ×1 / 全无样本 ×1）。

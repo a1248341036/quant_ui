@@ -15,6 +15,40 @@ from alphaagent.factor.zoo.similarity import SimilarityMatrix
 
 _LABEL_HORIZON_RE = re.compile(r"label_(\d+)d")
 
+# ── review_status 词表唯一真源（2026-12-09，缺陷 MA）─────────────────────
+# 同一件事曾经有两套写法：registry 侧 `set_candidate_review` 写 verdict 原值
+# （approve/revise/reject），而 submit payload 写 {"approve": "approved",
+# "reject": "rejected"}。读侧 `reviewer_calibration` 只认 `approve`，于是
+# 「approve 桶」能不能出现取决于当事人走的是哪条写入路径——同一条链路上
+# 的两个读者会数出两个不同的母体。这里收口成一套，读侧再对旧值做别名兼容。
+REVIEW_STATUS_APPROVE = "approve"
+REVIEW_STATUS_REVISE = "revise"
+REVIEW_STATUS_REJECT = "reject"
+REVIEW_STATUS_PENDING = "pending_review"
+REVIEW_STATUS_CANONICAL = (
+    REVIEW_STATUS_APPROVE,
+    REVIEW_STATUS_REVISE,
+    REVIEW_STATUS_REJECT,
+    REVIEW_STATUS_PENDING,
+)
+REVIEW_STATUS_ALIASES = {
+    "approved": REVIEW_STATUS_APPROVE,
+    "pass": REVIEW_STATUS_APPROVE,
+    "ok": REVIEW_STATUS_APPROVE,
+    "revised": REVIEW_STATUS_REVISE,
+    "rejected": REVIEW_STATUS_REJECT,
+    "pending": REVIEW_STATUS_PENDING,
+    "": REVIEW_STATUS_PENDING,
+    "none": REVIEW_STATUS_PENDING,
+}
+
+
+def normalize_review_status(value: Any) -> str:
+    """把 review 结论收敛到 `REVIEW_STATUS_CANONICAL` 之一（未知值按 pending）。"""
+    raw = str(value or "").strip().lower()
+    raw = REVIEW_STATUS_ALIASES.get(raw, raw)
+    return raw if raw in REVIEW_STATUS_CANONICAL else REVIEW_STATUS_PENDING
+
 
 def _index_upsert(**kwargs: Any) -> None:
     """双写因子中台索引（派生物，失败不阻断入库主流程；rebuild 可自愈）。"""
@@ -110,6 +144,9 @@ def upsert_mining_registry(
     rebalance_freq: str | None = None,
     research_mode: str | None = None,
     gate_scope: str | None = None,
+    review_status: str | None = None,
+    review: dict[str, Any] | None = None,
+    reviewed_at: str | None = None,
 ) -> tuple[str, str]:
     """写入或合并一条 registry 记录；返回 (registry_path, dsl_path)。"""
     registry_path = Path(registry_path).expanduser().resolve()
@@ -169,6 +206,21 @@ def upsert_mining_registry(
         entry["source"] = "submit"
     if interaction is not None:
         entry["interaction"] = interaction
+    # Reviewer 结论随因子一起进正式库（缺陷 MA，2026-12-09）：此前正式库条目只带
+    # name/expr/metrics，`review_status` 在晋升那一刻被丢掉 ⇒ `reviewer_calibration`
+    # 读正式库只能拿到 `"?"`，而「approve 存活率」的分子母体恰好是**晋升成功的那些**
+    # ⇒ 指标结构上恒为 None（不是样本少，是分母/分子在成功路径上被删除）。
+    # 显式传入优先；未传则沿用正式库自己的旧值；都没有才算 pending（可读、可审计）。
+    entry["review_status"] = normalize_review_status(
+        review_status or prev.get("review_status")
+    )
+    _reviewed_at = reviewed_at or prev.get("reviewed_at")
+    if _reviewed_at:
+        entry["reviewed_at"] = _reviewed_at
+    if review is not None:
+        entry["review"] = review
+    elif prev.get("review"):
+        entry["review"] = prev["review"]
     for key in ("source_runs", "mining_metrics"):
         if key in prev:
             entry[key] = prev[key]
@@ -290,7 +342,7 @@ def set_candidate_review(
         return None
     verdict = str(review.get("verdict") or "pending").lower()
     entry["review"] = review
-    entry["review_status"] = verdict if verdict in {"approve", "revise", "reject"} else "pending_review"
+    entry["review_status"] = normalize_review_status(verdict)
     entry["reviewed_at"] = datetime.now(timezone.utc).isoformat()
     entry["promotion_status"] = promotion_status
     save_mining_registry(registry_path, registry)

@@ -1632,6 +1632,11 @@ class FactorSubmitService:
             rebalance_freq=chosen_freq,
             research_mode=self.research_mode,
             gate_scope=self.gate_scope,
+            # Reviewer 结论随晋升一起进正式库（缺陷 MA）：不传这一项，
+            # `reviewer_calibration` 在正式库里只能读到 `"?"`——「approve 存活率」
+            # 的分子正是晋升成功的这些条目，等于把分子的母体在成功路径上删掉。
+            review_status=review_status,
+            review=review,
         )
         set_candidate_promotion(
             self.candidate_registry_path,

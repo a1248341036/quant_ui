@@ -220,9 +220,13 @@
             </tbody>
           </table>
           <p class="metrics-cal-line">
-            lift = {{ fmt(data.reviewer_calibration.calibration.approve_alive_rate ?? 0) }} −
-            {{ fmt(data.reviewer_calibration.calibration.revise_alive_rate ?? 0) }} =
+            lift =
+            {{ calSliceText(data.reviewer_calibration.calibration.approve_alive_rate, 'approve', data.reviewer_calibration.calibration.approve_n) }} −
+            {{ calSliceText(data.reviewer_calibration.calibration.revise_alive_rate, 'revise', data.reviewer_calibration.calibration.revise_n) }} =
             <b>{{ data.reviewer_calibration.calibration.lift ?? '-' }}</b>
+            <span v-if="data.reviewer_calibration.calibration.lift == null" class="summary-facet-hint" style="margin-left:6px">
+              {{ calLiftReasonText(data.reviewer_calibration.calibration) }}
+            </span>
           </p>
         </div>
 
@@ -636,6 +640,18 @@ export default {
     rateBarClass(rate) {
       if (rate == null) return ''
       return rate >= 0.5 ? 'rate-good' : rate >= 0.25 ? 'rate-mid' : 'rate-bad'
+    },
+    // 缺陷 MA：某一档没有样本时不许印成 0（「没有读数」≠「读数等于零」，纪律 218）。
+    calSliceText(rate, label, n) {
+      if (rate == null) return `${label}: —（n=${n == null ? 0 : n}）`
+      return `${this.fmt(rate)}（n=${n == null ? '-' : n}）`
+    },
+    calLiftReasonText(cal) {
+      const reason = (cal || {}).lift_reason
+      if (reason === 'no_approve_sample') return '无 approve 样本 ⇒ lift 不可算'
+      if (reason === 'no_revise_sample') return '无 revise 样本 ⇒ lift 不可算'
+      if (reason === 'no_reviewed_sample') return '两档都没有样本 ⇒ lift 不可算'
+      return 'lift 不可算'
     },
     renderCharts() {
       if (!window.echarts || !this.data) return
