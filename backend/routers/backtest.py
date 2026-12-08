@@ -228,6 +228,12 @@ def _merge_strategy_params(req, strat: dict | None) -> dict:
     out["industry_neutral"] = (req.industry_neutral
                                if req.industry_neutral is not None
                                else strat.get("industry_neutral", False))
+    # 行业上限（缺陷 KE / §70.180）：修前**不在**这份合并规则里 —— `/backtest` 只读
+    # `req.industry_cap`，`/backtest/compare` 读 `strat.get("industry_cap")`，
+    # 而内置策略 `冷门+行业分散` 的定义就是 `industry_cap=1` ⇒ 同一个策略名在两个
+    # 入口跑的不是同一条策略（实测 nav 末值 1.50 vs 1.32）。合并规则只许有一份（纪律 66）。
+    out["industry_cap"] = (req.industry_cap if req.industry_cap is not None
+                           else strat.get("industry_cap"))
     out["adx_filter"] = req.adx_filter
     if out["adx_filter"] is None and strat.get("adx_filter") is not None:
         try:
@@ -240,6 +246,32 @@ def _merge_strategy_params(req, strat: dict | None) -> dict:
             out["min_score"] = float(strat["min_score"])
         except (TypeError, ValueError):
             pass
+    return out
+
+
+# 策略表补出来的值在口径画像里的说法（缺陷 KE）。这几个旋钮在请求里可以是 `None`
+# （= 没设），此时生效值来自**策略表定义**——画像报 `null` + 引擎跑 `True` 就是
+# 「画像与本腿自相矛盾」（`long_short=None` 而 `branch="vector"` 这种组合本身能自证）。
+# 统一走 `forced` 通道：`requested=None`、`applied=<策略表值>`，与「本腿按资产类别改写」
+# 共用同一个形状，不新造第二格（纪律 100/117）。
+_STRATEGY_TABLE_NOTE = "请求未设该旋钮，生效值来自策略表定义"
+
+
+def _strategy_supplied(req, merged: dict, strat: dict | None) -> dict:
+    """`merged` 里**由策略表补上**（请求未设、策略定义里有）的请求字段 → 生效值。
+
+    只认两件事：①字段在请求模型里（否则进不了画像，纪律 63）；②字段**真的写在策略表
+    定义里**（`name in strat`）——合并规则的兜底默认（`long_short=False` 之类）不是
+    「策略表定义」，把它记成 `forced` 会让每个策略都多出四条无意义的改写。
+    """
+    strat = strat or {}
+    req_fields = set(_request_field_names(req))
+    out: dict = {}
+    for name, value in merged.items():
+        if name not in req_fields or name not in strat or value is None:
+            continue
+        if getattr(req, name, None) != value:
+            out[name] = value
     return out
 
 
@@ -832,6 +864,18 @@ class CompareRequest(BaseModel):
     spread_bps: float | None = None
     min_commission: float | None = None
     adx_filter: float | None = None
+    # 六个「引擎有、修前对比页请求模型表达不了」的旋钮（缺陷 KE / §70.180）。
+    # 修前 pydantic 默认 `extra="ignore"` 把它们**静默丢掉**：请求体里写着
+    # `long_short=true`，净值逐位不变、零告警（实测四个旋钮在 `/backtest` 上改净值
+    # 8.3e-02~3.6e-01、在对比页上 **0.000e+00**），而口径画像只把「引擎有这字段」
+    # 列进 `engine_only`（读起来像「本页不支持表达」而不是「你传的值被丢了」）。
+    # 语义与 `BacktestRequest` 逐项相同：请求 > 策略表（`_merge_strategy_params`）。
+    industry_cap: int | None = None
+    industry_neutral: bool | None = None
+    long_short: bool | None = None
+    short_n: int | None = None
+    short_cost_rate: float | None = None
+    analyze: bool = False
     chandelier_mult: float = 0.0
     chandelier_period: int = 22
     regime_adx: float | None = None
@@ -906,6 +950,46 @@ def _cost_payload(cost) -> dict:
             out[key] = services._to_float(value)
     out["available"] = True
     return out
+
+
+def _quality_payload(quality, sign: float = 1.0) -> dict | None:
+    """把引擎的 `factor_quality` 序列化成 HTTP 形态（`analyze=True` 才有）。
+
+    唯一渲染器（纪律 100/117）：`/backtest` 与 `/backtest/compare` 共用这一份，
+    否则同一个形状会出现两套键名/两套取整规则。
+
+    `sign` 只影响 `direction_adjusted` 那一格：降序策略（`ascending=True`）的
+    IC/分组价差符号要翻过来才能与「分数越高越好」的直觉对齐，原始值原样保留
+    （两个都给，读者自己选；只给翻转后的值等于隐藏了因子的方向定义）。
+
+    缺陷 KF（docs §70.181）：`analyze` 在对比页修前**只有引擎收得到、页面看不到**
+    —— `_ENGINE_FIELDS` 里它算「已送达」，item 里却没有 `factor_quality` 键
+    ⇒ 打开开关后对比页一位不变，与纪律 63「参数有值≠生效」同形。
+    """
+    if quality is None:
+        return None
+    return {
+        "horizon": quality["horizon"],
+        "ic": {k: services._to_float(v) for k, v in quality["ic"].items()},
+        "group": {
+            "groups": [{**g, "mean_fwd_ret": services._to_float(g["mean_fwd_ret"])}
+                       for g in quality["group"]["groups"]],
+            "spread": services._to_float(quality["group"]["spread"]),
+            "spread_pa": services._to_float(quality["group"]["spread_pa"]),
+        },
+        "ic_series": [{"date": p["date"], "ic": p["value"]}
+                      for p in services.series_to_points(quality["ic_series"])],
+        "group_table": services.clean_records(
+            quality["group_table"].to_dict(orient="records")),
+        "direction_adjusted": {
+            "ic": services._to_float(
+                quality["ic"]["mean_ic"] * sign
+                if quality["ic"]["mean_ic"] is not None else None),
+            "spread": services._to_float(
+                quality["group"]["spread"] * sign
+                if quality["group"]["spread"] is not None else None),
+        },
+    }
 
 
 @router.get("/universes")
@@ -1071,12 +1155,15 @@ def backtest(req: BacktestRequest):
     short_n = merged["short_n"]
     short_cost_rate = merged["short_cost_rate"]
     industry_neutral = merged["industry_neutral"]
+    # 行业上限的**生效值**也只算一次（缺陷 KE）：请求没设时取策略表定义，
+    # 前置拒绝、`ind_map` 是否装配、引擎实参、口径画像全部读这一个变量（纪律 59）。
+    eff_industry_cap = merged["industry_cap"]
     adx_filter = merged["adx_filter"]
     min_score = merged["min_score"]
     is_fund = _is_fund(req.universe)
     is_etf = _is_etf(req.universe)
     if is_etf and (
-        req.industry_cap or req.industry_neutral or req.risk_neutral
+        eff_industry_cap or industry_neutral or req.risk_neutral
     ):
         return {"error": "ETF 当前没有可靠的成分行业映射，暂不支持行业上限/行业中性/风险中性"}
     # 本腿「可买集合」三个闸的**生效值**各算一次（缺陷 GG / HS）：引擎实参与口径画像
@@ -1103,8 +1190,11 @@ def backtest(req: BacktestRequest):
     eff_sell_cost = trading_config.ETF_SELL_COST if etf_cost else req.sell_cost
     # 口径画像的四格（缺陷 JZ）：强制改掉的值 / 改掉的理由 / 真的传给引擎的字段 /
     # 结构上做不到的旋钮。
-    _leg_overrides: dict[str, Any] = {}
-    _leg_reasons: dict[str, str] = {}
+    # 起点是**策略表补上**的那几个旋钮（缺陷 KE）：请求留空时生效值来自策略定义，
+    # 画像必须把它记成 `forced`（requested=None → applied=<策略表值>），否则
+    # `rules.long_short=None` 会和 `branch="vector"` 并排出现，自相矛盾。
+    _leg_overrides: dict[str, Any] = _strategy_supplied(req, merged, strat)
+    _leg_reasons: dict[str, str] = {k: _STRATEGY_TABLE_NOTE for k in _leg_overrides}
     _leg_unsupported: dict[str, str] = {}
     _leg_delivered: set[str] | None = None
     
@@ -1166,11 +1256,13 @@ def backtest(req: BacktestRequest):
         _warn_fund_leg_unsupported(req, fund_kw, merged)
         # 口径画像（缺陷 JZ）：生效值直接取**真正喂给引擎的 fund_kw**，做不到的旋钮取
         # `_fund_leg_unsupported`（与 stderr 那条告警同源）⇒ 画像不会与告警说法不一。
-        _leg_overrides = {k: v for k, v in fund_kw.items() if k in _ENGINE_FIELDS}
-        # 只把**真的进了 fund_kw** 的字段标成 delivered：请求模型里其余二十来个股票专用
-        # 旋钮基金腿根本没有形参，报它们的「值」等于把没生效的东西写成生效（纪律 63）。
+        # `update` 保留策略表补上的旋钮（缺陷 KE），基金腿自己的生效值覆盖同名字段。
+        _leg_overrides.update({k: v for k, v in fund_kw.items()
+                              if k in _ENGINE_FIELDS})
+        # 只把**真的进了 fund_kw** 的字段 + 策略表补的字段标成 delivered：请求模型里
+        # 其余股票专用旋钮基金腿根本没有形参，报它们的「值」等于把没生效的东西写成生效（纪律 63）。
         _leg_delivered = set(_leg_overrides)
-        _leg_reasons = {**_FUND_KNOB_NOTES, **_FUND_LEG_FORCED_NOTES}
+        _leg_reasons.update({**_FUND_KNOB_NOTES, **_FUND_LEG_FORCED_NOTES})
         _leg_unsupported = {name: reason for name, _value, reason
                             in _fund_leg_unsupported(req, fund_kw, merged)}
         res = run_fund_backtest(**fund_kw)
@@ -1215,8 +1307,8 @@ def backtest(req: BacktestRequest):
             buy_cost=eff_buy_cost,
             sell_cost=eff_sell_cost,
             industry_map=services.get_industry_map()
-            if (req.industry_cap or industry_neutral or req.risk_neutral) else None,
-            industry_cap=req.industry_cap,
+            if (eff_industry_cap or industry_neutral or req.risk_neutral) else None,
+            industry_cap=eff_industry_cap,
             analyze=req.analyze,
             factor_weights=req.composite_weights,
             factor_directions=req.composite_directions,
@@ -1271,14 +1363,14 @@ def backtest(req: BacktestRequest):
     if is_etf and not is_fund:
         # ETF 腿结构性改掉的值（缺陷 JZ）：口径画像里必须看得见「我要了 True、
         # 实际跑的是 False」，否则用户会以为这个旋钮对 ETF 生效（纪律 63/79）。
-        _leg_overrides = {
+        _leg_overrides.update({
             "limit_flags": eff_limit_flags,
             "exclude_st": eff_exclude_st,
             "price_ceiling": eff_price_ceiling,
             "buy_cost": eff_buy_cost,
             "sell_cost": eff_sell_cost,
-        }
-        _leg_reasons = _ETF_LEG_FORCED_NOTES
+        })
+        _leg_reasons.update(_ETF_LEG_FORCED_NOTES)
     brinson = None
     if (not is_fund and not _is_etf(req.universe)
             and res.get("weight_history")
@@ -1298,27 +1390,11 @@ def backtest(req: BacktestRequest):
         nm = {**nm, **services.get_fund_name_map()}
     holdings = res["holdings"].copy()
     holdings["name"] = [nm.get(str(c), "") for c in holdings["code"]]
-    quality = None
-    if res.get("factor_quality") is not None:
-        q = res["factor_quality"]
-        sign = -1.0 if (not is_composite and not is_alpha and strat and strat.get("ascending")) else 1.0
-        quality = {
-            "horizon": q["horizon"],
-            "ic": {k: services._to_float(v) for k, v in q["ic"].items()},
-            "group": {
-                "groups": [{**g, "mean_fwd_ret": services._to_float(g["mean_fwd_ret"])}
-                           for g in q["group"]["groups"]],
-                "spread": services._to_float(q["group"]["spread"]),
-                "spread_pa": services._to_float(q["group"]["spread_pa"]),
-            },
-            "ic_series": [{"date": p["date"], "ic": p["value"]}
-                          for p in services.series_to_points(q["ic_series"])],
-            "group_table": services.clean_records(q["group_table"].to_dict(orient="records")),
-            "direction_adjusted": {
-                "ic": services._to_float(q["ic"]["mean_ic"] * sign if q["ic"]["mean_ic"] is not None else None),
-                "spread": services._to_float(q["group"]["spread"] * sign if q["group"]["spread"] is not None else None),
-            },
-        }
+    quality = _quality_payload(
+        res.get("factor_quality"),
+        # 降序策略的 IC/价差要翻符号才与「分数越高越好」对齐（原始值另存）。
+        -1.0 if (not is_composite and not is_alpha
+                 and strat and strat.get("ascending")) else 1.0)
     metrics = {k: services._to_float(v) for k, v in res["metrics"].items()}
     bench_metrics = {k: services._to_float(v)
                      for k, v in res["bench_metrics"].items()}
@@ -1355,6 +1431,9 @@ def backtest(req: BacktestRequest):
             short_n=short_n,
             short_cost_rate=short_cost_rate,
             industry_neutral=industry_neutral,
+            # 行业上限的生效值也要落盘（缺陷 KE）：请求留空、策略表给 1 时，
+            # 存档里的 `industry_cap=null` 会让这条 run 的口径无法重放。
+            industry_cap=eff_industry_cap,
             adx_filter=adx_filter,
             min_score=min_score,
         ),
@@ -1491,8 +1570,24 @@ def backtest_compare(req: CompareRequest):
     items = []
     bench_points = None
     bench_metrics = None
+    # 每个策略**各自**的生效旋钮（缺陷 KE）：合并规则是「请求 > 策略表」，而策略表
+    # 逐策略不同，所以画像/存档必须逐策略求值，不能提到循环外算一次（纪律 66）。
+    effectives: list[dict] = []
     for sname in req.strategies:
         strat = _resolve_strategy(sname) or {}
+        merged = _merge_strategy_params(req, strat)
+        # 口径画像四格逐策略重置（缺陷 KE）：修前 `_cmp_overrides` 在循环外初始化，
+        # 基金腿赋值后会被下一个策略继承 —— 那是「策略 A 的改写记到策略 B 头上」。
+        _cmp_overrides = _strategy_supplied(req, merged, strat)
+        _cmp_reasons = {k: _STRATEGY_TABLE_NOTE for k in _cmp_overrides}
+        _cmp_unsupported = {}
+        _cmp_delivered = None
+        # ETF 腿与单策略页同一条前置拒绝（缺陷 KE）：策略表里带 `industry_cap` 的内置
+        # 策略（如「冷门+行业分散」）在 ETF 上没有成分行业映射，不能静默退化成无约束。
+        if (_is_etf(req.universe)
+                and (merged["industry_cap"] or merged["industry_neutral"])):
+            return {"error": "ETF 当前没有可靠的成分行业映射，"
+                             f"策略「{sname}」的行业上限/行业中性在 ETF 上做不到"}
         if is_fund:
             fund_kw = dict(
                 nav=data["fund_nav"], codes=codes, factor=strat["factor"],
@@ -1536,8 +1631,11 @@ def backtest_compare(req: CompareRequest):
             # 基金腿吃不到的旋钮必须可见（缺陷 GF / §70.108）。
             _warn_fund_leg_unsupported(req, fund_kw)
             # 口径画像四格（缺陷 KA）：与 /backtest 同一套派生方式，不另写判断。
-            _cmp_overrides = {k: v for k, v in fund_kw.items() if k in _ENGINE_FIELDS}
-            _cmp_reasons = {**_FUND_KNOB_NOTES, **_FUND_LEG_FORCED_NOTES}
+            # `update` 而非赋值（缺陷 KE）：策略表补上的旋钮先记账，基金腿自己的
+            # 生效值再覆盖同名字段，两处都不丢。
+            _cmp_overrides.update({k: v for k, v in fund_kw.items()
+                                   if k in _ENGINE_FIELDS})
+            _cmp_reasons.update({**_FUND_KNOB_NOTES, **_FUND_LEG_FORCED_NOTES})
             _cmp_unsupported = {name: reason for name, _value, reason
                                 in _fund_leg_unsupported(req, fund_kw)}
             _cmp_delivered = set(_cmp_overrides)
@@ -1564,16 +1662,21 @@ def backtest_compare(req: CompareRequest):
                 lot_size=req.lot_size,
                 buy_cost=eff_buy_cost,
                 sell_cost=eff_sell_cost,
-                # 行业约束的映射表判据与主入口同源（缺陷 FO）：`risk_neutral` 也要成分行业，
+                # 行业约束的映射表判据与主入口同源（缺陷 FO/KF）：`risk_neutral` 也要成分行业，
                 # 修前只看 `industry_cap` ⇒ 打开风险中性化时 ind_map 被丢成 None。
+                # 生效值一律取 `merged`（请求 > 策略表），不再直接读 `strat`/`req`
+                # —— 那是缺陷 KE：同一个策略名在两个入口跑的不是同一条策略。
                 industry_map=ind_map
-                if (strat.get("industry_cap") or strat.get("industry_neutral")
+                if (merged["industry_cap"] or merged["industry_neutral"]
                     or req.risk_neutral) else None,
-                industry_cap=strat.get("industry_cap"),
-                long_short=strat.get("long_short", False),
-                short_n=strat.get("short_n"),
-                short_cost_rate=strat.get("short_cost_rate", 0.0),
-                industry_neutral=strat.get("industry_neutral", False),
+                industry_cap=merged["industry_cap"],
+                long_short=bool(merged["long_short"]),
+                short_n=merged["short_n"],
+                short_cost_rate=merged["short_cost_rate"] or 0.0,
+                industry_neutral=bool(merged["industry_neutral"]),
+                # 事件/盈亏归因开关（缺陷 KE）：与单策略页同名字段，修前对比页没有
+                # 入口 ⇒ 引擎恒吃 dataclass 默认 False，两页的「成本/成交明细」口径不同。
+                analyze=req.analyze,
                 adx_filter=req.adx_filter,
                 chandelier_mult=req.chandelier_mult,
                 chandelier_period=req.chandelier_period,
@@ -1620,11 +1723,11 @@ def backtest_compare(req: CompareRequest):
             # ETF 腿那五条强制改写（缺陷 KA）：与 /backtest 的 `_ETF_LEG_FORCED_NOTES`
             # 同一份文案，不另写一套说法（纪律 100）。
             if _cmp_leg == "etf":
-                _cmp_overrides = {
+                _cmp_overrides.update({
                     "limit_flags": False, "exclude_st": False, "price_ceiling": 0.0,
                     "buy_cost": eff_buy_cost, "sell_cost": eff_sell_cost,
-                }
-                _cmp_reasons = dict(_ETF_LEG_FORCED_NOTES)
+                })
+                _cmp_reasons.update(_ETF_LEG_FORCED_NOTES)
         holdings = res["holdings"].copy()
         holdings["name"] = [nm.get(str(c), "") for c in holdings["code"]]
         if bench_points is None:
@@ -1643,6 +1746,11 @@ def backtest_compare(req: CompareRequest):
             "drawdown": services.series_to_points(res["drawdown"]),
             "holdings": holdings.to_dict(orient="records"),
             "trades": res["trades"].to_dict(orient="records"),
+            # 因子质量（`analyze=True`）：修前对比页只有引擎收得到、item 里没有这个键
+            # ⇒ 打开开关后页面一位不变（缺陷 KF / 纪律 63）。降序策略翻符号。
+            "factor_quality": _quality_payload(
+                res.get("factor_quality"),
+                -1.0 if strat.get("ascending") else 1.0),
             "last_signal_date": str(res["last_signal_date"].date()) if res["last_signal_date"] else None,
             # 口径画像随每个策略的读数走（缺陷 KA / §70.176）：对比页是「哪个策略好」的
             # 决策面，两腿口径不同时排序本身没有意义（纪律 62）。
@@ -1655,17 +1763,29 @@ def backtest_compare(req: CompareRequest):
                     # 支路做不到的旋钮（缺陷 KB）：对比页同样可能被切到权重向量支路。
                     **({} if _cmp_leg == "fund"
                        else _vector_leg_unsupported(
-                           req, bool(strat.get("long_short", False)))),
+                           req, bool(merged["long_short"]))),
                 },
                 branch=(None if _cmp_leg == "fund"
                         else ("cash" if _cash_branch(
-                            req, bool(strat.get("long_short", False))) else "vector"))),
+                            req, bool(merged["long_short"])) else "vector"))),
+        })
+        effectives.append({
+            "name": sname,
+            # 每个策略的生效旋钮（缺陷 KE）：合并规则逐策略不同，存档只能逐策略记。
+            **{k: merged[k] for k in (
+                "industry_cap", "industry_neutral", "long_short",
+                "short_n", "short_cost_rate", "adx_filter", "min_score")},
+            "strategy_table": {k: strat[k] for k in (
+                "industry_cap", "industry_neutral", "long_short",
+                "short_n", "short_cost_rate", "adx_filter", "min_score")
+                if k in strat},
         })
     run_id = backtest_archive.save_run(
         kind="compare",
         # 对比页同样必须记全（缺陷 FG/FN）：否则「哪个策略好」是在一套
-        # 不可追溯的交易规则上比出来的。这里没有策略表合并（每只策略各一份），
-        # 生效值就等于请求值 ⇒ 枚举模型字段即可。
+        # 不可追溯的交易规则上比出来的。请求侧的枚举 + 每策略的生效旋钮
+        # （`summary["effectives"]`，缺陷 KE —— 合并规则逐策略不同，
+        # 一个全局 `params` 装不下）两件一起才够重放。
         params=_archive_params(req),
         bench_metrics=bench_metrics,
         nav=[{"name": it["name"], "points": it["nav"]} for it in items],
@@ -1689,6 +1809,9 @@ def backtest_compare(req: CompareRequest):
                 "turnover_annual": it["cost"].get("turnover_annual"),
                 "turnover_available": it["cost"].get("turnover_available"),
             } for it in items],
+            # 逐策略生效旋钮（缺陷 KE）：同一个策略名在两个入口必须是同一条策略，
+            # 存档要能回答「这一格读数是哪套规则跑的」。
+            "effectives": effectives,
         },
         data_version=data_version,
     )
@@ -2586,12 +2709,14 @@ def backtest_quantstats(req: BacktestRequest):
             lot_size=req.lot_size,
             buy_cost=trading_config.ETF_BUY_COST if etf_cost else req.buy_cost,
             sell_cost=trading_config.ETF_SELL_COST if etf_cost else req.sell_cost,
-            # `industry_cap` 与主回测入口同源（都取请求值）：修前这里取策略定义值，
-            # 两个入口对同一个「行业上限」输入读的是不同来源。
+            # `industry_cap` 的生效值一律取 `merged`（缺陷 KE）：请求 > 策略表。
+            # 修前这里读请求值、主入口也读请求值、对比页读策略值 ⇒ 「冷门+行业分散」
+            # 在 quantstats 报告里没有行业上限、在对比页里有（同一策略两条读数）。
             industry_map=services.get_industry_map()
-            if (req.industry_cap or merged["industry_neutral"] or req.risk_neutral)
+            if (merged["industry_cap"] or merged["industry_neutral"]
+                or req.risk_neutral)
             else None,
-            industry_cap=req.industry_cap,
+            industry_cap=merged["industry_cap"],
             analyze=req.analyze,
             factor_weights=req.composite_weights,
             factor_directions=req.composite_directions,

@@ -121,8 +121,53 @@ def test_compare_items_carry_caliber(compare_payload):
         assert set(rule) == {"value", "explicit", "delivered"}, name
 
 
-def test_compare_caliber_reports_engine_only_knobs(compare_payload):
-    """对比页从策略表取值的那几个旋钮不在请求模型里 ⇒ 不进 `rules`，如实空着。"""
+def test_compare_caliber_covers_strategy_knobs(compare_payload):
+    """缺陷 KE（§70.180）：对比页请求模型补齐 6 个旋钮后，画像不再把它们列进
+    `engine_only` —— 「引擎有、本页表达不了」这个说法本身是缺陷的证词。
+
+    修前 `CompareRequest` 没有 `industry_cap` / `analyze` / `long_short` /
+    `short_n` / `short_cost_rate` / `industry_neutral` 六个字段，pydantic 的
+    `extra="ignore"` 会把它们**静默丢掉**（净值零变化、零告警），画像只能把它们
+    报成 `engine_only`（读起来像「本页不支持」，实际是「你传的值被吃了」）。
+    """
     cal = compare_payload["items"][0]["caliber"]
-    for name in ("long_short", "short_n", "industry_cap", "industry_neutral"):
-        assert name not in cal["rules"]
+    for name in ("industry_cap", "industry_neutral", "long_short",
+                 "short_n", "short_cost_rate", "analyze"):
+        assert name in cal["rules"], name
+        assert name not in cal["engine_only"], name
+    # 请求没设时吃的是策略表定义值（内置表里没有 ⇒ 兜底 False/None），
+    # 但不能报成 `forced`：合并规则的兜底默认不是「策略表改写」（纪律 134）。
+    assert cal["forced"] == {}, cal["forced"]
+
+
+def test_compare_carries_factor_quality_like_single_route():
+    """缺陷 KF（§70.181）：`analyze=True` 修前只有引擎收得到，item 里没有这个键。
+
+    `_ENGINE_FIELDS` 因此把它报成「已送达」（`delivered=True`），而页面拿到的
+    item 一位不变 —— 与纪律 63「参数有值≠生效」同形。断言两件事：
+    ①开关打开后 item 里真有 `factor_quality`；②与 `/backtest` 的载荷**逐字节相同**
+    （同一份形状只许有一个渲染器，纪律 100/117）。
+    """
+    from fastapi.testclient import TestClient
+
+    from backend.main import app
+
+    client = TestClient(app)
+    common = {"universe": "科技TMT", "start": "2025-06-02", "end": "2025-06-20",
+              "top_n": 3, "freq": "weekly", "capital": 100000, "analyze": True}
+    single = client.post("/api/backtest", json={**common, "strategy": "低换手冷门"})
+    assert single.status_code == 200, single.text[:400]
+    item = client.post(ROUTE_PATH, json={**common, "strategies": ["低换手冷门"]})
+    assert item.status_code == 200, item.text[:400]
+
+    q_single = single.json().get("factor_quality")
+    q_cmp = item.json()["items"][0].get("factor_quality")
+    assert q_single is not None, "analyze=True 但 /backtest 没返回因子质量"
+    assert q_cmp is not None, "analyze=True 但对比页 item 里没有 factor_quality（缺陷 KF）"
+    assert q_cmp == q_single, "两个入口的因子质量载荷不一致（同一形状出现了两套渲染器）"
+
+    # 关掉开关时必须是「不可用」，不能是空 dict（缺列 ≠ 零）
+    off = client.post(ROUTE_PATH, json={
+        **{k: v for k, v in common.items() if k != "analyze"},
+        "strategies": ["低换手冷门"]})
+    assert off.json()["items"][0].get("factor_quality") is None

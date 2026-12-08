@@ -26769,3 +26769,128 @@ unsupported = {"amount_q": "不生效（候选域=传入的 codes，不做 am20 
 模板真的引用了契约键（防契约常量与模板脱节）/ 组件真被 `main.js` 注册且
 `Backtest.vue` 两处挂载）。取证脚本 `artifacts/_tmp/probe_kd_caliber.py`、
 渲染证据 `artifacts/_tmp/kd_ssr_render.txt`。
+
+## §70.180 同一个策略名在两个入口不是同一条策略：对比页静默丢弃六个旋钮 + 单策略页丢策略表定义（缺陷 KE，2026-12-09 已修）
+
+两半对称地错着，任修一半都不行：**对比页表达不了**（请求模型缺字段 ⇒ 静默丢掉），
+**单策略页丢策略定义**（合并规则里没有 `industry_cap`）。修完两半才有「同一个策略名在
+两个入口跑同一条策略」这件事。
+
+### 一、取证（修前，两个探针）
+
+1. `artifacts/_tmp/probe_kf_route_parity.py`——逐旋钮「传 vs 不传」在两个入口各改多少净值
+   （同池同窗同资本，所以两臂之间只差那一个旋钮）：
+
+   | 旋钮 | `/backtest` 改净值 | `/backtest/compare` 改净值 | compare.branch |
+   |---|---|---|---|
+   | `industry_cap` | 8.320e-02 | **0.000e+00** | cash |
+   | `industry_neutral` | 1.669e-01 | **0.000e+00** | cash |
+   | `long_short` | 3.626e-01 | **0.000e+00** | vector |
+   | `short_cost_rate` | 2.979e-01 | **0.000e+00** | vector |
+   | `analyze` | 0.000e+00 | 0.000e+00 | cash |
+
+   基线对撞（同参数两入口）nav 最大偏差 **0.000e+00**，64 个净值点 ⇒ 差别只在旋钮上，
+   不在数据或时序上。响应层面：`compare` 顶层键只有 `['bench','bench_metrics','items','run_id']`，
+   条目口径 `engine_only = ['analyze','industry_cap','industry_neutral','long_short','short_cost_rate','short_n']`。
+
+2. `artifacts/_tmp/probe_kf_strategy_table.py`——内置策略 `冷门+行业分散`（定义就是
+   `industry_cap=1`），三臂：A `/backtest` 不传、B `/compare`、C `/backtest` 显式 `cap=1`：
+
+   ```
+   A 1.50   B 1.32   C 1.32
+   |A-B| = |A-C| = 1.864e-01     |B-C| = 0.000e+00
+   ```
+
+   ⇒ 策略表定义只在对比页生效；`/backtest` 侧显式传值才能得到同一结果。
+
+### 二、根因
+
+1. **请求模型缺字段 = 静默丢弃**。`CompareRequest` 修前没有 `industry_cap` /
+   `industry_neutral` / `long_short` / `short_n` / `short_cost_rate` / `analyze` 六个字段，
+   pydantic v2 默认 `extra="ignore"` ⇒ 请求体里写着 `long_short=true` 也被安静吃掉，
+   **零告警、净值零变化**。`_ENGINE_FIELDS` 只能把它报成 `engine_only`，读起来像
+   「本页不支持」，实际是「你传的值被吃了」——**`engine_only` 是探测器，不是修复**。
+2. **合并规则只有一份，但它漏了 `industry_cap`**。`_merge_strategy_params` 是唯一
+   「请求 > 策略表」的落点，`/backtest` 读 `req.industry_cap`、对比页读
+   `strat.get("industry_cap")` ⇒ 同一个策略名两套读数（纪律 59/66）。
+
+### 三、修法（单点 + 全调用点）
+
+- 合并规则补 `industry_cap`（请求非 None 压过策略表）；`/backtest` 三个消费点
+  （引擎实参 / ETF 前置拒绝 / 归档）一律改读 `eff_industry_cap`，不再裸读 `req.*`
+  （**只改默认值不传参 = 空转**，纪律 59）。
+- `CompareRequest` 补 6 个字段；对比页循环里 **逐策略** `merged = _merge_strategy_params(req, strat)`，
+  口径画像四格逐策略重置（修前在循环外初始化，最后一个策略的值会串到前面），
+  ETF 前置拒绝与单策略页同一条文案（纪律 100），`analyze` 透传引擎。
+- 新增 `_strategy_supplied(req, merged, strat)`：只有「**真写在策略表里** 且请求没设」
+  才记成 `forced`。第一版写成「`merged != req` 即改写」，每个策略凭空多出四条说明
+  （`long_short=False` / `short_cost_rate=0.0` / `industry_neutral=False` / `industry_cap=1`）
+  —— 合并规则的**兜底默认**不是策略表定义（纪律 118/134：报告必须说的是真事）。
+- 归档 `summary["effectives"]` 逐策略记生效旋钮 + 策略表定义值；`/backtest/quantstats`
+  也读 `merged["industry_cap"]`（页面族第三个入口，纪律 61）。
+
+**修后读数**：四个旋钮在两入口的「传 vs 不传」delta **逐位相同**（8.320e-02 / 1.669e-01 /
+3.626e-01 / 2.979e-01），`long_short` 与 `short_cost_rate` 一传就切到 `vector` 支路；
+策略表三臂 **A = B = C = 1.32**，三个差值全 `0.000e+00`；6 个字段在 `caliber.rules` 里
+`delivered=True`、`engine_only` 清空，且请求没设时 `forced == {}`（兜底默认不记账）。
+
+### 四、四条纪律
+
+- **120 `engine_only` 不是「本页做不到」的证据**，它同时是「请求模型缺字段」的指纹。
+  看到它就先去 grep 请求模型，而不是去写「不支持」的文案。
+- **121 「请求 > 配置」只能有一个函数**。同一套优先级在两个入口各写一份，就一定有一处漏键；
+  验收看调用点读的是**生效值**还是各自的源。
+- **122 请求模型的字段全集必须覆盖引擎旋钮**。缺字段的表现不是报错，是静默丢弃且零告警
+  （纪律 60「页面 = 生产」的可证伪版本：`grep` 命中数为 0 就是反例）。
+- **123 `forced` 只记真的改写**。兜底默认、合并填充、类型转换都不算改写；把它们记进
+  改写表等于让报告说假话，而读者只有这一处能知道「谁改了我传的值」。
+
+### 五、遗留与影响面
+
+- 存量 `/backtest/compare` 归档没有 `effectives`，**不可回填**（策略表版本不可反推）。
+- 前端仍不暴露这 6 个输入框；本轮只让两个入口的口径一致，不让「能改什么」变多。
+- `/signals*` 那条链路有自己的一套请求字段（`SignalsRequest`），`long_short` 仍走手写
+  回落，**不走本合并规则**——它是「最新名单」不是「回测读数」，字段集不同，暂不并。
+
+回归 `tests/test_strategy_merge_parity.py`（15 项：合并规则含 `industry_cap` / 7 键齐全 /
+`_strategy_supplied` 不吃兜底 / 策略表值报成 `forced` / 两个请求模型都声明 6 字段 /
+对比页请求模型覆盖引擎旋钮全集 / 三个入口的调用点结构守卫 / `effectives` 落档）。
+
+## §70.181 `analyze` 在对比页只有引擎收得到，读数里没有因子质量（缺陷 KF，2026-12-09 已修）
+
+### 一、取证
+
+同一份分数、同一个窗口，只改 `analyze`：
+
+```
+/backtest        analyze=False → factor_quality 不存在
+/backtest        analyze=True  → factor_quality 存在（horizon=20, mean_ic=0.1973…）
+/backtest/compare analyze=True → item 键表里没有 factor_quality
+                                  ['caliber','cost','desc','drawdown','group','holdings',
+                                   'last_signal_date','metrics','name','nav','trades']
+而 caliber.rules['analyze'] = {value: True, explicit: True, delivered: True}
+```
+
+⇒ 口径画像说「送到了」，页面拿不到任何东西。**打开开关后对比页一位不变。**
+
+### 二、根因
+
+`delivered` 只回答「kwargs 到过引擎」，不回答「产物到过响应」。两个入口各写一份
+序列化代码，第二个入口就漏了一个键——纪律 117「一个形状只能有一个渲染器」的第四次复现；
+也是纪律 63 的更强版本：参数确实**生效**了，只是**产物没出门**。
+
+### 三、修法
+
+抽出 `_quality_payload(quality, sign)` 作**唯一渲染器**，`/backtest` 与对比页 item 共用；
+对比页的 `sign` 按 `strat["ascending"]` 翻转（降序策略的 IC/价差符号要与「分数越高越好」
+对齐，原始值同时保留）。修后两入口载荷**逐字节相同**（`mean_ic` 0.19732651333764692 逐位一致），
+关掉开关时两处都是 `None`（缺列 ≠ 空 dict）。
+
+### 四、两条纪律
+
+- **124 `delivered=True` 必须能指到「响应里哪个键承载它」**。口径画像判的是 kwargs，
+  读数回归要另测；只有画像通过、页面空白，就是本条。
+- **125 序列化函数只许有一个**。同一形状两份序列化代码不会立刻出错，会在第一处改动时分叉。
+
+回归 `tests/test_compare_route.py::test_compare_carries_factor_quality_like_single_route`
+（两入口载荷相等 + 开关关闭时必须是 `None`）。
