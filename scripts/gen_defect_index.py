@@ -216,12 +216,23 @@ def _desc_of(code: str, raw: str) -> str:
     s = _HEAD.sub("", s)
     s = _NUMPREFIX.sub("", s)
     s = re.sub(r"^缺陷\s*[A-Z]{2}\s*[:：]?\s*", "", s)
-    # 行内引用：取「缺陷 XX」之后的部分
+    # 行内引用两种形态，判据是「标记之前有没有正文」：
+    #   ①`#### 缺陷 CQ：可追溯元数据…`  —— 标记在**开头**，描述全是尾部 ⇒ 取尾部；
+    #   ②`## §70.186 …全表（缺陷 KP，2026-12-09 已修）` —— 标记在**结尾**，
+    #     描述全在标记之前 ⇒ 取尾部会把整条描述丢成「，2026-12-09 已修）」。
     m = re.search(r"缺陷\s*[A-Z]{2}\s*[:：]?\s*", s)
     if m:
+        prefix = s[: m.start()].strip(" 　\t（(、，,:：-—新")
         tail = s[m.end() :].strip()
-        if len(tail) >= 6:
+        if not prefix and len(tail) >= 6:
             s = tail
+        elif re.match(r"^[、，,]?\s*20\d{2}-\d{2}-\d{2}", tail):
+            # ②的唯一形态：`…（缺陷 KP，2026-12-09 已修）`——标记之后是状态注记。
+            # 只摘标记本身，保留两侧正文；括号里的悬空分隔符收掉。
+            s = (s[: m.start()] + s[m.end() :]).strip()
+            s = re.sub(r"[（(]\s*[、，,]\s*", "（", s)
+            s = re.sub(r"[、，,]\s*[）)]", "）", s)
+            s = re.sub(r"[（(]\s*[）)]\s*$", "", s).strip()
     return s.strip()
 
 

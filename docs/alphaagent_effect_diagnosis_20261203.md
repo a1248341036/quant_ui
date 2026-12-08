@@ -27525,3 +27525,108 @@ use_screener, screener_lookback, screener_min_ic, screener_max_corr
 `tests/test_caliber_knob_matrix.py`（7 项）；与本族既有守卫
 `test_backtest_router_knobs.py`（6 项）/ `test_walkforward_knobs.py`（6 项）/
 `test_engine_exclude_st.py`（12 项）合并跑 **44 项通过**（含面板缓存那 13 项）。
+
+## §70.188 候选重放的「缓存会命中吗」闸门把二维区间坍缩成一维地板，放行后照样付一次 14GB 重建（缺陷 KQ，2026-12-09 已修）
+
+### 一、病灶
+
+`scripts/promote_candidates.py` 里那道防「静默触发 CNE panel 全量重建」的闸门（§70.18 引入）
+只有一句判据：
+
+```python
+floor, has_funda_false = _funda_cache_floor()      # floor = min(meta["start"])
+blocked = (not has_funda_false) or (str(ctx.train_start) < floor)
+```
+
+四处独立的问题，叠起来就是「闸门说会命中、loader 说没有」：
+
+1. **形状错（主因）**：`_funda_cache_floor()` 把盘上所有 `include_fundamentals=False` 缓存的
+   `start` 取一个最小值当「地板」。loader 的命中判据是**单份缓存同时包含请求区间的两端**
+   （`cnequity._get_cached_panel`：`_panel_coverage` 后 `start >= idx_min` 且
+   `end <= idx_max + 容忍`）。一维地板与二维包含不是一回事：起点的最小值可能来自 A 份缓存，
+   右端的最远值来自 B 份缓存，**那个轮子盘上并不存在**。
+2. **右端从不参与判据**：`end` 一个字符都没进过这段逻辑。而右端恰恰是唯一**每天在动**的那一端。
+3. **读的是 meta 的声明区间而不是数据事实**：缺陷 KP（§70.186）已经在 loader 侧证明了
+   `meta["end"]` 会高估真实数据边 1~10 个自然日（`d0ce05c8` 声明 2026-11-30、实际 2026-11-25）。
+   拿声明区间预测「实际区间会不会命中」，自带乐观偏差。
+4. **请求区间取错**：调用点只取 `ctx.train_start`。会话真正加载的是
+   `ctx.coverage_range()` = **train ∪ val ∪ test** 的并集，右端由 `resolved_test_end()` 动态推到
+   数据源最新交易日。于是「唯一会随时间移动的那一端」既没进判据、也没进表达式。
+
+外层还有一处对齐缺失：loader 会跳过 `board_filter` 与当前板块开关不同的缓存，闸门没有。
+
+### 二、取证（真实盘上数据，2026-12-09）
+
+三份 `include_fundamentals=False` 缓存的**实际**覆盖区间（`_cache_actual_range` 逐份量）：
+
+- `7b41f8f2` [2024-12-13 ~ 2026-10-27]（2,327,022 行，声明区间与实际一致）
+- `2de64c4b` [2026-06-01 ~ 2026-11-24]（624,741 行，一致）
+- `a95edfcb` [2026-09-21 ~ 2026-11-20]（203,480 行，声明起点 2026-09-20，差 1 天在同一自然月内）
+
+旧闸的地板因此恒为 **2024-12-13**。当前 152 条候选的 `ingest_config` 全部是
+`train_start='2020-01-01'`（`train_end`/`val_start`/`val_end` 皆空，回落
+`alphaagent.factor.types` 的默认值）⇒ 全部被拦。**这是旧闸唯一的功绩，也是它被当成"已经安全"的原因。**
+
+把训练起点抬到 `2025-01-01`（未来 run 的常见形态，也是 `--factors` 定向重放最容易出现的形态），
+判别就交给日期了：
+
+- 今日 `coverage_range()` = [2020-01-01 ~ **2026-10-29**]；请求 =
+  [2025-01-01 ~ 2026-10-29]，与 `7b41f8f2` 的实际右端（2026-10-27）只差 **2 天**
+  ⇒ 落在 `_CACHE_MAX_STALE_DAYS=3` 的容忍内 ⇒ **命中**；
+- 数据右端再往前走一周（请求 = [2025-01-01 ~ **2026-11-05**]），同一份配置、同一份代码
+  ⇒ **未命中（重建）**。
+
+旧闸对这两种情况的判定都是「放行」，且判定结果**与代码版本无关、与日期有关**——它的有效性会
+随时间漂移，而且不留痕。并集反例（构造）：缓存 A [2024-12-13 ~ 2025-12-31] + 缓存 B
+[2026-06-01 ~ 2026-11-24]，请求 [2025-01-01 ~ 2026-11-24]：起点落在 A、右端落在 B，
+旧地板逻辑放行，loader 两份都不覆盖。
+
+### 三、修复
+
+`scripts/promote_candidates.py`：
+
+1. `_funda_false_cache_ranges(cache_dir=None)`：逐份读**实际**区间，复用
+   `cnequity._cache_actual_range`（按 `(路径, mtime)` 记忆，只读 `datetime` 列），不另写第三份
+   「读 datetime 取 min/max」的实现；过滤 `include_fundamentals=False` **且**
+   `board_filter == _board_filter_flag()`；parquet 缺失或读不出实际区间的缓存按「不覆盖」处理
+   （loader 也命中不了）。`cache_dir` 形参只为单测可注入，默认取 `cnequity._CACHE_ROOT`。
+2. `_funda_cache_would_hit(start, end)`：逐条镜像 loader 判据——**同一份**缓存同时包含两端；
+   起点早于缓存首日但**同属一个自然月**算命中（缓存首日是交易日，请求起点常写月初自然日）；
+   右端比请求旧 `_CACHE_MAX_STALE_DAYS`（导入，不复制）天以内算命中。盘上一份都没有 ⇒
+   **失败关闭**（必拦）。未命中时把盘上现有区间原样列进 reason，人能自己核对。
+3. 调用点改问 `ctx.coverage_range()` 的两端，`train_start` 不再单独出场。
+4. 常量全部从 `cnequity` 导入（`_CACHE_MAX_STALE_DAYS` / `_CACHE_ROOT` / `_board_filter_flag` /
+   `_cache_actual_range`），脚本里不存第二份真源（纪律 109）。
+5. **不判** `signature` / `keep_columns`：那是 loader 的事，闸门只负责「funda 开关 + 区间 + 板块」
+   三项它有能力判的，判不准的地方不猜（猜错会变成假阴性，把能命中的请求拦掉）。
+
+顺带核查同类写法：`scripts/ml_incremental_mine.py:215` 也读 `meta["start"]/["judge_end"]`，
+但那是**特征缓存**的「声明值完全相等才复用，不等就重建」——重建代价是分钟级、方向安全，
+不属本条；`scripts/` 下再没有别的「用一维地板预测二维命中」的实现。
+
+### 四、纪律
+
+- **85 闸门与它要预测的对象必须用同一把尺子。** 要预测 loader 会不会命中，就得读 loader 读的
+  那份东西（实际区间），否则闸门只是在复述 meta，而 meta 记的是「当初请求了什么」。
+- **86 二维包含不能坍缩成一维。** 需要区间就报区间：一个「地板」或「上限」任取其一都会产出
+  假阳性，而假阳性在这里的代价是 14GB 重建 + 整机卡死。
+- **87 判据里只要含「今天」，就必须把那一端显式取进来。** 动态右端（`resolved_test_end()`）、
+  最新交易日、当日行情这类输入不进表达式，守卫的有效性会随时间静默漂移——今天拦得住，
+  下周拦不住，而且日志里看不出来。
+
+### 五、回归
+
+`tests/test_promote_funda_cache_gate.py`（12 项）：无缓存失败关闭 / 覆盖即命中 /
+**起点够但右端超出容忍必拦（KQ 本体）** / 右端容忍与 `_CACHE_MAX_STALE_DAYS` 同值 / 起点同月容忍 /
+起点跨月必拦 / meta 声明区间不被信任（KP 的尺子）/ 两份缓存并集覆盖但单份都不覆盖必拦 /
+funda=True 缓存不作保 / `board_filter` 不匹配不作保 / meta 无 parquet 不作保 /
+调用点确实传了 `coverage_range()` 的两端（AST 结构判据）。
+
+真实盘上复测（同一份缓存、同一份代码，只有请求右端在移动）：
+
+```
+[2020-01-01~2026-10-29] -> hit=False  （起点跨月早于 2024-12-13）
+[2025-01-01~2026-10-29] -> hit=True   （右端差 2 天 ≤ 3）
+[2025-01-01~2026-11-05] -> hit=False  （右端差 9 天 > 3）
+[2026-06-01~2026-11-24] -> hit=True
+```

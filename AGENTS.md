@@ -248,16 +248,23 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **231 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **232 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
-  索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（27.5k 行，§1–§70.187）。
+  索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
+  **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（27.6k 行，§1–§70.188）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。
+- **写「缓存会不会命中」这类判据前（§70.188，缺陷 KQ）**：必须与 loader 同尺——
+  `scripts/promote_candidates.py::_funda_cache_would_hit` 是参考实现：单份缓存包含**两端**、
+  起点同自然月容忍、右端 `_CACHE_MAX_STALE_DAYS`（3 天）容忍、区间取**实际**覆盖
+  （`cnequity._cache_actual_range`）而不是 meta 声明值、`board_filter` 必须一致、无缓存失败关闭；
+  请求区间取 `ctx.coverage_range()`（train ∪ val ∪ test），**别只用 `train_start`**——
+  右端由 `resolved_test_end()` 每天在动。回归 `tests/test_promote_funda_cache_gate.py`。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

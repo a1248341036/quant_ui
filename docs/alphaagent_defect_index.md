@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**231 个缺陷编号**、**24 条复核问**。
+当前收录：**232 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -90,7 +90,7 @@
 | **CP** | V0 vs mean4 Pearson +0.9405 ⇒ V0 单点读数与四档平均几乎等价；§57.5「V0 是最差口径」的表述需限定为「V0 的通过率最低」，不是「V0 的读数最差」 | 已修正 | [:L7746](alphaagent_effect_diagnosis_20261203.md#L7746) |
 | **CQ** | 可追溯元数据「有基建、有设计、没人用」 | — | [:L7909](alphaagent_effect_diagnosis_20261203.md#L7909) |
 | **CR** | materialize 硬报成 full 也是「名字骗人」 | — | [:L7923](alphaagent_effect_diagnosis_20261203.md#L7923) |
-| **CS** | ） ／ 统计功效不足（窗口太短，缺陷 CS） ／ | — | [:L8138](alphaagent_effect_diagnosis_20261203.md#L8138) |
+| **CS** | ／ 成因 ／ 口径污染（enforce_nav_gates=False 持续 44 天，缺陷 AT） ／ 统计功效不足（窗口太短，缺陷 CS） ／ | — | [:L8138](alphaagent_effect_diagnosis_20261203.md#L8138) |
 | **CT** | §60.7 第 3 项作废（缺陷 CT） | — | [:L8340](alphaagent_effect_diagnosis_20261203.md#L8340) |
 | **CU** | 索引能抓到 18 条 | 掩盖文档缺口 | [:L8592](alphaagent_effect_diagnosis_20261203.md#L8592) |
 | **CV** | UTF-8 文件能读 | 漏掉 1 个 run | [:L8590](alphaagent_effect_diagnosis_20261203.md#L8590) |
@@ -241,17 +241,18 @@
 | **JR** | 绩效报告脚本跑在另一份面板上：1800 只 / 无 adjfactor / 无 is_st（缺陷 JR） | — | [:L26135](alphaagent_effect_diagnosis_20261203.md#L26135) |
 | **JY** | 选出几只没人说：请求名数凑不满时两条链路都静默（缺陷 JY） | — | [:L26184](alphaagent_effect_diagnosis_20261203.md#L26184) |
 | **JZ** | 读数不带口径：60 个旋钮里哪几个真生效，回测响应一个字都不说（缺陷 JZ） | — | [:L26260](alphaagent_effect_diagnosis_20261203.md#L26260) |
-| **KA** | ，2026-12-08 已修） | — | [:L26367](alphaagent_effect_diagnosis_20261203.md#L26367) |
+| **KA** | 对比页整页恒 404：路由装饰器从来没存在过（2026-12-08 已修） | — | [:L26367](alphaagent_effect_diagnosis_20261203.md#L26367) |
 | **KB** | 支路静默：caliber 说「已启用」，权重向量支路里那 8 个旋钮一行实现都没有（缺陷 KB） | — | [:L26485](alphaagent_effect_diagnosis_20261203.md#L26485) |
-| **KC** | ，2026-12-08 已修） | — | [:L26569](alphaagent_effect_diagnosis_20261203.md#L26569) |
-| **KD** | ，2026-12-08 已修） | — | [:L26687](alphaagent_effect_diagnosis_20261203.md#L26687) |
-| **KE** | ，2026-12-09 已修） | — | [:L26773](alphaagent_effect_diagnosis_20261203.md#L26773) |
-| **KF** | ，2026-12-09 已修） | — | [:L26859](alphaagent_effect_diagnosis_20261203.md#L26859) |
-| **KL** | ，2026-12-09 已修） | — | [:L26898](alphaagent_effect_diagnosis_20261203.md#L26898) |
+| **KC** | 口径画像在同一个路由族里长了两套（2026-12-08 已修） | — | [:L26569](alphaagent_effect_diagnosis_20261203.md#L26569) |
+| **KD** | 后端四个入口都随读数返回口径，前端一个字都不显示（2026-12-08 已修） | — | [:L26687](alphaagent_effect_diagnosis_20261203.md#L26687) |
+| **KE** | 同一个策略名在两个入口不是同一条策略：对比页静默丢弃六个旋钮 + 单策略页丢策略表定义（2026-12-09 已修） | — | [:L26773](alphaagent_effect_diagnosis_20261203.md#L26773) |
+| **KF** | analyze 在对比页只有引擎收得到，读数里没有因子质量（2026-12-09 已修） | — | [:L26859](alphaagent_effect_diagnosis_20261203.md#L26859) |
+| **KL** | 「参数稳健性」分页跑的不是主回测页那条策略（2026-12-09 已修） | — | [:L26898](alphaagent_effect_diagnosis_20261203.md#L26898) |
 | **KM** | 实时信号页「先取名次、再没有掩码」：与实盘名单差 8/10（缺陷 KM） | — | [:L26985](alphaagent_effect_diagnosis_20261203.md#L26985) |
-| **KN** | ，2026-12-09 已修） | — | [:L27090](alphaagent_effect_diagnosis_20261203.md#L27090) |
-| **KO** | ，2026-12-09 已修） | — | [:L27195](alphaagent_effect_diagnosis_20261203.md#L27195) |
-| **KP** | ，2026-12-09 已修） | — | [:L27307](alphaagent_effect_diagnosis_20261203.md#L27307) |
+| **KN** | 「参数稳健性」的事件两个模式：16 个旋钮有值、进了归档、没进引擎（2026-12-09 已修） | — | [:L27090](alphaagent_effect_diagnosis_20261203.md#L27090) |
+| **KO** | 「最新名单」这一格只掩板块：不剔 ST/停牌、不送口径，且是第四份掩码实现（2026-12-09 已修） | — | [:L27195](alphaagent_effect_diagnosis_20261203.md#L27195) |
+| **KP** | 缓存命中判定信 meta.json 的「请求区间」，请求贴着数据右端会白物化 15GB（2026-12-09 已修） | — | [:L27307](alphaagent_effect_diagnosis_20261203.md#L27307) |
+| **KQ** | 候选重放的「缓存会命中吗」闸门把二维区间坍缩成一维地板，放行后照样付一次 14GB 重建（2026-12-09 已修） | — | [:L27529](alphaagent_effect_diagnosis_20261203.md#L27529) |
 
 ## 复核清单（§36.7）
 

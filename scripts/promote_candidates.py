@@ -26,6 +26,8 @@ import json
 import sys
 from pathlib import Path
 
+import pandas as pd
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -36,7 +38,13 @@ from alphaagent.factor.mining.research_spec import effective_research_spec  # no
 from alphaagent.factor.mining.schemas import SessionCreateRequest  # noqa: E402
 from alphaagent.factor.mining.service import StockEvalService  # noqa: E402
 from alphaagent.factor.mining.submit import FactorSubmitService  # noqa: E402
-from alphaagent.data.adapters.cnequity import CNE_SOURCE  # noqa: E402
+from alphaagent.data.adapters.cnequity import (  # noqa: E402
+    CNE_SOURCE,
+    _CACHE_MAX_STALE_DAYS,
+    _CACHE_ROOT,
+    _board_filter_flag,
+    _cache_actual_range,
+)
 from alphaagent.factor.types import (  # noqa: E402
     DEFAULT_LABEL_COL,
     DEFAULT_TRAIN_END,
@@ -113,50 +121,103 @@ def _entry_rebalance_freq(entry: dict) -> str | None:
     return raw if raw in ("daily", "weekly", "monthly") else None
 
 
-_FUNDA_FALSE_FLOOR: str | None = None
-_FUNDA_FALSE_SEEN: bool = False
-_FUNDA_FALSE_LOADED: bool = False
+_FUNDA_FALSE_RANGES: list[tuple[pd.Timestamp, pd.Timestamp]] | None = None
 
 
-def _funda_cache_floor() -> tuple[str | None, bool]:
-    """盘上现有 ``include_fundamentals=False`` 面板缓存的最早 start + 是否存在。
+def _funda_false_cache_ranges(
+    cache_dir: Path | None = None,
+) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """盘上 ``include_fundamentals=False`` 面板缓存的**实际**覆盖区间（按进程记忆）。
 
-    docs §70.18：现有 funda=False 缓存最早只到 2024-12-13（实测 8 个 meta：True 五份
-    覆盖 2019-10/2021-04/2023-04/2025-05/2025-10 起，False 三份都是 2024-12 之后）。
-    候选 `ingest_config.train_start` 普遍是 2020-01-01 ⇒ 一旦真按 funda=False 重放
-    **必然**触发 `B-01: CNE panel 缓存未命中 → 全量重建`（峰值 ≥14GB，整机卡死）。
-    `_resolve_funda` 现在默认 True，此闸是**显式** `--no-include-fundamentals` 时的兜底。
+    为什么不能用 meta 的 ``start``/``end``（缺陷 KQ，docs §70.188）：
 
-    返回值 ``(floor, has_any)``：
+    - meta 里写的是**构建时请求的区间**，不是数据事实——缺陷 KP（§70.186）已经证明
+      ``start``/``end`` 会把真实数据边高估 1~10 个自然日；
+    - 更关键的是**形状错**：旧实现把这些缓存的 ``start`` 取一个最小值当作「地板」，
+      于是把「起点最早的那份」和「右端最远的那份」拼成了一个**盘上并不存在的缓存**。
+      loader 的命中判据是**单份缓存同时包含请求区间**（``_panel_coverage`` 后
+      `start >= idx_min` 且 `end <= idx_max + 容忍`），一维地板与二维包含不是一回事。
 
-    - ``floor`` 最早 start；``has_any=False`` 时为 ``None``；
-    - **`has_any=False`（盘上一份 funda=False 缓存都没有）必须当成"必拦"**，不能当成
-      "未知放行"——没有任何 funda=False 缓存时，任何 funda=False 重放都会付费重建，
-      这正是本闸要防的场景（OCR 复审 medium，2026-12-05）。安全阀失败要关闭。
+    因此这里读**实际**区间，区间来自 `cnequity._cache_actual_range`（按 (路径, mtime)
+    记忆，只读 datetime 列）——不另写第三份「读 datetime 取 min/max」的实现。
+
+    一致性过滤与 loader 对齐：只看 ``include_fundamentals=False`` 且
+    ``board_filter`` 与当前开关状态相同的缓存（板块开关不同的缓存 loader 直接跳过，
+    把它算进闸门会让闸门比 loader 乐观）。``signature`` / ``keep_columns`` 仍由 loader
+    判，本闸不猜。
     """
-    global _FUNDA_FALSE_FLOOR, _FUNDA_FALSE_SEEN, _FUNDA_FALSE_LOADED
-    if _FUNDA_FALSE_LOADED:
-        return _FUNDA_FALSE_FLOOR, _FUNDA_FALSE_SEEN
+    global _FUNDA_FALSE_RANGES
+    if cache_dir is None and _FUNDA_FALSE_RANGES is not None:
+        return _FUNDA_FALSE_RANGES
 
-    floor: str | None = None
-    cache_dir = ROOT / "artifacts" / "panel" / "cache"
-    if not cache_dir.is_dir():
-        _FUNDA_FALSE_LOADED = True
-        return None, False
-    for meta in cache_dir.glob("*_all.meta.json"):
+    root = Path(cache_dir) if cache_dir is not None else Path(_CACHE_ROOT)
+    ranges: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    if not root.is_dir():
+        if cache_dir is None:
+            _FUNDA_FALSE_RANGES = ranges
+        return ranges
+    want_board = _board_filter_flag()
+    for meta in sorted(root.glob("*_all.meta.json")):
         try:
             m = json.loads(meta.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if m.get("include_fundamentals"):
             continue
-        start = str(m.get("start") or "")
-        if start and (floor is None or start < floor):
-            floor = start
-    _FUNDA_FALSE_FLOOR = floor
-    _FUNDA_FALSE_SEEN = floor is not None
-    _FUNDA_FALSE_LOADED = True
-    return _FUNDA_FALSE_FLOOR, _FUNDA_FALSE_SEEN
+        if str(m.get("board_filter") or "") != want_board:
+            continue
+        parquet = meta.with_name(meta.name.replace("_all.meta.json", "_all.parquet"))
+        cov = _cache_actual_range(parquet)
+        if cov is None:
+            continue  # 读不出实际区间 ⇒ loader 也不可能命中，按不覆盖处理
+        ranges.append((pd.Timestamp(cov[0]), pd.Timestamp(cov[1])))
+    if cache_dir is None:
+        _FUNDA_FALSE_RANGES = ranges
+    return ranges
+
+
+def _funda_cache_would_hit(
+    start: str | pd.Timestamp,
+    end: str | pd.Timestamp,
+    cache_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """``include_fundamentals=False`` 的一次请求会不会命中盘上缓存。
+
+    判据与 loader **逐条对齐**（`cnequity._get_cached_panel`，缺陷 KQ / §70.188）：
+
+    1. 必须存在**同一份**缓存同时覆盖请求的两端——不是「起点有地板、右端另说」；
+    2. 起点容差：请求起点早于缓存首日但**同属一个自然月**时算命中
+       （缓存首日是交易日，请求起点常写成月初自然日）；
+    3. 右端容差：缓存比请求旧 ``_CACHE_MAX_STALE_DAYS``（默认 3）天以内算命中，
+       超过即视为需要重建。
+
+    返回 ``(hit, reason)``；``hit=False`` 时 ``reason`` 是给人看的一句话（含盘上现有区间）。
+    盘上一份 funda=False 缓存都没有 ⇒ **必拦**（失败关闭：没有缓存时任何 funda=False
+    重放都会付一次全量重建，正是本闸要防的场景）。
+    """
+    ranges = _funda_false_cache_ranges(cache_dir)
+    if not ranges:
+        return False, "盘上没有任何 include_fundamentals=False 面板缓存（需重建 ≥14GB）"
+
+    req_start = pd.Timestamp(start)
+    req_end = pd.Timestamp(end)
+    for cov_min, cov_max in ranges:
+        if req_start < cov_min and req_start.to_period("M") != cov_min.to_period("M"):
+            continue
+        if req_end > cov_max:
+            if (req_end - cov_max).days > _CACHE_MAX_STALE_DAYS:
+                continue
+        return True, ""
+
+    shown = "、".join(
+        f"[{cmin.date()}~{cmax.date()}]" for cmin, cmax in sorted(ranges)[:5]
+    )
+    more = "" if len(ranges) <= 5 else f" 等 {len(ranges)} 份"
+    return False, (
+        f"没有任何一份 funda=False 缓存同时覆盖请求区间 "
+        f"[{req_start.date()}~{req_end.date()}]（现有{more}：{shown}；"
+        f"右端容忍 {_CACHE_MAX_STALE_DAYS} 天）"
+    )
 
 
 def _promote_one(
@@ -208,19 +269,18 @@ def _promote_one(
     cfg.eval = ctx
     root = ROOT
 
-    # 全量重建阀门（2026-12-05，docs §70.18）。见 `_funda_cache_floor`：
+    # 全量重建阀门（2026-12-05，docs §70.18；2026-12-09 按缺陷 KQ / §70.188 重写）。
     # technical* 模式解析成 funda=False，而盘上 funda=False 缓存最早 2024-12-13；
     # 候选 ingest_start 普遍 2020-01-01 ⇒ 不加此闸就会静默触发 14GB 重建。
+    #
+    # 判据必须是「会话真正要加载的那一段区间」（`coverage_range()` = train ∪ val ∪ test），
+    # 不是只有 `train_start`：右端由 `resolved_test_end()` 动态推到最后交易日，是**每天都
+    # 在移动的那一端**；旧实现只看起点，于是「起点够早、右端不够远」的请求会被放行，
+    # 随后照样付一次全量重建（缺陷 KQ）。
     if not ctx.include_fundamentals and not allow_rebuild and not dry_run:
-        floor, has_funda_false = _funda_cache_floor()
-        # 失败关闭：盘上一份 funda=False 缓存都没有 ⇒ 任何 funda=False 重放都会重建。
-        blocked = (not has_funda_false) or (floor is not None and str(ctx.train_start) < floor)
-        if blocked:
-            why = (
-                f"盘上没有任何 funda=False 面板缓存（需重建 ≥14GB）"
-                if not has_funda_false
-                else f"train_start={ctx.train_start} < 现有 funda=False 缓存起点 {floor}"
-            )
+        req_start, req_end = ctx.coverage_range()
+        would_hit, why = _funda_cache_would_hit(req_start, req_end)
+        if not would_hit:
             return {
                 "factor_id": factor_id,
                 "action": "skipped_panel_rebuild",
