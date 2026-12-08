@@ -41,6 +41,7 @@ from alphaagent.factor.mining.registry_io import (
     upsert_mining_registry,
     write_candidate_registry,
 )
+from alphaagent.factor.mining.submit_verdict import finalize_submit_payload
 from alphaagent.factor.mining.delivery_criteria import DeliveryCriteria
 from alphaagent.factor.mining.delivery_checker import DeliveryChecker
 from alphaagent.factor.mining.runlog import log_step
@@ -657,6 +658,42 @@ class FactorSubmitService:
         return factor_categories.candidate_expr_dir(self.research_mode)
 
     def submit(
+        self,
+        session_id: str,
+        *,
+        multi_line_expr: str,
+        factor_name: str,
+        comment: str,
+        evaluation_evidence: dict[str, Any] | None = None,
+        review_hook: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        orthogonality_hook: Callable[[], dict[str, Any]] | None = None,
+        interaction: dict[str, Any] | None = None,
+        rebalance_freq: str | None = None,
+        increment_metrics: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """提交因子并返回回执；**唯一的公开出口**。
+
+        缺陷 MM（§70.223）：终局裁决曾只以 `error` / `skipped_reason` / `promotion_status`
+        等五个字段隐式表达，读者各自反推，于是 92.2% 的确定性拒收在记忆层被记成
+        「评估未产出」（`eval_error`）。现在所有退出路径统一过
+        `submit_verdict.finalize_submit_payload`，回执里必有 `verdict` + `verdict_stage`。
+        """
+        return finalize_submit_payload(
+            self._submit_impl(
+                session_id,
+                multi_line_expr=multi_line_expr,
+                factor_name=factor_name,
+                comment=comment,
+                evaluation_evidence=evaluation_evidence,
+                review_hook=review_hook,
+                orthogonality_hook=orthogonality_hook,
+                interaction=interaction,
+                rebalance_freq=rebalance_freq,
+                increment_metrics=increment_metrics,
+            )
+        )
+
+    def _submit_impl(
         self,
         session_id: str,
         *,

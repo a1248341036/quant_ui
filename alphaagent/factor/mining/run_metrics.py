@@ -25,6 +25,7 @@ from alphaagent.factor.mining.infra.registry_io import (
     normalize_review_status,
 )
 from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
+from alphaagent.factor.mining.submit_verdict import derive_submit_verdict
 
 LLM_TOKENS_PER_SECOND = 55.0  # 生成速度估计，用于把输出 tokens 折算成墙钟分钟
 MIN_COMBOS_PER_DAY = 30  # 保留给未来逐日指标用；此处仅占位语义对齐
@@ -405,9 +406,14 @@ def observe_event(state: dict[str, Any], event: str, payload: dict[str, Any]) ->
                 state["n_eval_val"] += 1
             elif name == "submit_factor":
                 state["n_submit"] += 1
+                # 缺陷 MM（§70.223）：终局裁决读回执里的 verdict / verdict_stage（唯一真源），
+                # 不再从 error 文本反推。旧口径 `verdict` 恒为 None ⇒ 前端 chip 永显「处理中」。
+                _sv_verdict, _sv_stage = derive_submit_verdict(res)
                 entry = {
                     "factor": res.get("factor_name") or res.get("factor_id") or name,
-                    "verdict": res.get("verdict"),
+                    "verdict": _sv_verdict,
+                    "verdict_stage": _sv_stage,
+                    "promotion_status": res.get("promotion_status"),
                     "skipped": (res.get("skipped_reason") or "")[:120] or None,
                 }
                 state["last_submit"] = entry

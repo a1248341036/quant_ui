@@ -11,6 +11,7 @@ from typing import Any
 
 from alphaagent.factor.mining.console import ConsolePrinter
 from alphaagent.factor.mining.infra.jsonutil import json_safe
+from alphaagent.factor.mining.submit_verdict import derive_submit_verdict
 from alphaagent.factor.mining.tools import FactorEvalTools
 
 NUDGE_MSG = (
@@ -68,11 +69,16 @@ def _parse_tool_arguments(arguments_raw: Any) -> dict[str, Any]:
 
 def submit_record(*, turn: int, arguments_raw: Any, result: dict[str, Any]) -> dict[str, Any]:
     args = _parse_tool_arguments(arguments_raw)
+    verdict, verdict_stage = derive_submit_verdict(result)
     return {
         "turn": turn,
         "ok": bool(result.get("ok")),
         "stored": bool(result.get("stored")),
         "candidate_stored": bool(result.get("candidate_stored")),
+        # 缺陷 MM（§70.223）：终局裁决是回执的一等字段，读侧不再从 error 文本反推
+        "verdict": verdict,
+        "verdict_stage": verdict_stage,
+        "promotion_status": result.get("promotion_status"),
         "factor_id": result.get("factor_id") or args.get("factor_name"),
         "factor_name": result.get("factor_name") or args.get("factor_name"),
         "comment": result.get("comment") or args.get("comment"),

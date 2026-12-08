@@ -101,6 +101,19 @@ export function memoryVerdictLabel(verdict) {
   }[verdict] || '待评估')
 }
 
+// 缺陷 MM（§70.223）：submit 回执的阶段标签。后端唯一真源是
+// `alphaagent/factor/mining/submit_verdict.py::SUBMIT_STAGE_LABELS`（词表完全一致），
+// 前端只做展示，不再从 `skipped_reason` 文本里猜。
+export const SUBMIT_STAGE_LABELS = {
+  stage_one: '初筛未过',
+  blind_test: '盲测未过',
+  orthogonality: '正交超标',
+  review: '评审拒收',
+  stage_two: '精筛未过',
+  engine_gate: '回测未过',
+  ingest: '入库失败',
+}
+
 // 每个 verdict 的一句话语义（筛选栏 tooltip / 详情解释共用）
 export const VERDICT_SEMANTICS = {
   production_approved: '已通过精筛并正式入库（最终产物）',

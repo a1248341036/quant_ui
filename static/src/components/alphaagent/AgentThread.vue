@@ -332,6 +332,7 @@ import { fmt, pct } from '../../utils/format.js'
 import {
   runTitle, statusLabel, formatTokens, formatTime,
   toolLabel, reviewLabel, memoryVerdictLabel,
+  SUBMIT_STAGE_LABELS,
   THINK_PREVIEW_LIMIT,
 } from '../../utils/alphaagent.js'
 
@@ -426,27 +427,44 @@ export default {
     },
     lastSubmitTooltip(sub) {
       if (!sub) return ''
-      const res = sub.verdict || sub.skipped || '处理中'
-      return `【最新提交因子】\n• 因子名称：${sub.factor || '—'}\n• 裁决结果：${res}`
+      const stage = SUBMIT_STAGE_LABELS[sub.verdict_stage] || ''
+      const res = this.formatSubmitVerdict(sub)
+      return `【最新提交因子】\n• 因子名称：${sub.factor || '—'}\n• 裁决结果：${res}${
+        stage ? `\n• 卡在：${stage}` : ''
+      }${sub.promotion_status ? `\n• 推广状态：${sub.promotion_status}` : ''}`
     },
     formatSubmitVerdict(sub) {
-      if (!sub) return '处理中'
-      const raw = String(sub.verdict || sub.skipped || '处理中')
+      if (!sub) return '未出结论'
+      // 缺陷 MM（§70.223）：终局裁决走 verdict / verdict_stage 两个字段（后端唯一真源），
+      // skipped_reason 只作旧轨迹（无 verdict）的兼容回落。
+      const verdict = String(sub.verdict || '')
+      const stage = String(sub.verdict_stage || '')
+      if (verdict === 'production_approved') return '正式晋升'
+      if (verdict === 'candidate_approved') return '入候选池'
+      if (verdict === 'eval_error') return '评估未产出'
+      if (verdict === 'revise_required') return '需改造'
+      if (verdict === 'rejected') return SUBMIT_STAGE_LABELS[stage] || '未通过'
+      const raw = String(sub.skipped || '')
       if (raw.includes('offline_orthogonality_failed')) return '正交超标'
       if (raw.includes('correlation_threshold')) return '正交超标'
+      if (raw.includes('blind_test_failed')) return '盲测未过'
       if (raw.includes('stage_one_failed')) return '初筛未过'
       if (raw.includes('stage_two_failed')) return '精筛未过'
       if (raw.includes('engine_gate_failed')) return '回测未过'
-      if (raw.includes('candidate_approved') || raw.includes('candidate_stored')) return '入候选池'
-      if (raw.includes('production_approved') || raw.includes('promoted')) return '正式晋升'
-      if (raw === 'rejected') return '未过拒绝'
-      if (raw.length > 20) return raw.slice(0, 18) + '…'
-      return raw
+      if (raw.includes('production_ingest_failed')) return '入库失败'
+      if (raw.includes('candidate_stored')) return '入候选池'
+      if (raw.includes('promoted')) return '正式晋升'
+      if (raw === 'rejected') return '未通过'
+      if (raw) return raw.length > 20 ? raw.slice(0, 18) + '…' : raw
+      return '未出结论'
     },
     submitVerdictClass(sub) {
       if (!sub) return ''
-      const raw = String(sub.verdict || sub.skipped || '')
-      if (raw.includes('approved') || raw.includes('stored') || raw.includes('promoted')) return 'verdict-ok'
+      const verdict = String(sub.verdict || '')
+      if (verdict === 'production_approved' || verdict === 'candidate_approved') return 'verdict-ok'
+      if (verdict === 'rejected' || verdict === 'eval_error') return 'verdict-err'
+      if (verdict === 'revise_required') return 'verdict-warn'
+      const raw = String(sub.skipped || '')
       if (raw.includes('failed') || raw.includes('rejected') || raw.includes('error')) return 'verdict-err'
       return 'verdict-warn'
     },

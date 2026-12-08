@@ -14,6 +14,20 @@ from pathlib import Path
 from typing import Any
 
 from .calibration import APV_TAU_C_DEFAULT, APV_TAU_V_DEFAULT, EQ7_KAPPA_DEFAULT, _parent_bucket
+from alphaagent.factor.mining.submit_verdict import (
+    SUBMIT_STAGE_BLIND_TEST,
+    SUBMIT_STAGE_ENGINE_GATE,
+    SUBMIT_STAGE_INGEST,
+    SUBMIT_STAGE_ORTHOGONALITY,
+    SUBMIT_STAGE_REVIEW,
+    SUBMIT_STAGE_STAGE_ONE,
+    SUBMIT_STAGE_STAGE_TWO,
+    SUBMIT_VERDICT_CANDIDATE,
+    SUBMIT_VERDICT_PRODUCTION,
+    SUBMIT_VERDICT_REJECTED,
+    SUBMIT_VERDICT_REVISE,
+    derive_submit_verdict as _derive_submit_verdict,
+)
 from .constants import (
     CALIBER_PAYLOAD_LABEL,
     CANONICAL_DIRECTION_IC_KEY,
@@ -50,6 +64,37 @@ _LOGGED_OUTLIERS: set[str] = set()
 
 # 缺陷 GQ：旧口径 `annual_turnover`（其实是日频值）每个进程只喊一次，避免回放刷屏。
 _LOGGED_TURNOVER_LEGACY: set[str] = set()
+
+# 缺陷 MM（§70.223）：submit 终局 → 记忆层结论文本。键先按 (verdict, stage)，再按 verdict 回落。
+# 阶段词表与 submit.py 的 skipped_reason 前缀一一对应，见 submit_verdict.SUBMIT_STAGE_*。
+_SUBMIT_VERDICT_CONCLUSIONS: dict[Any, str] = {
+    SUBMIT_VERDICT_PRODUCTION: "已通过精筛并正式入库，应保留其经济机制并避免重复。",
+    SUBMIT_VERDICT_CANDIDATE: "通过海选进入候选池，尚未满足精筛条件，应针对失败项改进。",
+    SUBMIT_VERDICT_REVISE: "因子结构需先改造（Reviewer/规则层要求 revise），改造后再评估。",
+    SUBMIT_VERDICT_REJECTED: "提交未通过，避免在未改变机制或拒绝原因的情况下重复提交。",
+    (SUBMIT_VERDICT_REJECTED, SUBMIT_STAGE_STAGE_ONE): (
+        "提交未过初筛（stage_one：train IC / ICIR / 覆盖率未达线），机制本身尚未证实，"
+        "应改变经济机制或强度后再提交。"
+    ),
+    (SUBMIT_VERDICT_REJECTED, SUBMIT_STAGE_BLIND_TEST): (
+        "提交未过盲测（blind_test）：盲测段是唯一诚实样本外，同构表达式重提无意义。"
+    ),
+    (SUBMIT_VERDICT_REJECTED, SUBMIT_STAGE_ORTHOGONALITY): (
+        "提交因与正式库截面正交性超标（|corr| 超上限）被拦：属冗余而非无效，需换机制方向。"
+    ),
+    (SUBMIT_VERDICT_REJECTED, SUBMIT_STAGE_REVIEW): (
+        "Reviewer 拒收该结构（review_rejected），不得重复同构表达式。"
+    ),
+    (SUBMIT_VERDICT_REJECTED, SUBMIT_STAGE_STAGE_TWO): (
+        "已进候选池但未过精筛（stage_two：val 保留比 / 截面相关），应按失败项改进后重放。"
+    ),
+    (SUBMIT_VERDICT_REJECTED, SUBMIT_STAGE_ENGINE_GATE): (
+        "已进候选池但未过回测门（engine_gate），组合层净值未证实，勿据此加仓。"
+    ),
+    (SUBMIT_VERDICT_REJECTED, SUBMIT_STAGE_INGEST): (
+        "交付检查通过但生产入库失败（production_ingest_failed），属工程问题，修链路后可重放。"
+    ),
+}
 
 
 def _compute_motif(parent_expr: str, child_expr: str) -> str:
@@ -1354,10 +1399,22 @@ class SchemaMixin:
                 "应 submit_factor 走 stage_two/正交/换手/engine_gate 全链路。"
             )
         if name == "submit_factor":
-            if result.get("stored"):
-                return "production_approved", "已通过精筛并正式入库，应保留其经济机制并避免重复。" + review_note
-            if result.get("candidate_stored"):
-                return "candidate_approved", "通过海选进入候选池，尚未满足精筛条件，应针对失败项改进。" + review_note
+            # 缺陷 MM（§70.223）：submit 的终局裁决只认 submit_verdict.derive_submit_verdict
+            # 一个真源，不再从这里从 error 文本反推——旧逻辑把「确定性拒收」（stage_one /
+            # blind_test / 正交 等，submit 每条拒收都同时写 error 与 skipped_reason）一律
+            # 记成 eval_error「评估未产出」，实测 178/193 = 92.2%。
+            _submit_verdict, _submit_stage = _derive_submit_verdict(result)
+            if _submit_verdict is not None:
+                if _submit_verdict == "eval_error":
+                    snippet = error if len(error) <= 500 else error[:497] + "..."
+                    return _submit_verdict, f"{name} 评估未产出：{snippet}"
+                return _submit_verdict, (
+                    _SUBMIT_VERDICT_CONCLUSIONS.get(
+                        (_submit_verdict, _submit_stage),
+                        _SUBMIT_VERDICT_CONCLUSIONS.get(_submit_verdict, "提交未通过。"),
+                    )
+                    + review_note
+                )
         if review_verdict == "revise":
             return "revise_required", f"{canonical}：Reviewer 要求结构性改造后再评估。"
         if error:

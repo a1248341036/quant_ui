@@ -44,9 +44,36 @@ def _neg_str(s: Any) -> str:
 
 # ── 失败码 ──
 
+# 缺陷 MM（docs §70.223）：submit 的失败码先看**确定性阶段判定**（submit 回执里的
+# `verdict_stage` / `skipped_reason` 前缀 / `promotion_status`），再看 error 文本。
+# 修前 `verdict == "eval_error"` 的短路排在 submit 分支之前，而每条确定性拒收都会
+# 同时写 error（⇒ 记成 eval_error），于是下面这张表在 178/193 条实测回执上一次没执行。
+_SUBMIT_STAGE_FAILURE_CODE = {
+    "stage_one": "stage_one_failed",
+    "blind_test": "blind_test_failed",
+    "orthogonality": "correlation_duplicate",
+    "review": "review_rejected",
+    "stage_two": "stage_two_failed",
+    "engine_gate": "backtest_failed",
+    "ingest": "ingest_failed",
+}
+
+
+def _submit_stage_failure_code(result: dict[str, Any]) -> str | None:
+    """submit 回执里的阶段 → 失败码；没有阶段判定返回 None（交给文本规则）。"""
+    from alphaagent.factor.mining.submit_verdict import submit_stage_of
+
+    stage = submit_stage_of(result)
+    return _SUBMIT_STAGE_FAILURE_CODE.get(stage) if stage else None
+
+
 def _failure_code(name: str, result: dict[str, Any], error: str, verdict: str) -> str | None:
     if not error and verdict not in {"weak", "rejected", "revise_required", "eval_error"}:
         return None
+    if name == "submit_factor":
+        stage_code = _submit_stage_failure_code(result)
+        if stage_code:
+            return stage_code
     if verdict == "eval_error":
         return "eval_failed"
     text = error.lower()
@@ -72,63 +99,15 @@ def _failure_code(name: str, result: dict[str, Any], error: str, verdict: str) -
 def _rebuild_conclusion(name: str, result: dict[str, Any], metrics: dict[str, Any], error: str) -> tuple[str, str]:
     """从工具结果中重建 verdict 和 conclusion。
 
-    原始 ResearchMemoryStore._classify 方法的逻辑。
-    入库事实优先于 Reviewer 意见：revise 不阻断提交，已入库的 submit 即使
-    携带 revise/gate 错误码也按 candidate_approved/production_approved 记账
-    （与 schema._classify 同序，gate 失败的 error 文本不得掩盖入库事实）。
-    评估未产出（error 非空）记 eval_error 而非 rejected——"没算出来 ≠ 被否定"。
+    **这里曾经是 `SchemaMixin._classify` 的逐行副本**（缺陷 MM，docs §70.223）：
+    两套实现回答同一个问题，只是没有任何机制保证它们一起改。现在只剩一处
+    ——入库路径与重建路径都走 `SchemaMixin._classify`，本函数只做导入转发
+    （延迟 import：`schema` 依赖本模块的 `_failure_code` / `_now` / `_safe_float`，
+    顶层 import 会成环）。
     """
-    review = result.get("factor_review") if isinstance(result.get("factor_review"), dict) else {}
-    if not review and isinstance(result.get("review"), dict):
-        # submit payload 的审查意见存于 "review" 键（evaluate 工具用 "factor_review"）
-        review = result.get("review")
-    review_verdict = review.get("verdict")
-    canonical = str(review.get("canonical_form") or "因子结构审核")
-    reasons = review.get("reasons") if isinstance(review.get("reasons"), list) else []
-    review_note = ""
-    if review_verdict == "revise":
-        first_reason = str(reasons[0]) if reasons else canonical
-        review_note = f" Reviewer 意见：{canonical}（{first_reason}）。"
-    if review_verdict == "reject":
-        return "rejected", f"{canonical}：Reviewer 拒绝；{str(reasons[0]) if reasons else '不得重复同构表达式。'}"
-    if name == "submit_factor":
-        if result.get("stored"):
-            return "production_approved", "已通过精筛并正式入库，应保留其经济机制并避免重复。" + review_note
-        if result.get("candidate_stored"):
-            return "candidate_approved", "通过海选进入候选池，尚未满足精筛条件，应针对失败项改进。" + review_note
-    if review_verdict == "revise":
-        return "revise_required", f"{canonical}：Reviewer 要求结构性改造后再评估。"
-    if error:
-        snippet = error if len(error) <= 500 else error[:497] + "..."
-        return "eval_error", f"{name} 评估未产出：{snippet}"
-    if name == "submit_factor":
-        return "rejected", "提交未通过，避免在未改变机制或拒绝原因的情况下重复提交。"
-    ic = to_float(metrics.get("ic"), allow_inf=True)
-    icir = to_float(metrics.get("icir"), allow_inf=True)
-    coverage = to_float(metrics.get("factor_coverage", metrics.get("coverage")), allow_inf=True)
-    is_val = name == "eval_on_val_set" or result.get("split") == "val"
+    from .schema import SchemaMixin
 
-    ic_str = f"IC={ic:+.4f}" if ic is not None else "IC=N/A"
-    icir_str = f"ICIR={icir:+.3f}" if icir is not None else "ICIR=N/A"
-    cov_str = f"Coverage={coverage:.2f}" if coverage is not None else ""
-
-    from alphaagent.factor.mining.research_spec import DEFAULT_RESEARCH_SPEC
-    _ep = DEFAULT_RESEARCH_SPEC["evaluation_policy"]
-    _th = float(_ep["min_train_abs_ic"])
-    _icir_soft = float(_ep.get("min_train_icir_soft", 0.2))
-    _cov = float(_ep["min_train_coverage"])
-    _val_abs_ic = float(_ep["min_val_abs_ic"])
-
-    if is_val and (result.get("sign_check", {}).get("matches_expected_sign") is not False) and abs(ic or 0) >= _val_abs_ic:
-        return "validated", f"训练外验证通过：{ic_str} {icir_str} {cov_str}。方向一致且有可用相关性，可在相邻但不重复的机制上扩展。"
-    # 海选线从真源 evaluation_policy 继承
-    # 强度口径：IC / ICIR 一律 abs（与 schema._classify 保持同源，见其注释）
-    if abs(ic or 0) >= _th and abs(icir or 0) > _icir_soft and (coverage or 0) > _cov:
-        return "train_passed", (
-            f"训练样本海选过线（train_passed，非质量结论）：{ic_str} {icir_str} {cov_str}。"
-            "必须 eval_on_val_set 做样本外验证；val 不过则结构不成立，禁止继续同根变异或提交。"
-        )
-    return "weak", f"指标不足：{ic_str} {icir_str} {cov_str}。除非改变变量、经济机制或处理方式，否则不要机械重试。"
+    return SchemaMixin._classify(name, result, metrics, error)
 
 
 # ── 失效细节提取 ──
