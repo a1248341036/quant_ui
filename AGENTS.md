@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **239 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **240 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.3k 行，§1–§70.195）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.4k 行，§1–§70.196）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -365,6 +365,15 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `set(params) == set(CompareRequest.model_fields)` 的归档完备性锁。**纪律 202**：断言「端点不支持 X」
   时 X 不许写字段名，必须写成「两个声明的差集 + 白名单」——手写清单不只**会漏**（纪律 66/100），
   还会**过期**，而过期假红比漏测更贵。回归 `tests/test_backtest_archive_caliber.py`（12 项）。
+- **删了私有函数、没删它的验收守卫（§70.196，缺陷 KY）**：`scripts/promote_candidates.py::_funda_cache_floor`
+  由 **KQ（§70.188）** 换成 `_funda_cache_would_hit`（闸门必须与 loader 同尺），但
+  `tests/test_promote_targeted_replay.py` 里四条 `test_funda_floor_*` 没跟着删 ⇒ 从那次提交起
+  **一直是红的**（`AttributeError: has no attribute '_funda_cache_floor'`），是 KX 之后全仓仅剩的
+  4 条假红。**处置**：先做「旧断言 → 新守卫」逐条映射（4/4 命中
+  `tests/test_promote_funda_cache_gate.py`，新文件另有 6 条旧断言没有的判据），再从测试里删掉
+  4 个用例 + 只服务它们的夹具与 `import json`（文件 10 → 6 项）。**纪律 203**：删私有函数 / 改函数名时
+  `grep` 要连 `tests/` 一起清点；删除验收守卫前必须先做映射，映射不全只能改不能删——`AttributeError`
+  型假红比断言失败更毒（它只说明对象不存在，读报告的人会顺手 skip 掉整条失败线）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

@@ -28334,3 +28334,84 @@ composite_name / composite_weights / composite_directions   # 复合策略
 漏了下次有人补，过期了没人会去删。凡「列举式断言」都要问一句「这个列表还会不会变」。
 
 回归 `tests/test_backtest_archive_caliber.py`（12 项）。
+
+
+## 70.196 删了私有函数，没删它的验收守卫：`promote_candidates` 四条断言常红（缺陷 KY，2026-12-09 已修）
+
+### 一、症状
+
+全量 `pytest tests -q` 只剩 4 条失败，全在 `tests/test_promote_targeted_replay.py`：
+
+```
+AttributeError: module '_promote_candidates_replay_under_test'
+                has no attribute '_funda_cache_floor'
+```
+
+`test_funda_floor_ignores_funda_true_metas` / `test_funda_floor_takes_earliest` /
+`test_funda_floor_absent_is_fail_closed` / `test_funda_floor_missing_dir_is_fail_closed`。
+
+`git log -S"_funda_cache_floor"` 给出时间线：该辅助函数由 `6a7f541e`（定向重放三件套）
+引入，**由 `56d328ad`（缺陷 KQ / §70.188）删除**——替换成 `_funda_cache_would_hit`，
+因为「取盘上最早的 start 当地板」会把**起点最早的那份**与**右端最远的那份**拼成一份
+盘上并不存在的缓存，闸门与 loader 不同尺（loader 判据是单份缓存同时包含整个请求区间、
+右端带 `_CACHE_MAX_STALE_DAYS` 容忍、区间取数据实际覆盖）。
+
+`56d328ad` 同时新增了 `tests/test_promote_funda_cache_gate.py`（12 项：区间判据 +
+失败关闭 + 调用点 `coverage_range()` 的 AST 检查），**但没有回头删那 4 条旧断言**
+⇒ 从那天起它们一直红，且永远不会自己变绿（`AttributeError` 不是断言失败，是对象不存在）。
+
+这与 KX（§70.195）同族、方向相反：KX 是「规格变了、守卫没变」，KY 是**「被守卫的对象
+没了、守卫还在」**。两种假红长在同一个土里——验收文件被当成「给实现留的备注」，而不是
+一份需要跟着实现走的契约。
+
+### 二、修复：先做覆盖映射，再删
+
+删除之前逐条映射，确认没有覆盖损失（**这一步是删除的先决条件**，不是事后说明）：
+
+| 旧断言（守 `_funda_cache_floor`） | 新守卫（`test_promote_funda_cache_gate.py`） |
+|---|---|
+| funda=True 的再老也不算下界 | `test_fundamentals_cache_is_not_counted`（funda=True 不给 False 的重放作保） |
+| 多份取「最早」 | `test_no_single_cache_spans_the_request`（旧「最小值地板」会放行、必须拦）+ `test_cache_covering_request_hits`（单份须**同时**覆盖两端） |
+| 一份都没有 ⇒ 失败关闭 | `test_no_cache_blocks_fail_closed`（`hit is False` + 文案断言） |
+| 目录不存在 ⇒ 失败关闭 | 同一路径的空目录 + `test_meta_without_parquet_is_not_counted`（读不出实际区间按不覆盖） |
+
+新判据还多出四条旧断言没有的能力：右端超容忍拦截
+（`test_start_ok_but_end_beyond_cache_blocks`）、容忍值与 `_CACHE_MAX_STALE_DAYS` 同源
+（`test_end_within_stale_tolerance_hits`）、起点同月容差与跨月拦截
+（`test_start_same_month_tolerated` / `test_start_earlier_cross_month_blocks`）、
+meta 声明区间不可信而按数据实际区间判（`test_declared_meta_is_not_trusted`）、
+板块开关不一致不算命中（`test_board_filter_mismatch_is_not_counted`）。
+⇒ 删掉的是**影子**，不是覆盖。
+
+落地：`tests/test_promote_targeted_replay.py` 删 4 个用例 + 两个只服务它们的夹具
+（`_write_meta` / `_reset`）与 `import json`；模块 docstring 的「守的边界」重写，
+并留一段说明「重建闸的守卫已搬家（缺陷 KY / §70.196）」指向新文件。
+文件用例数 **10 → 6**（`--factors` 解析 4 + `_resolve_funda` 2），全绿；
+`grep _funda_cache_floor` 现在只剩注释里的历史记载，代码与断言零引用。
+
+### 三、边界
+
+| 项 | 结果 |
+|---|---|
+| 生产代码 | **零改动**（`scripts/promote_candidates.py` 一字未动） |
+| 闸门行为 | 未改（删的是对不存在符号的断言） |
+| 覆盖 | 不减反增（映射表 4/4 命中，新文件另有 6 条旧断言没有的判据） |
+| 全量测试 | 该文件 6 项 + `test_promote_funda_cache_gate.py` 12 项，18/18 全绿 |
+
+### 四、纪律 203
+
+**203 删私有函数 / 改函数名时，`grep` 要连 `tests/` 一起清点；删除的验收守卫先做
+「旧断言 → 新守卫」的逐条映射，映射不全就只能改不能删。**
+
+两条推论：
+
+1. **`AttributeError` 型假红比断言失败更毒**。断言失败至少指向一个可讨论的口径；
+   `has no attribute` 只说明代码里没有那个东西，读报告的人会顺手把整条失败线 skip 掉
+   ——正好把这条线上真实的回归一起跳过去。CI 里「红的理由」必须能被分类：
+   断言红 = 口径变了，导入/属性红 = 契约漂了。
+2. **验收文件也是生产物**。`56d328ad` 那次是「一个辅助函数被更好的判据替代」，属于
+   纯改进，却留下了四个永久的红点——因为改动者把测试当读者而不是当依赖。
+   凡出现在测试 `import` / `getattr` 里的那个名字，删它都属于**破坏性变更**，
+   影响面包含 `tests/`。
+
+回归 `tests/test_promote_targeted_replay.py`（6 项）+ `tests/test_promote_funda_cache_gate.py`（12 项）。
