@@ -17,6 +17,35 @@ from ..cost_report import build_cost_report, build_fee_caliber, label_branch
 from ..metrics import compute_excess_metrics, compute_metrics, drawdown_series
 
 
+# 缺陷 JD（§70.164）：名单最多回看多少个交易日去找「最后一个有分数的截面」。
+# 取 20 个交易日≈一个月：再长的名单已经不该被当成「最新名单」交出去，
+# 但也不该像修前那样直接拿面板右端贴日期标签（见 `_last_scored_pos`）。
+MAX_SIGNAL_STALE_DAYS = 20
+
+
+def _last_scored_pos(block: pd.DataFrame,
+                     max_lookback: int = MAX_SIGNAL_STALE_DAYS) -> int:
+    """最后一个**有分数**的截面在 `block` 里的行号（缺陷 JD，§70.164）。
+
+    修前 `latest_signals` 一律取 `.iloc[-1]`（面板右端）。当 pred 右端比面板早几天
+    （§70.159/§70.161 都是这个前提），最后一行整行为 NaN ⇒ 名单空着、日期却贴着
+    面板右端，页面读出来是「今天没信号」，而真实原因是「分数停在 X 天前」。
+    从右端往回扫到第一个有有限值的截面，把**日期主语**与**分数主语**对齐。
+
+    扫不到（`max_lookback` 内全空）时返回 `n-1`，由调用处打可见告警——宁可空名单
+    也不许悄悄拿一个陈截面冒充最新。
+    """
+    vals = np.asarray(block.to_numpy(dtype=float, na_value=np.nan))
+    n = int(vals.shape[0])
+    if n == 0:
+        return 0
+    for off in range(0, min(n, int(max_lookback) + 1)):
+        pos = n - 1 - off
+        if np.isfinite(vals[pos]).any():
+            return pos
+    return n - 1
+
+
 def _risk_return_matrix(cfg, prep: dict):
     """风险模型用的日收益矩阵：与 `simulate` 的净值估值边界一致（缺陷 EJ 同型）。
 
@@ -299,11 +328,12 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
                                      columns=close.columns) if "adjfactor" in sub.columns else None
     if adjf is not None and not adjf.notna().to_numpy().any():
         adjf = None
-    adx_row = None
+    adx_full = None
     if adx_filter is not None and high is not None and low is not None:
         high = high.reindex(columns=close.columns)
         low = low.reindex(columns=close.columns)
-        adx_row = _compute_adx(high, low, close).iloc[-1]
+        # 缺陷 JD：先算全表，取哪一行由下面的 `sig_pos` 决定（与分数同一个截面）。
+        adx_full = _compute_adx(high, low, close)
     from ..financial import FINANCIAL_FACTORS, financial_factor_frames
     need_financial = use_financial or factor in FINANCIAL_FACTORS
     if factor_weights:
@@ -327,7 +357,7 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
     _inject_pred_factor(factors, close, factor, factor_weights,
                         coverage_out=coverage_out)
     _ensure_ma_cross_factor(factors, close, factor, adjfactor=adjf)
-    last_date = close.index[-1]
+    panel_edge = close.index[-1]
     if factor_weights:
         combo = build_composite_factor(
             close, am20, turn20, factor_weights, factor_directions,
@@ -335,22 +365,43 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
                 c, a, t, financial=financial_frames,
                 asset_type=asset_type, adjfactor=adjf)),
             extra_factors={"pred": factors["pred"]} if "pred" in factors else None)
-        row = combo.iloc[-1]
+        score_block = combo
         factor = "composite"
     else:
-        row = factors[factor].iloc[-1]
+        score_block = factors[factor]
+    # 缺陷 JD（§70.164）：日期主语与分数主语必须是同一个截面。修前恒取 `.iloc[-1]`
+    # （面板右端），pred 停在旧日期时整行 NaN ⇒ 空名单被贴上「今天」的日期标签。
+    sig_pos = _last_scored_pos(score_block)
+    last_date = close.index[sig_pos]
+    lag_days = int(len(close.index) - 1 - sig_pos)
+    if lag_days > 0:
+        print(f"警告: 名单链路最后一个有分数的截面是 {last_date.date()}，"
+              f"面板右端是 {panel_edge.date()}（滞后 {lag_days} 个交易日）⇒ "
+              f"本次名单的日期标签按分数截面走（缺陷 JD）", file=sys.stderr)
+    row = score_block.iloc[sig_pos]
+    if not np.isfinite(np.asarray(row.to_numpy(dtype=float, na_value=np.nan))).any():
+        print(f"警告: 名单链路最后 {MAX_SIGNAL_STALE_DAYS} 个截面（截至 "
+              f"{panel_edge.date()}）全无分数 ⇒ 本次名单为空。这不是「今天没信号」，"
+              "是分数缺失（pred 未推 / 因子窗口长于历史，缺陷 JD）", file=sys.stderr)
+    adx_row = None if adx_full is None else adx_full.iloc[sig_pos]
     # 缺陷 JA（§70.161）：名单链路的「落点覆盖」= 最后一个截面有几只票有分数。
     # 名单为空时页面只显示「无信号」，读不出是「当天全池被掩码剔空」还是
     # 「因子窗口长于历史长度」——这两个的处置完全不同，必须随名单一起交出去。
     if score_cov_out is not None:
         _row_vals = np.asarray(row.to_numpy(), dtype=float)
+        # `last_date` = **分数截面**的日期（缺陷 JD 后与名单同源）；
+        # `panel_edge` / `lag_trading_days` 让调用方看得出这份名单落后几天。
         score_cov_out["last_date"] = last_date
+        score_cov_out["panel_edge"] = panel_edge
+        score_cov_out["lag_trading_days"] = lag_days
         score_cov_out["last_row_finite"] = int(np.isfinite(_row_vals).sum())
         score_cov_out["last_row_total"] = int(_row_vals.size)
         score_cov_out["factor"] = str(factor)
-    am_row = am20.iloc[-1]
-    turn_row = turnover.iloc[-1]
-    close_row = close.iloc[-1]
+    # 纪律 65：同一次读数里的「当日」必须是同一天——am20 / turnover / close /
+    # is_st / adx 全部按 `sig_pos` 取，不许一半面板右端、一半分数截面。
+    am_row = am20.iloc[sig_pos]
+    turn_row = turnover.iloc[sig_pos]
+    close_row = close.iloc[sig_pos]
 
     # 缺陷 JB（§70.162）：「可买集合」开关只在回测/门禁那条链路上（缺陷 GG 修的是那边），
     # 预览 `/signals` 与真下单 `/signals/orders` 这条链路一条都没有 ⇒
@@ -369,7 +420,7 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
     if exclude_st:
         if "is_st" in sub.columns:
             _st_raw = pd.to_numeric(
-                pivot("is_st").reindex(index=close.index, columns=close.columns).iloc[-1],
+                pivot("is_st").reindex(index=close.index, columns=close.columns).iloc[sig_pos],
                 errors="coerce")
             if _st_raw.notna().any():
                 _st_flag = (_st_raw.fillna(0.0) > 0.5).reindex(row.index).fillna(False)
