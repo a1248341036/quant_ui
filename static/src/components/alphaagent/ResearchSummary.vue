@@ -470,7 +470,13 @@ export default {
           + (c.hint || caliberShort(c.source) || '未登记'))
       }
       const daily = entry.metrics?.daily_side_turnover
-      if (daily != null) parts.push(`同记录的日频单边换手 ${daily}`)
+      if (daily != null) {
+        // 缺陷 LC（§70.200）：日频这一列同样有口径（十分位腿 per_trading_day / 存量
+        // legacy_daily / 上游 payload），只贴裸数字等于把三种来源写成同一个量。
+        const dsrc = entry.metrics?.daily_side_turnover_source
+        parts.push(`同记录的日频单边换手 ${daily}`
+          + `（口径：${dsrc ? (caliberShort(dsrc) || dsrc) : '未标'}）`)
+      }
       return parts.join('；')
     },
     /** 派生四列（夏普 / 超额夏普 / 最大回撤 / 日重叠）的值 + 口径标签（缺陷 LA，§70.198）。

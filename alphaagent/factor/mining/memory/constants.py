@@ -246,6 +246,15 @@ LEGACY_DAILY_TURNOVER_CEILING = 20.0
 # 三处必须同一个字面量，否则前端按标记判定的「日频旧」角标会漏（缺陷 LB，§70.199）。
 TURNOVER_LEGACY_DAILY_FLAG = "daily_caliber"
 
+# 「日单边换手」这一格的来源标签键（缺陷 LC，§70.200）。读侧早就读它
+# （`alphaagent_service._turnover_readout` 的 `daily_src`），但**写侧从来没有生产者**
+# ——`_flatten_backtest_metrics` 块④ 两条路径（十分位腿 / 从被标日频的年化值复制）
+# 都只写值不写标签，`_compact_metrics` 也没白名单这个字符串 ⇒ 库里 68,584 行实测
+# `daily_side_turnover_source` **0 条**：那一格永远拿不到标签，只能靠标记键间接推断。
+DAILY_TURNOVER_SOURCE_KEY = "daily_side_turnover_source"
+# 摊平形状里「payload 自带、口径未登记」的标签值（与超额/年化两支同一个字面量）。
+CALIBER_PAYLOAD_LABEL = "payload"
+
 # 交易日/年：与 `core/metrics.py::periods_per_year` 默认值同源（不是日历天 365）。
 # 用来把「每次调仓单边换手」折算成年换手：× 244 / holding_days。
 TRADING_DAYS_PER_YEAR = 244

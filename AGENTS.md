@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **243 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **244 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.7k 行，§1–§70.199）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.7k 行，§1–§70.200）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -423,6 +423,23 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   ⇒ §70.62 基线不用重跑。**纪律 206**：同一个量有两张以上登记表时「写侧接了一张」等于接了一张，
   清点方式是 `grep '^[A-Z_]*CALIBERS'` 数表再逐张问「`caliber` 里有没有循环」，
   按缺陷记忆清点必漏。回归 `tests/test_turnover_read_faces.py`（15 项）。
+- **日单边换手这一格：读侧一直在读、写侧从来没写（§70.200，缺陷 LC）**：LB 接上读侧时
+  `_turnover_readout` 里那句 `_flat_text(metrics, "daily_side_turnover_source")` 看起来像
+  「日频列口径已接上」，实测库里 `daily_side_turnover` **1,817** 条、`_source` **0 条**
+  ——**读侧有消费者、写侧没有生产者**（`_flatten` 块④两条路径都只写值不写标签，
+  `_compact_metrics` 字符串门也没有这个键）⇒ 那一格永远空着。**前端还差一层**：
+  `CALIBER_SHORT` / `CALIBER_HINT` 没登记 `per_trading_day` / `per_rebalance` /
+  `legacy_per_rebalance`（`ENGINE_TURNOVER_CALIBERS` 与存量键标记值），角标会原样显示英文。
+  **处置**：`constants.py` 加 `DAILY_TURNOVER_SOURCE_KEY` / `CALIBER_PAYLOAD_LABEL`；
+  `_flatten` 三处补标签（十分位腿 = `per_trading_day`，与登记表**同源取值**不手写字面量；
+  payload ⇒ `payload`；存量复制 ⇒ `legacy_daily`；`setdefault` 不抢已写值）；`_compact_metrics`
+  按规范键循环透传；前端补三个标签 + 研究总结日频半段带口径。**挑选顺序与阈值一字未改**
+  （纪律 90）⇒ §70.62 基线不用重跑；存量不可回填（同日裁决：超额/年化存量按值相等反推
+  **命中 0 条** ⇒ 维持「来源不可反推」，不再尝试）。**纪律 207**：读侧出现
+  `_flat_text(键)` 时必须当场回答「谁写这个键」——只 grep 到读侧命中就当已修，是 LB 这类
+  半交付的成因；清点方式是**对每个 `*_source` / `*_flag` 做一次写侧 grep 计数**，0 即恒空。
+  **纪律 208**：前端口径映射不许手列名字，按登记表逐行断言（手列白名单必漏）。
+  回归 `tests/test_turnover_daily_source.py`（13 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

@@ -28628,3 +28628,77 @@ GQ 把换手拆表、KZ 补标签、LA 补派生列，三轮都在换手身边�
 **无标记不许落到日频列** / 显式登记表键优先 / 0.0 是有效读数 / 标注面补规范键 /
 标注面保留 `legacy_daily` 标签 / 标注面同一条单位守卫 / 标注面不覆盖已有日频值 /
 缺失就留缺失 / 因子库说明 / 因子库 CSV 两列）。
+
+---
+
+## 70.200 日单边换手这一格：读侧一直在读、写侧从来没写（缺陷 LC，2026-12-09 已修）
+
+### 一、链路取证：一条「半边链路」被当成了已修
+
+LB（§70.199）把换手的两张登记表接上读侧时，`_turnover_readout` 里有一行读日频标签：
+
+```python
+daily_src = _flat_text(metrics, "daily_side_turnover_source") if daily is not None else None
+```
+
+这行代码看起来像「日频列的口径已经接上了」。实测库里 **`daily_side_turnover` 1,817 条、
+`daily_side_turnover_source` 0 条**（68,584 行全库）——**读侧有消费者、写侧没有生产者**，
+于是这个 `_flat_text` 恒为 `None`，日频换手的口径这一格永远空着。
+
+四个面逐个数（纪律 205 的四个消费面 + 两种形状）：
+
+| 面 | 修前 | 证据 |
+|---|---|---|
+| 写侧 `_flatten_backtest_metrics` 块④ | ❌ 只写值不写 `_source` | 十分位腿（`qp.avg_daily_side_turnover`）与「从被标日频的年化值复制」两条路径都没有 |
+| `_compact_metrics` 字符串门 | ❌ 白名单只有 `annualized_excess_return` / `annualized_return` / `annual_turnover` | 即使写了也落不了库（纪律 195 的两道门） |
+| 库（`metrics_json`） | ❌ 1,817 / 0 | 全库实测 |
+| 后端 `caliber` | ✅ 早已回传 `daily_side_turnover_source`（L2080） | 值恒 None |
+| 前端 `CALIBER_SHORT` / `CALIBER_HINT` | ❌ 缺 `per_trading_day` / `per_rebalance` / `legacy_per_rebalance` | `caliberShort` 兜底原样输出英文 ⇒ 角标显示 `per_trading_day` |
+| 前端研究总结换手悬停 | ❌ 日频那半段只贴裸数字 | `ResearchSummary.vue` 只读 `daily_side_turnover` |
+
+**为什么会漏**：LB 的表清点（纪律 206）数的是「`caliber` 里有没有循环」，
+`daily_side_turnover` 确实在 `caliber` 里、也确实有标签键 —— **键存在不等于有值**，
+而「有值」这件事只能由写侧保证。这正是 KZ（存量标签）与 LB（读侧面）中间那一层。
+
+### 二、顺手做的一次「存量能不能反推」裁决（结论：不能）
+
+`annualized_excess_return` / `annualized_return` 的存量 1,817 条同样一条标签都没有，
+而标注侧 `annotate_metric_calibers` 会给它们标 `unknown`。这里试过按**值相等**反推：
+逐条比对规范键值与 `EXCESS_CALIBERS` 四腿的显式键，结果 **命中 0 条**
+（`long_group_annual_excess_return` 同条共存的 375 条**值全部不等**，其余显式键库里
+根本不存在）。原因在 DH 的写入路径：修前是三条 `setdefault`（quantile → topn → engine），
+**谁赢取决于当时哪条腿非 None，而 `profile_metrics` 从未持久化** ⇒ 不可判。
+⇒ 这两个键维持「存量：来源不可反推（要标签需重跑）」，不再尝试反推。
+（顺带证伪一个猜想：`annual_turnover_topn_portfolio` / `annual_turnover_holding_days`
+在 `alphaagent/` 里 **只有读、没有写**，`_flatten` 块④ 那两个回落分支是死读；
+真正落进 `annual_turnover_quantile_top_group` 的是十分位腿的
+`avg_rebalance_side_turnover_buffered_banded`（`factor/metrics/portfolio.py` L600）——
+标签与来源一致，**不是缺陷**，只记两条死键。）
+
+### 三、处置（只补标签，默认读数一字未改）
+
+1. `constants.py` 新增 `DAILY_TURNOVER_SOURCE_KEY` / `CALIBER_PAYLOAD_LABEL`（字面量与读侧
+   同一个串，测试锁住）。
+2. `_flatten` 块④ 三处补标签：十分位腿 ⇒ `ENGINE_TURNOVER_CALIBERS` 第一行的
+   `per_trading_day`（**同一个量同一个标签**，纪律 89，不在代码里手写第二份字面量）；
+   payload 自带 ⇒ `payload`；存量复制 ⇒ `DAILY_TURNOVER_CALIBERS` 的年化行标签
+   `legacy_daily`。`setdefault` 语义 ⇒ **已有的标签不被覆盖**。
+3. `_compact_metrics` 字符串门按规范键循环，`daily_side_turnover` 一并进白名单。
+4. 前端 `CALIBER_SHORT` / `CALIBER_HINT` 补齐三个引擎换手标签（`日均` / `每次` / `每次旧`），
+   研究总结的日频半段带口径（缺标签显示「未标」，不猜）。
+
+**挑选顺序与任何阈值一字未改**（纪律 90：`_pick(qp, flat)` 保持原样）⇒ §70.62 四窗基线
+不用重跑；存量 1,817 条**不可回填**（见二的裁决，日频这一列没有等价证据）。
+
+### 四、纪律
+
+**纪律 207**：读侧出现一个 `_flat_text(键)` 时，必须当场回答「**谁写这个键**」——
+`grep` 到读侧命中就当已修，是 LB 这类「半交付」的共同成因。清点方式是
+**对每个 `*_source` / `*_flag` 键做一次「写侧 grep 计数」**，计数为 0 就是恒空。
+**纪律 208**：前端映射（`CALIBER_SHORT` / `CALIBER_HINT`）不许手列名字——按登记表
+`for label in 所有 CALIBERS` 逐行断言，新增一档标签忘了登记就直接红（这次缺的正是
+`ENGINE_TURNOVER_CALIBERS` 那两行，手列白名单必漏）；兜底虽会原样透出，但透出的是英文。
+
+回归 `tests/test_turnover_daily_source.py`（13 项：十分位腿落标签 / payload 标 payload /
+已有标签不被覆盖 / **挑选顺序不变** / 存量复制标 legacy_daily / 两道门各一项 /
+登记表逐行前端映射锁 3 项 / 方向标签同批登记 / 悬停读口径 / 字面量与后端一致）。

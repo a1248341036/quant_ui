@@ -15,11 +15,14 @@ from typing import Any
 
 from .calibration import APV_TAU_C_DEFAULT, APV_TAU_V_DEFAULT, EQ7_KAPPA_DEFAULT, _parent_bucket
 from .constants import (
+    CALIBER_PAYLOAD_LABEL,
     CANONICAL_DIRECTION_IC_KEY,
     CANONICAL_DIRECTION_SOURCE_KEY,
     DAILY_TURNOVER_CALIBERS,
+    DAILY_TURNOVER_SOURCE_KEY,
     DATA_VERSION,
     DIRECTION_CALIBERS,
+    ENGINE_TURNOVER_CALIBERS,
     EDIT_PRIOR_HARD_CONF_DEFAULT,
     EDIT_PRIOR_RECOMMEND_CONF_DEFAULT,
     EDIT_PRIOR_VETO_CONF_DEFAULT,
@@ -987,7 +990,9 @@ class SchemaMixin:
         out: dict[str, Any] = {key: value for key in keys if (value := _safe_float(metrics.get(key))) is not None}
         # 缺陷 DH：来源标签/可疑标记是字符串，`_safe_float` 会把它们全过滤掉 ⇒ 单独透传，
         # 否则「这一格的年化超额量的是什么」永远读不回来（与 freq 元数据同一条通路）。
-        for canonical in ("annualized_excess_return", "annualized_return", "annual_turnover"):
+        for canonical in (
+            "annualized_excess_return", "annualized_return", "annual_turnover", "daily_side_turnover",
+        ):
             for suffix in ("_source", "_flag"):
                 text = metrics.get(f"{canonical}{suffix}")
                 if isinstance(text, str) and text:
@@ -1226,9 +1231,25 @@ class SchemaMixin:
         #    修前这里写的是 `("annual_turnover", qp.get("avg_daily_side_turnover"))`
         #    ——键名说「年」，值是「日」，差着「每年调仓次数」一整个量级
         #    （日频 0.20 ≈ 年 48 倍/年），而研究总结列 / 服务端排序 / CSV 导出全按年读。
-        _daily_side = _pick(qp.get("avg_daily_side_turnover"), flat.get("daily_side_turnover"))
+        #    缺陷 LC（§70.200）：这一格此前**只写值、不写来源**，于是读侧
+        #    `_turnover_readout` 的 `daily_side_turnover_source` 永远是空——
+        #    「日单边换手 0.20」到底是十分位腿的 per_trading_day、还是存量日频旧值，
+        #    页面/导出都看不出来（库里 68,584 行实测标签 0 条）。挑选顺序一字不改
+        #    （纪律 90），只补标签：qp 的 `avg_daily_side_turnover` 与
+        #    `ENGINE_TURNOVER_CALIBERS` 第一行是同一个量，标签必须同源（纪律 89）。
+        _qp_daily_side = qp.get("avg_daily_side_turnover")
+        _per_day_label = next(
+            (label for key, label, _note in ENGINE_TURNOVER_CALIBERS if key == "avg_daily_side_turnover"),
+            "per_trading_day",
+        )
+        _daily_side = _pick(_qp_daily_side, flat.get("daily_side_turnover"))
         if _daily_side is not None:
+            _from_leg = not _is_missing(_qp_daily_side)
             flat["daily_side_turnover"] = _daily_side
+            if not flat.get(DAILY_TURNOVER_SOURCE_KEY):
+                flat[DAILY_TURNOVER_SOURCE_KEY] = (
+                    _per_day_label if _from_leg else CALIBER_PAYLOAD_LABEL
+                )
         annual_explicit = _annual_turnover_from_rebalance(
             _pick(qp.get("avg_rebalance_side_turnover_buffered_banded"),
                   qp.get("avg_rebalance_side_turnover"),
@@ -1261,6 +1282,9 @@ class SchemaMixin:
                 flat["annual_turnover_flag"] = TURNOVER_LEGACY_DAILY_FLAG
                 if _is_missing(flat.get("daily_side_turnover")):
                     flat["daily_side_turnover"] = flat["annual_turnover"]
+                    # 缺陷 LC（§70.200）：这条复制路径同样要留来源——被标记为日频的
+                    # `annual_turnover` 就是日频事实，标签是 `legacy_daily`（GQ 的键语义）。
+                    flat[DAILY_TURNOVER_SOURCE_KEY] = legacy_label
                 if "annual_turnover" not in _LOGGED_TURNOVER_LEGACY:
                     _LOGGED_TURNOVER_LEGACY.add("annual_turnover")
                     logger.warning(

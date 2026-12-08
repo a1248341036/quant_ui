@@ -239,6 +239,12 @@ export const CALIBER_SHORT = {
   long_group: '毛值',
   payload: '上游',
   legacy_daily: '日频旧',
+  // 缺陷 LC（§70.200）：引擎执行换手的两档标签由 `ENGINE_TURNOVER_CALIBERS` 生产
+  // （`engine_gate.turnover_caliber_diag` 直接落 `*_source`），此前这里没登记
+  // ⇒ 「日单边换手」/年换手的口径角标会原样显示成 `per_trading_day` 英文字面量。
+  per_trading_day: '日均',
+  per_rebalance: '每次',
+  legacy_per_rebalance: '每次旧',
   unknown: '未标',
 }
 
@@ -250,6 +256,9 @@ export const CALIBER_HINT = {
   long_group: '毛值十分组多头组超额（无成本，最乐观；只有 submit ingest 指标提供）',
   payload: '上游 payload 直接给的值，口径未登记',
   legacy_daily: '存量记录的换手旧口径：键名说「年换手」，值其实是**日频**单边换手（缺陷 GQ），年化约 ×244/持有天数，不能当年值读',
+  per_trading_day: '每个**交易日**的单边执行换手（= Σ调仓日单边换手 / 交易日数，非调仓日记 0；交付门槛口径）',
+  per_rebalance: '每个**调仓日**的单边执行换手均值（只统计真正调仓的日子，成本口径）',
+  legacy_per_rebalance: '存量键 `avg_daily_turnover`：名字说「日均」，实际是**每次调仓**的单边换手（缺陷 GR），不能当日频门槛读',
   unknown: '存量记录：值在口径登记表之前落库，来源不可反推（要标签需重跑）',
 }
 
