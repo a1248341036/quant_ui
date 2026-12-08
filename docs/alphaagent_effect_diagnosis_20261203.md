@@ -31086,3 +31086,130 @@ compute_util = round(min(1.0, tool_min / wall_min), 3)        # ④ 夹住真值
 `test_finalize_run.py` / `test_funnel_headline_source.py` / `test_funnel_rate_single_definition.py`（10）/
 `test_ablation_contract_passthrough.py`（13）/ `test_bench_metric_readability.py`（69）/
 `test_alphaagent_metrics.py` 共 **129 项**全绿，全仓 `pytest tests` **exit 0**。
+
+## §70.223 submit 回执的终局裁决从来不是一等字段：92.2% 的确定性拒收被记成「评估未产出」（缺陷 MM，2026-12-11 已修）
+
+### 一、取证：193 条回执里 178 条被记错
+
+母体是 `logs/factor_mining/ui/**/tool_results_*.json.gz`（**461 个文件**）里 **193 条** submit
+dict 回执。逐条把「回执自己写下的终局事实」与「记忆层最终存下的 `verdict`」对齐：
+
+| 回执里的终局事实 | 条数 | 修前存下来的 `verdict` |
+|---|---|---|
+| `stage_one_failed`（初筛未过） | 70 | `eval_error`「评估未产出」 |
+| `blind_test_failed`（盲测未过） | 59 | `eval_error` |
+| `offline_orthogonality_blocked`（正交超标） | 49 | `eval_error` |
+| `stage_two_failed`（精筛未过） | 14 | `candidate_approved` |
+| `engine_gate_failed`（回测未过） | 1 | `candidate_approved` |
+
+**178/193 = 92.2%** 的**确定性拒收**被记成「这条评估没跑出来」——一个「工具坏了」的语义，
+而这 178 条恰恰是**唯一有结论**的那批（拒收理由是数值门槛，不是故障）。剩下 15 条记成
+`candidate_approved` 是**设计如此**（候选记录在 stage_two/引擎裁决**之前**就写盘，§70.211 缺陷 LZ
+已单独记过），不是本缺陷。
+
+`_failure_code` 侧同样：那 178 条里 **167 条**落 `eval_failed`，只有 14 条 `stage_two_failed` /
+9 条 `stage_two_failed`+5 条 `correlation_duplicate` / 1 条 `backtest_failed` 侥幸拿到阶段码
+——因为它读的是 `skipped_reason` 的字面前缀，而 `verdict` 短路在它前面。
+
+### 二、根因链：一次写入的副产品被读成「故障」
+
+```
+submit.py  每条拒收同时写 error + skipped_reason（两份同文）
+ingestion.py:205  error = str(result.get("error") or result.get("skipped_reason") or "")
+schema.py::_classify   if error:  ⇒ verdict = "eval_error"
+diagnostics.py::_failure_code   if verdict == "eval_error": return "eval_failed"   ← 短路在前
+```
+
+**这不是「两份实现分叉」**：探针 B 把 `schema._classify` 与 `diagnostics._rebuild_conclusion`
+对同 193 条各跑一遍，**193/193 结论一致**。两份实现是同一个错规则，所以修一个不会修好另一个；
+`_failure_code` 里那个「submit 阶段分支」写得很对，**一次都没执行过**（它永远等不到
+`verdict != eval_error`）。
+
+### 三、后果链（都在代码里可指）
+
+1. `memory/advisory.py:235-256` 死路查询过滤 `verdict IN ('rejected','revise_required','weak')`
+   ⇒ 这 178 条**永不作为死路浮现**，`dead_end_min_attempts=3` 等于对最常见的三种死法免疫。
+2. `memory/constants.py:361-372` `VERDICT_WEIGHT`：`eval_error: -0.2` vs `rejected: -1.0`
+   ⇒ **负证据被压 5 倍**，方向选择/记忆加权按这个权重走。
+3. `memory/experience.py:118-132` 把它们当「无效编辑」记 `INVALID_WEIGHT`——修的是编辑质量，
+   而事实是编辑**有效但门槛没过**。
+4. 记忆库普查（`artifacts/alphaagent/research_memory.db`，33 列）：
+   `weak 44949` / **`eval_error 11710`** / `promising 5718` / `near_miss 3370` /
+   `revise_required 962` / **`rejected 86`**；`failure_code` 侧
+   `metric_threshold 35824` / **`eval_failed 11219`** / `None 10885` / `train_threshold 9335` /
+   `stage_one_failed 132` / `stage_two_failed 21`。⇒ 库里**两种形状并存**（老记录里有阶段码，
+   新记录里没有），历史行不可等同看待。
+
+### 四、处置：裁决只算一次，写进回执，全链路透传
+
+1. **新模块 `alphaagent/factor/mining/submit_verdict.py`**（纯 stdlib，不 import 包内模块，
+   避免 `memory.__init__` → `.store` 的重依赖）：
+   - 词表 `SUBMIT_VERDICT_{PRODUCTION,CANDIDATE,REVISE,REJECTED,EVAL_ERROR}`
+     = `production_approved` / `candidate_approved` / `revise_required` / `rejected` / `eval_error`
+     （**就是记忆层词表里的字面量**，回归里有一条专门锁这个子集关系）；
+   - 阶段词表 `SUBMIT_STAGE_*` + `SUBMIT_STAGE_LABELS`（初筛未过/盲测未过/正交超标/评审拒收/
+     精筛未过/回测未过/入库失败）；
+   - `derive_submit_verdict(payload) -> (verdict, stage)` 的**顺序即优先级**：显式 `verdict`
+     → `stored`/`promoted` → `candidate_stored` → `review_status`（含嵌套 `factor_review`/
+     `review.verdict`）→ 阶段（`verdict_stage` → `skipped_reason` 前缀 → `promotion_status`）
+     → 只有 `error`/`error_type` ⇒ `eval_error` → 都没有 ⇒ **`(None, None)`**；
+   - `finalize_submit_payload(payload)`：幂等写 `verdict` + `verdict_stage`，原字段一个不丢；
+   - `verdict_label()`：人话标签（「未通过（初筛未过）」等）。
+2. **`delivery/submit.py`**：`FactorSubmitService.submit` 变成**薄壳**
+   `return finalize_submit_payload(self._submit_impl(...))`，原 1000+ 行主体搬进 `_submit_impl`。
+   十个退出点一处未改，**出口统一加印裁决**——这才是「写侧唯一真源」，读侧不再有推断权。
+3. **`memory/schema.py::_classify`** 的 submit 分支改成读 `derive_submit_verdict`：
+   拿到裁决 ⇒ 用 `_SUBMIT_VERDICT_CONCLUSIONS[(verdict, stage)]` 出结论文本（每种组合一句，
+   拒收句子点名卡在哪一档）；只有 `eval_error` 保留「评估未产出」。旧的
+   `if result.get("stored")` / `candidate_stored` 二值判断整段删除。
+4. **`memory/diagnostics.py::_rebuild_conclusion`** 的**重复分类器删除**，变成一行委托
+   （懒 import 规避 `schema ↔ diagnostics` 循环）；`_failure_code` 里 submit 阶段判定
+   **挪到 `verdict == "eval_error"` 短路之前**。
+5. **读侧四个面**（纪律 198/205 要求的逐个清点）：
+   `agent/loop.py::submit_record` 增 `verdict`/`verdict_stage`/`promotion_status`；
+   `run_metrics` 的 `last_submit` 改读裁决；`bench/extended_metrics` 的 submit 行
+   **本来就在读 `res.get("verdict")`（修前 0/659 有值）**，现在自动有值；
+   前端 `utils/alphaagent.js` 新增 `SUBMIT_STAGE_LABELS`，`AgentThread.vue` 的
+   `formatSubmitVerdict` / `submitVerdictClass` / `lastSubmitTooltip` 改成「裁决优先、
+   `skipped_reason` 只作旧轨迹回落」，并删掉 `'处理中'` 这个把「没出结论」说成「正在跑」的词。
+
+### 五、三态与两个不许合并的桶
+
+- **没跑过 ≠ 拒收**：`derive_submit_verdict({})` / `{"ok": True}` ⇒ `(None, None)`，
+  前端渲染「未出结论」。**不许**为了「让格子有字」把 `None` 落到 `rejected`（纪律 218/251 同族）。
+- **跳步错误保持 `eval_error`**：语料里还有 **138** 条 submit 回执**既无 `skipped_reason`
+  也无阶段**（工具层参数错/校验错，例如 `multi_line_expr_required_non_empty_string`）。
+  它们是真「没产出结论」，继续落 `eval_error` + `eval_failed`，回归里有一条专门锁住。
+
+### 六、读数变化与边界
+
+- **新 run 的 `rejected` 会真的出现**（此前被 `eval_error` 吞掉）；`failure_code` 分布会新出现
+  `stage_one_failed` / `blind_test_failed` / `review_rejected` / `ingest_failed` 等档。
+  这不是「因子变差」，是**一直存在的拒收终于被记成拒收**。
+- **两个下游行为会跟着变**（都是有意的）：死路库开始收录这三类拒收（`dead_end_min_attempts=3`
+  终于对最常见的死法生效）；`VERDICT_WEIGHT` 让它们以 `-1.0` 而非 `-0.2` 参与加权。
+- **行为边界 2026-12-11**：此前的记录 `verdict` / `failure_code` 分布**不可同表**
+  （92.2% 的拒收在旧记录里是 `eval_error`）。**存量不回填**：阶段信息在回执里，
+  但记忆库行没有回执指针，只能重放，成本远大于收益。
+- 只动**写侧回执 + 报表读侧**，引擎、净值链、任何阈值**未触碰** ⇒ §70.62 四窗基线不用重跑。
+
+**纪律 256**：**「故障」与「有结论的拒收」不许共用一个词**——只要拒收路径同时写 `error`
+与结论字段，读侧就必须先问「有没有结论」再问「有没有 error」；把 `error` 当第一判据等于
+让所有门槛拒收都变成「工具坏了」，而这类错误**永远不会报错**（它只是把负证据归零）。
+**纪律 257**：**裁决必须由写侧落盘、只算一次**——同一份判定逻辑一旦出现在读侧，就会出现
+「两份实现一致但都错」的情形（本次 193/193 一致），所以「两条路径一致」**不是**正确性证据，
+只能证明它们抄的是同一份规则。判定要挪到产生回执的地方，读侧只许读字段。
+**纪律 258**：**重复实现要删掉，不要对齐**——`_rebuild_conclusion` 与 `_classify` 逐行相同时，
+「保持一致」的维护成本会随每次改规则翻倍；删除后写成一行委托，并在回归里锁「两者恒等」，
+否则下一次改规则又会长出第二份。
+
+**复现**：`testtmp/mm_mem_verdict.py`（193 条回执的终局事实 → `verdict` / `failure_code`
+交叉表 + 记忆库普查）、`testtmp/mm_divergence.py`（探针 B：两条分类路径逐条对撞 193/193）。
+**回归**：`tests/test_submit_verdict.py`（**50 项**：九种回执形状的裁决矩阵、`None` 三态、
+`finalize` 幂等与「不丢原字段」、显式 `verdict` 优先、旧 `promotion_status` 单键形状、
+阶段/失败码两张表互相覆盖、裁决词是记忆层词表子集、`submit` 出口必带裁决、`submit_record`
+透传、`run_metrics.last_submit`、`_classify`/`_rebuild_conclusion` 恒等、`failure_code`
+阶段优先且跳步错误仍 `eval_failed`、前端阶段标签与后端逐字对齐）；连同
+`tests/test_submit_payload.py` / `test_memory_engine_leg_caliber.py` /
+`test_funnel_rate_single_definition.py` / `test_process_rate_mother_population.py` /
+`test_summary_rate_mother_population.py` 共 **102 项**全绿，全仓 `pytest tests` **exit 0**。

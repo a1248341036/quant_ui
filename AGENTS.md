@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **266 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **267 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.1k 行，§1–§70.222）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.2k 行，§1–§70.223）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -466,6 +466,34 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   ——把文档里每个「修前字面量」拿去 grep 代码，命中即文档在撒谎；写「已修」必须同时写
   回归测试文件名 + 项数。回归 `tests/test_summary_rate_mother_population.py`（**8 项**）+
   `tests/test_benchmark_agent_compare.py` 共 **129 项**，全仓 `pytest tests` exit 0。
+- **submit 回执的终局裁决不是一等字段，92.2% 的确定性拒收被记成「评估未产出」（§70.223，缺陷 MM）**：
+  `tool_results_*.json.gz`（461 文件）里 **193 条** submit dict 回执中，`stage_one_failed` 70 /
+  `blind_test_failed` 59 / `offline_orthogonality_blocked` 49 = **178 条（92.2%）** 被存成
+  `verdict=eval_error`「评估未产出」（一个「工具坏了」的语义），`failure_code` 落 `eval_failed`；
+  记忆库于是 `eval_error 11710` 对 `rejected 86`。**根因链**：`submit.py` 每条拒收同时写
+  `error` + `skipped_reason` → `ingestion.py:205` 把 `skipped_reason` 塞进 `error` →
+  `schema._classify` 的 `if error:` ⇒ `eval_error` → `_failure_code` 的 `verdict=="eval_error"`
+  短路在阶段分支**之前**（那个分支写得很对但**一次没执行过**）。**探针证明不是分叉**：
+  `_classify` 与 `_rebuild_conclusion` 对同 193 条 **193/193 一致** ⇒ 两条路径抄的是同一条错规则。
+  **后果**：`advisory` 死路查询只收 `rejected/revise_required/weak` ⇒ 这三类最常见的死法永不浮现；
+  `VERDICT_WEIGHT` 把 `eval_error` 记 −0.2 vs `rejected` −1.0（负证据压 5 倍）。**处置**：新模块
+  `submit_verdict.py`（纯 stdlib）持有**唯一裁决规则**——`derive_submit_verdict` 按「显式 verdict →
+  stored/promoted → candidate_stored → review_status → 阶段（`verdict_stage`/`skipped_reason` 前缀/
+  `promotion_status`）→ 只有 error ⇒ `eval_error` → 都没有 ⇒ `(None,None)`」；`submit` 变薄壳
+  `return finalize_submit_payload(self._submit_impl(...))`，十个退出点一处未改、出口统一加印裁决；
+  `_classify` 改读裁决词表、`_rebuild_conclusion` 变一行委托（重复分类器删除）、`_failure_code`
+  阶段判定**挪到 `eval_error` 短路之前**；读侧四面全接：`loop.submit_record` 三键、`run_metrics`
+  的 `last_submit`、`extended_metrics` 的 submit 行（本就 `res.get("verdict")`，修前 0/659 有值）、
+  前端 `SUBMIT_STAGE_LABELS` + `AgentThread.vue` 三方法（删掉把「没出结论」说成「处理中」的字样）。
+  **三态**：`{}` / `{"ok":True}` ⇒ `(None,None)`；无阶段只有 error 的 **138 条**跳步错误仍
+  `eval_error`（回归锁住）。**行为边界 2026-12-11**：`verdict` / `failure_code` 分布跨此不可同表；
+  存量不回填。只动写侧回执 + 报表读侧 ⇒ §70.62 四窗基线不用重跑。
+  **纪律 256**：**「故障」与「有结论的拒收」不许共用一个词**——拒收路径同时写 `error` 与结论字段时，
+  读侧必须先问「有没有结论」再问「有没有 error」。**纪律 257**：**裁决由写侧落盘、只算一次**——
+  「两条读路径结论一致」**不是**正确性证据，只能证明它们抄的是同一份规则；本次正是 193/193 一致且
+  全错。**纪律 258**：**重复实现要删掉、不要对齐**——逐行相同时「保持一致」的成本随每次改规则翻倍，
+  删除后写成一行委托并在回归里锁「两者恒等」。
+  回归 `tests/test_submit_verdict.py`（**50 项**）+ 相关 3 文件共 **102 项**，全仓 `pytest tests` exit 0。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。
