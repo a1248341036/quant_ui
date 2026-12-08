@@ -572,7 +572,18 @@ def compute_extended_metrics(
                     _dc_s1 = (_dc.get("stage_one") or {}).get("passed")
                     _dc_s2 = (_dc.get("stage_two") or {}).get("passed")
                     _eb = res.get("engine_backtest") if isinstance(res.get("engine_backtest"), dict) else None
-                    _dc_gate = _eb.get("passed") if _eb else None
+                    # 缺陷 LZ（§70.211）：`delivery_check.engine_gate` 这一档修前**没有生产者**
+                    # （602 条回执覆盖 0 条），这里此前只能从 `engine_backtest` 这个自由形状的
+                    # 顶层键取 —— 能取到，但与 `delivery_check` 里另外三档不同源、不同形状。
+                    # 现在优先读新档（三态 passed/skipped/status），旧的 `engine_backtest`
+                    # 保留为旧轨迹兼容；两者都没有就是 None（「这一档没跑」），不是 False。
+                    _dc_gate_entry = (_dc.get("engine_gate") or {})
+                    if isinstance(_dc_gate_entry, dict) and "passed" in _dc_gate_entry:
+                        _dc_gate = _dc_gate_entry.get("passed")
+                        _dc_gate_status = _dc_gate_entry.get("status")
+                    else:
+                        _dc_gate = _eb.get("passed") if _eb else None
+                        _dc_gate_status = "executed" if _eb else None
 
                     # 兼容旧轨迹：早期版本把相似度挂在 submit 结果上，现值上无生产者
                     # （`submit.py` 的 `production_similarity` 是局部变量，不进 tool result）。
@@ -593,6 +604,14 @@ def compute_extended_metrics(
                         "stage_one_passed": _dc_s1,
                         "stage_two_passed": _dc_s2,
                         "gate_passed": _dc_gate,
+                        # 缺陷 LZ（§70.211）：「进了候选池」与「过了引擎门」是两件事。
+                        # 实测 16 次走到引擎裁决的提交里 **16 次判失败**，而候选记录
+                        # 在裁决**之前**就已写盘（`submit.py` 先 `candidate_stored=True`
+                        # 再裁 gate）⇒ 只看 `candidate_stored` 会把「池里 15 个」读成进展，
+                        # 实际生产的入场数是 0。这里把状态与「存了但没过门」分开计数。
+                        "promotion_status": res.get("promotion_status"),
+                        "gate_status": _dc_gate_status,
+                        "gate_failed_after_store": bool(is_cand and _dc_gate is False),
                     })
 
     total_evals = max(1, len(eval_attempts))
@@ -932,6 +951,16 @@ def compute_extended_metrics(
         "gate_survival_pct": g_surv,
         "stage_two_invocation_pct": s2_inv,
         "dropped_before_stage_two": dropped_before_s2,
+        # 缺陷 LZ（§70.211）：候选池 ≠ 生产入场。修前头条只有 `stored_candidate`
+        # （LM 修好后由 0 变 15），读起来像「15 个候选入库」；实测这 15 个**全部**在
+        # 随后的引擎裁决被判失败（`promotion_status=engine_gate_failed`）。
+        # 两个计数并排给出，母体都是「本次提交次数」。
+        "candidate_gate_failed": sum(1 for s in submits if s.get("gate_failed_after_store")),
+        "candidate_stored": _cand_self,
+        "promotion_status_counts": {
+            k: sum(1 for s in submits if str(s.get("promotion_status")) == k)
+            for k in sorted({str(s.get("promotion_status")) for s in submits})
+        },
         "funnel_source": {
             "stage_one_yield_pct": s1_src,
             "gate_survival_pct": g_surv_src,

@@ -462,6 +462,65 @@ def _gate_direction(
     return 1, "default_positive"
 
 
+def _eg_not_evaluated(reason: str) -> dict[str, Any]:
+    """``delivery_check.engine_gate`` 的「没跑到」态（缺陷 LZ，§70.211）。
+
+    这一档的**三个状态必须能分开**，否则「没跑」会读成「跑了没过」（纪律 226）：
+
+    · ``status="not_evaluated"``：候选在建仓回测之前就退出了（海选/盲测/正交性/review），
+      ``passed=None`` —— 不是判它不过，是这一阶段不在它的母体里；
+    · ``status="disabled"``：配置里 ``engine_gate.enabled`` 为假，本次不裁决；
+    · ``status="executed"``：真跑过，``passed`` 是布尔裁决。
+
+    修前这一档**根本不存在**：``delivery_check`` 只有 ``stage_one`` / ``stage_two`` /
+    ``blind_test``（实测 602 条 submit 回执里 ``delivery_check.engine_gate`` 覆盖
+    **0/602**），而 ``scripts/ingest_original_arm_factors.py:122`` 恰恰只读这个键
+    ⇒ 那条链路的 ``gate`` 列永远是 ``None``。同一批回执顶层的 ``promotion_status``
+    只在正交性拦截那一条出口上写过（实测 50/602，且 50 条全是「没入库」的），
+    真正写了 registry 状态的 112 条一条都没有 ⇒ 读侧只能读成「没判」。
+    """
+    return {
+        "passed": None,
+        "skipped": True,
+        "status": "not_evaluated",
+        "fail_reasons": [],
+        "reason": reason,
+    }
+
+
+def _eg_delivery_entry(
+    engine_gate_result: dict[str, Any] | None,
+    *,
+    enabled: bool,
+    freq: str | None = None,
+) -> dict[str, Any]:
+    """把引擎裁决整理成 ``delivery_check`` 里的第四档（缺陷 LZ，§70.211）。
+
+    与 ``stage_one`` / ``stage_two`` / ``blind_test`` 同形（``passed`` + ``fail_reasons``），
+    额外给 ``status`` / ``freq`` / ``window``，让「跑了没过」与「没跑」一眼可分。
+    """
+    if not enabled:
+        return {
+            "passed": None,
+            "skipped": True,
+            "status": "disabled",
+            "fail_reasons": [],
+            "reason": "engine_gate_disabled",
+            "freq": freq,
+        }
+    if not isinstance(engine_gate_result, dict):
+        return _eg_not_evaluated("engine_gate_not_run")
+    return {
+        "passed": bool(engine_gate_result.get("passed")),
+        "skipped": False,
+        "status": "executed",
+        "fail_reasons": list(engine_gate_result.get("fail_reasons") or []),
+        "freq": engine_gate_result.get("freq") or freq,
+        "window": engine_gate_result.get("window"),
+        "error": engine_gate_result.get("error"),
+    }
+
+
 def _stage_one_precheck_metrics(metrics_train: dict[str, Any]) -> dict[str, Any]:
     """stage_one 提前拒绝的落账指标：train 窗口指标 + 显式 ``train_*`` 扁平键。
 
@@ -877,7 +936,11 @@ class FactorSubmitService:
                     "blind_test": {"passed": False, "fail_reasons": [], "skipped": True},
                     "stage_one": {"passed": False, "fail_reasons": list(gate_reasons)},
                     "stage_two": {"passed": False, "fail_reasons": []},
+                    # 缺陷 LZ（§70.211）：四档必须齐——这一档「没跑到」而不是「判它不过」。
+                    "engine_gate": _eg_not_evaluated("blocked_at_stage_one_precheck"),
                 },
+                # 缺陷 LZ：终局状态每个出口都写，`not_stored` = 没有写任何 registry 状态。
+                "promotion_status": "not_stored",
                 "skipped_reason": f"stage_one_failed:{','.join(gate_reasons)}",
                 "error_type": "StageOneDeliveryCheckError",
                 "error": f"stage_one_failed:{','.join(gate_reasons)}",
@@ -944,7 +1007,10 @@ class FactorSubmitService:
                     "blind_test": {"passed": False, "fail_reasons": blind_result.fail_reasons},
                     "stage_one": {"passed": False, "fail_reasons": []},
                     "stage_two": {"passed": False, "fail_reasons": []},
+                    # 缺陷 LZ（§70.211）：盲测就退了，引擎裁决不在母体里。
+                    "engine_gate": _eg_not_evaluated("blocked_at_blind_test"),
                 },
+                "promotion_status": "not_stored",
                 "skipped_reason": f"blind_test_failed:{','.join(blind_result.fail_reasons)}",
                 "error_type": "BlindTestError",
                 "error": f"blind_test_failed:{','.join(blind_result.fail_reasons)}",
@@ -1132,7 +1198,11 @@ class FactorSubmitService:
                 "blind_test": {"passed": True, "fail_reasons": []},
                 "stage_one": {"passed": stage_one_ok, "fail_reasons": stage_one_reasons},
                 "stage_two": {"passed": False, "fail_reasons": []},
+                # 缺陷 LZ（§70.211）：这一档在下面引擎回测真正跑完后会被覆盖；
+                # 若候选在此之前退出（stage_one / 正交性 / review），保留「没跑到」态。
+                "engine_gate": _eg_not_evaluated("blocked_before_engine_gate"),
             },
+            "promotion_status": "not_stored",
         }
 
         if not stage_one_ok:
@@ -1300,6 +1370,19 @@ class FactorSubmitService:
             # 共用 `_gate_caliber_patch`，键名一致）。
             metrics.update(_gate_caliber_patch(engine_gate_result))
 
+        # 缺陷 LZ（§70.211）：把「引擎裁决」这一档写进交付清单自己的字段。
+        # 修前 `delivery_check` 只有 stage_one / stage_two / blind_test 三档（实测 602 条
+        # submit 回执里 `delivery_check.engine_gate` 覆盖 **0/602**），而
+        # `scripts/ingest_original_arm_factors.py:122` 只读这个键 ⇒ 那条链路的 gate 列
+        # 永远是 None；`scripts/promote_candidates.py` 更是只能靠 `engine_backtest`
+        # 这个自由形状的 payload 顶层猜。三态（executed / disabled / not_evaluated）
+        # 让「判了没过」与「没跑到」在同一个字段上可分（纪律 225/226）。
+        payload["delivery_check"]["engine_gate"] = _eg_delivery_entry(
+            engine_gate_result,
+            enabled=bool(isinstance(engine_gate_cfg, dict) and engine_gate_cfg.get("enabled")),
+            freq=chosen_freq,
+        )
+
         # 统计达标 → 先入候选池（registry_only）；Reviewer 意见只影响是否继续冲正式库。
         # 组合层收益指标（多头年化/夏普/回撤等）随候选记录落库（2026-09-11）：
         # 此前这些指标只存在于 submit 回执 payload，registry/UI 一律看不到。
@@ -1354,6 +1437,11 @@ class FactorSubmitService:
             candidate_dsl_path=candidate_dsl,
         )
         log_step("submit.candidate_stored", name, path=str(candidate_reg), ms=_stage_ms())
+        # 缺陷 LZ（§70.211）：回执里的终局状态必须与 registry 同字面量。
+        # 修前这里什么都不写，`payload["promotion_status"]` 只在正交性拦截那一条出口上有值
+        # ⇒ 实测 602 条回执里 50 条有值、而 50 条**全是没入库的**，真正写了 registry 状态的
+        # 112 条一条都读不到；再往后 stage_two / engine_gate / ingest 三条出口同样不写。
+        payload["promotion_status"] = "pending"
 
         # review 意见已记录：reject 在上方硬拦（抄袭/经典暴露不进任何库）。
         # revise / pending_review 不阻断晋升——stage_two 统计门槛 + engine_gate
@@ -1392,6 +1480,7 @@ class FactorSubmitService:
                 # 这里把已算好的回测真值随状态一起写盘。
                 metrics_patch=_eg_metrics_patch(engine_gate_result),
             )
+            payload["promotion_status"] = "stage_two_failed"
             payload["skipped_reason"] = f"stage_two_failed:{','.join(stage_two_reasons)}"
             payload["error_type"] = "StageTwoDeliveryCheckError"
             payload["error"] = payload["skipped_reason"]
@@ -1417,6 +1506,7 @@ class FactorSubmitService:
                 fail_reasons=_eg_reasons,
                 metrics_patch=_eg_metrics_patch(engine_gate_result),
             )
+            payload["promotion_status"] = "engine_gate_failed"
             payload["skipped_reason"] = (
                 f"engine_gate_failed:{','.join(_eg_reasons)}"
             )
@@ -1517,6 +1607,7 @@ class FactorSubmitService:
                 fail_reasons=[str(result.skipped_reason)] if result.skipped_reason else [],
                 metrics_patch=_eg_metrics_patch(engine_gate_result),
             )
+            payload["promotion_status"] = "production_ingest_failed"
             payload["skipped_reason"] = result.skipped_reason
             payload["error_type"] = "ProductionIngestError"
             payload["error"] = result.skipped_reason or "production_ingest_failed"

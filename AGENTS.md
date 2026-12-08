@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **254 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **255 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.8k 行，§1–§70.210）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.9k 行，§1–§70.211）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -599,6 +599,38 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 228**：外置/裁剪的存根要**按字段逐个清点**，不能只数 payload——判据是「这一行换成
   存根后，下游还有哪些字段的消费面会静默变空/变少」，存根要么保留全部元数据、要么读侧提供
   统一读回器（本轮取后者）。回归 `tests/test_tool_result_externalized.py`（9 项）。
+- **交付清单少了「引擎裁决」这一档，终局状态只写在没入库的那条出口上（§70.211，缺陷 LZ）**：
+  `payload["delivery_check"]` 一直是三档（`blind_test` / `stage_one` / `stage_two`），实测 602 条
+  submit 回执 `engine_gate` 覆盖 **0/602**，而 `scripts/ingest_original_arm_factors.py:122` 只读这个键
+  ⇒ 那条链路的 gate 列恒 `None`；别的读侧（`promote_candidates.py` 等 5 处）只能绕到
+  `payload.engine_backtest` 这个自由形状的顶层键去啃 ⇒ **同一条链路的四档，三档同形状、第四档不同源**。
+  另一半更毒：`promotion_status` 只在**正交性拦截**那条出口上有值（实测 `None` 552 /
+  `offline_orthogonality_blocked` 50）⇒ 真正写了 registry 状态的 112 条一条都读不到，有值的 50 条
+  **恰恰是不入库的**。于是 LY 把 `candidate_stored` 从 0 修到 15 之后，`gate_pass` 仍是 0，
+  「池里 15 条」被读成进展——而 `steps.log` 实测 `submit.engine_gate` **16 次全部 passed=False**，
+  紧随其后 `submit.candidate_stored` **16 次**（候选先写盘、裁决后下，门判失败不阻断入库）
+  ⇒ 真实生产入场 **0**。**处置**：`submit.py` 新增 `_eg_not_evaluated(reason)` +
+  `_eg_delivery_entry(...)`，三处早期 `delivery_check` 字面量各带自己的「没跑到」原因
+  （`blocked_at_stage_one_precheck` / `blocked_at_blind_test` / `blocked_before_engine_gate`），
+  引擎回测算完（`_gate_caliber_patch` 之后、`write_candidate_registry` **之前**）用三态覆盖
+  （`executed` / `disabled` / `not_evaluated`，`passed` 三值 `True`/`False`/`None`）；
+  `promotion_status` 六条终局出口全写，字面量与 `set_candidate_promotion` 一致
+  （`not_stored` / `pending` / `stage_two_failed` / `engine_gate_failed` /
+  `production_ingest_failed` / `promoted`）。读侧：`run_metrics._parse_steps` 新增
+  `gate_fail_after_store`（`submit.start` 处**重置**上一次裁决，防「这次没跑到」被上次的 `False` 污染，
+  纪律 226），`extended_metrics` 每条 submit 增 `promotion_status`/`gate_status`/
+  `gate_failed_after_store`、headline 增 `candidate_gate_failed`（与 `candidate_stored` **并排**）
+  与 `promotion_status_counts`；`gate_passed` 优先读新档、旧轨迹回落 `engine_backtest`（不回填不猜，
+  两者都无即 `None`＝没跑）。**实测**：245 run `gate_fail 16 / gate_fail_after_store 16 / promoted 0`
+  （13 个 run 命中）；602 条回执里 15 条 `candidate_stored` **全部** `engine_backtest.passed=False`
+  ⇒ 历史读数在新读侧下仍成立。**跨 2026-12-09 的 `promotion_status` / `candidate_gate_failed`
+  分布不可同表**（入库后的终局在 552 条 `None` 里不可反推）；不碰引擎/净值链，§70.62 四窗基线一字未动。
+  **纪律 229**：「有值可读」不等于「口径接对」——判据不是「这条链路上有没有数字」，而是
+  「这个数字来自哪个来源、与它的三个兄弟档是否同形状同母体」，清点是**把 `delivery_check` 键集打出来
+  数档数**（本次 `{blind_test,stage_one,stage_two}×472`，缺一档，而写侧有四段判定）；
+  **纪律 230**：「存了」不等于「过了」——凡「先落盘再裁决」的链路，回执必须同时能回答「进没进池」
+  与「最终什么状态」，只报前者等于把池里的尸体印成产能；清点是**数 `return payload` 的条数与
+  `promotion_status` 的写入点条数**（本次 6 / 6）。回归 `tests/test_engine_gate_delivery_entry.py`（13 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

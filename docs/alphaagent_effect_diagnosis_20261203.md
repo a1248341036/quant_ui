@@ -29829,3 +29829,114 @@ payload（`agentscope_run.py:1365`），本来就完整。新口径只在离线�
 回归 `tests/test_tool_result_externalized.py`（9 项：inline 直传 / gz 读回 + 哈希校验 /
 哈希不符 / 工件缺失 / 工件不可解析 / 无 run 目录 + 绝对路径 / 端到端 `extended_metrics` /
 读不回来时来源计数）。
+
+---
+
+## §70.211 交付清单少了「引擎裁决」这一档，终局状态只写在没入库的那条出口上（缺陷 LZ，2026-12-09 已修）
+
+### 一、现场：同一个问题，两个答案，都有值，都不对
+
+`submit_factor` 的回执里有一份 `delivery_check`，看起来是**交付四档的判定清单**。实测 602 条回执：
+
+```
+delivery_check 键集 := {('blind_test','stage_one','stage_two')} × 472
+带 engine_gate 档的条数 := 0
+```
+
+而**唯一读这个键**的离线消费点 `scripts/ingest_original_arm_factors.py:122` 读的是
+
+```python
+(result.get("delivery_check") or {}).get("engine_gate")     # → 恒 None
+```
+
+⇒ 那条链路的 gate 列永远是空。别的读侧只能绕到 payload 顶层去啃 `engine_backtest`：`scripts/promote_candidates.py:365,561`、
+`resubmit_promising_factors.py:256`、`recompute_ruler_power.py:212`、`_replay_3754_harvest.py:112`、
+`engine_gate_full_pool.py:176` 全都在读它。也就是说**同一条链路上的四档，三档是 `delivery_check.*`（统一形状），
+第四档是 `payload.engine_backtest`（自由形状）**，而两者从来不同源。`bench/extended_metrics.py:574-575`
+也是从 `engine_backtest.passed` 取 `gate_passed` —— 它能取到，所以这个缺口一直没被看见（纪律 200：
+「能读到值」不等于「键在对的地方」）。
+
+### 二、更要命的一半：`promotion_status` 只写在**不入库**的那条出口上
+
+`submit.py` 有四类终局：早期退出（海选前置失败 / 盲测失败 / 海选失败）、正交性拦截、review 拒绝、
+入库后再裁（stage_two / engine_gate / production_ingest / promoted）。实测 602 条回执的
+`promotion_status`：
+
+```
+None                              552
+offline_orthogonality_blocked      50
+```
+
+**有值的 50 条，全部是不入库的**；真正写了 registry 状态的记录（候选池 152 条里
+`stage_two_failed 98` / `pending_recheck 38` / `engine_gate_failed 12` / `revoked_from_delivery 2` /
+`promoted 2`）**一条都读不到**。于是「候选池 15 条、生产 0 条」这件事实，在回执层看不见任何痕迹。
+
+把两件事叠起来就是那个误读：`candidate_stored` 在 LY 修好外置行之后从 0 变成 15（真实读数），
+`gate_pass` 仍是 0。**「入池 15」被当成进展**，而实测 `steps.log`：
+
+```
+submit.engine_gate     16 次，全部 passed=False
+随后 submit.candidate_stored  16 次，path=…\factorzoo\candidate_main\mining_candidate_registry.json
+```
+
+即**门判失败不阻断候选入库**（顺序上候选先写盘、裁决后下），16 次裁决 16 次失败，生产的入场数是 0。
+这与纪律 226（「没跑」不许写成「判它不过」）是同一族的反方向错误：**「存了」被写成「过了」**。
+
+### 三、修法：三态 + 每条出口都留状态
+
+写侧（`alphaagent/factor/mining/delivery/submit.py`）两个小助手：
+
+- `_eg_not_evaluated(reason)` → `{"passed": None, "skipped": True, "status": "not_evaluated", "fail_reasons": [], "reason": …}`
+- `_eg_delivery_entry(engine_gate_result, *, enabled, freq=None)` → 三态：
+  `disabled`（未启用，`reason=engine_gate_disabled`）/ `not_evaluated`（启用了但结果不是 dict，
+  `reason=engine_gate_not_run`）/ `executed`（`passed` **原样**取 bool，附 `fail_reasons` / `freq` /
+  `window` / `error`）。
+
+三处早期 `delivery_check` 字面量各带自己的「没跑到」原因（`blocked_at_stage_one_precheck` /
+`blocked_at_blind_test` / `blocked_before_engine_gate`），引擎回测算完（`_gate_caliber_patch` 之后、
+候选入库之前）用 `_eg_delivery_entry(...)` 覆盖。**顺序是关键**：覆盖点必须在
+`write_candidate_registry` 之前，否则入库出口读到的还是「没跑到」。
+
+`promotion_status` 在每条终局出口写，字面量与 `set_candidate_promotion` 完全一致：
+早期三出口 `not_stored`（= 没有写任何 registry 状态）、入库 `pending`、`stage_two_failed`、
+`engine_gate_failed`、`production_ingest_failed`、`promoted`。
+
+读侧两处，各自扣自己的母体：
+
+- `run_metrics._parse_steps` 新增 `gate_fail_after_store`：同一次提交里最近一条
+  `submit.engine_gate` 判 `False`、随后出现 `submit.candidate_stored` ⇒ 计一次；
+  `submit.start` 处**重置**上一次的裁决（否则「这次根本没跑到门」会被上一次的 `False` 污染，
+  正是纪律 226 要防的那件事）。
+- `bench/extended_metrics` 每条 `submits` 记录新增 `promotion_status` / `gate_status` /
+  `gate_failed_after_store`，headline 新增 `candidate_gate_failed`（与 `candidate_stored` **并排**）
+  与 `promotion_status_counts`；`gate_passed` 优先读新档，旧轨迹回落 `engine_backtest`
+  （**不回填、不猜**：两者都没有就是 `None`＝这一档没跑，不是 `False`）。
+
+### 四、实测
+
+- `steps.log` 级（245 个 run）：`gate_fail 16` / `gate_fail_after_store 16` / `promoted 0`
+  ——16 次入库**全部**发生在门判失败之后，13 个 run 命中。
+- payload 级（602 条 submit 回执，含 461 行外置）：15 条 `candidate_stored` **全部**
+  `engine_backtest.passed=False`、`delivery_check` 键集 3 档、`promotion_status=None`
+  ⇒ 历史读数在新读侧下依然成立（走回落分支），修好之后新记录会直接带四档与终局状态。
+- 存量不可回填：`promotion_status` 可以从前述 payload 形状反推「这一档跑没跑」，但**入库后的
+  终局**（stage_two / engine_gate / ingest 三档的最终状态）在 552 条 `None` 里不可反推
+  （同一次提交可能先后经过四个状态）⇒ 一律留空。**跨 2026-12-09 的 `promotion_status` /
+  `candidate_gate_failed` 分布不可同表。**
+
+### 五、纪律
+
+**纪律 229**：**「有值可读」不等于「口径接对」——同一个量的多个来源必须在同一形状里**。
+这次的 `gate_passed` 能读到值（从 `engine_backtest`），所以缺口藏了很久；判据不是「这条链路上
+有没有数字」，而是「这个数字来自哪一个来源、该来源与它的三个兄弟档是否同形状同母体」。
+清点方式是：把 `delivery_check` 的键集打出来，**数它的档数**（这次是 `3×472`，缺一档，
+而写侧代码里有四段判定）。
+
+**纪律 230**：**「存了」不等于「过了」——入库与裁决的先后顺序必须能被回执读到**。
+凡是「先落盘再裁决」的链路，落盘那一刻的状态与最终状态是两件事，回执必须同时能回答
+「进没进池」和「最终什么状态」；只报前者等于把「池里的尸体」印成「产能」。
+清点方式：对每条终局 `return` 数它的状态字段——`return payload` 有几条，`promotion_status`
+就该有几个写入点（本次 6 条出口、6 处写入）。
+
+回归 `tests/test_engine_gate_delivery_entry.py`（13 项：三态形状 ×4 / 写侧四档可 grep 锁 /
+六种终局状态可 grep 锁 / steps.log 计数与重置 ×3 / headline 并排计数 ×2 / 旧轨迹回落 ×1）。

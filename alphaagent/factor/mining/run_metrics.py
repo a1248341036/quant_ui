@@ -57,9 +57,19 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
         "gate_fail": 0,
         "promoted": 0,
         "blind_fail": 0,
+        # 缺陷 LZ（§70.211）：「进了候选池」≠「过了引擎门」。`submit.py` 的顺序是
+        # 先 `write_candidate_registry` 打 `submit.candidate_stored`，再对**上一次已算好**
+        # 的引擎裁决下判断（`engine_gate_result` 在候选入库前统一预演）⇒ 门判失败的候选
+        # 也会留下 `candidate_stored` 一行。实测 284 个 run：`submit.engine_gate` 16 次
+        # **全部 passed=False**，紧随其后的 `submit.candidate_stored` 也是 16 次
+        # ⇒ 「候选池 15 条」在没有这一格时会被读成进展，真实生产入场是 0。
+        # 计数口径：同一次提交里最近一条 `submit.engine_gate` 判 False 且随后出现
+        # `submit.candidate_stored` ⇒ 计一次「存了但没过门」。
+        "gate_fail_after_store": 0,
     }
     gate_fails: dict[str, int] = {}
     stage_one_fails: dict[str, int] = {}
+    _last_gate_passed: bool | None = None
     steps = run_dir / "steps.log"
     if not steps.exists():
         return stage, gate_fails, stage_one_fails
@@ -87,6 +97,7 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
         elif "submit.engine_gate |" in line:
             key = "gate_pass" if " passed=True" in line else "gate_fail"
             stage[key] += 1
+            _last_gate_passed = " passed=True" in line
             if " passed=False" in line:
                 fm = re.search(r"fail=\[([^\]]*)\]", line)
                 if fm:
@@ -94,6 +105,14 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
                         r = reason.strip().strip("'\"")
                         if r:
                             gate_fails[r] = gate_fails.get(r, 0) + 1
+        elif "submit.start |" in line:
+            # 新一次提交开始 ⇒ 上一次的裁决不能顺延（否则「这次根本没跑到门」会被
+            # 上一次的 False 污染，把「没跑」写成「判不过」——纪律 226）。
+            _last_gate_passed = None
+        elif "submit.candidate_stored |" in line:
+            # 缺陷 LZ：入池那一刻若已带着「门没过」的裁决，计一次「存了但没过门」。
+            if _last_gate_passed is False:
+                stage["gate_fail_after_store"] += 1
         elif "submit.promoted" in line:
             stage["promoted"] += 1
         elif "blind_test_failed" in line:
