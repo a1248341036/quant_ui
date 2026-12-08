@@ -257,3 +257,90 @@ def test_admit_effective_zero_is_not_none(admit_mod):
     rep = {"folds": 2, "folds_effective": 0}
     assert admit_mod._folds(rep) == 0
     assert 0 < admit_mod.DEFAULT_MIN_FOLDS
+
+
+# ── 4. 没有 folds_effective 的旧 run：从 fold_metrics 反推（LE 读侧补全）────
+
+
+_DEGEN_ENTRIES = [
+    {"oos_start": "2024-07-01", "oos_end": "2024-12-27", "n_train": 1_638_211,
+     "n_oos": 608_079, "n_days": 123},
+    {"oos_start": "2024-12-31", "oos_end": "2024-12-31", "n_train": 2_250_435,
+     "skipped": True},
+]
+
+
+def test_reports_counter_agrees_with_folds_counter():
+    """两条入口必须同一把尺：有 folds 对象时数出来的和从 report 反推的必须相等。"""
+    from alphaagent.factor.stacking.model import (
+        count_effective_folds,
+        count_effective_from_reports,
+    )
+
+    folds = _folds(("2024-07-01", 123), ("2024-12-31", 1))
+    a = count_effective_folds(folds, [list(_DEGEN_ENTRIES)])
+    b = count_effective_from_reports([list(_DEGEN_ENTRIES)])
+    assert b is not None
+    assert (a["generated"], a["effective"]) == (b["generated"], b["effective"]) == (2, 1)
+    assert [d["index"] for d in a["degenerate"]] == b["degenerate"] == [2]
+
+
+def test_reports_counter_none_when_no_entries():
+    """没有条目就不是「0 折」——返回 None，让调用方标来源（纪律 163）。"""
+    from alphaagent.factor.stacking.model import count_effective_from_reports
+
+    assert count_effective_from_reports([]) is None
+    assert count_effective_from_reports([[], []]) is None
+
+
+def test_reports_counter_any_list_counts_per_index():
+    """分频/分模型多列表：同一折序位「任一条有产出即有效」。"""
+    from alphaagent.factor.stacking.model import count_effective_from_reports
+
+    l1 = [{"n_oos": 10, "n_days": 30}, {"skipped": True}]
+    l2 = [{"skipped": True}, {"n_oos": 7, "n_days": 5}]
+    diag = count_effective_from_reports([l1, l2])
+    assert diag is not None
+    assert diag["generated"] == 2 and diag["effective"] == 2
+    assert diag["degenerate"] == []
+
+
+def test_admit_derives_from_fold_metrics(admit_mod):
+    """旧 run 没有 `folds_effective`（或它是 null），但逐折条目在盘上 ⇒ 反推 1 折。"""
+    for rep in (
+        {"folds": 2, "fold_metrics": {"ridge": list(_DEGEN_ENTRIES)}},
+        {"folds": 2, "folds_effective": None,
+         "fold_metrics": {"ridge": list(_DEGEN_ENTRIES)}},
+    ):
+        assert admit_mod._folds(rep) == 1
+        assert admit_mod._folds_source(rep) == "derived"
+
+
+def test_admit_reads_per_frequency_fold_metrics(admit_mod):
+    """分频模式的条目挂在 `per_frequency[组].fold_metrics` 下，别只认顶层。"""
+    rep = {
+        "folds": 2,
+        "per_frequency": {"groups": {"1d": {"fold_metrics": {"lgbm": list(_DEGEN_ENTRIES)}}}},
+    }
+    assert admit_mod._folds(rep) == 1
+    assert admit_mod._folds_source(rep) == "derived"
+
+
+def test_admit_derivation_requires_alignment(admit_mod):
+    """条目数 ≠ 切出折数 ⇒ 位序对不上，退回切出折数并标 `generated`（不猜）。"""
+    rep = {"folds": 3, "fold_metrics": {"ridge": list(_DEGEN_ENTRIES)}}
+    assert admit_mod._folds(rep) == 3
+    assert admit_mod._folds_source(rep) == "generated"
+
+
+def test_admit_ignores_diag_lists(admit_mod):
+    """`fold_diag` 的 degenerate/thin 明细也带 `oos_start`，不得当成折条目收进来。"""
+    rep = {
+        "folds": 2,
+        "fold_diag": {"degenerate": [{"index": 2, "oos_start": "2024-12-31",
+                                      "oos_end": "2024-12-31", "reason": "no_mature_label"}],
+                      "thin": [{"index": 1, "oos_start": "2024-07-01", "n_days": 3}]},
+    }
+    assert admit_mod._fold_report_lists(rep) == []
+    assert admit_mod._folds(rep) == 2
+    assert admit_mod._folds_source(rep) == "generated"

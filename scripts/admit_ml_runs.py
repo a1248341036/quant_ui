@@ -98,18 +98,100 @@ REBALANCES_PER_YEAR = {"daily": 244.0, "weekly": 52.0, "monthly": 12.0}
 DEFAULT_REBALANCES = 52.0
 
 
+def _fold_report_lists(rep: dict[str, Any]) -> list[list[dict]]:
+    """把 `fold_metrics` 摊平成「每折一条」的报告列表集合。
+
+    历史形状有两种：整模型 `{"ridge": [...], "lgbm": [...]}`，以及分频模式
+    `per_frequency[组]["fold_metrics"]`。两种都收，同一折序位「任一组任一条有产出
+    即有效」——与 `count_effective_folds` 的判据同源（见该函数的 docstring）。
+
+    **只认 `fold_metrics` 这个键下的列表**（不认整份 report 里任何长得像折条目的
+    list）：`fold_diag` 的 `degenerate` / `thin` 明细也带 `oos_start`，混进来会把
+    有效折数压低。另外带 `reason` 键的条目是诊断明细，一律排除。
+    """
+    out: list[list[dict]] = []
+
+    def _add(node: Any) -> None:
+        """`{"ridge": [...], "lgbm": [...]}` 或直接一条列表。"""
+        if isinstance(node, dict):
+            for v in node.values():
+                _add(v)
+            return
+        if not isinstance(node, list):
+            return
+        rows = [r for r in node if isinstance(r, dict)]
+        if rows and any(("oos_start" in r) or ("skipped" in r) for r in rows):
+            if not any("reason" in r for r in rows):
+                out.append(rows)
+
+    def _walk_fm(node: Any) -> None:
+        """`fold_metrics` 的子结构里也分层（按频率/按模型再嵌一层）。"""
+        _add(node)
+        kids = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
+        for v in kids:
+            if isinstance(v, (dict, list)):
+                _walk_fm(v)
+
+    def _find(node: Any) -> None:
+        """在任意层里找 `fold_metrics` 键（分频模式挂在 `per_frequency[组]` 下）。"""
+        if isinstance(node, dict):
+            if "fold_metrics" in node:
+                _walk_fm(node["fold_metrics"])
+            for k, v in node.items():
+                if k != "fold_metrics" and isinstance(v, (dict, list)):
+                    _find(v)
+        elif isinstance(node, list):
+            for r in node:
+                _find(r)
+
+    _walk_fm(rep.get("fold_metrics"))
+    _find(rep.get("per_frequency"))
+    return out
+
+
+def _folds_derived(rep: dict[str, Any]) -> int | None:
+    """从落盘的逐折条目反推有效折数（旧 run 的读侧补全，缺陷 LE）。
+
+    只读产物、不重训、不猜：条目里 `skipped` / `n_oos` 是训练时写下的裁决事实。
+    三条守卫，任一不过就返回 None（由调用方退回 `folds` 并标来源，纪律 163）：
+
+    - 拿不到逐折条目（94 个旧 run 里 27 个没有）；
+    - 条目数 ≠ `report["folds"]`（位序对齐不成立，宁可标「按旧口径计入」）；
+    - `alphaagent` 导入失败（读侧工具不该因为缺依赖就崩）。
+    """
+    try:
+        from alphaagent.factor.stacking.model import count_effective_from_reports
+    except Exception:  # noqa: BLE001
+        return None
+    diag = count_effective_from_reports(_fold_report_lists(rep))
+    if diag is None:
+        return None
+    declared = _folds_generated(rep)
+    if declared is not None and int(diag["generated"]) != declared:
+        return None
+    return int(diag["effective"])
+
+
 def _folds(rep: dict[str, Any]) -> int | None:
     """`report["folds"]` 是**数量**不是列表（docs §50 踩过 len() 报 TypeError）。
 
-    **有效折优先（缺陷 LE，docs §70.202）**：`folds` 数的是**切出来的折**，数据右端
-    切出的退化折（OOS 只 1 个交易日、标签未成熟、不出任何预测）会把它抬高，于是
-    「实际 1 折」的 run 顶着 `min_folds=2` 混进干净池。`folds_effective` 是出过 OOS
-    读数的折数，有就用它（新 run 都有）；旧 run 没有这个键 ⇒ 退回 `folds` 并在
-    行里标 `folds_source="generated"`，让「按旧口径计入」这件事可见而不是默认成立。
+    三级来源（缺陷 LE，docs §70.202）：
+
+    1. `folds_effective`——训练时数出来的真值（新 run 都有）；
+    2. `fold_metrics` 反推——旧 run 逐折条目在盘上，判据同源，只是事后数一遍；
+    3. `folds`——切出来的折数，含不出预测的退化折，**只在上面两条都拿不到时**用，
+       并由 `folds_source="generated"` 显式标出「这是按旧口径计入的」。
+
+    `folds` 数的是**切出来的折**：数据右端切出的退化折（OOS 只 1 个交易日、标签
+    未成熟、不出任何预测）会把它抬高，于是「实际 1 折」的 run 顶着 `min_folds=2`
+    混进干净池。
     """
     v = rep.get("folds_effective")
     if not isinstance(v, bool) and isinstance(v, (int, float)) and v == int(v):
         return int(v)
+    d = _folds_derived(rep)
+    if d is not None:
+        return d
     return _folds_generated(rep)
 
 
@@ -125,8 +207,13 @@ def _folds_generated(rep: dict[str, Any]) -> int | None:
 
 
 def _folds_source(rep: dict[str, Any]) -> str:
-    """`effective`（新口径）/ `generated`（旧 run 只有切出折数）。"""
-    return "effective" if "folds_effective" in rep else "generated"
+    """`effective`（训练时数）/ `derived`（从逐折条目反推）/ `generated`（切出折数）。"""
+    v = rep.get("folds_effective")
+    if not isinstance(v, bool) and isinstance(v, (int, float)) and v == int(v):
+        return "effective"
+    if _folds_derived(rep) is not None:
+        return "derived"
+    return "generated"
 
 
 def _turnover(rep: dict[str, Any]) -> float | None:
@@ -234,7 +321,8 @@ def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float)
     n = len(rows)
     print(f"扫描到 gate.enabled 的 run: {n}")
     print(f"  准入条件: bench 年化在 [{down:.0%}, {fair:.0%}] 且 folds >= {min_folds}"
-          f"（新 run 数**有效折**，见缺陷 LE / docs §70.202）")
+          f"（数**有效折**：`folds_effective` → 从 `fold_metrics` 反推 → 切出折数，"
+          f"见缺陷 LE / docs §70.202）")
     print()
 
     order = ["ADMIT", "REJECT:bench", "REJECT:folds", "REJECT:both"]
@@ -289,13 +377,18 @@ def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float)
     print("-" * 106)
     for r in sorted(clean, key=lambda x: -(x["excess"] or -9e9)):
         nf = r["folds"]
-        mark = "*" if r.get("folds_source") == "generated" else " "
+        mark = "*" if r.get("folds_source") == "generated" else (
+            "†" if r.get("folds_source") == "derived" else " "
+        )
         print(
             f"{r['run'][:44]:44s} {r['window']:26s} {r['freq']:8s} "
             f"{(nf if nf is not None else -1):4d}{mark} {_fmt(r['excess']):>8s} {_fmt(r['gross']):>8s}"
         )
+    if any(r.get("folds_source") == "derived" for r in clean):
+        print("  † 该 run 没有 `folds_effective` 键，但 `fold_metrics` 逐折条目在盘上 ⇒ 折数列由"
+              "这些条目的 `skipped`/`n_oos` 反推（判据与训练时同一个函数），不重训、不猜。")
     if any(r.get("folds_source") == "generated" for r in clean):
-        print("  * 该 run 没有 `folds_effective` 键（修缺陷 LE 之前的产物）⇒ 折数列按**切出折数**计，"
+        print("  * 该 run 既没有 `folds_effective`、也没有 `fold_metrics` ⇒ 折数列按**切出折数**计，"
               "可能含有不出 OOS 读数的退化折；要坐实折数必须重跑。")
 
 

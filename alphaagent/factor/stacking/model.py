@@ -186,6 +186,67 @@ OOS 预测），但它的折级 IC 标准误大到不该单独读。调大 ⇒ �
 """
 
 
+def _fold_entries_ok(entries: Sequence[dict]) -> tuple[bool, int, int]:
+    """一个折序位上的判据：返回 (是否有效, 最好那一天的 n_days, 最大 n_train)。
+
+    有效 = 至少一个条目 `not skipped and n_oos > 0`。这里是**唯一一处**折有效性
+    判据（缺陷 LE）：`count_effective_folds` 与 `count_effective_from_reports`
+    都走它，免得「训练时数一遍、事后从 report 反推又数一遍」两把尺子飘。
+    """
+    any_ok = False
+    best_days = 0
+    max_n_train = 0
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        max_n_train = max(max_n_train, int(e.get("n_train") or 0))
+        if e.get("skipped"):
+            continue
+        n_oos = int(e.get("n_oos") or 0)
+        if n_oos <= 0:
+            continue
+        any_ok = True
+        best_days = max(best_days, int(e.get("n_days") or 0))
+    return any_ok, best_days, max_n_train
+
+
+def count_effective_from_reports(
+    report_lists: Sequence[Sequence[dict]],
+) -> dict | None:
+    """**没有 folds 对象时**从 report 的逐折条目数有效折（缺陷 LE 读侧补全）。
+
+    用途：`report.json` 里的 `fold_metrics` 逐折落盘了 `skipped` / `n_oos` /
+    `n_days`，所以 `admit_ml_runs` 这类**只读产物**的读者不必重训也能把
+    `folds_effective` 反推出来——前提是条目真的在（缺席时返回 None，不猜 0；
+    纪律 163：没记 ≠ 记了且是）。
+
+    语义与 `count_effective_folds` 完全同源（同走 `_fold_entries_ok`），区别只在
+    折序位取自「报告条目的最大长度」而不是 `folds`，因此没有 `oos_start/oos_end`
+    可填（位序对齐由「每折一条、跳过也记一条」的写入契约保证）。
+
+    返回 `{"generated", "effective", "degenerate": [1-based index...], "n_lists"}`。
+    """
+    lists = [list(lst) for lst in report_lists if lst is not None and len(lst)]
+    if not lists:
+        return None
+    n = max(len(lst) for lst in lists)
+    degenerate: list[int] = []
+    effective = 0
+    for i in range(n):
+        entries = [lst[i] for lst in lists if i < len(lst)]
+        ok, _days, _ntrain = _fold_entries_ok(entries)
+        if ok:
+            effective += 1
+        else:
+            degenerate.append(i + 1)
+    return {
+        "generated": n,
+        "effective": effective,
+        "degenerate": degenerate,
+        "n_lists": len(lists),
+    }
+
+
 def count_effective_folds(
     folds: Sequence["WalkForwardFold"],
     report_lists: Sequence[Sequence[dict]],
@@ -229,22 +290,11 @@ def count_effective_folds(
         oos_start = str(pd.Timestamp(fold.oos_dates.min()).date()) if len(fold.oos_dates) else None
         oos_end = str(pd.Timestamp(fold.oos_dates.max()).date()) if len(fold.oos_dates) else None
         entries = [lst[i] for lst in lists if i < len(lst)]
-        best_days = 0
-        best_n_oos = 0
-        max_n_train = 0
-        any_ok = False
-        for e in entries:
-            if not isinstance(e, dict):
-                continue
-            max_n_train = max(max_n_train, int(e.get("n_train") or 0))
-            if e.get("skipped"):
-                continue
-            n_oos = int(e.get("n_oos") or 0)
-            if n_oos <= 0:
-                continue
-            any_ok = True
-            best_n_oos = max(best_n_oos, n_oos)
-            best_days = max(best_days, int(e.get("n_days") or 0))
+        any_ok, best_days, max_n_train = _fold_entries_ok(entries)
+        best_n_oos = max(
+            (int(e.get("n_oos") or 0) for e in entries if isinstance(e, dict) and not e.get("skipped")),
+            default=0,
+        )
         if any_ok:
             effective += 1
             if best_days < FOLD_THIN_OOS_DAYS:
