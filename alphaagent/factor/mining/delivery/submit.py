@@ -1150,6 +1150,22 @@ class FactorSubmitService:
         }
         if orthogonality_hook is not None:
             orthogonality = orthogonality_hook()
+            # 缺陷 LX（§70.209）：这一段的**两个出口此前都不打日志**，而它是海选之后
+            # 第一个能退回的分支。实测 245 个 run：`submit.stage_one` 通过 66 次，
+            # 但 `submit.engine_gate` / `submit.stage_two` / `submit.review` 各只有
+            # **16** 次 ⇒ 50 次（75.8%）在这里静默蒸发，steps.log 一行都不留。
+            # 后果不是「少一条日志」：漏斗的每一档率都读 steps.log，
+            # 「stage_two 从未被调用」因此被报表读成「没人过海选」（§70.208 的
+            # `stage_one_yield_pct` 曾用入库数当分子，两个缺陷叠加成 0.00%）。
+            log_step(
+                "submit.orthogonality",
+                name,
+                passed=bool(orthogonality.get("passed")),
+                hook="configured",
+                reason=str(orthogonality.get("error") or orthogonality.get("skipped_reason") or "") or None,
+                max_corr=orthogonality.get("max_abs_corr"),
+                ms=_stage_ms(),
+            )
         payload["offline_orthogonality"] = orthogonality
         if not bool(orthogonality.get("passed")):
             reason = str(orthogonality.get("error") or orthogonality.get("skipped_reason") or "correlation_threshold")
@@ -1157,6 +1173,13 @@ class FactorSubmitService:
             payload["skipped_reason"] = f"offline_orthogonality_failed:{reason}"
             payload["error_type"] = "OfflineOrthogonalityError"
             payload["error"] = payload["skipped_reason"]
+            # 卡在哪一档要写在交付清单自己的字段上：`stage_two` 此时**没跑过**，
+            # 往它的 `fail_reasons` 里塞东西等于伪造成「二阶段判它不过」
+            # （`stage_two.passed=False` 的原义是「未通过」，不是「已判定不合格」）。
+            payload["delivery_check"]["orthogonality"] = {
+                "passed": False,
+                "fail_reasons": [reason],
+            }
             return payload
 
         review: dict[str, Any] | None = None

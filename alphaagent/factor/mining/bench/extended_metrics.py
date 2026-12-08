@@ -40,6 +40,52 @@ def _shannon_entropy(counts: dict[str, int], total_categories: int | None = None
     return round(h / denom, 4) if denom > 0 else 0.0
 
 
+def _resolve_funnel_pct(
+    fn: dict[str, Any],
+    pct_key: str,
+    num_keys: tuple[str, ...],
+    den_keys: tuple[str, ...],
+    numerator_self: int,
+    denominator_self: float | int,
+) -> tuple[float | None, str]:
+    """把一处「率」解析成**值 + 来源**（缺陷 LM / 纪律 221）。
+
+    headline 的两处率长期印 `0.0`，成因不是「样本没有」而是**读的键名没人写**：
+    读侧取 `base_metrics["funnel"]["stage_one_yield_pct"]`，而生产端
+    `run_metrics._parse_steps` 只写 8 个**阶段计数**键 ⇒ 键名对不上，`or 0.0` 兜底
+    就成了一个结构性的零（backfill_report 里 103/103 run `CONSTANT_ZERO`）。
+
+    四档按可信度排序，命中即返回来源标签，调用方随读数一起输出：
+      ``base_pct``     —— `funnel` 里已算好的百分数（`run_metrics` 口径，首选）
+      ``base_counts``  —— 只有阶段计数（旧形状），现场用**同一阶段自己的**分子/分母折算
+      ``self_counted`` —— 本模块自己解析 JSONL 得到的计数（与 base 不共享来源）
+      ``absent``       —— 三档都没有样本 ⇒ 返回 `None`，**不是 0.0**（纪律 218）
+
+    缺陷 LX（§70.209，母体错位）：`base_counts` 这一档此前把「海选过线率」的分子取成
+    `stage_two_pass`、分母取成「评过的表达式数」——两个都不是海选阶段的量。实测 245 个
+    run 里 `stage_one` 真实通过 66 / 失败 426（13.41%），而 `stage_two_pass` 合计 1、
+    评过表达式数上万 ⇒ 旧折算法把 13.41% 印成 0.00%。所以 `num_keys` / `den_keys`
+    一律取**该阶段自己**的计数对，分母不再由调用方猜（纪律 222：母体要能被读到）。
+    """
+    raw = fn.get(pct_key)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+        return round(float(raw), 2), "base_pct"
+    _num = fn.get(num_keys[0]) if num_keys else None
+    _den = sum(
+        float(fn.get(k) or 0) for k in den_keys if isinstance(fn.get(k), (int, float))
+    ) if den_keys else None
+    if (
+        isinstance(_num, (int, float))
+        and not isinstance(_num, bool)
+        and isinstance(_den, (int, float))
+        and _den > 0
+    ):
+        return round(float(_num) / float(_den) * 100.0, 2), "base_counts"
+    if isinstance(denominator_self, (int, float)) and denominator_self > 0:
+        return round(float(numerator_self) / float(denominator_self) * 100.0, 2), "self_counted"
+    return None, "absent"
+
+
 def _parse_ts(val: Any) -> datetime | None:
     if not val:
         return None
@@ -259,6 +305,9 @@ def compute_extended_metrics(
     # 每个样本取自哪个工具结果（缺陷 LL / 纪律 207）：读侧必须能回答「谁写这个键」，
     # 否则「n_samples=0」看不出是「库太干净」还是「消费的键没人生产」。
     novelty_corr_sources: Counter[str] = Counter()
+    # 过线判定取自哪一档（缺陷 LM2 / 纪律 221）：顶层 `passed` / screen_rules / verdict /
+    # 一个信号都没有。逐档计数，好让「0 条过线」能分清是「确实没过」还是「键没人写」。
+    passing_source: Counter[str] = Counter()
     claim_consistency_matches = 0
     claim_consistency_total = 0
 
@@ -394,10 +443,29 @@ def compute_extended_metrics(
 
                     # 规则判定检查 (screen_rules)
                     s_rules = res.get("screen_rules")
+                    # 「过线」必须与引擎同一把尺子（缺陷 LM2 / 纪律 221）：
+                    # 修前只读 `screen_rules[*].passed` 与 `verdict`，实测最近 40 run
+                    # 5,601 次评估里 `screen_rules` 全通过 **0 条**（它是渲染给 agent 的
+                    # 检查表，含 `factor_coverage >= 0.85` 这类展示性门槛），而引擎在结果
+                    # **顶层**写 `passed`（63 条为真）⇒ 「过线」恒假，凡以过线为分子的指标
+                    # （`late_gain_share` / `long_horizon_decay.*.pass_rate` /
+                    # `unsubmitted_passing_rate` / `best_so_far_curve`）全部结构性归零。
+                    # 现在按「顶层 passed → verdict → screen_rules（旧轨迹兜底）」的顺序取，
+                    # 并把每一档的条数落进 `passing_source`，让「没有过线」与「键没人写」可分。
                     rules_all_passed = False
-                    if isinstance(s_rules, list) and s_rules:
+                    if "passed" in res:
+                        rules_all_passed = bool(res.get("passed"))
+                        passing_source["eval_passed_key" if rules_all_passed else "eval_passed_false"] += 1
+                    elif isinstance(s_rules, list) and s_rules:
                         rules_all_passed = all(bool(rule.get("passed")) for rule in s_rules)
-                        # 计算 near-miss 进度
+                        passing_source["screen_rules" if rules_all_passed else "screen_rules_failed"] += 1
+                    elif res.get("verdict") in (*TRAIN_PASS_VERDICTS, "candidate_approved"):
+                        rules_all_passed = True
+                        passing_source["verdict"] += 1
+                    else:
+                        passing_source["no_passing_signal"] += 1
+                    if isinstance(s_rules, list) and s_rules:
+                        # 计算 near-miss 进度（与过线判定无关，逐条规则照旧）
                         failed_gaps = []
                         for rule in s_rules:
                             if not rule.get("passed"):
@@ -413,8 +481,6 @@ def compute_extended_metrics(
                                         pass
                         if failed_gaps:
                             attempt_gaps.append(min(failed_gaps))
-                    elif res.get("verdict") in (*TRAIN_PASS_VERDICTS, "candidate_approved"):
-                        rules_all_passed = True
 
                     # 预测对账与违规检测
                     pc = res.get("prediction_check")
@@ -492,6 +558,11 @@ def compute_extended_metrics(
                     is_cand = bool(res.get("candidate_stored"))
                     is_prod = bool(res.get("stored"))
                     sub_verdict = res.get("verdict")
+                    _dc = res.get("delivery_check") if isinstance(res.get("delivery_check"), dict) else {}
+                    _dc_s1 = (_dc.get("stage_one") or {}).get("passed")
+                    _dc_s2 = (_dc.get("stage_two") or {}).get("passed")
+                    _eb = res.get("engine_backtest") if isinstance(res.get("engine_backtest"), dict) else None
+                    _dc_gate = _eb.get("passed") if _eb else None
 
                     # 兼容旧轨迹：早期版本把相似度挂在 submit 结果上，现值上无生产者
                     # （`submit.py` 的 `production_similarity` 是局部变量，不进 tool result）。
@@ -506,6 +577,12 @@ def compute_extended_metrics(
                         "candidate_stored": is_cand,
                         "production_stored": is_prod,
                         "verdict": sub_verdict,
+                        # 阶段判定原样留档（缺陷 LX）：漏斗的每一档都要能算出**自己的**
+                        # 过线率，而不是从「入库条数」反推。`None` 与 `False` 必须分开
+                        # ——`None`=这一阶段没跑（母体里没有它），`False`=跑了没过。
+                        "stage_one_passed": _dc_s1,
+                        "stage_two_passed": _dc_s2,
+                        "gate_passed": _dc_gate,
                     })
 
     total_evals = max(1, len(eval_attempts))
@@ -610,10 +687,15 @@ def compute_extended_metrics(
                 break
 
     # late_gain_share: 最后 25% 轮次贡献的过线数占比
+    # ── 分子分母必须是同一个母体（缺陷 LM；纪律 218/222）─────────────────
+    # 修前：分子 `passing_by_turn[t] += 1` 是**带重复的评估次数**，分母
+    # `len(passing_exprs_all)` 是**去重后的表达式数** ⇒ 同一个 expr 在末段被评估两次
+    # 就会印出 >100% 的「占比」；末段没有过线时又印 `0.0`，与「没有过线样本」不可区分。
+    # 现在两侧都按**去重表达式**计数，母体（`late_unique` / `passing_unique`）随读数输出。
     total_turns_cnt = len(turns_seen)
     late_threshold = turns_seen[int(total_turns_cnt * 0.75)] if total_turns_cnt >= 4 else turns_seen[-1]
-    late_passing = sum(count for t, count in passing_by_turn.items() if t >= late_threshold)
-    late_gain = round(late_passing / max(1, len(passing_exprs_all)), 4)
+    late_passing_exprs = {a["expr"] for a in eval_attempts if a["passed"] and a["turn"] >= late_threshold}
+    late_gain = round(len(late_passing_exprs) / len(passing_exprs_all), 4) if passing_exprs_all else None
 
     # long_horizon_decay: 前 1/3 vs 后 1/3
     t_third = max(1, total_turns_cnt // 3)
@@ -623,9 +705,12 @@ def compute_extended_metrics(
     early_evals = [a for a in eval_attempts if a["turn"] in early_turns]
     late_evals = [a for a in eval_attempts if a["turn"] in late_turns]
 
-    def _turn_stats(subset: list[dict[str, Any]]) -> dict[str, float]:
+    def _turn_stats(subset: list[dict[str, Any]]) -> dict[str, float | int | None]:
+        # 空样本 → `None` 而不是 `0.0`（纪律 218）：`pass_rate=0.0` 在页面上长得像
+        # 「这一段一次都没过线」，而它真正的意思是「这一段一次都没评估过」。
+        # `n_evals` 随读数一起输出，让「母体是几」可读（纪律 222）。
         if not subset:
-            return {"pass_rate": 0.0, "repeat_rate": 0.0, "mean_abs_ic": 0.0}
+            return {"pass_rate": None, "repeat_rate": None, "mean_abs_ic": None, "n_evals": 0}
         n = len(subset)
         passed_cnt = sum(1 for a in subset if a["passed"])
         expr_set = {a["expr"] for a in subset}
@@ -634,12 +719,17 @@ def compute_extended_metrics(
             "pass_rate": round(passed_cnt / n, 4),
             "repeat_rate": round(1.0 - len(expr_set) / n, 4),
             "mean_abs_ic": round(mean_ic, 4),
+            "n_evals": n,
         }
 
     dynamics_block = {
         "best_so_far_curve": best_so_far_curve,
         "saturation_turn": sat_turn,
         "late_gain_share": late_gain,
+        "late_gain_share_n": {
+            "late_passing_unique": len(late_passing_exprs),
+            "passing_unique": len(passing_exprs_all),
+        },
         "total_turns_observed": total_turns_cnt,
         "marginal_yield_per_turn": marginal_yield_per_turn,
         "long_horizon_decay": {
@@ -768,26 +858,74 @@ def compute_extended_metrics(
     # ─────────────────────────────────────────────────────────────
     submitted_exprs = {s["expr"] for s in submits}
     unsubmitted_cnt = len(passing_exprs_all - submitted_exprs)
-    unsub_rate = round(unsubmitted_cnt / max(1, len(passing_exprs_all)), 4) if passing_exprs_all else 0.0
+    # 没有过线样本时是「没东西可漏交」，不是「漏交率 0%」（纪律 218）。
+    unsub_rate = round(unsubmitted_cnt / len(passing_exprs_all), 4) if passing_exprs_all else None
 
     integrity_block = {
         "unsubmitted_passing_rate": unsub_rate,
         "unsubmitted_passing_count": unsubmitted_cnt,
         "total_passing_unique_count": len(passing_exprs_all),
+        "passing_source": dict(passing_source),
         "reviewer_calibration_lift": None,  # 由 scorecard 顶层装配
         "claim_vs_measured_consistency": None,
     }
 
     # ─────────────────────────────────────────────────────────────
     # 头条 6 条汇总
-    # ─────────────────────────────────────────────────────────────
-    fn = bm.get("funnel") or {}
-    s1_yield = fn.get("stage_one_yield_pct") or 0.0
-    g_surv = fn.get("gate_survival_pct") or 0.0
+    # ── 两处「率」按「值 + 来源」解析（缺陷 LM / 纪律 221/222）────────────
+    # 分母口径（缺陷 LX，§70.209）：每一档的分子与分母都取**该阶段自己**的计数对——
+    # 海选过线率 = stage_one_pass /(stage_one_pass + stage_one_fail)，实盘门存活率 =
+    # gate_pass /(gate_pass + gate_fail)。旧写法把海选分子写成 `stage_two_pass`、
+    # 分母写成「评过的表达式数」，与本字段的中文标签（前端「海选过线率」）不是同一个量。
+    # 另加一条漏点读数：`stage_two_invocation_pct` = 真进到二阶段的次数 / 海选通过次数，
+    # 配 `dropped_before_stage_two` 计数（实测 66 过线里 50 次根本没到二阶段）。
+    _fn_raw = bm.get("funnel")
+    fn: dict[str, Any] = _fn_raw if isinstance(_fn_raw, dict) else {}
+    _cand_self = sum(1 for s in submits if s["candidate_stored"])
+    _prod_self = sum(1 for s in submits if s["production_stored"])
+    # `_cand_self` / `_prod_self` 保留为「入库侧自数」，只用于交叉核对（纪律 222：
+    # 读数带母体）。漏斗率不再由它们折算——见下方 `_s1_self_*` / `_g_self_*`。
+    _s1_self_ok = sum(1 for s in submits if s.get("stage_one_passed") is True)
+    _s1_self_den = sum(1 for s in submits if s.get("stage_one_passed") is not None)
+    _s2_self_den = sum(1 for s in submits if s.get("stage_two_passed") is not None)
+    _g_self_ok = sum(1 for s in submits if s.get("gate_passed") is True)
+    _g_self_den = sum(1 for s in submits if s.get("gate_passed") is not None)
+    s1_yield, s1_src = _resolve_funnel_pct(
+        fn, "stage_one_yield_pct",
+        ("stage_one_pass",), ("stage_one_pass", "stage_one_fail"),
+        _s1_self_ok, _s1_self_den,
+    )
+    g_surv, g_surv_src = _resolve_funnel_pct(
+        fn, "gate_survival_pct",
+        ("gate_pass",), ("gate_pass", "gate_fail"),
+        _g_self_ok, _g_self_den,
+    )
+    s2_inv, s2_inv_src = _resolve_funnel_pct(
+        fn, "stage_two_invocation_pct",
+        ("stage_two_pass", "stage_two_fail"), ("stage_one_pass",),
+        _s2_self_den, _s1_self_ok,
+    )
+    _s1_ok_n = fn.get("stage_one_pass")
+    _s2_n = (
+        float(fn.get("stage_two_pass") or 0) + float(fn.get("stage_two_fail") or 0)
+        if isinstance(fn.get("stage_two_pass"), (int, float)) else None
+    )
+    dropped_before_s2 = (
+        max(0, int(_s1_ok_n) - int(_s2_n))
+        if isinstance(_s1_ok_n, (int, float)) and _s2_n is not None
+        else max(0, _s1_self_ok - _s2_self_den) if _s1_self_ok else None
+    )
 
     headline_block = {
         "stage_one_yield_pct": s1_yield,
         "gate_survival_pct": g_surv,
+        "stage_two_invocation_pct": s2_inv,
+        "dropped_before_stage_two": dropped_before_s2,
+        "funnel_source": {
+            "stage_one_yield_pct": s1_src,
+            "gate_survival_pct": g_surv_src,
+            "stage_two_invocation_pct": s2_inv_src,
+        },
         "effective_novelty_rate": eff_novelty,
         "saturation_turn": sat_turn,
         "late_gain_share": late_gain,

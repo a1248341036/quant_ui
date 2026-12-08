@@ -46,6 +46,8 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
     stage: dict[str, int] = {
         "stage_one_pass": 0,
         "stage_one_fail": 0,
+        "ortho_pass": 0,
+        "ortho_fail": 0,
         "stage_two_pass": 0,
         "stage_two_fail": 0,
         "gate_pass": 0,
@@ -69,6 +71,13 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
                         r = reason.strip().strip("'\"")
                         if r:
                             stage_one_fails[r] = stage_one_fails.get(r, 0) + 1
+        elif "submit.orthogonality |" in line:
+            # 缺陷 LX（§70.209）：这条分支此前**不存在**——`submit.py` 在正交性检查
+            # 不通过时直接 return，一行日志都不打，于是「海选过了却消失」在
+            # steps.log 里完全不可见。写侧已补日志（`submit.orthogonality`），
+            # 读侧这里同步计数，否则补充的日志仍然没人读（纪律 221）。
+            key = "ortho_pass" if " passed=True" in line else "ortho_fail"
+            stage[key] += 1
         elif "submit.stage_two |" in line:
             key = "stage_two_pass" if " passed=True" in line else "stage_two_fail"
             stage[key] += 1
@@ -175,6 +184,34 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     m["tool_calls_top"] = dict(sorted(tool_counts.items(), key=lambda kv: -kv[1])[:5])
 
     stage, gate_fails, stage_one_fails = _parse_steps(run_dir)
+    # 漏斗「率」必须由写侧自己补齐（缺陷 LM / 纪律 221）：修前 `_parse_steps` 只产 8 个
+    # **阶段计数**键，而 `bench/extended_metrics` 的 headline 读的是
+    # `funnel["stage_one_yield_pct"]` / `["gate_survival_pct"]` —— 键名从来不存在
+    # ⇒ 那两格在 scorecard 里 **103/103 run 恒为 0.0**（backfill_report 实测
+    # `CONSTANT_ZERO`），而紧邻的 `funnel.stage_one_yield_pct` 有真值（max 1.39%）。
+    #
+    # 子口径（缺陷 LX，§70.209「母体错位」）：**分母必须是该阶段真的跑过的提交**。
+    # 修前第一版拿 `candidate_stored / unique_train_exprs`，量的是「入库候选 ÷ 评过
+    # 的表达式」，而字段名叫「海选过线率」。实测 245 个 run：
+    #   stage_one 通过 66 / 失败 426 ⇒ 真过线率 **13.41%**；同期 `candidate_stored` 合计 0
+    #   ⇒ 旧公式印 0.00%，把「上游 76% 的过线提交根本没走到 stage_two」读成「没人过线」。
+    # 所以三把尺子各自扣在自己的母体上：
+    #   ① stage_one_yield_pct = pass /(pass+fail)        —— 海选过线率
+    #   ② gate_survival_pct   = gate_pass/(gate_pass+fail) —— 实盘门存活率
+    #   ③ stage_two_invocation_pct = (s2 pass+fail)/stage_one_pass —— 过线后真的进到
+    #      二阶段的比例（<100% 就是漏点，落 `dropped_before_stage_two` 计数）
+    # 分母为 0 一律 `None`（纪律 218），不写 0.0。
+    _s1_pass, _s1_fail = int(stage.get("stage_one_pass") or 0), int(stage.get("stage_one_fail") or 0)
+    _s2_pass, _s2_fail = int(stage.get("stage_two_pass") or 0), int(stage.get("stage_two_fail") or 0)
+    _g_pass, _g_fail = int(stage.get("gate_pass") or 0), int(stage.get("gate_fail") or 0)
+    _s1_den = _s1_pass + _s1_fail
+    _g_den = _g_pass + _g_fail
+    _s2_den = _s2_pass + _s2_fail
+    stage["stage_one_yield_pct"] = round((_s1_pass / _s1_den) * 100.0, 2) if _s1_den else None
+    stage["gate_survival_pct"] = round((_g_pass / _g_den) * 100.0, 2) if _g_den else None
+    stage["stage_two_invocation_pct"] = round((_s2_den / _s1_pass) * 100.0, 2) if _s1_pass else None
+    stage["dropped_before_stage_two"] = max(0, _s1_pass - _s2_den)
+    stage["ortho_den"] = int(stage.get("ortho_pass") or 0) + int(stage.get("ortho_fail") or 0)
     m["funnel"] = stage
     m["gate_fail_reasons"] = gate_fails
     m["stage_one_fail_reasons"] = stage_one_fails

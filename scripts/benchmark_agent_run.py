@@ -26,6 +26,15 @@ LOG_ROOT = PROJECT_ROOT / "logs" / "factor_mining" / "ui"
 from alphaagent.factor.mining.run_metrics import generate_scorecard
 
 
+def _pct_text(value: Any) -> str:
+    """率类读数缺值时印 `N/A`，不许印成 `0.0%`（纪律 218）。
+
+    LM/LX 修完后 `gate_survival_pct` 在「实盘门一次都没跑」时是 `None`（分母为 0），
+    而这些字段此前一律 `{:.1f}%` 直出 ⇒ 要么崩在 `None` 上，要么把「没读数」印成「零」。
+    """
+    return f"{float(value):.1f}%" if isinstance(value, (int, float)) else "N/A"
+
+
 def _load_or_gen_scorecard(run_id: str) -> dict[str, Any] | None:
     run_dir = LOG_ROOT / run_id
     if not run_dir.is_dir():
@@ -69,8 +78,8 @@ def print_scorecard(sc: dict[str, Any]) -> None:
     s1_yield = fn.get("stage_one_yield_pct", 0)
     g_surv = fn.get("gate_survival_pct", 0)
     print(f"  - 独特尝试训练:      {u_eval} 次")
-    print(f"  - 入候选池:          {cand} 个 (海选过线率: {s1_yield:.1f}%)")
-    print(f"  - 晋升正式库:        {prod} 个 (实盘存活率: {g_surv:.1f}%)")
+    print(f"  - 入候选池:          {cand} 个 (海选过线率: {_pct_text(s1_yield)})")
+    print(f"  - 晋升正式库:        {prod} 个 (实盘存活率: {_pct_text(g_surv)})")
     print(f"  - 决策断层 (未提交): {fn.get('unsubmitted_promising', 0)} 个训练过线因子被 LLM 遗漏")
     print(f"  - 近海选线因子数:    {fn.get('near_miss_count', 0)} 个 (差临门一脚)")
     print(f"  - 样本外过拟合嫌疑:  {'是 [!] (存在方向反转或衰减>90%)' if fn.get('overfit_suspected') else '否 [OK]'}")
@@ -128,6 +137,9 @@ def compare_scorecards(sc_a: dict[str, Any], sc_b: dict[str, Any]) -> None:
     ]
 
     for label, val_a, val_b, lower_is_better, fmt_spec in metrics_to_comp:
+        if val_a is None or val_b is None:
+            print(f"  {label:<28} | {'N/A':<16} | {'N/A':<16} | {'N/A':<10}")
+            continue
         val_a_s = fmt_spec.format(val_a)
         val_b_s = fmt_spec.format(val_b)
         delta = val_b - val_a
@@ -178,7 +190,7 @@ def main() -> int:
                 continue
             sm = sc.get("summary", {})
             fn = sc.get("funnel", {})
-            print(f"{d.name:<14} | {sc.get('created_at','')[:16]:<16} | {sm.get('eval_throughput',0):.2f}/m   | {fn.get('unique_train_evaluated',0):<6} | {fn.get('candidate_stored',0):<6} | {fn.get('production_stored',0):<6} | {fn.get('gate_survival_pct',0):.1f}%")
+            print(f"{d.name:<14} | {sc.get('created_at','')[:16]:<16} | {sm.get('eval_throughput',0):.2f}/m   | {fn.get('unique_train_evaluated',0):<6} | {fn.get('candidate_stored',0):<6} | {fn.get('production_stored',0):<6} | {_pct_text(fn.get('gate_survival_pct'))}")
         return 0
 
     parser.print_help()
