@@ -27630,3 +27630,100 @@ funda=True 缓存不作保 / `board_filter` 不匹配不作保 / meta 无 parque
 [2025-01-01~2026-11-05] -> hit=False  （右端差 9 天 > 3）
 [2026-06-01~2026-11-24] -> hit=True
 ```
+
+
+## §70.189 引擎回测的「建仓方向」用被裁决窗口自己的 IC 符号挑，同一条记录的 val 段两个超额可能反号（缺陷 KR，2026-12-09 已修）
+
+### 一、病灶
+
+`submit.py` 两处一模一样的写法：
+
+```python
+ic_sign = 1 if float(metrics.get("ic") or 0.0) >= 0 else -1
+```
+
+`metrics` 来自 `_ingest_metrics_cached(stage_one_policy)`，而 `IngestPolicy.from_context`
+只塞了 `train_start` / `val_end` 两个字段，`eval_start` / `eval_end` 是**从它们派生的
+属性**（`alphaagent/factor/types.py:46-52`）⇒ 这份「合并窗口」= **train ∪ val**。
+
+四处错，按严重度：
+
+1. **val 段用含 val 自己的符号挑方向。** 引擎回测的窗口是 `ctx.val_start..ctx.val_end`，
+   它是 `train_start..val_end` 的**子区间** ⇒ 方向里含被裁决窗口的数据。符号不稳的因子
+   ——正是这道门该拦的那批——合并符号常由 val 段自己拉动，于是「事后最优方向」被当成
+   事先选定的方向，val 超额被系统性抬高。这是选符号（selection on sign），不是调参。
+2. **同一份 payload 里两个方向源。** 紧挨着的 `val_long_excess` 走的是
+   `dir_sign = 1 if float(metrics_train.get("ic") or 0.0) >= 0 else -1`（train 符号，
+   `submit.py:949`）。两者反号时，**同一条候选记录的 val 段会出现两个方向相反的「超额」**，
+   而上下游从不带方向标签，读的人分不出哪个才是因子真实方向（纪律 62 的同族）。
+3. **test 段与 val 段不是同一把尺子。** test 段的 `metrics` 不含 test 数据（无前视，
+   这点是干净的），但两段超额同表比「val 好 / test 差」时，差值里混着方向差异。
+4. **研究口径的同族第二处。** `plugins.py::topn_portfolio` 的
+   `direction = 1 if ic_mean >= 0 else -1`，`ic_mean` 取自 `context.daily_ic()`——
+   而 `EvaluationContext` 没有 train/val 概念（`evaluation/context.py` 全文 41 行，
+   字段只有 panel/factor/label/profile/factor_name/cache/transforms_applied/
+   label_holding_days）⇒ 插件拿到的 panel 就是**被报告的那个窗口**，同样是
+   「用答案挑答案」，且它所产出的 `annualized_excess_return` 是研究总结「年化超额」
+   那一列的规范来源（缺陷 DH）。
+
+### 二、取证：存量池 0/152，所以这是潜伏缺陷
+
+`artifacts/_tmp/probe_kr_sign.py`（只读 registry JSON，不加载面板、不跑引擎）读
+`candidate_main/mining_candidate_registry.json` 的 `metrics` 三列：
+
+```
+records=152 with_ic_and_train_ic=152 with_val_ic=152
+sign(pooled) != sign(train): 0/152
+sign(pooled) != sign(val):   0/152
+sign(train)  != sign(val):   0/152
+```
+
+⇒ **修前修后每一条候选的建仓方向都不变，净值逐位相同**。这条修复不产生任何读数变化，
+它的价值是「下一个符号不稳的池子不会静默拿到 val 的事后最优方向」。
+
+补充两点边界：①存量的 `metrics.engine_gate` 有 `excess_annual` 的**0 条**
+（`engine_gate` 落库是 2026-12 之后的事，见缺陷 DL），所以不能反过来用净值差验证；
+②符号一致本身也不是巧合——`train` 是 2020-01~2024-12 的 60 个月，`val` 是 24 个月，
+合并符号由 train 主导，`0/152` 正是「train 主导」的必然结果，**不能读成「这两个源等价」**。
+
+### 三、修复
+
+1. 新增 `submit.py::_gate_direction(metrics_train, metrics) -> (sign, source)`：
+   - 优先 `metrics_train["ic"]`，来源标 `train_ic`；
+   - train 缺失 / 非有限值时回落合并窗口，来源标 `pooled_ic`（**回落必须可见**，
+     不许冒充 train）；
+   - 都没有时 `(1, "default_positive")`；
+   - `nan` / `inf` / 非数值**不当 0.0**（0.0 会被判成正号，等于猜；AGENTS 红线 2）。
+2. 两处引擎调用点（val 段裁决、test 段诊断）改用它，方向来源只有一个。
+   `GATE_DIRECTION_SOURCE = "train_ic"` 是模块常量，改它 = 改口径。
+3. `ruler_extra["direction_source"]` 随读数落库（val 段与 test 段各一份），
+   `log_step("submit.engine_gate", ...)` 同时打印 `direction` / `direction_source`。
+   这样「这个 `excess_annual` 是朝哪个方向建的」变成可查询事实，而不是靠读代码猜。
+4. `plugins.topn_portfolio`：允许 `params["direction"]` 显式覆盖（有 train 窗口的链路
+   应当传），返回值新增 `direction_source`（`in_sample_ic` / `override`）与
+   `direction_ic`（只有 in-sample 时非空），错误分支 `_unavailable` 同带。
+   **这里不改读数**：研究总结那一列是存量 68,584 行记忆库的规范来源，动它要单独一轮
+   A/B（改默认前先记账），本次只让读数自证「方向是不是事后选的」。
+
+为什么不干脆改成「两个方向都报」：`engine_gate` 的 `passed` / `fail_reasons` 是单值，
+跑两遍会把一次裁决变成两次（成本和口径都翻倍），而 `direction_source` 已经足以让
+读的人知道该不该信这个符号。
+
+### 四、纪律
+
+- **88 被裁决的窗口不能进「怎么裁决」的输入。** 方向、阈值、分位、删留名单全算——
+  「用 val 自己的数据选 val 的方向」和「用 val 的净值设 val 的门槛」是同一类错误。
+- **89 同一份 payload 里同名量必须同源。** 一条记录里出现两处「val 段超额」时，
+  方向源必须是同一个；不同源就必须带标签（`direction_source`），否则两列不可同表。
+- **90 「随读数返回来源」优先于「改读数」。** 来源是零风险的信息增量（不改任何数字），
+  改读数要 A/B + 回退开关 + 基线重跑。存量口径缺标签时先补标签，再决定要不要动数。
+
+### 五、回归
+
+- `tests/test_gate_direction_source.py`（10 项）：train 符号覆盖合并符号（正/负）/
+  train 缺失回落且标 `pooled_ic` / 非有限值 `None`/`nan`/`inf`/字符串/对象一律穿透 /
+  两边都缺给显式默认 / `0.0` 走正号 / AST：`ic_sign` 只能由 `_gate_direction` 产出 /
+  两个 `run_engine_gate` 调用点都带 `direction=ic_sign` 与 `ruler_extra.direction_source`。
+- `tests/test_topn_portfolio_direction.py`（4 项）：正/负 in-sample 符号与 `direction_ic`
+  同号 / 显式 `direction` 覆盖后标 `override` 且 `direction_ic` 为空 /
+  成功返回字典也必须含三键（AST）。

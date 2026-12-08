@@ -352,7 +352,19 @@ def topn_portfolio(context: EvaluationContext, params: dict[str, Any]) -> dict[s
     start, end = str(dts.min().date()), str(dts.max().date())
     ic_series = context.daily_ic()
     ic_mean = float(np.nanmean(ic_series.to_numpy(dtype=float))) if ic_series.notna().any() else 0.0
-    direction = 1 if ic_mean >= 0 else -1
+    # 建仓方向（缺陷 KR，docs §70.189）：`EvaluationContext` 没有 train/val 概念，
+    # 这里拿到的 panel 就是**被报告的那个窗口** ⇒ 用窗口自身的 IC 符号挑方向是
+    # 「用答案挑答案」，符号不稳的因子会自动被打成正号（selecton-on-sign）。
+    # 本条不改读数，只做两件事：①允许调用方传 `direction`（有 train 窗口的链路
+    # 应当传，交付链路的 `_gate_direction` 就是它）②把**来源**随读数落盘，
+    # 让下游能分辨「这个 annualized_excess_return 是不是事后选过方向的」。
+    _dir_override = params.get("direction")
+    if _dir_override is None:
+        direction = 1 if ic_mean >= 0 else -1
+        direction_source = "in_sample_ic"
+    else:
+        direction = -1 if float(_dir_override) < 0 else 1
+        direction_source = "override"
     # direction 统一交给 engine_gate 处理（engine_gate.py scores * direction），
     # 此处不预乘，避免双重相乘。
     values = context.factor.to_numpy(dtype=np.float64)
@@ -386,6 +398,8 @@ def topn_portfolio(context: EvaluationContext, params: dict[str, Any]) -> dict[s
             "selection_pct": selection_pct,
             "top_n": top_n_fallback,
             "direction": direction,
+            "direction_source": direction_source,
+            "direction_ic": ic_mean if direction_source == "in_sample_ic" else None,
             "source": "core.engine",
             "window": {"start": start, "end": end},
             "available": False,
@@ -442,6 +456,8 @@ def topn_portfolio(context: EvaluationContext, params: dict[str, Any]) -> dict[s
         "selection_pct": selection_pct,
         "top_n": top_n_fallback,
         "direction": direction,
+        "direction_source": direction_source,
+        "direction_ic": ic_mean if direction_source == "in_sample_ic" else None,
         "headline_freq": headline_freq,
         "source": "core.engine",
         "window": {"start": start, "end": end},

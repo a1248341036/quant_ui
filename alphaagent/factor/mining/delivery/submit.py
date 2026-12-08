@@ -427,6 +427,41 @@ def _eg_metrics_patch(engine_gate_result: dict[str, Any] | None) -> dict[str, An
     }
 
 
+# 引擎回测的「方向」只有一个合法来源：**train 窗口**的 IC 符号（缺陷 KR，§70.189）。
+# 旧写法在一个候选的流程里取了两把尺子：val 段 engine_gate 用 train∪val 的**合并**
+# 符号（`stage_one_policy` 的 eval_start/eval_end 就是 train_start/val_end），
+# 而同一份 payload 里 `val_long_excess` 用的是 train 符号 ⇒ **同一条记录的 val 段
+# 两个「超额」可能按相反方向建仓**（纪律 62 的同族）：符号不稳定的因子——正是这道门
+# 该拦的那批——合并后仍可能翻成 val 段的事后最优方向，val 超额被系统性抬高。
+# 实测存量候选池 152 条 train / val / 全窗 IC **符号 0/152 反号** ⇒ 本条是潜伏缺陷，
+# 修前修后净值逐位相同；但每个新池都会重新抽一次符号，不能指望它一直不发作。
+GATE_DIRECTION_SOURCE = "train_ic"
+
+
+def _gate_direction(
+    metrics_train: dict[str, Any] | None, metrics: dict[str, Any] | None
+) -> tuple[int, str]:
+    """回测建仓方向：优先 train 窗口 IC 符号，缺失才回落到合并窗口并如实标注来源。
+
+    返回 ``(sign, source)``，``source`` 随 ``ruler_extra["direction_source"]`` 落库——
+    读数带着方向来源走，事后才能判断两条超额能不能同表比（纪律 73/79）。
+    """
+    for src, label in ((metrics_train, GATE_DIRECTION_SOURCE), (metrics, "pooled_ic")):
+        if not isinstance(src, dict):
+            continue
+        raw = src.get("ic")
+        if raw is None:
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(val):
+            continue
+        return (1 if val >= 0 else -1), label
+    return 1, "default_positive"
+
+
 def _stage_one_precheck_metrics(metrics_train: dict[str, Any]) -> dict[str, Any]:
     """stage_one 提前拒绝的落账指标：train 窗口指标 + 显式 ``train_*`` 扁平键。
 
@@ -1186,7 +1221,10 @@ class FactorSubmitService:
         engine_gate_result: dict[str, Any] | None = None
         if isinstance(engine_gate_cfg, dict) and engine_gate_cfg.get("enabled"):
             from alphaagent.factor.mining.engine_gate import run_engine_gate
-            ic_sign = 1 if float(metrics.get("ic") or 0.0) >= 0 else -1
+            # 方向来源 = train 窗口 IC（缺陷 KR，§70.189）：val 段是被裁决窗口，
+            # 用含它自己的合并符号挑方向等于用答案挑方向，且与同记录里的
+            # `val_long_excess`（train 符号）可能反号。
+            ic_sign, dir_source = _gate_direction(metrics_train, metrics)
             # 会话域回测：metric_values 与 session panel 行序一一对应（ST 已置 NaN，
             # 引擎不选入组合，与统计口径一致）。
             engine_gate_result = run_engine_gate(
@@ -1202,7 +1240,11 @@ class FactorSubmitService:
                 # 来自 _st_mask_values）；物化方式自 2026-12-05 起改回**全量口径**
                 # （§70），与全池脚本一致——两条链路的差从此只剩 st_mask 一项。
                 ruler_source="submit",
-                ruler_extra={"st_mask": True, "materialize": "full"},
+                ruler_extra={
+                    "st_mask": True,
+                    "materialize": "full",
+                    "direction_source": dir_source,
+                },
                 # 净值序列落盘（docs §42.4/§43 缺陷 BE，单因子链路实例）。
                 # 落盘约定对齐现有 candidate_main 布局：expressions/<name>.dsl 已经
                 # 是按因子名分文件，净值同样按名分文件；val/test 两段分目录——
@@ -1217,6 +1259,8 @@ class FactorSubmitService:
                 name,
                 passed=bool(engine_gate_result.get("passed")),
                 freq=chosen_freq,
+                direction=ic_sign,
+                direction_source=dir_source,
                 fail=engine_gate_result.get("fail_reasons") or None,
                 ms=_stage_ms(),
             )
@@ -1365,7 +1409,10 @@ class FactorSubmitService:
             try:
                 if isinstance(engine_gate_cfg, dict) and engine_gate_cfg.get("enabled"):
                     from alphaagent.factor.mining.engine_gate import run_engine_gate
-                    ic_sign = 1 if float(metrics.get("ic") or 0.0) >= 0 else -1
+                    # 与 val 段同源（缺陷 KR）：test 段虽然用合并符号也不含前视，
+                    # 但同一记录里两段超额必须同方向口径，否则「val 好 / test 差」
+                    # 里混着方向差异（纪律 62）。
+                    ic_sign, dir_source = _gate_direction(metrics_train, metrics)
                     test_gate = run_engine_gate(
                         panel,
                         metric_values,
@@ -1381,6 +1428,7 @@ class FactorSubmitService:
                             "st_mask": True,
                             "materialize": "full",
                             "segment": "test",
+                            "direction_source": dir_source,
                         },
                         nav_out_path=self.candidate_expr_dir.parent
                         / "nav"

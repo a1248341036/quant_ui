@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **232 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **233 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（27.6k 行，§1–§70.188）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（27.7k 行，§1–§70.189）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -265,6 +265,14 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   （`cnequity._cache_actual_range`）而不是 meta 声明值、`board_filter` 必须一致、无缓存失败关闭；
   请求区间取 `ctx.coverage_range()`（train ∪ val ∪ test），**别只用 `train_start`**——
   右端由 `resolved_test_end()` 每天在动。回归 `tests/test_promote_funda_cache_gate.py`。
+- **动「建仓方向」前（§70.189，缺陷 KR）**：方向是**裁决输入**，不能拿被裁决窗口自己的数据挑。
+  真源是 `submit.py::_gate_direction(metrics_train, metrics)`——优先 `metrics_train["ic"]`
+  （train 符号，来源 `train_ic`），train 缺或非有限值才回落合并窗口并标 `pooled_ic`，
+  两边都没有才 `default_positive`；`nan/inf/字符串` **不当 0.0**。来源随读数走：
+  `ruler_extra["direction_source"]`（val / test 各一份）+ `log_step` 的 `direction_source`。
+  研究口径 `plugins.topn_portfolio` 拿不到 train 窗口 ⇒ 标 `in_sample_ic` 并回传 `direction_ic`，
+  调用方可传 `params["direction"]` 显式覆盖（标 `override`）；**改它的默认值要单独 A/B**。
+  回归 `tests/test_gate_direction_source.py` / `tests/test_topn_portfolio_direction.py`。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /
