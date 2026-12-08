@@ -26180,3 +26180,79 @@ print(f"[perf] … 代码 {len(codes)} 只 · 面板 {n} 只 / {d0}~{d1} / adjfa
   `unbounded` 分支，每个调用点都必须回答「我要的是全量旧文件还是带窗口的湖」，并在注释里写明。
 - **91** 脚本类读数必须**随读数打印面板指纹**（来源 / 代码数 / 日期区间 / 关键列有无）——
   纪律 190 的脚本版。一份「年化 +X%」如果不带面板指纹，就无法判断能不能和页面读数同表。
+
+## §70.174 选出几只没人说：请求名数凑不满时两条链路都静默（缺陷 JY）
+
+「top_n=10」是**请求**名数，不是**实际**名数。可买集合在任何选股动作之前就已被四层收缩
+——`price_ceiling`（门禁默认 `GATE_PRICE_CEILING=10.0`，掩分数）→ `amount_q`（默认 0.2，
+掩流动性）→ 剔 ST（`BACKTEST_EXCLUDE_ST=True`）→ `SelectionPolicy.gate`——近期还有
+`industry_cap` 在选完之后再收口（FD）。收缩到位时当天的候选就只剩几只，于是引擎/名单
+**按剩下的几只等权建仓**，而两条链路都把这件事咽下去了：
+
+| 链路 | 修前形态 | 修前的可见信息 |
+|---|---|---|
+| 引擎现金支路（`use_cash=True`，页面与模拟盘走这条） | `build_targets(...)` 返回几名就按几名等权 | **零**：没有告警，结果里也没有名数可比 |
+| 名单链路（`core/engine/result.py::latest_signals`） | `top = cand.head(top_n)` | `caliber` 只有「剔掉几只」（`st_dropped`/`amount_q_dropped`/`price_ceiling_dropped`），**没有「请求几只 / 可买几只 / 实际给几只」** |
+
+这正是「效果太差」里最容易被误读的一类读数：用户把上界从 0 调到 10 元，看到的是
+**净值换了、名数没变**（页面上永远显示「top_n=10」），而真实发生的是「名数从 10 掉到 6」。
+名数直接决定单名权重、集中度与换手，它和「今天只有 6 只票」是两件事。权重支路那边早有
+`n_avail < min_cand` 的告警（缺陷 FX），**现金支路是漏掉的另一半**——而现金支路才是页面口径。
+
+**取证（真实面板 5217 只 / 2025-07-01~2026-06-30 / 周频 / 47 个调仓日 / 资本 10 万 /
+band 0.25 / buffer 0.5 / 剔 ST / 复权记账）**：
+
+| 臂 | 池 | `price_ceiling` / `amount_q` | `rebalance_days` | `thin_days` | 占比 | `min_selected` | `last_selected` |
+|---|---|---|---|---|---|---|---|
+| A | 全部A股 5249 | 10 / 0.2（门禁口径） | 47 | **0** | 0% | — | 10 |
+| B | 全部A股 5249 | 0 / 0 | 47 | 0 | 0% | — | 10 |
+| **C** | **科技TMT 89** | **10 / 0.2** | 47 | **39** | **82.98%** | **6** | **9** |
+| D | 科技TMT 89 | 0 / 0.2 | 47 | 0 | 0% | — | 10 |
+
+A/B 两臂 `thin_days=0`（宽池撑得住 top_n=10）但 `empty_days=4`（暖机段全池无有效分数，
+`cand=0` ⇒ 空仓）；**C 臂 47 个调仓日里 39 天凑不满（82.98%）、最差那天只选出 6 只**，
+而修前这条信息在页面上、在 result dict 里、在日志里**一个字都没有**。同窗口 C vs D
+（只改上界）年化 **+43.98% vs +113.89%**、超额 **−12.36% vs +30.18%**——量级之大说明
+「低价池语义」在这类 89 只窄池上已经不是微调，而是把组合换成了另一批票；
+用户必须能先看到「名数被压到 6~9」，才谈得上判断这个语义要不要。
+
+**修复（三处，一处也不能少）**：
+
+1. **引擎现金支路**（`core/engine/simulate.py`）：按**池大小 `K`** 用
+   `PortfolioBuilder.selection_count(K, top_n, count_mode, pct, min_positions, max_positions)`
+   算「请求名数」，逐调仓日统计 `rebalance_days` / `thin_days` / `min_selected_names` /
+   `last_selected_names`，并在**第一次**凑不满时打印一行可搜告警（口径值一并带上：
+   `price_ceiling` / `amount_q` / `industry_cap`）。结果字典新增 `name_shortfall` 画像。
+2. **名单链路**（`core/engine/result.py::latest_signals`）：`caliber` 新增三段名数
+   `requested_names` / `universe_names`（截面上有分数）/ `buyable_names`（过完掩码）/
+   `selected_names` + `name_shortfall`，并在 `selected < requested` 时打印同一族告警。
+   注意 `caliber_out.update(...)` 必须放在**算完名数之后**——字典浅拷贝快照写在前面会让
+   这三个键停在初始化值上（实测告警说 3 只、画像说 0 只，自相矛盾）。
+3. **结果透传**（`core/engine/result.py::_finalize_result`）：`name_shortfall` 随结果返回；
+   权重支路不统计 ⇒ `applied=False`（与「没有缺口」可区分，纪律 134）。
+
+**两处要不是踩过就会写错的地方**：
+
+- **请求名数不能用「当日可买候选数」算**：`selection_count` 末尾有
+  `min(candidate_count, count)`，而掩码在 `build_targets` 看到候选**之前**就把分数置 NaN 了
+  ⇒ 拿收缩后的候选数当分母，N 会被自动截到「凑得满」，缺口恒为 0（实测 4 只池 + 上界只剩
+  3 只 ⇒ 返回 3 而非 4）。必须按**池**算。
+- **`empty_days` 与 `thin_days` 必须分开**：0 仓不是「等权买了几只」，是暖机不足/全池无可买。
+
+**四条纪律**：
+
+- **92** 「请求 N」与「实际 N」是两个量，凡按实际名数等权建仓的地方都要把两个数一起报，
+  并给出分母（调仓日数），否则分不清「偶发一天」与「整段凑不满」。
+- **93** 用 `selection_count` 这类**自带截断**的算子反算「本应是多少」时，分母必须是
+  **上游未收缩**的量；用收缩后的量当分母 = 让截断把缺口吃掉。
+- **94** 统计「不够」时先分清「不够」有几种形态（0 / 少量 / 足额），合成一个计数器会让
+  告警措辞与事实相反。
+- **95** 画像字典（`caliber_out`）的写入时机要在**所有字段算完之后**；`update()` 是快照，
+  写早了就是一份自相矛盾的读数。
+
+回归 `tests/test_name_shortfall_visible.py`（9 项，含「不设上界必须静默」的阴性对照与
+「`caliber` 三阶名数」）；复现 `artifacts/_tmp/probe_jy_shortfall.py`（四臂，~3 分钟）。
+
+**有意不做的边界**：`latest_signals` 之外还有 ETF/基金腿的名单链路，它们的可买集合由
+资产类型决定（`price_ceiling` 恒传 0），名数缺口另有语义，未纳入本次画像；`scripts/selftest.py`
+一类脚手架也不接。

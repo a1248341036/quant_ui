@@ -133,6 +133,21 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     limit_up = prep["limit_up"]
     limit_down = prep["limit_down"]
     use_cash = prep["use_cash"]
+    # 缺陷 JY（§70.174）：现金支路「请求名数凑不满」的计数与留痕。权重支路在
+    # `n_avail < min_cand` 处已有一次告警（缺陷 FX），现金支路此前**完全没有**：
+    # `price_ceiling`（门禁默认 10 元）/ `amount_q`（默认 0.2）/ `industry_cap` /
+    # `SelectionPolicy.gate` 任一收缩都可能让当日可买候选少于 top_n，引擎按实际
+    # 名数建仓、读数看起来像「本来就要买 4 只」——名数掉一半而没人说一句话。
+    _name_shortfall = {
+        "requested_names": 0,
+        "thin_days": 0,
+        "empty_days": 0,
+        "thin_days_ratio": 0.0,
+        "min_selected_names": None,
+        "last_selected_names": 0,
+        "rebalance_days": 0,
+    }
+    _warned_name_shortfall = False
     # 基准口径（缺陷 EJ）：现金/整手支路的净值按 close 估值 ⇒ 基准默认收盘对收盘。
     # 权重连续支路按 o2o 复利，那里继续用 o2o 基准（同口径），不受本开关影响。
     _bench_close = str(getattr(cfg, "bench_basis_cash", "close") or "close").strip().lower() == "close"
@@ -142,6 +157,16 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     portfolio_builder = prep["portfolio_builder"]
     capital = prep["capital"]
     top_n = prep["top_n"]
+    # 「请求名数」= 池子满额时**本该**选出几只（缺陷 JY 的语义核心）。
+    # 必须按池大小 `K` 算，不能用「当日可买候选数」：`price_ceiling` / `amount_q` /
+    # 剔 ST 全都在 `build_targets` 看到候选之前就把分数置 NaN 了，候选数本身
+    # 已经被收缩过——拿它算 N 会得到「永远凑得满」（`selection_count` 末尾
+    # `min(candidate_count, count)` 会把这个缺口吃掉，实测 4 只池 + 上界只剩 3 只时
+    # 返回 3），这就是修前「名数掉一半却没人说话」的机关所在。
+    _req_names = int(PortfolioBuilder.selection_count(
+        int(K), int(top_n), selection_policy.count_mode, selection_policy.pct,
+        selection_policy.min_positions, selection_policy.max_positions))
+    _name_shortfall["requested_names"] = _req_names
     warmup_days = prep["warmup_days"]
     amount_q = prep["amount_q"]
     affordable = prep["affordable"]
@@ -365,6 +390,39 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                         targets = {k: v * _scale for k, v in targets.items()}
                     if chosen_list:
                         last_chosen = [codes_used[k] for k in chosen_list]
+
+                # 缺陷 JY（§70.174）：请求名数 vs 实际名数。**每个调仓日**都统计，
+                # 不只统计被收缩的那些天——只有同时给出分母才读得出「偶发一天」
+                # 与「整段凑不满」的区别（纪律 54：「有值」与「覆盖」分开报）。
+                _req = _req_names
+                _got = len(chosen_list)
+                _name_shortfall["rebalance_days"] += 1
+                _name_shortfall["last_selected_names"] = _got
+                if _req > 0 and _got < _req:
+                    if _got == 0:
+                        # 「一只都没买」与「只买到几只」是两件事：前者不是等权问题，
+                        # 是空仓/预热不足（因子暖机、全池停牌），混进 thin_days 会
+                        # 让「单名权重被抬高」这句话出现在一个 0 仓的组合上。
+                        _name_shortfall["empty_days"] += 1
+                    else:
+                        _name_shortfall["thin_days"] += 1
+                        _cur_min = _name_shortfall["min_selected_names"]
+                        _name_shortfall["min_selected_names"] = (
+                            _got if _cur_min is None else min(int(_cur_min), _got))
+                    if not _warned_name_shortfall:
+                        # 只报第一次，但读数（thin_days / min_selected_names）累计全程
+                        _warned_name_shortfall = True
+                        _pc_v = float(getattr(cfg, "price_ceiling", 0.0) or 0.0)
+                        _why = ("当日无一只有效候选 ⇒ 空仓一天"
+                                if _got == 0 else
+                                "按实际名数等权建仓，单名权重被抬高")
+                        print(
+                            f"警告: 现金支路可买候选 {len(cand)} 只 → 选出 {_got} 只 < "
+                            f"请求名数 {_req}（price_ceiling={_pc_v:g} / "
+                            f"amount_q={float(amount_q or 0.0):g} / industry_cap="
+                            f"{getattr(portfolio_builder, 'industry_cap', None)}）⇒ "
+                            f"{_why}（缺陷 JY）",
+                            file=sys.stderr)
 
                 # ── P1-2 No-Trade Band：权重偏离 ≤ band 则不调（沿用老持仓）──
                 band = float(getattr(cfg, "no_trade_band", 0.0) or 0.0)
@@ -822,8 +880,18 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                     f"要用总敞口请读 `gross_weight_history`（缺陷 GD）",
                     file=sys.stderr)
 
+    # 缺陷 JY（§70.174）：名数缺口画像随读数交出（纪律 190）。权重支路不统计
+    # （那条支路的名数不足由缺陷 FX 的告警 + `num_hold` 表达），`applied=False`
+    # 即「本支路没产出这个量」，与「没有缺口」明确区分（纪律 134）。
+    _name_shortfall["applied"] = bool(use_cash)
+    if _name_shortfall["rebalance_days"]:
+        _name_shortfall["thin_days_ratio"] = round(
+            _name_shortfall["thin_days"] / _name_shortfall["rebalance_days"], 4)
+
     return {
         "nav": nav, "bench": bench, "trades": trades,
+        # 缺陷 JY（§70.174）：请求名数 / 凑不满的天数 / 最差名数。
+        "name_shortfall": _name_shortfall,
         # 缺陷 HJ（§70.135）：第二套基准参照（候选池等权），供上层**并行**报出
         # 「全池超额」与「候选池超额」。两者都在，绝不由本层替调用方二选一。
         "bench_candidates": bench_cand,

@@ -272,6 +272,9 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         "pred_coverage": pred_coverage,
         # 缺陷 JA（§70.161）：最终分数矩阵的覆盖画像（占比 / 两端缺口 / 首个有效日）。
         "score_coverage": score_coverage,
+        # 缺陷 JY（§70.174）：名数缺口画像（请求名数 / 凑不满的天数 / 最差名数）。
+        # `None` = 本引擎版本没产出；`applied=False` = 该支路不统计。
+        "name_shortfall": sim.get("name_shortfall"),
     }
 
 
@@ -431,6 +434,15 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
         "price_ceiling": float(price_ceiling),
         "price_ceiling_applied": False,
         "price_ceiling_dropped": 0,
+        # 缺陷 JY（§70.174）：名数缺口画像。三个数一起才读得出口径：
+        # `universe_names`（有分数的票）→ `buyable_names`（过完 ST/流动性/价格上界/
+        # 可交易性之后）→ `selected_names`（实际给几只）。修前只有最后一档，
+        # 名单只有 4 只时读不出是「池里就 4 只有分数」还是「10 元上界把它削掉一半」。
+        "requested_names": int(top_n),
+        "universe_names": int(row.notna().sum()),
+        "buyable_names": 0,
+        "selected_names": 0,
+        "name_shortfall": 0,
     }
     if exclude_st:
         if "is_st" in sub.columns:
@@ -482,8 +494,9 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
                   f"（缺陷 JL）", file=sys.stderr)
         row = row.where(~_too_high)
 
-    if caliber_out is not None:
-        caliber_out.update(jb_caliber)
+    # 注意：`caliber_out` 的 update 必须放到**算完名数之后**（缺陷 JY）——`jb_caliber`
+    # 是字典、update 是浅拷贝快照；写在这里会让 `buyable_names`/`selected_names`/
+    # `name_shortfall` 三个键停在初始化值上，与告警行里的数字不一致。
 
     cand = row.dropna()
     valid = (am_row[cand.index].notna() & (turn_row[cand.index] > 0)
@@ -494,7 +507,24 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
     # 排序方向与取头尾必须自洽——修前 `sort_values(ascending=ascending)` 配
     # `tail() if not ascending`，买高类因子取到的是分数**最低**的 top_n（缺陷 FN）。
     cand = cand[valid].sort_values(ascending=ascending)
+    jb_caliber["buyable_names"] = int(cand.shape[0])
     top = cand.head(top_n)
+    # 缺陷 JY（§70.174）：请求 N 只却只给出几只，必须当场可见（纪律 79）。
+    # 修前 `head(top_n)` 在候选不足时静默返回短名单，页面/下单接口看到的是
+    # 「今天只有 4 只」——而调 `price_ceiling` / `amount_q` / 剔 ST 的后果就是名数，
+    # 名数变化本身又是仓位集中度与换手的直接原因，不能只在 caliber 里留个数字。
+    _sel_n = int(len(top))
+    jb_caliber["selected_names"] = _sel_n
+    jb_caliber["name_shortfall"] = int(max(0, int(top_n) - _sel_n))
+    if _sel_n < int(top_n) and jb_caliber["universe_names"] > 0:
+        print(
+            f"警告: 名单链路请求 {int(top_n)} 只 → 可买候选只有 {jb_caliber['buyable_names']} 只"
+            f"（有分数 {jb_caliber['universe_names']} 只，剔 ST {jb_caliber['st_dropped']} / "
+            f"流动性 {jb_caliber['amount_q_dropped']} / 价格上界 "
+            f"{jb_caliber['price_ceiling_dropped']} 只）⇒ 本次名单只有 {_sel_n} 只，"
+            f"单名权重被抬高（缺陷 JY）", file=sys.stderr)
+    if caliber_out is not None:
+        caliber_out.update(jb_caliber)
     if long_short:
         # 缺陷 FV：`short_n or top_n` 会把显式 `short_n=0`（不要空腿）抹成整条
         # top_n 空腿 —— 用户要的是纯多头，拿到的却是满额多空对冲。
