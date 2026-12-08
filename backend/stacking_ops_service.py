@@ -107,25 +107,59 @@ def _score_overview(score_df: pd.DataFrame) -> dict[str, Any]:
 
 
 def _latest_watchlist(score_df: pd.DataFrame, top_n: int = 10) -> dict[str, Any]:
-    """最新分数日的主板 top N 名单（可执行视角：价格 / 一手金额）。"""
+    """最新分数日的 top N 名单（可执行视角：可买集合 / 价格 / 一手金额）。
+
+    可买集合与生产名单同口径（缺陷 KO / docs §70.185）：修前这里只做
+    `sub[sub["code"].map(_is_mainboard)]` 再取名次——**不剔 ST、不剔停牌、不送 caliber**，
+    而生产推分 `predict_ml_composite._apply_st_mask` 恒剔 ST、回测引擎 GG 之后也剔 ST
+    ⇒ 同一批分数在运营总览页与实盘名单上是两个集合（纪律 76 的第四次命中）。
+    掩码走 `core.buyable.signal_universe_mask`（与 `/signals/alpha` 同一个构造点），
+    **掩码先于取前 N 名**（顺序不可交换，缺陷 KM）；板块/ST 口径取配置中心默认值，
+    **低价池的 `price_ceiling` 不在这里启用**（那是产品口径，不是可买性口径）。
+    """
+    from core.buyable import signal_universe_mask
+    from core import trading_config as tc
+
     df = score_df
     last = df["date"].max()
     sub = df[df["date"] == last].copy()
-    sub = sub[sub["code"].map(_is_mainboard)]
-    sub = sub.sort_values("score", ascending=False)
-    top = sub.head(top_n).copy()
+    sub = sub.drop_duplicates("code")
+    snap = pd.Series(sub["score"].to_numpy(float), index=pd.Index(sub["code"], name="code"))
+    # 排序在掩码之前，但两者都只是筛/排，互不影响；先排序可让掩码后仍按分数降序
+    snap = snap.sort_values(ascending=False)
+
+    close_map: pd.Series = pd.Series(dtype=float)
     try:
         from alphaagent.data.adapters.cnequity import load_panel_from_cne
 
         p = load_panel_from_cne(start=str(last.date()), end=str(last.date()),
                                 include_fundamentals=False)
         pday = p.xs(last, level="datetime")
-        prices = pd.Series(pday["close"].to_numpy(float),
-                           index=[_norm6(c) for c in pday.index])
-        prices = prices[~prices.index.duplicated()]
-        top = top.merge(prices.rename("close"), left_on="code", right_index=True, how="left")
-    except Exception:
-        top["close"] = float("nan")
+        pday = pday.copy()
+        pday.index = [_norm6(c) for c in pday.index]
+        pday = pday[~pday.index.duplicated()]
+        close_map = pd.Series(pday["close"].to_numpy(float), index=pday.index)
+        snap_panel = pday
+    except Exception:  # noqa: BLE001
+        snap_panel = None
+
+    masked, caliber = signal_universe_mask(
+        snap, snap_panel,
+        exclude_st=bool(tc.BACKTEST_EXCLUDE_ST),
+        boards=str(tc.GATE_BOARD),
+        price_ceiling=0.0,
+    )
+    pool_size = int(len(masked))
+    # 价格/一手金额是这份名单的执行含义所在：取不到就说出来，别让它静默变成 null
+    if snap_panel is None:
+        caliber["not_delivered"].append("close（面板加载失败：价格与一手金额缺）")
+    elif close_map.empty:
+        caliber["not_delivered"].append(
+            f"close（面板无 {last.date().isoformat()} 的收盘价：价格与一手金额缺）")
+    top = masked.head(top_n).rename("score").to_frame()
+    top.index.name = "code"
+    top = top.reset_index()
+    top["close"] = top["code"].map(close_map)
     top["lot_amount"] = (top["close"] * 100).round(0)
     top["affordable_700"] = top["close"].apply(
         lambda c: bool(pd.notna(c) and c * 100 <= 700)
@@ -141,9 +175,11 @@ def _latest_watchlist(score_df: pd.DataFrame, top_n: int = 10) -> dict[str, Any]
     return {
         "exists": True,
         "score_date": last.date().isoformat(),
-        "pool_size": int(len(sub)),
+        "pool_size": pool_size,
         "items": rows,
         "total_lot_amount": float(top["lot_amount"].fillna(0).sum()),
+        # 缺陷 KO：可买集合的口径随读数返回（纪律 79），否则「名次」无法复核
+        "caliber": caliber,
     }
 
 

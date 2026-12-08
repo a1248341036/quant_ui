@@ -2483,110 +2483,15 @@ def signal_orders(req: SignalOrderRequest):
     }
 
 
-# ── 实时信号页的可买集合（缺陷 KM / §70.183）───────────────────────────────
+# ── 实时信号页的可买集合（缺陷 KM / §70.183；单一实现已收口到 core/buyable.py，缺陷 KO）──
 # 修前 `alpha_signals` 只做 `raw.dropna().sort_values()[:top_n]`：**先取前 N 名、
 # 再没有任何掩码**。而生产推分 `predict_ml_composite` 是「先剔 ST + 限板块 + 低价池，
 # 再取名次」⇒ 同一批分数在信号页与实盘名单上是两个集合（纪律 76 的第三次命中）。
-# 这里把「掩码 → 再取 top_n」这一步抽成单一实现，顺序不可交换：先取 N 再掩码
-# 会让「剔掉的名字」永久吃掉名次（产出 7 只算 10 只的仓位）。
-_SIGNAL_DROP_KEYS: tuple[str, ...] = ("st", "board", "halted", "price")
+# 掩码实现已抽到 `core.buyable`（缺陷 KO 发现运营总览页 `_latest_watchlist` 又写了一份只掩板块的弱版本，
+# 且不剔 ST / 不剔停牌 / 不送 caliber）；本模块保留同名别名，一个构造点、两个调用方。
+from core.buyable import SIGNAL_DROP_KEYS as _SIGNAL_DROP_KEYS  # noqa: F401  (回归测试读取)
+from core.buyable import signal_universe_mask as _signal_universe_mask  # noqa: F401
 
-
-def _signal_universe_mask(
-    snap: pd.Series,
-    snap_panel: pd.DataFrame,
-    *,
-    exclude_st: bool = True,
-    boards: str = "main",
-    price_ceiling: float = 0.0,
-) -> tuple[pd.Series, dict]:
-    """把某一交易日的因子截面收窄到「生产口径买得到」的名字。
-
-    Parameters
-    ----------
-    snap
-        `index` 是代码（`000001.SZ` / `600519.SH` 均可）、值是因子分的当日截面。
-    snap_panel
-        同一交易日的面板截面（`index` 与 `snap` 同一套代码），只用三列：
-        `is_st` / `is_trade` / `close`；缺列即视为「做不到」，写进 `not_delivered`。
-    exclude_st
-        剔除 ST（与 `predict_ml_composite._apply_st_mask` 同语义：**移除**而非打标）。
-    boards
-        板块口径，交 `core.boards.resolve_boards` 解析（`main` / `main_chinext` / `all`）。
-        非法值直接抛 `ValueError`——静默退回全板池就是这个缺陷的成因（纪律 78）。
-    price_ceiling
-        价格上界（元），`0` = 不启用。**只有低价池产品该传**（`GATE_PRICE_CEILING=10`
-        是「低价池」的口径，不是「可买性」的口径），默认关闭避免把产品口径混进信号页。
-
-    Returns
-    -------
-    (masked_snap, caliber)
-        `masked_snap` 保持原排序；`caliber` 是「这次读数被改了什么」的披露体
-        （纪律 79）：每个开关的取值、剔除个数、以及做不到的项。
-    """
-    from core import boards as boards_mod
-
-    idx = snap.index
-    keep = np.ones(len(idx), dtype=bool)
-    dropped = {k: 0 for k in _SIGNAL_DROP_KEYS}
-    not_delivered: list[str] = []
-
-    def _col(name: str) -> pd.Series | None:
-        if snap_panel is None or name not in getattr(snap_panel, "columns", ()):
-            return None
-        col = pd.to_numeric(snap_panel[name], errors="coerce")
-        # 同一套代码集合：面板截面按 snap.index 取齐；缺格按「无信息」处理（下方各自定）
-        return col.reindex(idx)
-
-    if exclude_st:
-        st = _col("is_st")
-        if st is None:
-            not_delivered.append("exclude_st（面板无 is_st 列）")
-        else:
-            # 缺格按非 ST 处理并计数披露：NaN 不等于 ST，静默当真会把名字全删掉
-            hit = (st.fillna(0.0) > 0.5).to_numpy()
-            dropped["st"] = int(hit.sum())
-            keep &= ~hit
-        st_nan = None if st is None else int(st.isna().sum())
-        if st_nan:
-            not_delivered.append(f"exclude_st（is_st 缺格 {st_nan} 行按非 ST 处理）")
-
-    trade = _col("is_trade")
-    if trade is None:
-        not_delivered.append("halted（面板无 is_trade 列）")
-    else:
-        hit = (trade.fillna(1.0) < 0.5).to_numpy()
-        dropped["halted"] = int(hit.sum())
-        keep &= ~hit
-
-    allowed = boards_mod.resolve_boards(boards)
-    off_board = np.array(
-        [not boards_mod.in_boards(c, allowed) for c in idx], dtype=bool)
-    dropped["board"] = int(off_board.sum())
-    keep &= ~off_board
-
-    ceiling = float(price_ceiling or 0.0)
-    if ceiling > 0.0:
-        px = _col("close")
-        if px is None:
-            not_delivered.append("price_ceiling（面板无 close 列）")
-        else:
-            hit = (px > ceiling).fillna(False).to_numpy()
-            dropped["price"] = int(hit.sum())
-            keep &= ~hit
-
-    caliber = {
-        "universe": "signal",
-        "exclude_st": bool(exclude_st),
-        "boards": list(allowed),
-        "board": str(boards),
-        "price_ceiling": ceiling,
-        "n_raw": int(len(idx)),
-        "n_kept": int(keep.sum()),
-        "dropped": {k: int(v) for k, v in dropped.items()},
-        "not_delivered": not_delivered,
-    }
-    return snap[keep], caliber
 
 
 @router.get("/signals/alpha")
