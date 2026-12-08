@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **269 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **271 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.5k 行，§1–§70.225）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.7k 行，§1–§70.227）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -537,12 +537,44 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   带宽不得 ≥ 值域宽，否则该栏结构上不可能被判成变化（1.5 vs 1.0）。**纪律 262**：
   **`det: True` 的栏必须真能被判定**——给每个可判定栏配一条「满幅变化（`0 ↔ 1`）能被计数吗」
   的最小用例；普查时「0 格被判成变化」不等于「数据没差异」（本次 15,045 对差一半以上）。
-  **同族待办**（本节未修，写侧假分母）：`extended_metrics` 的
-  `total_evals = max(1, len(eval_attempts))` 与 `struct_variety` 的 `max(1, unique_expr_count)`
-  ⇒ 一次评估都没发生也印 `effective_novelty_rate / prediction_coverage / structure_variety /
-  no_interaction_rate = 0.0`（纪律 248/254）。
+  **同族已处置**（写侧假分母，见下一条 §70.226）。
   复现 `testtmp/mo4_probe.py` / `mo5_probe.py` / `mo6_probe.py`；
   回归 `tests/test_bench_rate_metric_band_domain.py`（**17 项**）+ 相关 2 文件共 **103 项**。
+- **一次评估都没发生的 run 也在报「100% 重复」：写侧用 `max(1, 母体)` 造分母（§70.226，缺陷 MP）**：
+  `extended_metrics` 的 `total_evals = max(1, len(eval_attempts))`、`struct_variety` 的
+  `max(1, unique_expr_count)`、`fam_conc` 的 `else 0.0`，加上 `rep_attempt = 1.0 - eff_novelty`
+  继承出来的假 0 ⇒ **空母体也算得出率**。263 份 scorecard 里 **84 份（31.9%）`n_eval==0`**
+  （`n_eval==1` 是 0 份 ⇒ 分词边界干净），这 84 份**六栏全部印假值**（逐列 84/84）：
+  `effective_novelty_rate 0.0` / **`repeat_attempt_rate 1.0`** / `structure_variety 0.0` /
+  `prediction_coverage 0.0` / `no_interaction_rate 0.0` / `family_concentration 0.0`。
+  最贵的是第二栏：它是 `det: True` **且** `higher_is_better: False` ⇒ 凭空出现的 `1.0` 直接
+  投一票「退步」并把总评推向 `REGRESSED`——**「这个 run 什么都没干」被读成「它退步了」**。
+  六列的众数就是假行（`0`×84 / `1`×84）⇒ 去掉假行才第一次看见真实分布。
+  **处置**：分母回到 `len(eval_attempts)`；局部 `_rate(num, den)`（`den` 为 0 ⇒ `None`）统一
+  六处除法；`rep_attempt` 只在 `eff_novelty is not None` 时算；母体随读数走
+  （`exploration.eval_attempts_n / unique_expr_n / fingerprint_n`、
+  `process.prediction_checked_n / prediction_eval_n`）；读侧两处假零一并改
+  （`ledger.py` 的 `, 0.0` 默认、`scripts/bench.py` 的 `or 0.0`）。**母体非空时六栏取值一字未改**。
+  读侧已 Null-safe（`backend` 四个聚合先 `is not None` 过滤 ⇒ 中位数不再被 84 个假 0 拉低；
+  前端 `MetricsPanel.vue` 三处 `!= null ? … : '-'`；`trend.py` Δ 两侧有值才算）
+  ⇒ 「中位数被假零拉低」这一格顺带修好。存量 306 份不回填、行为边界 2026-12-11 跨界不可同表；
+  只动报表层 ⇒ §70.62 四窗基线不用重跑。**纪律 263**：**分母为 0 是有信息的状态，不是待填的
+  坑**——`max(1, 分母)` / `if 分母 else 0.0` 出现就地改 `None` + 母体计数；**纪律 264**：
+  **修「假零」必须同时清点它的读侧兄弟**——写侧给 `None` 之后，读侧 `or 0.0` 会把它变回 0，
+  等于把假零挪个位置（纪律 248）。复现 `testtmp/mp1_probe.py`；
+  回归 `tests/test_bench_fake_denominator_mother_population.py`（**15 项**）+ 相关 8 文件共 **211 项**。
+- **台账是 CSV：`bench ls` 把每一行都印成缺值（§70.227，缺陷 MQ）**：`load_ledger()` 走
+  `csv.DictReader` ⇒ **每个单元格都是 `str`**（`"0.9577"`、`"0.0"`、空串＝缺值），而 `cmd_ls`
+  两列守卫写的是 `isinstance(v, (int, float))` ⇒ 数值串全落 `else "—"` ⇒ 真实台账
+  `artifacts/alphaagent/bench/ledger.csv` **8/8 行两列全印 `—`**（探针
+  `testtmp/mp2_ledger_probe.py` 驱动同一个 `cmd_ls`），读起来像「每个 run 都一次没测过」。
+  同一处还给 §70.221（MK）加的 `stage_one_yield_pct` 守卫判了死刑：**从落地那天起恒印 `—`**
+  （纪律 255 的又一次命中）。**处置**：模块级 `_cell_num(v)`（`None`/bool ⇒ `None`、数值直转、
+  字符串 `strip()` 后试 `float()`、空串与非数值串 ⇒ `None`），两处改走它，`--csv` 分支原样透传。
+  **纪律 265**：**序列化边界会改类型，缺值守卫必须按值判**——`isinstance(v,(int,float))` 在
+  CSV/JSON/HTTP 边界上是「永远缺值」，`or 0.0` 是「永远有值」，方向相反、同属假读数；
+  清点口径：凡 `load_*` 返回 `dict[str,str]` 的地方逐个看守卫写的是类型还是值。
+  回归 `tests/test_bench_ledger_cell_parse.py`（**12 项**）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

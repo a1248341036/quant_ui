@@ -31463,7 +31463,7 @@ if is_pp:
 `prediction_coverage = 0.0`、`structure_variety = 0.0`、`no_interaction_rate = 0.0` 全部印成
 「发生了且为零」）、`family_concentration` 的同一个分母、`struct_variety` 的
 `max(1, unique_expr_count)`。按纪律 248/254 应改 `None` + 母体标签；本节只修**读侧的量纲**，
-写侧假分母另行处置（存量不可回填）。
+写侧假分母另行处置（存量不可回填）。——**已由 §70.226 处置。**
 
 **复现**：`testtmp/mo4_probe.py`（`is_pp` 键值域普查 + `|Δ|>1.5` 计数 + 极端例）、
 `testtmp/mo5_probe.py`（口径可比对内的逐格/总评迁移）、`testtmp/mo6_probe.py`
@@ -31474,3 +31474,185 @@ if is_pp:
 两栏取值网格的反对称穷举、百分点栏 1.4pp/1.6pp 边界原样、一页报告的行与总评端到端跟着变）；
 连同 `tests/test_bench_compare_band_symmetry.py` / `test_bench_metric_readability.py` 共
 **103 项**全绿。
+
+---
+
+## §70.226 一次评估都没发生的 run 也在报「100% 重复」：写侧用 `max(1, 母体)` 造分母（缺陷 MP，2026-12-11 已修）
+
+§70.225 的第八节把这条明确留作下一轮：`extended_metrics` 的事件循环里，六个「率」的分母
+被 `max(1, …)` 兜住 ⇒ **空母体也能算出率**。本节处置它。
+
+### 一、症状
+
+一份「只有 `submit_factor`、一次 `evaluate_factor` 都没发生」的 scorecard 会印出：
+
+| 栏 | 修前读数 | 人话读法 | `METRIC_SPECS` |
+|---|---|---|---|
+| `effective_novelty_rate` | `0.0` | 一个新颖式都没有 | `det: True`, 越高越好 |
+| `repeat_attempt_rate` | `1.0` | **100% 都在重复尝试** | `det: True`, 越低越好 |
+| `structure_variety` | `0.0` | 结构多样性为零 | `det: True`, 越高越好 |
+| `prediction_coverage` | `0.0` | 一次都没对账 | `det: True`, 越高越好 |
+| `no_interaction_rate` | `0.0` | 从没用过交互结构 | 展示栏（不在 specs） |
+| `family_concentration` | `0.0` | 家族集中度为零 | 展示栏（不在 specs） |
+
+最贵的是第二行：它同时是 `det: True` **且** `higher_is_better: False` ⇒ 这个凭空出现的 `1.0`
+会被 `compare_scorecards` 计进「变坏」一票，并且把「总评」往 `REGRESSED` 推。也就是说
+**「这个 run 什么都没干」在报表里变成「它退步了」**。
+
+### 二、实证（263 份带 `run_meta.json` 的 `scorecard.json`）
+
+| 量 | 读数 |
+|---|---|
+| 可用 scorecard | **263** 份（含 `run_meta.json`；全量 306 份）|
+| 轨迹里 `evaluate_factor`/`eval_on_train_set` 结果数 `n_eval == 0` | **84 份（31.9%）** |
+| `n_eval >= 2` | 179 份 |
+| `n_eval == 1` | **0 份**（⇒ 分词边界干净：这不是「样本太少」，就是母体为空） |
+| 解析失败 | 0 |
+| 上述 84 份里六栏全印假值 | **84/84**（逐列独立计数，均为 84） |
+
+全语料分布（括号＝该列的众数值与份数）：
+`effective_novelty_rate` 163 个不同值（`0`×**84**、`1`×10、`0.9505`×2）；
+`repeat_attempt_rate` 163 个不同值（`1`×**84**、`0`×10）；
+`structure_variety` 164 个（`0`×**84**、`1`×5、`0.875`×4）；
+`no_interaction_rate` 168 个（`0`×**90**）；
+`family_concentration` 172 个（`0`×**84**）；
+`prediction_coverage` 79 个（`1`×88、`0`×**84**）。
+
+**众数就是假行**：三列的众数 `0` 恰好是那 84 份零母体 run 贡献的，`repeat_attempt_rate` 的
+众数 `1` 同样。⇒ 去掉假行之后，这几列的真实分布形状才第一次可见。
+
+### 三、根因
+
+`alphaagent/factor/mining/bench/extended_metrics.py`：
+
+1. `total_evals = max(1, len(eval_attempts))`——用 1 顶替空母体。于是一条 trace 里没有任何
+   评估结果时，`eff_novelty = 0/1 = 0.0`、`fam_conc = 0/1 = 0.0`、`no_interaction_rate = 0/1`
+   、`pred_coverage = 0/1` 全部「算得出来」；
+2. `rep_attempt = 1.0 - eff_novelty` ⇒ **继承**那个假的 0，得到最刺眼的 1.0；
+3. `struct_variety = len(unique_fingerprints) / max(1, unique_expr_count)`——第二处同类兜底
+   （分母空 → 1）；
+4. `fam_conc = … if family_counts else 0.0`——第三处：`else 0.0` 是同一个病的另一种写法。
+
+四处都是纪律 254 点名过的形状（`max(1, X)` / `else 0.0` / `or 0.0` / `else 1.0`），而 §70.221 /
+§70.222 只修了 `funnel` 与 `summary` 两个块，`exploration` / `process` 这两块没进那份清单
+（纪律 248 说的「N 个出口」正是这个意思）。
+
+第二现场（读侧也有一份假零）：`ledger.py` 的 `hl.get("effective_novelty_rate", 0.0)` 会把
+`None` 落成 CSV 里的 `0.0`；`scripts/bench.py` 的 `float(r.get(...) or 0.0)` 会把缺值印成
+`0.00`。两处虽是读侧，但都是**写**一个 0 出去（CSV / 屏幕），同族一起修。
+
+### 四、处置
+
+1. **分母回到真实母体**：`total_evals = len(eval_attempts)`，删掉 `max(1, ·)`。
+2. 新增局部 `_rate(num, den)`：`round(num / den, 4) if den else None`，六处除法统一走它
+   （`eff_novelty` / `fam_conc` / `struct_variety` / `no_interaction_rate` / `pred_coverage`）；
+   `rep_attempt` 只在 `eff_novelty is not None` 时算 `1 - eff_novelty`。
+3. **母体随读数走**（纪律 222/251）：`exploration` 新增 `eval_attempts_n` / `unique_expr_n` /
+   `fingerprint_n`，`process` 新增 `prediction_checked_n` / `prediction_eval_n`
+   （计数单位分别是「评估次数」与「表达式数」，写在注释里，别让读表的人猜）。
+4. `family_concentration` 的 `else 0.0` 改 `else None`。
+5. 读侧两处假零一并改：`ledger.py` 去掉 `, 0.0` 默认（CSV 空单元格＝缺值）；
+   `scripts/bench.py` 缺值印 `—`。
+
+**数值不变性**：母体非空时这六栏的取值**一字未改**（只换了「分母为 0 时怎么办」这一支），
+回归里用 2 次不同表达式（`eff=1.0` / `rep=0.0`）、2 次同表达式（`0.5/0.5`）、
+3 次同表达式（`structure_variety=1.0`，分母是表达式数不是评估次数）三组钉住。
+
+**读侧已经 Null-safe，不必再改**：`backend/routers/alphaagent.py` 的
+`median_effective_novelty_rate` / `mean_prediction_coverage` 等四个聚合都在
+`is not None` 过滤后才算中位数/均值（⇒ 顺带修好了「中位数被 84 个假 0 拉低」）；
+前端 `MetricsPanel.vue` 三个位置都是 `!= null ? … : '-'`；`trend.py` 的 Δ 也在两侧都有值时才算。
+`_extract_metric` 对 `None` 返回 `None` ⇒ 该格不判、不投票。
+
+### 五、为什么不靠「`or 0.0` 兜底 + 读侧解释」
+
+因为这六栏里有四栏是 `det: True`。可判定栏的读数是**投票**，不是注释：
+一个「没测过」被写成 `0.0` 或 `1.0`，就会在这次对比里投出一票「变好」/「变坏」。
+`0` 在率上从来不是中性值——`effective_novelty_rate=0` 是「零新颖」这个强断言，
+`repeat_attempt_rate=1` 是更强的断言。缺值只能表达成缺值（`None` + 母体），
+读侧再用 `—` / `N/A` / 跳过该格去承接。兜底**不许改变可测性**（纪律 254）。
+
+### 六、边界
+
+- **行为边界 2026-12-11**：这六栏的取值、以及由它们参与的一切判定/计数/总评，跨此不可同表。
+- **存量 306 份不回填**：假值就在 scorecard 里，轨迹能重算但没有回填计划；历史报告文本也不会
+  自动更新。与 §70.222/§70.223/§70.224/§70.225 的态度一致。
+- 只动写侧报表层（`extended_metrics` / `ledger` / `bench.py` 显示）＋方法论未变 ⇒
+  **§70.62 四窗基线不用重跑**（`no_trade_band` / `buffer_ratio` / 引擎口径都没碰）。
+- 影响面：`family_concentration` / `no_interaction_rate` 不在 `METRIC_SPECS` 里，它们变 `None`
+  只影响 scorecard 消费面（前端展示、导出），不影响对比计数。
+
+### 七、纪律
+
+**纪律 263**：**分母为 0 是一个有信息的状态，不是待填的坑**——凡代码里出现
+`max(1, 分母)` / `if 分母 else 0.0` / `if 分母 else 1.0`，就地改成 `None` + 母体计数，
+并补一条「母体为空」的用例。「空母体也算得出率」本身就是可测性被抹掉的指纹。
+
+**纪律 264**：**修「假零」必须同时清点它的读侧兄弟**——本次 `extended_metrics` 造出 `None`
+之后，`ledger.py` 的 `, 0.0` 与 `bench.py` 的 `or 0.0` 会把它重新变成 0，
+等于把假零挪了个位置（纪律 248）。清点口径：grep 该键名，逐个看「谁在给它补默认值」。
+
+### 八、复现与回归
+
+**复现**：`testtmp/mp1_probe.py`（263 份 scorecard × trace 的 `n_eval` 普查：84 份零母体、
+六栏 84/84 假值、六列众数分布）。
+**回归**：`tests/test_bench_fake_denominator_mother_population.py`（**15 项**：零母体六栏
+全 `None` + 四个母体计数为 0、`repeat_attempt_rate` 既不是 `1.0` 也不是 `0.0`、
+2 次不同表达式 `1.0/0.0`、2 次同表达式 `0.5/0.5`、3 次同表达式 `structure_variety=1.0`、
+`no_interaction_rate` 的母体是评估次数、真 0（无 prediction 的评估）/真 1（有 prediction）
+仍是数字、`_extract_metric` 保留 `None`、缺口径的一侧不进计数、假 `1.0` 不再被算成退步、
+`repeat_attempt_rate` 的 `det`/方向形状不变）；连同 `tests/test_bench.py` 等 8 个文件共
+**211 项**全绿。
+
+---
+
+## §70.227 台账是 CSV：`bench ls` 把每一行都印成缺值（缺陷 MQ，2026-12-11 已修）
+
+### 一、症状
+
+`python scripts/bench.py ls` 在真实台账上，**两列都是 `—`**：
+
+```
+  评测时间              Run ID                      Commit    海选过线率    有效新颖率    总评
+  2026-09-27 11:13  20260927_190638_bench_d074  d0748ae3  —            —           INVALID_CONFIG_MISMATCH
+```
+
+而 `ledger.csv` 里明明写着 `0.0` 与 `0.9577`。读起来像「每个 run 都一次没测过」。
+
+### 二、实证（真实台账 `artifacts/alphaagent/bench/ledger.csv`，8 行）
+
+`load_ledger()` 走 `csv.DictReader` ⇒ 交回来的**每个值都是 `str`**
+（实测 20 个字段全 `str`，含 `"0.9577"`、`"0.0"`、空串）。`cmd_ls` 的两列守卫写的是
+`isinstance(v, (int, float))` ⇒ 数值串一律落到 `else "—"` ⇒ **8/8 行两列全印 `—`**
+（探针 `testtmp/mp2_ledger_probe.py` 直接驱动 `cmd_ls`，修前输出 8/8 行 `—`）。
+修后同一份台账：`0.0%` / `0.96`、`0.0%` / `0.94` …… `RUN_FAILED` 那行 `0.00`（历史值）都在。
+
+### 三、根因
+
+序列化边界改了类型，而缺值守卫按**类型**判、不按**值**判。同一个 `0.9577` 在内存里是
+`float`（scorecard 直读路径），过一趟 CSV 就变 `str`，守卫于是把它当成「读不出来」。
+这不是 §70.226 引入的：`stage_one_yield_pct` 的 `—` 守卫是 §70.221（MK）加的，
+**从落地那天起在真实台账上就恒印 `—`**（纪律 255 的又一次命中：文档写「缺值印 `—`」，
+而实际行为是「什么都印 `—`」）。
+
+### 四、处置
+
+`scripts/bench.py` 新增模块级 `_cell_num(v) -> float | None`：`None`/bool ⇒ `None`、
+数值直接 `float()`、字符串 `strip()` 后尝试 `float()`、空串与非数值串 ⇒ `None`。
+`海选过线率` 与 `有效新颖率` 两处改走它，缺值才印 `—`。
+`--csv` 分支原样透传（它本就是机读出口）。
+
+### 五、纪律
+
+**纪律 265**：**序列化边界会改类型，缺值守卫必须按值判**——`isinstance(v, (int, float))`
+在 CSV/JSON/HTTP 边界上是「永远缺值」，而 `or 0.0` 是「永远有值」，两种都是假读数，
+方向相反。守卫要写成「能不能解析成一个数」，不是「它现在是不是数」。清点口径：
+凡 `load_*` 返回 `dict[str, str]` 的地方（CSV/环境变量/表单），逐个看守卫写的是类型还是值。
+
+### 六、复现与回归
+
+**复现**：`testtmp/mp2_ledger_probe.py`（把 `ledger.LEDGER_CSV` 指向共享工作区的真实台账，
+跑同一个 `cmd_ls`，修前 8/8 行 `—`、修后真实数字）。
+**回归**：`tests/test_bench_ledger_cell_parse.py`（**12 项**：`_cell_num` 的 8 种输入、
+`cmd_ls` 对真实形状的行印 `0.96` / `0.0%`、真缺值印 `—`、键完全缺失不抛、
+真 0 与缺值在同一张表里可区分）。
