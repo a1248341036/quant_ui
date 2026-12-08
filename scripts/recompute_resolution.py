@@ -55,20 +55,41 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-TRADING_DAYS_PER_YEAR = 244.0
-#: 口径门要的两个键：基准估值边界（o2o / c2c）与是否复权。
-#: 两者都改「超额序列是什么」，缺任一个就不是同一个被检验量。
-CALIBER_KEYS: tuple[str, ...] = ("bench_basis_cash", "adjust_corporate_actions")
+#: 一年交易日数。**唯一真源**是 `alphaagent.factor.stacking.resolution`
+#: （缺陷 LH，§70.204）：本脚本过去自己写一份 `244.0`，与 `resolution.py` 那份是两份
+#: 常量，任何一边改（例如改成 252）都会让「同一个 z」在两个工具里差 1.6%。
+try:  # 判读线唯一真源
+    from alphaagent.factor.stacking.resolution import MIN_ABS_Z, TRADING_DAYS_PER_YEAR
+except Exception:  # pragma: no cover - 极端情况下退回同值常量并可见告警
+    MIN_ABS_Z = 2.0
+    TRADING_DAYS_PER_YEAR = 244.0
+    print("[warn] 读不到 resolution 的 MIN_ABS_Z / TRADING_DAYS_PER_YEAR，退回 2.0 / 244.0"
+          "（纪律㉞：判读线与年化分母必须单源）", file=sys.stderr)
+
+#: 口径门要的键：基准估值边界（o2o / c2c）与是否复权。两者都改「超额序列是什么」，
+#: 缺任一个就不是同一个被检验量。真源在 `alphaagent.factor.stacking.caliber`
+#: （缺陷 LH，§70.204）——本脚本过去自己写一份同名元组，与 `admit_ml_runs.py` 那份
+#: 是两份手写清单。import 失败时退回同值元组并可见告警（这条脚本必须能独立跑）。
+try:
+    from alphaagent.factor.stacking.caliber import ENGINE_CALIBER_KEYS, engine_caliber
+except Exception:  # pragma: no cover - 极端情况下退回同值清单并可见告警
+    ENGINE_CALIBER_KEYS = ("adjust_corporate_actions", "bench_basis_cash")
+
+    def engine_caliber(rep: dict[str, Any] | None, **_kw: Any) -> dict[str, Any]:
+        ruler = ((rep or {}).get("gate") or {}).get("ruler") or {}
+        missing = [k for k in ENGINE_CALIBER_KEYS if ruler.get(k) is None]
+        out = {k: ruler[k] for k in ENGINE_CALIBER_KEYS if ruler.get(k) is not None}
+        out.update({"labeled": not missing, "missing": missing})
+        return out
+
+    print("[warn] 读不到 alphaagent.factor.stacking.caliber，退回本地口径清单"
+          "（纪律 206：口径判定必须单源）", file=sys.stderr)
+
+CALIBER_KEYS: tuple[str, ...] = ENGINE_CALIBER_KEYS
 #: 有效点下限（少于此数 σ 与 z 都没有意义，与 `excess_sigma_ann` 的退化线同向）
 MIN_POINTS = 30
 #: 基准是 0/负/非有限时被剔除的日占比告警线
 MAX_DROPPED_RATIO = 0.10
-
-try:  # 判读线唯一真源
-    from alphaagent.factor.stacking.resolution import MIN_ABS_Z
-except Exception:  # pragma: no cover - 极端情况下退回同值常量并可见告警
-    MIN_ABS_Z = 2.0
-    print("[warn] 读不到 resolution.MIN_ABS_Z，退回 2.0（纪律㉞：判读线必须单源）", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- #
@@ -135,11 +156,15 @@ def load_report(run_dir: Path) -> dict[str, Any]:
 
 
 def caliber_gate(report: dict[str, Any]) -> dict[str, Any]:
-    """口径门：返回 ``{ok, missing, values}``。缺键 ⇒ 不可回算。"""
-    ruler = ((report.get("gate") or {}).get("ruler") or {})
-    values = {k: ruler.get(k) for k in CALIBER_KEYS}
-    missing = [k for k, v in values.items() if v is None]
-    return {"ok": not missing, "missing": missing, "values": values}
+    """口径门：返回 ``{ok, missing, values}``。缺键 ⇒ 不可回算。
+
+    判定走 `caliber.engine_caliber`（缺陷 LH，§70.204）——与 `admit_ml_runs.py` 的
+    「带标签」同一个函数、同一份键清单，两个工具不会各说一套。
+    """
+    cal = engine_caliber(report)
+    values = {k: cal.get(k) for k in CALIBER_KEYS}
+    return {"ok": bool(cal.get("labeled")), "missing": list(cal.get("missing") or []),
+            "values": values}
 
 
 # --------------------------------------------------------------------------- #

@@ -29048,3 +29048,90 @@ LC（§70.200）「读侧有消费者、写侧没有生产者」——本节是�
 退出码 1）。
 
 
+## 70.204 「这条读数有口径吗」有两个答案：同一份 report 在两个工具里一个带标签、一个未知（缺陷 LH，2026-12-09 已修）
+
+LG（§70.203）把「候选池中位数不是答案」这条口径闸门补进了 dmit_ml_runs.py，处置写得
+很干净：只从 gate.ruler 白名单取证、缺键留空、--require-caliber 只留带标签的 run。
+但它只在**一个工具**里落了地，而「这条 run 的口径可判吗」这个问题在仓库里有**两处**实现：
+
+| 消费方 | 判定键清单 | 「带标签」的判据 |
+|---|---|---|
+| scripts/admit_ml_runs.py（候选池准入） | 5 键（2 判定 + 3 显示） | ('adjust_corporate_actions' in ruler) and ('bench_basis_cash' in ruler) |
+| scripts/recompute_resolution.py（从 nav 回算 z） | 2 键 | {k: ruler.get(k)}，任一 None 即 missing |
+
+**同一个 run 会得到相反结论**，这一点是实测的（不是推演）。构造
+
+uler = {'adjust_corporate_actions': True, 'bench_basis_cash': None}
+（写侧 _ruler["bench_basis_cash"] = _bench_basis 在某个版本里取到 None、或被下游
+一次 setdefault(None) 脏化即会产生这种形状）：
+
+    old admit  labeled = True      # 用 k in ruler，显式 None 也算「值在」
+    old recompute  ok  = False     # 用  is None，判 missing
+
+⇒ 准入侧会把它当成「带标签」，按同一口径与 §70.62 四窗基线并表；回算侧则拒绝出判读。
+两条路都自称在守「口径未知不得出数」，**守的是两个不同的判据**，而分歧方向恰好是
+**把未知读成已知**——这正是 LG 要堵的那个方向，只是从平均挪到了准入。
+
+**同族的第三处漂移**：年化分母。TRADING_DAYS_PER_YEAR 在
+lphaagent/factor/stacking/resolution.py 与 scripts/recompute_resolution.py 里各写一份
+244.0；两份常量今天同值所以没人发现，但任何一边改成 252 都会让「同一个 z」在两个工具
+里差 sqrt(252/244)−1 ≈ 1.6%，而 MIN_ABS_Z=2.0 这条判读线上 1.6% 足够让边界样本翻面。
+
+ecompute_resolution.py 早就为 MIN_ABS_Z 写了单源 import（「判读线必须单源」），
+偏偏把同一个 import 里的分母落下了。
+
+**第四件，同一个脚本里的一个错名字**：干净池头条「净 alpha **中位**」是
+sorted(ex)[len(ex) // 2]——那是**上中位**。n 为奇数时与真中位相同（存量干净池恰好
+n=23，所以历史数字逐位未变），n 为偶数时比真中位偏高一格：[-10%, 0, +10%, +20%]
+旧式给 +10%、真中位 +5%，偏差 = 半个间距，在净 alpha 的四分位间距（约 30pp）上
+可以到 15pp。而被拿去做结论的正是这几个数，只要换个 --min-folds / --fair-bench
+让 n 变偶数，头条就会系统性偏高。
+
+### 处置
+
+1. 新增 lphaagent/factor/stacking/caliber.py 作为**单一真源**：
+   ENGINE_CALIBER_KEYS（判定键，两键）／POOL_CALIBER_KEYS（显示键，三键，**不参与判定**）／
+   DISPLAY_CALIBER_KEYS（= 判定 + 显示，顺序即报表列序）／BASELINE_BENCH_BASIS='close'／
+   BASELINE_ADJUST_CA=True；函数 
+uler_of / ngine_caliber / caliber_label /
+   aseline_mismatch。
+2. **判据统一成「键存在且值非 None」**（
+uler.get(k) is None 即缺）——显式 None 不再算
+   已标注，两个工具从此同一个函数、同一份键清单。
+3. ngine_caliber 额外回两个元数据键：missing（缺哪个判定键）与 
+uler_present
+   （区分「gate.ruler 是空 {}」与「ruler 有内容但这几条口径没落」）。两者都读作
+   「未知」，但修的时候是两件事——存量 94 个 run 属于后者（
+uler 非空 8 个、两键全缺）。
+4. aseline_mismatch 只回答「能不能与 §70.62 基线同表」（空 = 可同表、['unknown'] = 不可判），
+   **只看判定键**：显示键改的是读数水平，不是这把尺子的边界，混进来会把「同口径」判成不同口径。
+   dmit 的同口径分支因此多一行：口径 = CA=True/close 时打印「可与基线表同表」，
+   否则打印差了哪一项并写明**不得同表、也不换算**。
+5. 
+ecompute_resolution.py 的 CALIBER_KEYS / TRADING_DAYS_PER_YEAR 改成从真源 import
+   （失败时退回同值并打可见告警，这条脚本必须能独立跑）；caliber_gate 改调 ngine_caliber。
+6. dmit._median 取代 sorted(...)[len//2]，偶数个点取中间两个的平均，并在 docstring 里
+   写明为什么这不是舍入差。
+
+**默认读数一字未改**：修后重跑存量 94 run，四态表与干净池逐位相同
+（通过 23 / +5.55% / +10.02% / 13-23、口径分布 unknown×23），
+
+ecompute_resolution --all 仍是「可回算 8、口径未知被拒 8、无 nav 88」。
+变的只有**未来**：以后任何一边新增判定键，另一边的「带标签」不会开始说谎。
+
+**纪律 215**：**口径判据不是"写进哪个脚本"的问题，是"谁是真源"的问题**——同一把尺子被
+两个工具各写一份时，先统一判据再谈修读数；判据的分歧方向通常是**把未知读成已知**，
+比读数偏差更难发现（读数偏差会被 A/B 抓到，判据分歧只是「两个报表各说一套」）。
+清点方式是 grep 判定符号（labeled / ok / CALIBER_KEYS / _source）的**定义处**数量，
+而不是读消费侧的调用点。**纪律 216**：把一个统计量印成「中位」，就必须是 median；
+sorted(x)[len//2] 是上中位，n 奇数时看不出、n 偶数时静默偏高——**统计量的名字是承诺**。
+
+回归 	ests/test_caliber_single_source.py（**15 项**：判定键就是两个偏差输入；显示键不得进判定
+且顺序在后；两个脚本的键清单**就是**模块常量；年化分母与 
+esolution 同值；显式 None 不算
+已标注；空 
+uler 与「有内容但没落键」可分开；脏形状不抛；只落显示键仍判未知；
+**8 份 ruler 形状下两个消费方结论一致**；标签三形态；aseline_mismatch 只看判定键且未知不猜；
+_median 偶数点为平均）。	ests/test_admit_caliber_gate.py 的超集断言同步放宽到
+「白名单 ∪ 两个元数据键」并锁 missing==[] / ruler_present is True。
+

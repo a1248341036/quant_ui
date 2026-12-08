@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **247 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **248 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.9k 行，§1–§70.203）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.9k 行，§1–§70.204）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -456,6 +456,19 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   run（**实测 94/94 全被剔除、退出码 1** ⇒ 要单口径答案只能重跑）。**纪律 214**：**候选池中位数
   不是答案**——把一组 run 压成一个数字发布前先答「池内读数是否同口径」；跨口径平均不是精度问题，
   是把**可识别的偏差**抹成**不可识别的噪声**。回归 `tests/test_admit_caliber_gate.py`（11 项）。
+- **「这条读数有口径吗」有两个答案（§70.204，缺陷 LH）**：LG 只在 `admit_ml_runs.py` 一处落地，
+  而同一个问题在 `recompute_resolution.py` 另有一份实现（2 键 + `v is None` 判据）⇒ 同一份
+  `report.json` 一个说「带标签」、一个说「未知」（实测 `bench_basis_cash=None`：
+  `labeled=True` vs `ok=False`），**分歧方向恰是把未知读成已知**。同族两处：`TRADING_DAYS_PER_YEAR`
+  在 `resolution.py` 与脚本里各写一份 `244.0`（改一处使同一个 z 差 1.6%）；报表「净 alpha 中位」
+  是 `sorted(x)[len//2]` = **上中位**（n=23 奇数故历史数字未变，偶数则偏高半格）。
+  **处置**：新增 `alphaagent/factor/stacking/caliber.py` 单一真源
+  （`ENGINE_CALIBER_KEYS` / `POOL_CALIBER_KEYS` / `DISPLAY_CALIBER_KEYS` /
+  `BASELINE_BENCH_BASIS` / `BASELINE_ADJUST_CA` + `engine_caliber` / `caliber_label` /
+  `baseline_mismatch`），判据统一为「键存在且值非 None」，两个脚本都改为 import；
+  `admit._median` 取代上中位。**默认读数一字未改**（干净池仍 23/+5.55%、回算仍 8/8/88）。
+  **纪律 215/216**：判据不是「写进哪个脚本」而是「谁是真源」——清点 `grep` 判定符号的**定义处**
+  数量；统计量印成「中位」就必须是 `median`。回归 `tests/test_caliber_single_source.py`（15 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

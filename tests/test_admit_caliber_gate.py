@@ -78,7 +78,11 @@ def test_caliber_reads_only_whitelisted_keys(admit):
     }))
     assert cal["labeled"] is True
     assert "short_window" not in cal and "excess_sharpe" not in cal
-    assert set(cal) == {"adjust_corporate_actions", "bench_basis_cash", "exclude_st", "labeled"}
+    # 两个元数据键（缺陷 LH）：`missing` 说缺哪个判定键、`ruler_present` 区分「ruler 是空 {}」
+    # 与「ruler 有内容但这几条口径没落」——两者都读成「口径未知」，但修的时候是两件事。
+    assert set(cal) == {"adjust_corporate_actions", "bench_basis_cash", "exclude_st",
+                        "labeled", "missing", "ruler_present"}
+    assert cal["missing"] == [] and cal["ruler_present"] is True
 
 
 def test_caliber_label_needs_both_keys(admit):

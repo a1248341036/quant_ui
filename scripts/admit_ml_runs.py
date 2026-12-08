@@ -85,6 +85,19 @@ from audit_bench_fairness import (  # noqa: E402
     _iter_reports,
 )
 
+# 口径标签的**单一真源**（缺陷 LH，docs §70.204）。这里过去自己写一份 `CALIBER_KEYS`，
+# 与 `recompute_resolution.py` 那份是两份手写清单，任何一边新增判定键都会让另一边的
+# 「带标签」开始说谎，且说谎方向是「把跨口径读数当成已知口径」。
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+from alphaagent.factor.stacking.caliber import (  # noqa: E402
+    DISPLAY_CALIBER_KEYS,
+    baseline_mismatch,
+    caliber_label,
+    engine_caliber,
+)
+
 # 准入的最低折数。2 的依据见 docs §50.3 的六行折数表和 IC 断崖：
 #   folds=1  IC 中位 -0.0310（1/8 为正）  <- 单期 29~63 个交易日，SE ≈ 0.13
 #   folds>=2 IC 中位 +0.0683（84/86 为正）
@@ -229,37 +242,22 @@ def _freq(rep: dict[str, Any]) -> str:
     return str(g.get("freq") or "weekly").lower()
 
 
-# 决定「一条超额读数是什么口径」的键（写侧在 engine_gate 落 `ruler`，缺陷 GN/EJ/EC）：
-#   `adjust_corporate_actions` —— 是否把送转/分红注入股数（缺陷 EC，§70.52）；
-#   `bench_basis_cash`         —— 基准的估值边界（`close` = 收盘对收盘，缺陷 EJ，§70.62）；
-#   `exclude_st` / `st_mask`   —— 可买集合是否剔 ST / 分数是否施加 ST 掩码（缺陷 ED，§70.44）。
-# 前两个键是「这条读数能不能与 §70.62 基线同表」的判定依据；缺任一个 = 口径未知。
-CALIBER_KEYS = (
-    "adjust_corporate_actions",
-    "bench_basis_cash",
-    "exclude_st",
-    "st_mask",
-    "amount_q",
-)
+# 报表里逐条列出的口径键（判定键 + 显示键，顺序即输出顺序）。两个判定键——
+#   `adjust_corporate_actions`（EC，§70.52）/ `bench_basis_cash`（EJ，§70.62）——
+# 决定「这条读数能不能与 §70.62 基线同表」；`exclude_st` / `st_mask` / `amount_q`
+# （ED，§70.44 / GG / HD / HS）只作显示，纳进硬门只会把门变成恒真拒绝。
+# 真源在 `alphaagent/factor/stacking/caliber.py`（缺陷 LH，§70.204）。
+CALIBER_KEYS = DISPLAY_CALIBER_KEYS
 
 
 def _caliber(rep: dict[str, Any]) -> dict[str, Any]:
     """从 `gate.ruler` 取口径标签。缺键就留空——不推断、不按 run 日期猜。"""
-    ruler = (rep.get("gate") or {}).get("ruler") or {}
-    out: dict[str, Any] = {k: ruler[k] for k in CALIBER_KEYS if k in ruler}
-    out["labeled"] = ("adjust_corporate_actions" in ruler) and ("bench_basis_cash" in ruler)
-    return out
+    return engine_caliber(rep)
 
 
 def _caliber_label(cal: dict[str, Any]) -> str:
     """压成一行可比对的标签；口径未知单独一档，不与任何口径混。"""
-    if not cal.get("labeled"):
-        return "unknown"
-    ca = "CA" if cal.get("adjust_corporate_actions") else "noCA"
-    bb = str(cal.get("bench_basis_cash") or "-")
-    ex = cal.get("exclude_st")
-    st = "noST" if ex else ("ST" if ex is False else "ex?")
-    return f"{ca}/{bb}/{st}"
+    return caliber_label(cal)
 
 
 def _gross_alpha(excess: float | None, turnover: float | None, freq: str) -> float | None:
@@ -354,6 +352,22 @@ def _fmt(v: Any) -> str:
     return f"{v:+7.2%}"
 
 
+def _median(vals: list[float]) -> float | None:
+    """中位数：偶数个点取**中间两个的平均**（缺陷 LH）。
+
+    修前这里是 `sorted(v)[len(v) // 2]`——那是**上中位**，n 为偶数时比真中位偏高一格，
+    而报表把它写成「中位」。这两者在小样本上不是舍入差：干净池 n 恰好是 23（奇数）
+    所以历史数字没变，但只要换个 `--min-folds` / `--fair-bench` 让 n 变偶数，
+    「净 alpha 中位」就会系统性偏高——而被拿来做结论的正是这几个数。
+    """
+    xs = sorted(float(v) for v in vals)
+    n = len(xs)
+    if not n:
+        return None
+    mid = n // 2
+    return xs[mid] if n % 2 else (xs[mid - 1] + xs[mid]) / 2.0
+
+
 def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float) -> None:
     n = len(rows)
     print(f"扫描到 gate.enabled 的 run: {n}")
@@ -401,15 +415,24 @@ def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float)
         "**跨口径候选池** — 不是单一口径的答案，口径见下"
     print(f"== 干净池 n={len(clean)}（{head}）==")
     if ex:
-        print(f"  净 alpha 中位 {_fmt(sorted(ex)[len(ex) // 2])}  "
+        print(f"  净 alpha 中位 {_fmt(_median(ex))}  "
               f"合计为正 {sum(1 for x in ex if x > 0)}/{len(ex)}")
     if gr:
-        print(f"  毛 alpha 中位 {_fmt(sorted(gr)[len(gr) // 2])}")
+        print(f"  毛 alpha 中位 {_fmt(_median(gr))}")
 
     # 口径分布（缺陷 LF）：这池里的「净 alpha 中位」只有在全部读数同口径时才算一个答案。
     # 三条改读数的修复（EC 复权 / ED ST 涨跌停 / EJ 基准估值边界）都发生在 2026-12-06，
     # 存量 run 的 `gate.ruler` 里没有那三个键 ⇒ 混算不可识别、也不可换算。
     print(f"  口径分布 {len(groups)} 档：" + "，".join(f"`{k}`×{v}" for k, v in groups.most_common()))
+    # 「口径已知」≠「能与 §70.62 基线同表」（缺陷 LH）：`labeled` 只回答「两键在不在」。
+    # 基线是 `close` 基准 + CA=True，任何一条不同就不该并表（且不换算）。
+    if homogeneous:
+        off = baseline_mismatch(clean[0].get("caliber"))
+        if off:
+            print(f"  ⚠ 该口径与 §70.62 基线（CA=True / close）不同：{'，'.join(off)}"
+                  " ⇒ 可与兄弟 run 同表，但与基线表**不得同表**、也不换算")
+        else:
+            print("  口径与 §70.62 基线一致（CA=True / close）⇒ 可与基线表同表比较")
     unk = groups.get("unknown", 0)
     if len(groups) > 1 or unk:
         print("  ⚠ 跨口径混算：上面两个中位数把不同口径的读数放进了同一个平均。")
