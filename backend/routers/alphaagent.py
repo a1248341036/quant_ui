@@ -460,6 +460,26 @@ def run_metrics(run_id: str) -> dict[str, Any]:
 _RUN_ROW_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
+def _weighted_cache_hit_rate(rows: list[dict[str, Any]]) -> float | None:
+    """按 input token 加权的缓存命中率，**只对有读数的 run 加权**（缺陷 ML，§70.222）。
+
+    修前是 `sum(k * (m.get("cache_hit_rate") or 0) / sum(k)`：一个 `cache_hit_rate is None`
+    的 run（没有 input token ⇒ 命中率无从谈起，写侧现在给 `None`）会被当成「命中率 0%」
+    拉低总量，而它的权重 `k` 恰好也≈0——看起来无害，实际是把「未知」计成「最差」。
+    只有「有 input token 且命中率有值」的 run 进分子分母；一个都没有 ⇒ `None`。
+    """
+    num = 0.0
+    den = 0.0
+    for m in rows:
+        rate = m.get("cache_hit_rate")
+        k = m.get("input_k_tokens") or 0
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or k <= 0:
+            continue
+        num += k * float(rate)
+        den += k
+    return round(num / den, 4) if den > 0 else None
+
+
 @router.get("/metrics/overview")
 def metrics_overview(last: int = 20) -> dict[str, Any]:
     """整体统计：扫描全部 run 的效率/漏斗指标聚合 + Reviewer 校准 + 数据面/算子成功率。"""
@@ -557,11 +577,10 @@ def metrics_overview(last: int = 20) -> dict[str, Any]:
         "total_wall_minutes": round(sum(m["wall_minutes"] for m in rows), 1),
         "total_input_k_tokens": round(sum(m["input_k_tokens"] for m in rows), 1),
         "total_output_k_tokens": round(sum(m["output_k_tokens"] for m in rows), 1),
-        "total_cache_hit_rate": (
-            round(sum(m["input_k_tokens"] * (m.get("cache_hit_rate") or 0) for m in rows) /
-                  sum(m["input_k_tokens"] for m in rows), 4)
-            if sum(m["input_k_tokens"] for m in rows) > 0 else None
-        ),
+        # 缺陷 ML（§70.222）：`or 0` 把「这个 run 没有 input token、命中率未知」当成
+        # 「命中率 0%」加权进总量。改成只对**有读数**的 run 加权（分子分母同一批 run），
+        # 一个可用的都没有才给 None（前端渲染 `-`）。
+        "total_cache_hit_rate": _weighted_cache_hit_rate(rows),
         "total_thinking_k_chars": round(sum(m["thinking_k_chars"] for m in rows), 1),
         "total_eval": total_eval,
         "total_submit": sum(m["n_submit"] for m in rows),

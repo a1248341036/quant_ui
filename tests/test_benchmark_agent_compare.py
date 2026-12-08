@@ -59,7 +59,7 @@ def _sc(
         "summary": {
             "eval_throughput": 5.0,
             "wall_time_minutes": 10.0,
-            "compute_utilization": 1.0,
+            "tool_time_ratio": 1.0,
             "token_factor_yield": 0.5,
             "valid_attempt_ratio": valid_ratio,
         },
@@ -134,19 +134,29 @@ def test_delta_text_units_and_na():
 def test_single_run_card_renders_na_for_missing_readings(capsys):
     """单 run 卡片（`--run`）同样不许把缺值印成零，也不许在 `None * 100` 上崩。"""
     sc = _sc("a", confirmed_pct=None)
-    sc["summary"]["compute_utilization"] = None
+    sc["summary"]["tool_time_ratio"] = None
     sc["summary"]["eval_throughput"] = None
     sc["funnel"]["gate_survival_pct"] = None
     mod.print_scorecard(sc)
     text = _out(capsys)
     assert "N/A eval/min" in text
-    assert "N/A (工具执行占比)" in text
+    assert "N/A (>100% = 并行工具调用)" in text
     assert "预测对账证实率:    N/A" in text
     assert "实盘存活率: N/A" in text
     # 缺值那几行一个百分号都不许带（真值如 50.0% / 0.0% 仍照印，不被这条守卫波及）
-    for kw in ("评估吞吐", "算力利用率", "预测对账证实率", "实盘存活率"):
+    for kw in ("评估吞吐", "工具耗时/墙钟", "预测对账证实率", "实盘存活率"):
         row = [ln for ln in text.splitlines() if kw in ln][0]
         assert "%" not in row or "N/A" in row
+
+
+def test_legacy_compute_utilization_still_reads(capsys):
+    """存量 scorecard 只有旧键 `compute_utilization`（被夹过的量）⇒ 仍要读出，不印 N/A。"""
+    sc = _sc("a")
+    sc["summary"].pop("tool_time_ratio")
+    sc["summary"]["compute_utilization"] = 1.0
+    mod.print_scorecard(sc)
+    row = [ln for ln in _out(capsys).splitlines() if "工具耗时/墙钟" in ln][0]
+    assert "100.0%" in row
 
 
 # ── 3. 口径判据只许有一套：跨口径不许给方向 ──────────────────────────────

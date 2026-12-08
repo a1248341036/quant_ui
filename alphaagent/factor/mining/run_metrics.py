@@ -154,7 +154,11 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     m["llm_calls"] = int(tot.get("calls") or 0)
     m["input_k_tokens"] = round((tot.get("input_tokens") or 0) / 1000, 1)
     m["output_k_tokens"] = round((tot.get("output_tokens") or 0) / 1000, 1)
-    m["cache_hit_rate"] = round((tot.get("cache_input_tokens") or 0) / (tot.get("input_tokens") or 1), 4)
+    # 缺陷 ML（§70.222）：分母写 `or 1` 是「没喂过 token」的伪装——`0/1 = 0.0` 在报表上
+    # 长得像「缓存一次都没命中」，而真相是「这次 run 没有 input token，命中率无从谈起」。
+    # 母体为 0 ⇒ `None`（纪律 218/254）。
+    _in_tok = tot.get("input_tokens") or 0
+    m["cache_hit_rate"] = round((tot.get("cache_input_tokens") or 0) / _in_tok, 4) if _in_tok > 0 else None
     m["llm_gen_minutes_est"] = round((tot.get("output_tokens") or 0) / LLM_TOKENS_PER_SECOND / 60, 1)
     m["thinking_k_chars"] = round(sum(len(e.get("content") or "") for e in ev if e.get("event") == "agent_thinking") / 1000, 1)
 
@@ -435,7 +439,12 @@ def build_metrics_snapshot(state: dict[str, Any]) -> dict[str, Any]:
         "input_k_tokens": round(state["input_tokens"] / 1000, 1),
         "output_k_tokens": round(state["output_tokens"] / 1000, 1),
         "cache_input_tokens": state["cache_input_tokens"],
-        "cache_hit_rate": round(state["cache_input_tokens"] / max(1, state["input_tokens"]), 4),
+        # 缺陷 ML（§70.222）：`max(1, input_tokens)` 会把「没有 input token」印成命中率 0.0。
+        "cache_hit_rate": (
+            round(state["cache_input_tokens"] / state["input_tokens"], 4)
+            if state["input_tokens"] > 0
+            else None
+        ),
         "thinking_k_chars": round(state["thinking_chars"] / 1000, 1),
         "llm_gen_minutes_est": round(state["output_tokens"] / LLM_TOKENS_PER_SECOND / 60, 1),
         "tool_minutes": round(state["tool_seconds"] / 60, 1),
@@ -479,21 +488,45 @@ def generate_scorecard(
         except Exception:
             s = {}
 
-    wall_min = m.get("wall_minutes") or 0.1
+    # ── 缺陷 ML（§70.222）：`summary` 四个「率」的兜底都在替「没测到」编一个更漂亮的数 ──
+    # 修前四件套（全在同一个函数里，与 §70.221 的 `max(1, n_eval)` 同族，纪律 254）：
+    #   `wall_min = m.get("wall_minutes") or 0.1`      ⇒ 事件不足 2 条（跨度 0 分钟）也印
+    #       「耗时 0.1 min」，而 0.1 是**唯一没到过的下限**；306 份 `scorecard.json` 实测
+    #       `wall_time_minutes == 0.1` 的 **33 份**（抽 80 个 run 活算，`wall_minutes == 0`
+    #       的 7 个全是这个下限）。
+    #   `valid_attempt_ratio ... else 1.0`              ⇒ 一次工具调用都没有时印「成功率 100%」，
+    #       **1.0 是最好取值**，抽 80 个 run 活算母体为空（`n_tool_results == 0`）的 **25 个**。
+    #   `token_factor_yield ... else 0.0`               ⇒ 同上 25 个 run 印「每个 100k token
+    #       零候选」，而它们一个 token 都没产出（`output_k_tokens == 0`）。
+    #   `compute_utilization = min(1.0, tool_min/wall_min)` ⇒ **夹到 100%** 是第二种撒谎：
+    #       抽 80 个 run 活算，真值 **42/80 大于 1.0**（1.035~**2.542**，= 工具调用并行/重叠，
+    #       累计工具耗时本来就大于墙钟），落盘一律 `1.0`；306 份里 `1.0` 有 **176 份**、
+    #       `0.0` 有 84 份。它量的不是「算力利用率」，而是「工具耗时 ÷ 墙钟（>1 = 并行）」，
+    #       同一个名字两把尺子（纪律 251/253）⇒ 换名 `tool_time_ratio` 并去掉夹取。
+    # 三态：母体为 0（没事件跨度 / 没调工具 / 没产出 token）⇒ `None`，不印 0、不印 1、不印 0.1。
+    _wall_raw = m.get("wall_minutes")
+    wall_min = (
+        round(float(_wall_raw), 1)
+        if isinstance(_wall_raw, (int, float)) and not isinstance(_wall_raw, bool) and _wall_raw > 0
+        else None
+    )
     n_eval = m.get("n_eval") or 0
-    eval_throughput = round(n_eval / wall_min, 2)
+    eval_throughput = round(n_eval / wall_min, 2) if wall_min else None
     output_k = m.get("output_k_tokens") or 0.0
     n_results = m.get("n_tool_results") or 0
     n_errors = sum((m.get("error_breakdown") or {}).values())
-    valid_attempt_ratio = round((n_results - n_errors) / n_results, 3) if n_results else 1.0
+    valid_attempt_ratio = round((n_results - n_errors) / n_results, 3) if n_results else None
 
-    tool_min = m.get("tool_minutes") or 0.0
-    compute_util = round(min(1.0, tool_min / wall_min), 3) if wall_min > 0 else 0.0
+    _tool_raw = m.get("tool_minutes")
+    tool_min = _tool_raw if isinstance(_tool_raw, (int, float)) and not isinstance(_tool_raw, bool) else None
+    # 比值可以 >1：累计工具耗时与墙钟不是同一个量（并行工具调用时前者更大）。
+    # 不夹取——夹取会把「2.5 倍并行」印成「刚好用满 100%」（纪律 252）。
+    tool_time_ratio = round(tool_min / wall_min, 3) if (wall_min and tool_min is not None) else None
 
     cf = s.get("candidate_funnel") or {}
     cand_stored = cf.get("candidate_stored") if cf.get("candidate_stored") is not None else (m.get("stored_candidate") or 0)
     prod_stored = cf.get("production_stored") if cf.get("production_stored") is not None else (m.get("stored_production") or 0)
-    token_factor_yield = round(cand_stored / (output_k / 100.0), 2) if output_k > 0 else 0.0
+    token_factor_yield = round(cand_stored / (output_k / 100.0), 2) if output_k > 0 else None
     # 训练尝试分母口径：优先取离线轨迹解析（canonical_hash 去重，含 evaluate_factor
     # 与 eval_on_train_set 两类工具）；summary 的 candidate_funnel 仅在离线为 0 时兜底
     # ——历史 bug（2026-09-15）summary 只数 eval_on_train_set，LLM 全走
@@ -594,13 +627,23 @@ def generate_scorecard(
         "headline": ext.get("headline") or {},
         "summary": {
             "total_turns": s.get("turns_completed") or m.get("llm_calls") or 0,
+            # 母体为 0（事件不足 2 条、跨度不到 1 分钟）⇒ `None`，不再用 `or 0.1` 编一个下限。
             "wall_time_minutes": wall_min,
             "eval_throughput": eval_throughput,
             "total_tokens": int(((m.get("input_k_tokens") or 0) + (m.get("output_k_tokens") or 0)) * 1000),
             "token_factor_yield": token_factor_yield,
-            "cache_hit_rate": m.get("cache_hit_rate") or 0.0,
-            "compute_utilization": compute_util,
+            # 缺值原样透传（`or 0.0` 会把「没有 input token」印成「命中率 0%」）。
+            "cache_hit_rate": m.get("cache_hit_rate"),
+            # 缺陷 ML（§70.222）：`compute_utilization` 已被 `min(1.0, ·)` 夹过 ⇒ 换名 +
+            # 去夹取。读数可以 >1，含义是「累计工具耗时 ÷ 墙钟（并行工具调用）」。
+            "tool_time_ratio": tool_time_ratio,
             "valid_attempt_ratio": valid_attempt_ratio,
+            # 母体随读数走（纪律 251）：只给率不给分母，读表的人分不清「没调工具」
+            # 「工具全成功」与「工具耗时超过墙钟」。
+            "tool_minutes": tool_min,
+            "output_k_tokens": output_k,
+            "n_tool_results": n_results,
+            "n_tool_errors": n_errors,
         },
         "funnel": {
             "unique_train_evaluated": unique_train,

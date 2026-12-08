@@ -42,6 +42,25 @@ def _pct_of(block: dict[str, Any], key: str, scale: float = 100.0) -> str:
     return f"{val:.1f}%" if val is not None else "N/A"
 
 
+# 缺陷 ML（§70.222）：`compute_utilization = min(1.0, tool_min/wall_min)` 把「工具耗时是
+# 墙钟的 2.5 倍（并行调用）」印成「用满 100%」。写侧已改用 `tool_time_ratio`（不夹取），
+# 存量 scorecard 仍只有旧键 ⇒ 读侧按「新键优先、旧键兜底」取，两个名字都缺才印 N/A。
+_TOOL_TIME_KEYS: tuple[str, ...] = ("tool_time_ratio", "compute_utilization")
+
+
+def _first_num(block: dict[str, Any], keys: tuple[str, ...], scale: float = 1.0) -> float | None:
+    for k in keys:
+        val = _metric_num(block, k, scale)
+        if val is not None:
+            return val
+    return None
+
+
+def _pct_of_any(block: dict[str, Any], keys: tuple[str, ...], scale: float = 100.0) -> str:
+    val = _first_num(block, keys, scale)
+    return f"{val:.1f}%" if val is not None else "N/A"
+
+
 def _load_or_gen_scorecard(run_id: str) -> dict[str, Any] | None:
     run_dir = LOG_ROOT / run_id
     if not run_dir.is_dir():
@@ -73,7 +92,7 @@ def print_scorecard(sc: dict[str, Any]) -> None:
     print("\n1. 产出效率 (Efficiency)")
     print(f"  - 评估吞吐:          {_cell(_metric_num(sm, 'eval_throughput'), 'num')} eval/min")
     print(f"  - 墙钟耗时:          {_cell(_metric_num(sm, 'wall_time_minutes'), 'num')} min")
-    print(f"  - 算力利用率:        {_pct_of(sm, 'compute_utilization')} (工具执行占比)")
+    print(f"  - 工具耗时/墙钟:     {_pct_of_any(sm, _TOOL_TIME_KEYS)} (>100% = 并行工具调用)")
     print(f"  - LLM 缓存命中率:    {_pct_of(sm, 'cache_hit_rate')}")
     print(f"  - Token 转化效率:    {_cell(_metric_num(sm, 'token_factor_yield'), 'num')} 候选因子 / 100k Token")
     print(f"  - 语法自愈成功率:    {_pct_of(sm, 'valid_attempt_ratio')}")
@@ -224,7 +243,7 @@ def compare_scorecards(sc_a: dict[str, Any], sc_b: dict[str, Any]) -> None:
     metrics_to_comp = [
         ("评估吞吐 (eval/min)", _metric_num(sm_a, "eval_throughput"), _metric_num(sm_b, "eval_throughput"), False, "num"),
         ("墙钟总时长 (min)", _metric_num(sm_a, "wall_time_minutes"), _metric_num(sm_b, "wall_time_minutes"), True, "num"),
-        ("算力利用率 (%)", _metric_num(sm_a, "compute_utilization", 100.0), _metric_num(sm_b, "compute_utilization", 100.0), False, "pct"),
+        ("工具耗时/墙钟 (%)", _first_num(sm_a, _TOOL_TIME_KEYS, 100.0), _first_num(sm_b, _TOOL_TIME_KEYS, 100.0), False, "pct"),
         ("Token 因子转化率", _metric_num(sm_a, "token_factor_yield"), _metric_num(sm_b, "token_factor_yield"), False, "num"),
         ("语法自愈率 (%)", _metric_num(sm_a, "valid_attempt_ratio", 100.0), _metric_num(sm_b, "valid_attempt_ratio", 100.0), False, "pct"),
         ("海选过线率 (%)", _metric_num(fn_a, "stage_one_yield_pct"), _metric_num(fn_b, "stage_one_yield_pct"), False, "pct"),

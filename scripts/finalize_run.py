@@ -164,7 +164,11 @@ def _bench_subset(run_id: str, run_dir: Path) -> dict:
     return {
         "eval_throughput": summary.get("eval_throughput"),
         "total_tokens": summary.get("total_tokens"),
-        "compute_utilization": summary.get("compute_utilization"),
+        # 缺陷 ML（§70.222）：`compute_utilization` 曾被 `min(1.0, ·)` 夹过，已换成不夹取的
+        # `tool_time_ratio`（>1 = 并行工具调用），母体 `tool_minutes` 一并带出。
+        "tool_time_ratio": summary.get("tool_time_ratio"),
+        "tool_minutes": summary.get("tool_minutes"),
+        "wall_time_minutes": summary.get("wall_time_minutes"),
         "stage_one_yield_pct": funnel.get("stage_one_yield_pct"),
         "gate_survival_pct": funnel.get("gate_survival_pct"),
         "confirmed_ratio_pct": cognition.get("confirmed_ratio_pct"),
