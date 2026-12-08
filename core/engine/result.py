@@ -288,6 +288,7 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
                    score_cov_out: dict | None = None,
                    exclude_st: bool = False,
                    amount_q: float = 0.0,
+                   price_ceiling: float = 0.0,
                    caliber_out: dict | None = None) -> pd.DataFrame:
     """最新一期的选股名单。
 
@@ -300,6 +301,16 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
     `AMOUNT_Q`）与生产推分链路上都生效，而**预览/下单链路此前一条都不带**——
     `/signals` 的名单与 `/signals/orders` 的隔夜单因此可能落在实盘买不到的名字上。
     收窄了什么、剔掉几只票一律写进 `caliber_out`，随名单一起交出去（纪律 190）。
+
+    `price_ceiling`（缺陷 JL，§70.167）：可买集合的**第三个**开关，同一个病根的第三次复现。
+    生产推分（`predict_ml_composite --low-price-floor`，默认 10 元）与回测页/门禁
+    （`trading_config.GATE_PRICE_CEILING`）都只留「当日 close ≤ 上界」的票，而
+    `latest_signals` 修前**没有这个形参** ⇒ 名单与回测读数的主语不是同一个可买集合。
+    实测（`artifacts/_tmp/probe_jl_ceiling2.py`，2026-12-07 截面）：科技TMT top10 有
+    **7~9 只**越过 10 元上界，两臂名单重合只有 **1~3/10**；池内 ≤10 元的票只占 24%
+    （科技TMT）/45%（沪深300+中证500+中证1000）。语义与引擎侧完全一致：
+    **超上界的票分数置 NaN**（不是事后过滤），因此会由下一名补位。
+    `0`/负值 = 不过滤（复现 2026-12-12 之前的名单读数）。
     """
     sub = panel[panel["code"].isin(codes)].copy()
 
@@ -416,6 +427,10 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
         "st_dropped": 0,
         "am_threshold_yuan": None,
         "amount_q_dropped": 0,
+        # 缺陷 JL（§70.167）：第三个开关也进画像，缺键与「未生效」必须可区分（纪律 134）
+        "price_ceiling": float(price_ceiling),
+        "price_ceiling_applied": False,
+        "price_ceiling_dropped": 0,
     }
     if exclude_st:
         if "is_st" in sub.columns:
@@ -450,6 +465,23 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
             print(f"警告: 名单链路要按 am20 {float(amount_q):.0%} 分位剔流动性，"
                   "但当日 am20 全为空 ⇒ 本次名单未做流动性收窄（缺陷 JB）",
                   file=sys.stderr)
+    # 缺陷 JL（§70.167）：可买集合的第三个开关。生产推分/回测页/门禁都只留当日
+    # `close <= 上界` 的票（`trading_config.GATE_PRICE_CEILING`），本条链路此前
+    # 没有这个形参 ⇒ 名单与回测读数的主语不是同一个可买集合（实测 top10 里 7~9 只越界）。
+    # 与引擎 `factor_matrix` 同语义：**分数置 NaN**（不是事后截断），超界名字由下一名补位。
+    if price_ceiling and float(price_ceiling) > 0:
+        _ceil = float(price_ceiling)
+        _too_high = (close_row > _ceil).reindex(row.index)
+        _too_high = _too_high.fillna(False).infer_objects(copy=False).astype(bool)
+        jb_caliber["price_ceiling"] = _ceil
+        jb_caliber["price_ceiling_applied"] = True
+        jb_caliber["price_ceiling_dropped"] = int((_too_high & row.notna()).sum())
+        if not _too_high.any() and row.notna().any():
+            # 上界设得比全池最高价还高＝这条掩码没起作用，必须让人看见（纪律 63）
+            print(f"警告: 名单链路的价格上界 {_ceil:g} 元高于全池最高价 ⇒ 本次未收窄"
+                  f"（缺陷 JL）", file=sys.stderr)
+        row = row.where(~_too_high)
+
     if caliber_out is not None:
         caliber_out.update(jb_caliber)
 

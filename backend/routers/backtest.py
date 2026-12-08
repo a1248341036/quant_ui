@@ -1305,6 +1305,9 @@ class SignalsRequest(BaseModel):
     # ⇒ 名单可能落在 ST 与 am20 最低那档上，`/signals/orders` 又直接把它变成隔夜单。
     exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
     amount_q: float = trading_config.AMOUNT_Q
+    # 缺陷 JL（§70.167）：可买集合的第三个开关（价格上界）。生产推分只留
+    # 当日 close ≤ 10 元的票，名单不带上界 ⇒ 隔夜单落在实盘不推的价带上。
+    price_ceiling: float = trading_config.GATE_PRICE_CEILING
 
 
 class SweepRequest(BaseModel):
@@ -1467,6 +1470,7 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
                      use_financial=False,
                      exclude_st: bool | None = None,
                      amount_q: float | None = None,
+                     price_ceiling: float | None = None,
                      exclude_kechuang: bool | None = None):
     is_composite = bool(composite_weights)
     strat = None if is_composite else _resolve_strategy(strategy)
@@ -1515,6 +1519,16 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         exclude_st = trading_config.BACKTEST_EXCLUDE_ST
     if amount_q is None:
         amount_q = trading_config.AMOUNT_Q
+    # 缺陷 JL（§70.167）：可买集合的**第三个**开关（价格上界）。JB 补了 ST/流动性，
+    # 生产推分与回测页还有「当日 close ≤ GATE_PRICE_CEILING」这一条，这条链路此前
+    # 一个字段都没有 ⇒ 名单与回测读数不同池。实测科技TMT top10 有 7~9 只越界。
+    # ETF/场外基金没有「低价池」语义（基金净值/场内价都可能是几十元），
+    # 与 `core/paper/rebalance.py` 同做法：非股票腿恒传 0.0（不过滤）。
+    if price_ceiling is None:
+        price_ceiling = trading_config.GATE_PRICE_CEILING
+    _is_fund_like = _is_fund(universe) or _is_etf(universe)
+    if _is_fund_like:
+        price_ceiling = 0.0
     sig_caliber: dict = {"used": False}
     sig, sig_date = latest_signals(
         panel, codes,
@@ -1531,6 +1545,7 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         score_cov_out=sig_score_cov,
         exclude_st=bool(exclude_st),
         amount_q=float(amount_q),
+        price_ceiling=float(price_ceiling),
         caliber_out=sig_caliber,
     )
     sig_caliber["used"] = True
@@ -1570,12 +1585,14 @@ def signals(universe: str = "科技TMT", strategy: str = "低换手冷门", top_
             use_financial: bool = False,
             exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST,
             amount_q: float = trading_config.AMOUNT_Q,
+            price_ceiling: float = trading_config.GATE_PRICE_CEILING,
             exclude_kechuang: bool = trading_config.BACKTEST_EXCLUDE_KECHUANG):
     weights = json.loads(composite_weights) if composite_weights else None
     directions = json.loads(composite_directions) if composite_directions else None
     data, err = _compute_signals(universe, strategy, top_n, weights, directions,
                                  long_short, short_n, use_financial,
                                  exclude_st=exclude_st, amount_q=amount_q,
+                                 price_ceiling=price_ceiling,
                                  exclude_kechuang=exclude_kechuang)
     return err if err is not None else data
 
@@ -1587,6 +1604,7 @@ def signals_post(req: SignalsRequest):
         req.composite_weights, req.composite_directions,
         req.long_short, req.short_n, req.use_financial,
         exclude_st=req.exclude_st, amount_q=req.amount_q,
+        price_ceiling=req.price_ceiling,
         exclude_kechuang=req.exclude_kechuang)
     return err if err is not None else data
 
@@ -1619,6 +1637,9 @@ class SignalOrderRequest(BaseModel):
     # 缺陷 JB（§70.162）：这条链路把名单变成**真隔夜单**，可买集合必须与回测/门禁同口径。
     exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
     amount_q: float = trading_config.AMOUNT_Q
+    # 缺陷 JL（§70.167）：价格上界同样是可买集合——真下单链路漏了它，
+    # 名单里那些 >10 元的票会被直接算成「买入 N 股」的隔夜单。
+    price_ceiling: float = trading_config.GATE_PRICE_CEILING
 
 
 @router.post("/signals/orders")
@@ -1632,6 +1653,7 @@ def signal_orders(req: SignalOrderRequest):
         req.universe, req.strategy, req.top_n, req.composite_weights,
         req.composite_directions, req.long_short, req.short_n, req.use_financial,
         exclude_st=req.exclude_st, amount_q=req.amount_q,
+        price_ceiling=req.price_ceiling,
         exclude_kechuang=req.exclude_kechuang)
     if err:
         return {"error": err}
@@ -1726,6 +1748,10 @@ def signal_orders(req: SignalOrderRequest):
         "capital": req.capital, "weight": round(weight, 4),
         "n_held": len(held),
         "buys": buys, "sells": sells, "holds": holds, "stoploss": stoploss,
+        # 缺陷 JL（§70.167）：隔夜单也必须带口径——这份订单是在哪个可买集合上生成的
+        # （ST / am20 分位 / 价格上界 / 股票池），否则用户无法复核单子与回测是否同池。
+        "caliber": data.get("caliber"),
+        "pool": data.get("pool"),
         "notes": [
             "买入按 T 开盘集合竞价成交: 限价=收盘×(1+缓冲)，开盘高于限价自动放弃",
             "卖出限价=收盘×(1-缓冲)，防止竞价砸跌停价成交",
