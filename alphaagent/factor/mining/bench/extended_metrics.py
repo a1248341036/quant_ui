@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import statistics
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -614,7 +615,9 @@ def compute_extended_metrics(
     temp_stability = round(sum(temporal_stability_samples) / len(temporal_stability_samples), 4) if temporal_stability_samples else None
 
     # 新颖度相关性分布
-    max_corr_med = round(float(sorted(novelty_max_corrs)[len(novelty_max_corrs) // 2]), 4) if novelty_max_corrs else None
+    # 中位必须真的是 median（缺陷 LI / 纪律 216）：修前三处都是 `sorted(x)[len(x)//2]`
+    # ＝**上中位**，而字段名分别叫 `max_corr_median` / `eval_latency_p50_s` / `*_median`。
+    max_corr_med = round(float(statistics.median(novelty_max_corrs)), 4) if novelty_max_corrs else None
     max_corr_p90 = round(float(sorted(novelty_max_corrs)[int(len(novelty_max_corrs) * 0.9)]), 4) if novelty_max_corrs else None
     pct_above_40 = round(sum(1 for c in novelty_max_corrs if c >= 0.40) / len(novelty_max_corrs), 4) if novelty_max_corrs else None
 
@@ -657,7 +660,7 @@ def compute_extended_metrics(
         cost_of_first_pass_k = round(c_tok / 1000.0, 1)
 
     # 延迟分布
-    p50_lat = round(float(sorted(eval_wall_times)[len(eval_wall_times) // 2]), 2) if eval_wall_times else None
+    p50_lat = round(float(statistics.median(eval_wall_times)), 2) if eval_wall_times else None
     p95_lat = round(float(sorted(eval_wall_times)[int(len(eval_wall_times) * 0.95)]), 2) if eval_wall_times else None
 
     timing_breakdown = {}
@@ -687,7 +690,7 @@ def compute_extended_metrics(
 
     advisory_follow = round(1.0 - (repeated_after_dead_end / max(1, dead_end_advisory_count)), 4) if dead_end_advisory_count else 1.0
 
-    gap_med = round(float(sorted(attempt_gaps)[len(attempt_gaps) // 2]), 4) if attempt_gaps else None
+    gap_med = round(float(statistics.median(attempt_gaps)), 4) if attempt_gaps else None
     gap_p10 = round(float(sorted(attempt_gaps)[int(len(attempt_gaps) * 0.1)]), 4) if attempt_gaps else None
     gap_min = round(float(min(attempt_gaps)), 4) if attempt_gaps else None
 

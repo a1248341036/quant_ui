@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import statistics
 from typing import Any
 from pathlib import Path
 
@@ -592,14 +593,16 @@ def metrics_overview(last: int = 20) -> dict[str, Any]:
         "mean_unsubmitted_passing_rate": None,
     }
     novelties = [r["v4"]["headline"]["effective_novelty_rate"] for r in rows if r.get("v4", {}).get("headline", {}).get("effective_novelty_rate") is not None]
+    # 三个字段名里写着 median，值就必须是 median（缺陷 LI / 纪律 216）：修前是
+    # `sorted(x)[len(x)//2]` ＝**上中位**，n 为偶数时系统性偏高一格。
     if novelties:
-        v4_agg["median_effective_novelty_rate"] = round(float(sorted(novelties)[len(novelties) // 2]), 4)
+        v4_agg["median_effective_novelty_rate"] = round(float(statistics.median(novelties)), 4)
     facet_covs = [r["v4"]["exploration"]["facet_coverage"] for r in rows if r.get("v4", {}).get("exploration", {}).get("facet_coverage") is not None]
     if facet_covs:
-        v4_agg["median_facet_coverage"] = int(sorted(facet_covs)[len(facet_covs) // 2])
+        v4_agg["median_facet_coverage"] = int(round(statistics.median(facet_covs)))
     family_covs = [r["v4"]["exploration"]["family_coverage"] for r in rows if r.get("v4", {}).get("exploration", {}).get("family_coverage") is not None]
     if family_covs:
-        v4_agg["median_family_coverage"] = int(sorted(family_covs)[len(family_covs) // 2])
+        v4_agg["median_family_coverage"] = int(round(statistics.median(family_covs)))
     pred_covs = [r["v4"]["process"]["prediction_coverage"] for r in rows if r.get("v4", {}).get("process", {}).get("prediction_coverage") is not None]
     if pred_covs:
         v4_agg["mean_prediction_coverage"] = round(sum(pred_covs) / len(pred_covs), 4)

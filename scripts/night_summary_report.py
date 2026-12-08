@@ -33,6 +33,27 @@ BASELINE = {
 LEDGER_PATH = UI.parent / "night_summary_ledger.jsonl"
 
 
+def _median(vals: list[float]) -> float | None:
+    """中位数：偶数个点取**中间两个的平均**（缺陷 LH / 纪律 216）。
+
+    修前这里是 `lambda a: a[len(a) // 2] if a else 0.0`——语句自称「中位」，实际是
+    **上中位**（n 为偶数时偏高一格），且**空列表返回 0.0**：该 run 一次评估都没有时，
+    报表里印出 `|IC|中位 0.0 | ICIR中位 0.0`，读起来像「实测为零」而不是「没有读数」。
+    现在没有读数返回 None，渲染成 `—`（与同表其它列一致）。
+    """
+    xs = sorted(float(v) for v in vals)
+    n = len(xs)
+    if not n:
+        return None
+    mid = n // 2
+    return xs[mid] if n % 2 else (xs[mid - 1] + xs[mid]) / 2.0
+
+
+def _fmt_med(v: float | None) -> str:
+    """中位数的渲染：缺值印 `—`，不印 0.0（缺陷 LH）。"""
+    return "—" if v is None else f"{v:.4f}"
+
+
 def _ledger_rows() -> list[dict]:
     try:
         raw = LEDGER_PATH.read_text(encoding="utf-8").splitlines()
@@ -115,7 +136,6 @@ def summarize(rid: str) -> dict:
     dual = sum(1 for i, r in evals if i >= 0.02 and r >= 0.28)
     icirs = sorted(r for _, r in evals)
     ics = sorted(i for i, _ in evals)
-    med = lambda a: a[len(a) // 2] if a else 0.0  # noqa: E731
     # 相位：**直接读该 run 冻结的 research_spec.json**（比猜日志可靠）。
     # 三态：硬锚前（无新键）/ 部分生效（有结构准入但缺血统门禁与地板，= 后端未重启，见 Round 18）
     #      / 全套生效（结构准入 + 血统门禁 + 复杂度地板）。
@@ -178,7 +198,7 @@ def summarize(rid: str) -> dict:
         "fidelity": dict(fid), "fidelity_reason": dict(fid_reason),
         "structure_anchor_events": sum(anchor.values()),
         "evals": len(evals), "dual_gate": dual,
-        "ic_median": round(med(ics), 4), "icir_median": round(med(icirs), 4),
+        "ic_median": _median(ics), "icir_median": _median(icirs),
         "errors": dict(Counter(re.findall(r"error_type=(\w+)", txt))),
     }
 
@@ -240,7 +260,7 @@ def main() -> int:
             f"| `{r['run_id']}` | {r['phase']} | {r['topics']} | {r['repro_judge']}/{r['repro_pass']} | "
             f"{r['struct_block']}/{r['field_block']} | {r['evals']} | {r['dual_gate']} | "
             f"{r['distinct_parents']} | {r['top_parent_share']:.0%} | "
-            f"{r['ic_median']} | {r['icir_median']} | {r['errors'] or '-'} |")
+            f"{_fmt_med(r['ic_median'])} | {_fmt_med(r['icir_median'])} | {r['errors'] or '-'} |")
     # 相位汇总（A/B 读法）
     for ph in ("全套生效", "部分生效", "硬锚前", "非研报模式(technical)"):
         rs = [r for r in rows if r["phase"] == ph]

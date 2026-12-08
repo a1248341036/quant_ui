@@ -391,8 +391,8 @@ def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float)
             continue
         ex = [r["excess"] for r in v if isinstance(r["excess"], (int, float))]
         gr = [r["gross"] for r in v if isinstance(r["gross"], (int, float))]
-        med_ex = sorted(ex)[len(ex) // 2] if ex else None
-        med_gr = sorted(gr)[len(gr) // 2] if gr else None
+        med_ex = _median(ex)
+        med_gr = _median(gr)
         pos = sum(1 for x in ex if x > 0)
         print(
             f"{label[st_]:14s} {len(v):4d} {_fmt(med_ex):>9s} {_fmt(med_gr):>9s} "

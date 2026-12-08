@@ -29135,3 +29135,84 @@ uler 与「有内容但没落键」可分开；脏形状不抛；只落显示键
 _median 偶数点为平均）。	ests/test_admit_caliber_gate.py 的超集断言同步放宽到
 「白名单 ∪ 两个元数据键」并锁 missing==[] / ruler_present is True。
 
+
+## 70.205 「中位」这把尺子还有七处：上一轮只修了头条（缺陷 LI，2026-12-09 已修）
+
+§70.204（LH）把 admit_ml_runs.py 的**干净池头条**换成了真 median，也在 docstring 里写下
+「上中位 ≠ median」。但它只改了那两行。同一个 `sorted(x)[len(x) // 2]` 在仓里还有 **7 处**，
+而且每一处的**名字或标签都写着「中位」/「P50」**——这次不是「两个实现说法不一」，
+是「同一个错名字散落在七个消费面」（纪律 205/8：一处命中看起来像已修，实际是半交付）。
+
+### 一、清点（按「字段名 → 定义处 → 读侧」逐个数，不按缺陷记忆）
+
+| # | 定义处 | 名字 | 读侧 | 修前行为 |
+|---|---|---|---|---|
+| 1 | `scripts/admit_ml_runs.py:394/395` | 状态表四行「净α中位 / 毛α中位」 | 同一张报表 | 上中位；与头条（已修）**两把尺子** |
+| 2 | `scripts/night_summary_report.py:118` | `ic_median` / `icir_median` | markdown `\|IC\|中位`、`ICIR中位` 两列 | 上中位 **＋ 空列表返回 0.0** |
+| 3 | `backend/routers/alphaagent.py:596` | `median_effective_novelty_rate` | 前端「有效新颖率(**中位**)」 | 上中位 |
+| 4 | 同上 `:599` | `median_facet_coverage` | 前端「面覆盖数(**中位**)」 | 上中位（int 截断） |
+| 5 | 同上 `:602` | `median_family_coverage` | 前端「信号族覆盖(**中位**)」 | 上中位（int 截断） |
+| 6 | `alphaagent/factor/mining/run_metrics.py:417` | `median_retention`（overfit_audit） | run metrics → 前端/台账 | 上中位 |
+| 7 | `alphaagent/factor/mining/bench/extended_metrics.py:617` | `max_corr_median` | 前端「库内相关**中位**」 | 上中位 |
+| 8 | 同上 `:660` | `eval_latency_p50_s` | 前端「单次耗时 **P50**(s)」 | 上中位 |
+| 9 | 同上 `:690` | `gap_med`（尝试间隔） | bench 成本块 | 上中位 |
+
+**两种偏差，第二种更坏**：①上中位在 n 为偶数时偏高半格；②`night_summary_report` 的
+`med = lambda a: a[len(a) // 2] if a else 0.0` 把**没有读数**印成 `0.0`——一个 run 里有
+0 次评估时，报表里写的是「|IC|中位 0.0000 | ICIR中位 0.0000」，读起来是「实测为零」
+而不是「这个 run 没评估过」。同一张表其它列（`errors`、`top_parent_share`）都印 `—`/`%`，
+只有这两列会自己造数（纪律 99 的「零吞掉」同族）。
+
+### 二、实测指纹（不是推演：改前/改后同一份 94 run 语料）
+
+`admit_ml_runs.py --root artifacts/alphaagent/stacking` 四态表：
+
+| 状态行 | n | 净α中位（修前→修后） | 毛α中位（修前→修后） |
+|---|---|---|---|
+| 通过 | 23（奇数） | +5.55% → **+5.55%** | +10.02% → **+10.02%** |
+| 基准不合格 | 24（偶数） | +3.23% → **+2.59%** | +7.45% → **+7.04%** |
+| 折数不足 | 10（偶数） | −43.21% → **−48.32%** | −35.64% → **−42.20%** |
+| 两者都不合格 | 37（奇数） | −16.47% → **−16.47%** | −7.96% → **−7.96%** |
+
+奇数行逐位未变、偶数行全部移动，且移动方向**与上中位的定义同向**（偏高）——这就是
+「n 奇数时看不出、n 偶数时静默偏高」的现场证据。干净池头条与 `recompute_resolution --all`
+的读数依旧一字未改（那两处 §70.204 已修）。
+
+### 三、处置
+
+1. 全部改成 **`statistics.median`**（stdlib 就是唯一约定，不再手写第二份中位实现）；
+   `run_metrics.py` / `extended_metrics.py` / `backend/routers/alphaagent.py` 各补
+   `import statistics`。
+2. `night_summary_report.py` 新增模块级 `_median`（空 → **`None`**）与 `_fmt_med`
+   （`None` → `—`，其余 4 位小数），并在 docstring 里写明「空列表曾返回 0.0 ⇒ 读起来像实测为零」。
+3. 三个 int 型字段（面覆盖数 / 信号族覆盖）用 `int(round(statistics.median(...)))`：
+   真中位在偶数点上是 x.5，用 `int()` 截断会退化成「下中位」，round 才是「最近的整数」。
+4. `admit_ml_runs.py` 状态表两行改调上一轮新增的 `_median`——**同一张报表里不该有两把尺子**。
+
+**默认读数变化只有偶数 n 的那几行**（见表），方向是把偏高收回；奇数行、干净池头条、
+回算口径门全部逐位未变 ⇒ 不需要重跑基线，也不需要换算。
+
+### 四、记录但不改（同族、不同约定）
+
+`max_corr_p90` / `eval_latency_p95_s` / `gap_p10` 用的是 `sorted(x)[int(len(x) * q)]`，
+即「第 ⌊nq⌋+1 小」。这不是上中位那种**错名字**，而是**另一套分位数约定**（最近秩 vs 线性插值），
+换它等于换分位数的定义并动一批读数 ⇒ 需要单独定调，本轮只登记。
+
+### 五、两条纪律
+
+**纪律 217**：**名字是承诺**——字段叫 `*median*`、标签写「(中位)」「P50」，值就必须由
+`statistics.median` 产生；清点方式是 `grep` 三样东西：`def *_median` / `* = lambda ...` /
+`sorted(...)[len(...) // 2]`，再对每个 `*median*` / `*p50*` 字段名回读侧（前端标签、CSV 列名）
+逐个确认它有没有被印成中位。**纪律 218**：**「没有读数」不许印成「读数等于零」**——
+空样本必须返回 `None` 并渲染成 `—`；`0.0` 是实测值，缺值是缺值，两者在报表上不可区分
+时，读报表的人会把「没跑」读成「跑出了 0」。
+
+另外把这条规矩做成**常驻守卫**：`tests/test_median_helper_hygiene.py` 用 **AST**（不是文本
+grep，注释/文档字符串里的示例不算）扫遍 `alphaagent/` `backend/` `core/` `scripts/`，
+出现 `sorted(...)[len(...) // 2]` 即红；并带**阳性对照**（已知上中位样本必须被抓到）与
+**阴性对照**（`statistics.median` 与 `len(...) // 2 - 1` 不误报）——扫描器永远为真等于没有守卫。
+
+回归 `tests/test_median_helper_hygiene.py`（**14 项**：源码树零上中位；扫描器阳性/阴性对照；
+两个脚本的 `_median` 在奇数/偶数/单点/空上的取值；空 → `None`；`_fmt_med` 渲染 `—`；
+admit 状态表在 n=2 的偶数行上给 +15.00% 而不是 +20.00%、`REJECT:bench` 行给 −5.00%；
+三个 `median_*` 字段与三个 bench 字段的源码级锁定；200 组随机小样本与 `statistics.median` 逐点一致）。

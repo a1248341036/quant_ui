@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **248 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **249 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.9k 行，§1–§70.204）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.2k 行，§1–§70.205）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -469,6 +469,27 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `admit._median` 取代上中位。**默认读数一字未改**（干净池仍 23/+5.55%、回算仍 8/8/88）。
   **纪律 215/216**：判据不是「写进哪个脚本」而是「谁是真源」——清点 `grep` 判定符号的**定义处**
   数量；统计量印成「中位」就必须是 `median`。回归 `tests/test_caliber_single_source.py`（15 项）。
+- **「中位」这把尺子还有七处：上一轮只修了头条（§70.205，缺陷 LI）**：LH 只把 `admit_ml_runs.py`
+  的**干净池头条**换成真 median，同一个 `sorted(x)[len(x)//2]` 在仓里还有 **7 处**，而每一处的
+  字段名或前端标签都写着「中位」/「P50」：`admit` 状态表四行「净α中位」（同一张报表里两把尺子）、
+  `night_summary_report.py::med = lambda a: a[len(a)//2] if a else 0.0`（`|IC|中位`/`ICIR中位`
+  两列，**且空列表返回 0.0**——0 次评估的 run 会印成「实测为零」）、
+  `backend/routers/alphaagent.py` 三枚 `median_effective_novelty_rate` / `median_facet_coverage` /
+  `median_family_coverage`（前端「有效新颖率(中位)」「面覆盖数(中位)」「信号族覆盖(中位)」）、
+  `run_metrics.median_retention`、`extended_metrics` 的 `max_corr_median` / `eval_latency_p50_s`
+  （前端「单次耗时 P50(s)」）/ `gap_med`。**实测指纹**（同一份 94 run 语料）：状态表
+  基准不合格 n=24 净α +3.23%→**+2.59%**、折数不足 n=10 −43.21%→**−48.32%**，而 n 为奇数的
+  通过 23 / 两者都不合格 37 **逐位未变**（+5.55% / −16.47%）——这正是「n 奇数看不出、
+  n 偶数静默偏高」的现场证据。**处置**：全部改 `statistics.median`（stdlib 即唯一约定）；
+  `night_summary_report` 加 `_median`（空 → `None`）+ `_fmt_med`（`None` → `—`）；
+  三个 int 字段用 `int(round(...))`（`int()` 截断会退化成下中位）。**记录不改**：`p90/p95/p10`
+  用 `sorted(x)[int(n*q)]` 是**另一套分位数约定**，换它等于换定义，需单独定调。
+  **纪律 217**：字段叫 `*median*`、标签写「(中位)」「P50」就必须来自 `statistics.median`，
+  清点是 grep `def *_median` / `lambda` / `sorted(...)[len(...)//2]` **再按输出位置逐个回读侧**；
+  **纪律 218**：「没有读数」不许印成「读数等于零」，空样本返回 `None` 并渲染 `—`
+  （零吞掉同族：`0.0` 是实测值，缺值是缺值）。回归 `tests/test_median_helper_hygiene.py`
+  （**14 项**：AST 扫 `alphaagent/backend/core/scripts` 零上中位 + 扫描器阴阳对照 + 数值/空值
+  断言 + 状态表偶数行 + 四个字段源码锁 + 200 组随机样本与 stdlib 逐点一致）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

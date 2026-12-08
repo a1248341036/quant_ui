@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import statistics
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -414,7 +415,9 @@ def generate_scorecard(
     oa = s.get("overfit_audit") or {}
     matched = oa.get("matched_candidates") or []
     ic_retentions = [float(r.get("ic_retention")) for r in matched if r.get("ic_retention") is not None]
-    median_retention = round(float(sorted(ic_retentions)[len(ic_retentions) // 2]), 3) if ic_retentions else None
+    # 中位必须真的是 median（缺陷 LI / 纪律 216）：修前是 `sorted(x)[len(x)//2]`，n 为偶数时
+    # 取的是**上中位**，字段名却叫 `median_retention`。
+    median_retention = round(statistics.median(ic_retentions), 3) if ic_retentions else None
 
     from alphaagent.core.timeutil import utc_now_iso
 
