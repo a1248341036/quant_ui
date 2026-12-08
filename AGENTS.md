@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **241 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **242 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.4k 行，§1–§70.197）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.6k 行，§1–§70.198）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -391,6 +391,21 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   幂等回填；回填的**前置条件是可判的写入路径**（多条来源就不可反推，只能留空标签，如
   `sharpe` / 收益方向）；安全阀写成「跳过 + 计数」，**错标签比空标签贵**。
   回归 `tests/test_memory_turnover_backfill.py`（7 项）。
+- **派生四列「写进库了、页面还是裸数字」（§70.198，缺陷 LA）**：KW 把 `sharpe` / `excess_sharpe` /
+  `max_drawdown` / `daily_overlap` 四列改成「腿 + 标签」清点并让 `_compact_metrics` 透传四个
+  `*_source`，**读侧只接了一条腿**：`_PV_CALIBER_FIELDS` 没有 `excess_sharpe` 键（十分位组腿叫
+  `top_group_excess_sharpe`）、`_PV_BLOCK_FIELDS` 没这个字段 ⇒ 超额夏普拿不到口径来源；
+  `caliber` 只搬 sharpe / 回撤 / 换手三项，`daily_overlap` 连键都没有；而 `_derived` 只认**嵌套
+  字典**（registry 形状），记忆层**摊平形状**（扁平 `键 + _source`）四格全是 None——库里有值有标签、
+  页面是空的（400 条实测：修复前 0 格可读、修复后 1,200 格，标签 0 格＝存量不可回填）。
+  **处置**：四档登记表各补 `excess_sharpe`；新增 `_derived_labelled` 做「口径块优先 → 扁平键 +
+  其 `_source` 回落」，标签缺就留 None 不猜；`caliber` 补齐 `excess_sharpe` / `daily_overlap`
+  的值与来源；研究总结四格加角标 + 悬停、CSV 补四列来源；因子库夏普悬停区分「有值无标签」与
+  「没有读数」。**组内腿没有日重叠**（`overlap` 是空元组）⇒ 该格按缺值处理，不借别的来源顶包。
+  **默认读数一字未改** ⇒ §70.62 基线不用重跑。**纪律 205**：写侧补标签后必须逐个数**四个消费面**
+  （DB 扁平键 / API `caliber` / 前端表格 / 导出列），并分**两种形状**（registry 嵌套 / 记忆层扁平）
+  ——「一处命中」看起来像已修，实际是半交付（本次 `excess_sharpe`、`daily_overlap` 是 0/4）。
+  回归 `tests/test_derived_caliber_read_faces.py`（9 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

@@ -28502,3 +28502,68 @@ max **1.7959**；`>1.0` 145 条，**`>3.0` 0 条、`>10` 0 条**。真年化换�
    空标签只让这一格不显示角标，错标签会让用户按错的单位做决策。
 
 回归 `tests/test_memory_turnover_backfill.py`（7 项）。
+
+## 70.198 派生四列「写进库了，页面还是裸数字」：口径标签止步于数据库（缺陷 LA，2026-12-09 已修）
+
+上一节（KZ）修完，库里 `annual_turnover_source` 从 0 条变成 1,817 条。顺手把**同一个读侧**的
+其他派生列也数了一遍，发现 KW（§70.194）刚补的那批标签**同一类毛病还在**。
+
+### 一、四列的口径标签，读侧只有一条腿接了
+
+KW 干的事是：把 `sharpe` / `excess_sharpe` / `max_drawdown` / `daily_overlap` 从「单条腿
+取值」改成「腿 + 标签」清点（`_pick_labelled`），并让 `_compact_metrics` 透传四个
+`*_source`。**写侧齐了，读侧没接**：
+
+| 列 | 库内条数 | 带标签 | `_PV_BLOCK_FIELDS` 有字段 | `caliber` 返回键 | 前端渲染 |
+|---|---|---|---|---|---|
+| `sharpe` | 1,808 | 1,808（KW 之后） | 有 | `sharpe` / `sharpe_source` | 因子库有悬停，**研究总结裸数字** |
+| `excess_sharpe` | 1,805 | 1,805 | **无** | **无** | **裸数字** |
+| `max_drawdown` | 1,817 | 1,817 | 有 | `max_drawdown` / `_source` | **裸数字** |
+| `daily_overlap` | 1,817 | 1,817 | 有（`overlap`） | **无** | **裸数字** |
+
+具体三处断点：
+
+1. `_PV_CALIBER_FIELDS` 里没有 `excess_sharpe` 这一段（十分位组的键名是
+   `top_group_excess_sharpe`，`topn_portfolio` / `engine_gate` 才叫 `excess_sharpe`）
+   ⇒ `_PV_BLOCK_FIELDS` 也就没有这个字段 ⇒ **「超额夏普」在任何页面上都读不到口径来源**，
+   连值都只能走前端 `entry.metrics.excess_sharpe` 直读。
+2. `_portfolio_view` 的 `caliber` 只搬 `sharpe` / `max_drawdown` / 换手三项；
+   `daily_overlap` 块里算了却**没往 `caliber` 里放**（`overlap` 字段只在
+   `portfolio_calibers` 的调试块里见过）。
+3. 更根本一层：`_derived` 只认**嵌套字典**（`quantile_portfolio` / `topn_portfolio` /
+   `engine_gate`）。记忆层摊平过的记录（`_flatten_backtest_metrics` 写的扁平
+   `sharpe` + `sharpe_source`）没有嵌套字典 ⇒ 四格**全是 None**。
+   实测 400 条带 `excess_sharpe` 的记录：**值 0 格可读**（修复后 1,200 格：
+   400 × 3，`daily_overlap` 那列本就少）。这就是「库里明明有，页面是空的」。
+
+### 二、处置：表驱动 + 扁平键回落 + 两个读面
+
+- `_PV_CALIBER_FIELDS` 四档各补 `excess_sharpe`（`engine_gate` / `topn_portfolio`：
+  `("excess_sharpe",)`；`quantile_top_group`：`("top_group_excess_sharpe",)`；
+  `long_group`：空元组——毛值十分组本来不算这一列），`_PV_BLOCK_FIELDS` 追加该字段。
+- 新增 `_derived_labelled(field, canonical, fallback_label)`：①口径块（registry 形状）
+  优先，②块取不到时回落**扁平规范键 + 其 `_source`**。标签缺就留 `None`，
+  不猜来源（与 KU/KV/KZ 同一条规则：错标签比空标签贵）。
+- `caliber` 补齐 `excess_sharpe` / `excess_sharpe_source` / `daily_overlap` /
+  `daily_overlap_source`；十分位组腿 **没有日重叠**（`overlap` 是空元组）⇒ 该格按缺值
+  处理，不借别的来源顶包。
+- 前端两个读面：`ResearchSummary` 四格加口径角标 + 悬停说明（`derivedCaliber` /
+  `derivedHint`），CSV 补「夏普口径 / 超额夏普口径 / 最大回撤口径 / 日重叠口径」四列；
+  `FactorLibrary` 的夏普悬停文案区分「有值但没标签」（存量，不可反推）与「根本没有读数」
+  ——原文案把这两种情形说成同一句话。
+
+**默认读数一字未改**（只加标签、只把已经在库里的值暴露出来），挑选顺序与任何阈值都没动
+⇒ §70.62 四窗基线不用重跑；存量标签不可回填（同 KZ 的边界：`_flatten` 是有序 `setdefault`，
+胜出的腿无法从值反推）。
+
+### 三、纪律
+
+**纪律 205**：「写侧补标签」的下一步不是收工，是把**四个消费面**逐个数一遍——
+DB 扁平键 / API 视图字段（`caliber`）/ 前端表格渲染 / 导出列。这次 `excess_sharpe`
+与 `daily_overlap` 是 `0/4`，`max_drawdown` 与日重叠的表格渲染是 `2/4`，
+**只有「因子库的夏普悬停」一处是 4/4**——「一处命中」看起来像已修，实际是半交付。
+数的时候还要分两种形状：registry（嵌套字典）与记忆层（摊平扁平键），
+**一种形状能读不代表另一种能读**（本次第 3 处断点）。
+
+回归 `tests/test_derived_caliber_read_faces.py`（9 项：结构锁 ／ 优先级 ／ 组内无日重叠 ／
+0.0 是有效读数 ／ 扁平形状取值取值+标签 ／ 扁平无标签不猜 ／ 表格角标 ／ CSV 四列）。
