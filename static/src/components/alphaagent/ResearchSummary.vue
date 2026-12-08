@@ -137,6 +137,8 @@
                 {{ formatMetricValue(excessCaliber(entry)?.value ?? '—') }}
                 <span v-if="excessCaliber(entry)?.short" class="summary-caliber-tag"
                       :class="{ suspect: excessCaliber(entry)?.suspect }">{{ excessCaliber(entry).short }}</span>
+                <span v-if="excessDirection(entry)" class="summary-caliber-tag summary-direction-tag"
+                      :title="excessDirection(entry).hint">{{ excessDirection(entry).short }}</span>
               </td>
               <td :class="{ neg: (entry.metrics?.sharpe ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.sharpe ?? '—') }}</td>
               <td :class="{ neg: (entry.metrics?.excess_sharpe ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.excess_sharpe ?? '—') }}</td>
@@ -267,7 +269,7 @@ import MemoryDetailModal from './MemoryDetailModal.vue'
 import {
   formatTime, memoryVerdictLabel, VERDICT_SEMANTICS,
   formatMetricValue, icClass, freqShort, freqCadence, freqSourceHint,
-  metricCaliber, caliberShort,
+  metricCaliber, caliberShort, metricDirection,
 } from '../../utils/alphaagent.js'
 
 export default {
@@ -402,6 +404,17 @@ export default {
       const parts = [c.hint || '口径未登记']
       if (c.suspect) parts.push('⚠ |超额| > 300%/年：短窗口年化把几天涨幅放大，属退化读数，不能当超额读')
       return parts.join('；')
+    },
+    /** 「这个年化超额的方向是谁定的」（缺陷 KU，docs §70.192）。
+     *
+     * 三档年化超额的**符号约定不同**：交付门禁取 train 段 IC（KR，诚实样本外），
+     * 十分位与毛值十分组取被评估窗口自己的 IC（KS/KT，样本内抽「更好的那一边」，
+     * 读数因此偏乐观；KS 存量 1,755 条里 467 条 = 26.6% 实为反向组）。
+     * 键由写侧落库、后端按 `DIRECTION_CALIBERS` 登记表补规范键；2026-12 之前的
+     * 存量记录**没有**这个键 ⇒ 返回 null，不显示、不猜（方向不可反推）。
+     */
+    excessDirection(entry) {
+      return metricDirection(entry.metrics, 'annualized_excess_return')
     },
     /** 「组合年换手」这一格的值 + 口径标签（缺陷 GQ）。
      *

@@ -100,7 +100,10 @@
             {{ formatMetricValue(excessCaliber(f)?.value ?? '—') }}<span
               v-if="excessCaliber(f)?.short" class="lib-caliber-tag"
               :class="{ suspect: excessCaliber(f).suspect }"
-              :title="excessCaliber(f).hint">{{ excessCaliber(f).short }}</span>
+              :title="excessCaliber(f).hint">{{ excessCaliber(f).short }}</span><span
+              v-if="excessDirection(f)"
+              class="lib-caliber-tag lib-direction-tag"
+              :title="excessDirection(f).hint">{{ excessDirection(f).short }}</span>
           </td>
           <td :title="sharpeHint(f)">{{ formatMetricValue(f.sharpe ?? '—') }}</td>
           <td class="lib-time" :title="(lib.library==='removed' && f.created_at) ? '原加入时间 ' + f.created_at : ''">{{ lib.library === 'removed' ? fmtTime(f.removed_at) : fmtTime(f.created_at) }}</td>
@@ -215,7 +218,7 @@ import { api } from '../../utils/api.js'
 import { agentStore } from '../../store/alphaagent.js'
 import { downloadCsv } from '../../utils/export.js'
 import { formatMetricValue, formatTime, fmtTime, labelShort, icClass, freqShort, freqCadence, freqSourceHint,
-         metricCaliber, caliberShort, caliberHint } from '../../utils/alphaagent.js'
+         metricCaliber, caliberShort, caliberHint, metricDirection } from '../../utils/alphaagent.js'
 
 export default {
   name: 'FactorLibrary',
@@ -412,6 +415,11 @@ export default {
     excessCaliber(f) {
       return metricCaliber(f?.metrics, 'annualized_excess_return')
     },
+    // 缺陷 KU（§70.192）：超额的方向是谁定的（train 段 IC / 窗口自己 / 显式覆盖）。
+    // 缺键返回 null ⇒ 旧记录（2026-12 之前）不显示任何方向标签，不猜。
+    excessDirection(f) {
+      return metricDirection(f?.metrics, 'annualized_excess_return')
+    },
     sharpeHint(f) {
       const src = f?.metrics?.sharpe_source
       return src ? `夏普口径：${caliberHint(src)}` : '夏普口径未标（该条目没有 engine_gate/topn/quantile 组合读数）'
@@ -459,7 +467,7 @@ export default {
       }
       const cols = ['加入时间', 'factor_id', '中台ID', '名称', '数据面', '融合', '调仓频率', '研究档位', '准入状态', '审查判定',
                     'Train IC', 'Val IC', '盲测 IC', '盲测保留', '全区间 IC', 'ICIR', 'RankIC', 'Coverage',
-                    '组合年化', '组合年化口径', '超额年化', '超额年化口径', '夏普', 'val保留比', 'val多头超额',
+                    '组合年化', '组合年化口径', '超额年化', '超额年化口径', '超额方向', '夏普', 'val保留比', 'val多头超额',
                     'Label', 'Expr']
       const num = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '' : Number(v)
       const data = rows.map(f => [
@@ -472,6 +480,9 @@ export default {
         num(f.metrics?.rank_ic), num(f.metrics?.factor_coverage),
         num(f.annualized_return), caliberShort(f.metrics?.annualized_return_source),
         num(f.annualized_excess_return), caliberShort(f.metrics?.annualized_excess_return_source),
+        // 缺陷 KU（§70.192）：导出的表也要带「方向谁定的」——只带口径标签的话，
+        // 「+12% 是 Q10 多头还是 Q1 反向」在 CSV 里同样不可分辨。
+        f.metrics?.annualized_excess_return_direction_source || '',
         num(f.sharpe),
         num(f.val_ic_retention), num(f.val_long_excess),
         f.label_col || '', f.expr || '',

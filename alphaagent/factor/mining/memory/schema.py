@@ -15,8 +15,11 @@ from typing import Any
 
 from .calibration import APV_TAU_C_DEFAULT, APV_TAU_V_DEFAULT, EQ7_KAPPA_DEFAULT, _parent_bucket
 from .constants import (
+    CANONICAL_DIRECTION_IC_KEY,
+    CANONICAL_DIRECTION_SOURCE_KEY,
     DAILY_TURNOVER_CALIBERS,
     DATA_VERSION,
+    DIRECTION_CALIBERS,
     EDIT_PRIOR_HARD_CONF_DEFAULT,
     EDIT_PRIOR_RECOMMEND_CONF_DEFAULT,
     EDIT_PRIOR_VETO_CONF_DEFAULT,
@@ -100,6 +103,24 @@ def _pick(*values: Any) -> Any:
         if not _is_missing(value):
             return value
     return None
+
+
+def _dig_path(payload: dict[str, Any] | None, path: str) -> Any:
+    """按点号路径取值：`"engine_gate_ruler.direction_source"`。
+
+    缺陷 KU（docs §70.192）用：方向来源散在四个形状里（顶层扁平键 / 嵌套 dict /
+    再嵌一层 ruler），登记表 `DIRECTION_CALIBERS` 只记路径字符串，取值统一走这里。
+    中间层不是 dict（None / 字符串 / 列表）就返回 None —— **不抛异常**：口径标签缺
+    不该让整条落库链挂掉，缺就是缺，`None` 才代表该来源没给。
+    """
+    if not isinstance(payload, dict) or not path:
+        return None
+    node: Any = payload
+    for part in path.split("."):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(part)
+    return node
 
 
 def _annual_turnover_from_rebalance(rebalance_side: Any, holding_days: Any) -> float | None:
@@ -911,6 +932,8 @@ class SchemaMixin:
             # 缺陷 KT：毛值十分组多头超额的「方向 + 定号用的 IC」（来源是字符串，见下）
             "long_group_annual_excess_direction",
             "long_group_annual_excess_direction_ic",
+            # 缺陷 KU：规范键那条「年化超额」的定号统计量（来源同 KS/KT，见下）
+            CANONICAL_DIRECTION_IC_KEY,
         ) + tuple(COLD_TRACK_METRIC_KEYS)
         out: dict[str, Any] = {key: value for key in keys if (value := _safe_float(metrics.get(key))) is not None}
         # 缺陷 DH：来源标签/可疑标记是字符串，`_safe_float` 会把它们全过滤掉 ⇒ 单独透传，
@@ -1056,6 +1079,30 @@ class SchemaMixin:
             and flat.get("annualized_excess_return_source") == long_group_label
         ):
             flat.setdefault("annualized_excess_return_direction_source", lg_dir_source)
+
+        # ⑥b 方向来源按**登记表**补齐（缺陷 KU，docs §70.192）。
+        #     ⑤/⑥ 只覆盖 quantile 与 long_group 两档，而 `EXCESS_CALIBERS` 的第一优先级
+        #     `engine_gate`（交付门禁 / 实盘名单那一把尺子）和 `topn_portfolio` 的方向
+        #     来源**从来没进过规范键**：`engine_gate` 的 source 落在
+        #     `ruler_extra["direction_source"]` ⇒ 摊平后在 `engine_gate_ruler.direction_source`，
+        #     `topn_portfolio` 落在嵌套 dict 里，两处都不是 `_flatten` 原先看的地方。
+        #     ⇒ 规范键 `annualized_excess_return` 有值、`..._source` 说明了是哪把尺子，
+        #     但「那个方向是谁定的」在**最常用的那一档上恒为空**。
+        #     这里按 `DIRECTION_CALIBERS` 逐行清点（纪律 196），只在该标签正是规范键来源
+        #     时落规范键（纪律 89：同一份 payload 里同名量必须同源）；已由 ⑤/⑥ 写过的
+        #     保持原值（`setdefault` 语义），存量读数不受影响。
+        winning_label = flat.get("annualized_excess_return_source")
+        if isinstance(winning_label, str) and winning_label:
+            for _label, _src_path, _stat_path, _note in DIRECTION_CALIBERS:
+                if _label != winning_label:
+                    continue
+                _dir_src = _dig_path(metrics, _src_path)
+                _dir_stat = _dig_path(metrics, _stat_path) if _stat_path else None
+                if isinstance(_dir_src, str) and _dir_src:
+                    flat.setdefault(CANONICAL_DIRECTION_SOURCE_KEY, _dir_src)
+                if not _is_missing(_dir_stat):
+                    flat.setdefault(CANONICAL_DIRECTION_IC_KEY, _dir_stat)
+                break
 
         # ④ 换手：日频事实与年化口径分开落（缺陷 GQ，docs §70.118）。
         #    修前这里写的是 `("annual_turnover", qp.get("avg_daily_side_turnover"))`

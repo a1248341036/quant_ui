@@ -1832,6 +1832,48 @@ def _annotated_portfolio_calibers(blocks: dict[str, dict[str, float | None]]) ->
     return annotate_metric_calibers(annotated)
 
 
+def _dig_path(payload: dict[str, Any] | None, path: str) -> Any:
+    """按点号路径取值（缺陷 KU）：`"engine_gate_ruler.direction_source"`。
+
+    方向来源散在四种形状里（顶层扁平键 / 嵌套 dict / 再嵌一层 ruler），登记表
+    `DIRECTION_CALIBERS` 只记路径，取值统一走这里。中间层不是 dict 就返回 None，
+    不抛异常——口径标签缺不该让整页 500。
+    """
+    if not isinstance(payload, dict) or not path:
+        return None
+    node: Any = payload
+    for part in path.split("."):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(part)
+    return node
+
+
+def _portfolio_caliber_directions(metrics: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """按 `DIRECTION_CALIBERS` 登记表取出各口径「建仓方向是怎么定的」（缺陷 KU，§70.192）。
+
+    KR / KS / KT 从 2026-12 起让方向来源随读数落库，但**读侧一个键都没返回**：
+    这一层（`_PV_CALIBER_FIELDS` / `_PV_BLOCK_FIELDS` / `caliber`）只搬 6 个浮点字段
+    ⇒ 页面上「这个超额是拿哪段 IC 定的方向」不可见，方向标签止步于数据库。
+    这里有两条硬要求：①**表驱动**——键路径写在 `constants.DIRECTION_CALIBERS`，
+    不在这里手写第二份（手挑白名单必漏第 N+1 个来源，纪律 196）；
+    ②**只回传存在的**——缺键就是缺，不补默认值（`in_sample_ic` 不该被读侧猜出来）。
+    """
+    from alphaagent.factor.mining.memory.constants import DIRECTION_CALIBERS
+
+    out: dict[str, dict[str, Any]] = {}
+    for label, src_path, stat_path, _note in DIRECTION_CALIBERS:
+        source = _dig_path(metrics, src_path)
+        if not (isinstance(source, str) and source):
+            continue
+        entry: dict[str, Any] = {"source": source}
+        stat = _safe_float(_dig_path(metrics, stat_path)) if stat_path else None
+        if stat is not None:
+            entry["ic"] = stat
+        out[label] = entry
+    return out
+
+
 def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
     """组合层指标单一事实源：口径登记表优先级 + 三段组合 + 换手。
 
@@ -1846,10 +1888,20 @@ def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
     """
     blocks = _portfolio_caliber_blocks(metrics)
     annotated = _annotated_portfolio_calibers(blocks)
+    directions = _portfolio_caliber_directions(metrics)
 
     excess_src = annotated.get("annualized_excess_return_source")
     primary_label = str(excess_src) if excess_src else ""
     primary = blocks.get(primary_label) or {}
+    # 缺陷 KU：方向标签跟**超额选中的那个来源**走（纪律 91 的同一条要求）。
+    # 摊平过的记录（`_flatten_backtest_metrics` 写的规范键）优先，其次查登记表路径。
+    primary_direction = directions.get(primary_label) or {}
+    direction_source = primary_direction.get("source") or annotated.get(
+        "annualized_excess_return_direction_source"
+    )
+    direction_ic = primary_direction.get("ic")
+    if direction_ic is None:
+        direction_ic = _safe_float(annotated.get("annualized_excess_return_direction_ic"))
 
     def _derived(field: str, fallback_label: str | None = None) -> tuple[float | None, str | None]:
         value = primary.get(field)
@@ -1876,6 +1928,12 @@ def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
         "annualized_excess_return": annotated.get("annualized_excess_return"),
         "annualized_excess_return_source": annotated.get("annualized_excess_return_source"),
         "annualized_excess_return_flag": annotated.get("annualized_excess_return_flag"),
+        # 缺陷 KU（§70.192）：这个超额的方向是**谁定的**——`in_sample_ic`（拿被评估窗口
+        # 自己的 IC 抽了更好的那一边）/ `train_ic`（交付门禁，诚实样本外）/ `override`。
+        # 不带这个标签，「+12%」到底是 Q10 多头还是 Q1 反向、是样本内挑的还是 train 定的，
+        # 页面上一律看不出来（KS 存量 1,755 条里 467 条=26.6% 站在反向那一边）。
+        "annualized_excess_return_direction_source": direction_source,
+        "annualized_excess_return_direction_ic": direction_ic,
         "sharpe": sharpe,
         "sharpe_source": sharpe_src,
         "max_drawdown": drawdown,
@@ -1887,12 +1945,19 @@ def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
             label: dict(block) for label, block in blocks.items()
             if any(block.get(f) is not None for f in _PV_BLOCK_FIELDS)
         },
+        # 各口径各自的方向来源（缺陷 KU）：不跟超额走的那几档也要能读，
+        # 「同一列里三档超额的符号约定可能相反」这句话得能被验证（KR/KS/KT 三处来源不同）。
+        "portfolio_directions": directions,
     }
     return {
         "qp": qp,
         "portfolio_by_segment": portfolio_by_segment,
         "caliber": caliber,
-        **{k: v for k, v in caliber.items() if k != "portfolio_calibers"},
+        **{
+            k: v
+            for k, v in caliber.items()
+            if k not in ("portfolio_calibers", "portfolio_directions")
+        },
     }
 
 

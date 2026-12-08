@@ -524,6 +524,9 @@ textarea.lab-input { resize:vertical; font:12px/1.5 var(--font-mono); }
    （engine_gate 优先），这个小标签把「这一格是谁」直接写在数字旁边。 */
 .lib-caliber-tag { display:inline-block; margin-left:4px; padding:1px 5px; border-radius:8px; font-size:9px; font-weight:600; border:1px solid rgb(126 168 255 / .5); background:rgb(126 168 255 / .12); color:#7ea8ff; white-space:nowrap; vertical-align:middle; }
 .lib-caliber-tag.suspect { border-color:rgb(255 179 122 / .6); background:rgb(255 179 122 / .14); color:#ffb37a; }
+/* 缺陷 KU（§70.192）：方向来源标签——「这个超额是拿哪段 IC 定的方向」。
+   与口径标签同形但换色，避免被读成同一件事的第二个说法。 */
+.lib-direction-tag { border-color:rgb(140 214 172 / .5); background:rgb(140 214 172 / .12); color:#8cd6ac; }
 .lib-export-all { padding:4px 12px; border:1px solid rgb(126 168 255 / .45); border-radius:6px; background:rgb(79 140 255 / .1); color:#7ea8ff; font-size:11px; cursor:pointer; }
 .lib-export-all:hover { background:rgb(79 140 255 / .2); }
 .lib-export-json { margin-left:auto; padding:4px 12px; border:1px solid rgb(94 224 160 / .45); border-radius:6px; background:rgb(94 224 160 / .1); color:#5ee0a0; font-size:11px; cursor:pointer; }
@@ -785,6 +788,12 @@ textarea.lab-input { resize:vertical; font:12px/1.5 var(--font-mono); }
   color: #ffb37a;
   border-color: #7a4a20;
   background: rgba(255, 160, 80, 0.10);
+}
+/* 缺陷 KU（§70.192）：方向来源标签（train 段 IC / 窗口自己 / 显式覆盖）。
+   与口径标签并列但换色——「哪把尺子」和「方向谁定的」是两个问题。 */
+.summary-caliber-tag.summary-direction-tag {
+  color: #8cd6ac;
+  border-color: #2f5c45;
 }
 
 /* ── 整体统计 tab ── */

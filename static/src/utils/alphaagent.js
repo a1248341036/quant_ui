@@ -264,7 +264,6 @@ export function caliberHint(source) {
 }
 
 /** 从一条记录里取出「某规范指标」的值 + 口径标签 + 可疑标记。
- *
  * 读侧已由后端 `annotate_metric_calibers` 按登记表补齐（缺陷 GO），所以这里**只读规范键**，
  * 不再自己写一条 `?? long_group_annual_excess_return` 的回落链——那条手写链会让「毛值
  * 十分组」和「引擎组合净值」在同一列长得一样，且排序（服务端按登记表）与显示（前端按
@@ -284,6 +283,59 @@ export function metricCaliber(metrics, canonical = 'annualized_excess_return') {
     hint: caliberHint(source),
     flag: m[canonical + '_flag'] || '',
     suspect: m[canonical + '_flag'] === 'outlier',
+  }
+}
+
+// ── 方向标签（缺陷 KU，docs §70.192）─────────────────────────────────────────
+// 「年化超额」这一列里混着三档符号约定不同的量：交付门禁用 **train 段** IC 定方向
+// （KR，诚实样本外），十分位与毛值十分组用**被评估窗口自己**的 IC 抽更好的那一边
+// （KS/KT，in-sample）。不带方向标签，`+12%` 到底是「多头组」还是「反向的空头组」、
+// 是样本内挑的还是 train 定的，页面上一律看不出来（KS 存量 1,755 条里 467 条 = 26.6%
+// 站在反向那一边）。这里只做「来源标签 → 两个汉字」的展示映射，**未登记原样透出**。
+export const DIRECTION_SHORT = {
+  train_ic: 'train',
+  in_sample_ic: '窗内',
+  pooled_ic: '合并',
+  override: '显式',
+  default_positive: '默认多',
+  ic_unavailable: 'IC缺',
+}
+
+export const DIRECTION_HINT = {
+  train_ic: '方向取训练段 IC 的符号（交付门禁口径，诚实样本外）',
+  in_sample_ic: '方向取被评估窗口自己的 IC 符号——样本内挑「更好的那一边」，读数因此偏乐观',
+  pooled_ic: '训练段缺 IC，回落合并窗口的 IC 符号',
+  override: '调用方显式传入方向（例如 sign(train IC)，与门禁同一把尺子）',
+  default_positive: '两侧都没有可用 IC，按「正向」处理',
+  ic_unavailable: '窗口 IC 非有限值，沿用历史默认方向（读数方向不可信）',
+}
+
+export function directionShort(source) {
+  if (!source) return ''
+  return DIRECTION_SHORT[source] || String(source)
+}
+
+export function directionHint(source) {
+  if (!source) return ''
+  return DIRECTION_HINT[source] || `方向来源 ${source} 未在前端登记（后端已落点，按原样展示）`
+}
+
+/** 取出「这个年化超额的方向是怎么定的」。缺键就返回 null —— **不猜默认值**。
+ *
+ * 键由写侧落库（`annualized_excess_return_direction_source`，后端 `_flatten` 按
+ * `DIRECTION_CALIBERS` 登记表补齐）；2026-12 之前的存量记录**没有**这个键，
+ * 那时方向不可反推，显示空比显示「窗内」更诚实。
+ */
+export function metricDirection(metrics, canonical = 'annualized_excess_return') {
+  const m = metrics || {}
+  const source = m[canonical + '_direction_source']
+  if (!source) return null
+  const ic = Number(m[canonical + '_direction_ic'])
+  return {
+    source,
+    short: directionShort(source),
+    hint: directionHint(source) + (Number.isFinite(ic) ? `；定号 IC=${ic.toFixed(4)}` : ''),
+    ic: Number.isFinite(ic) ? ic : null,
   }
 }
 

@@ -260,6 +260,52 @@ ENGINE_TURNOVER_CALIBERS: tuple[tuple[str, str, str], ...] = (
 # 存量键：名字说「日均」，实际是「每次调仓」（缺陷 GR）。只作回溯读，不得当门槛口径。
 LEGACY_ENGINE_TURNOVER_KEY = "avg_daily_turnover"
 
+# ── 「建仓方向来源」登记表（缺陷 KU，2026-12-09）──
+# KR / KS / KT 三处已经让「这个方向是怎么定的」随读数返回，但**各写各的键名、各走各的路径**：
+#   · engine_gate：`ruler_extra["direction_source"]` ⇒ 摊在 `engine_gate_ruler.direction_source`；
+#   · topn_portfolio：插件产物 `direction_source` / `direction_ic`；
+#   · quantile_top_group：`direction_source` / `direction_ric` / `direction_ric_days`（KS）；
+#   · long_group：扁平 `long_group_annual_excess_direction_source`（KT）。
+# 于是「读侧要知道方向来源」得自己拼四条路径 —— 而实际一条都没拼：
+# `_flatten_backtest_metrics` 只给 quantile / long_group 写过规范键
+# `annualized_excess_return_direction_source`，**最关键的 engine_gate 那一档根本没写过**
+# （那正是交付门禁与实盘名单用的口径）；后端 `_portfolio_view` 的 caliber 表连一个方向键都
+# 不返回；前端也没有任何方向标签。⇒ 方向标签止步于「落库」，到不了「读数的人」。
+#
+# 每项：(来源标签, source 键路径, 定号统计量键路径, 说明)。路径用点号分层，
+# 空串表示该档没有这个键。**这里只登记素材形状，口径标签真源仍是 `EXCESS_CALIBERS`**——
+# 两表按同一个「来源标签」对齐，新增一档时两张表都要加行（纪律 196：按登记表清点）。
+DIRECTION_CALIBERS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "engine_gate",
+        "engine_gate_ruler.direction_source",
+        "",
+        "交付门禁的建仓方向：train 段 IC 定号（来源标 `train_ic`，无 train 段时 `pooled_ic`）",
+    ),
+    (
+        "topn_portfolio",
+        "topn_portfolio.direction_source",
+        "topn_portfolio.direction_ic",
+        "top-N 组合的方向：评估插件拿不到 train 段 ⇒ `in_sample_ic`，调用方可显式 override",
+    ),
+    (
+        "quantile_top_group",
+        "quantile_portfolio.direction_source",
+        "quantile_portfolio.direction_ric",
+        "十分位组内口径的方向：`in_sample_ic` / `override`（缺陷 KS，§70.190）",
+    ),
+    (
+        "long_group",
+        "long_group_annual_excess_direction_source",
+        "long_group_annual_excess_direction_ic",
+        "毛值十分组多头组的方向：`in_sample_ic` / `override` / `ic_unavailable`（缺陷 KT，§70.191）",
+    ),
+)
+
+# 规范键：随「年化超额」这一列一起落库 / 一起读的方向来源与定号统计量。
+CANONICAL_DIRECTION_SOURCE_KEY = "annualized_excess_return_direction_source"
+CANONICAL_DIRECTION_IC_KEY = "annualized_excess_return_direction_ic"
+
 # 年化收益/超额的「口径可疑」界限：|值| > 300%/年 即标记，**只标记不裁剪**。
 # 取证（缺陷 DH 二）：存量 1817 条带 `annualized_excess_return` 的记录里有 17 条
 # |值| > 300%（最大 2400%），同记录 `long_group` 同量级（24.00 vs 36.36）、
