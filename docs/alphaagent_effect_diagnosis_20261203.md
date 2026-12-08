@@ -25356,3 +25356,220 @@ codes = services.build_codes(universe, True)   # ← 第二个实参是字面量
   默认值与配置中心一致，本次不动，避免把「页面口径」与「沙箱口径」合成一个变量）；
 - 复现：`artifacts\_tmp\probe_jc_pool.py`（两个池 × 两份名单，读缓存 parquet 的
   `close` 列，~10 秒）；回归 `tests/test_signals_pool_caliber.py`（8 项）。
+
+## §70.164 名单的「日期主语」与「分数主语」不是同一个截面（缺陷 JD）
+
+### 一、定位
+
+`core/engine/result.py::latest_signals` 修前两处都取 `.iloc[-1]`：
+
+```python
+last_date = close.index[-1]          # 日期 = 面板右端
+row       = score_block.iloc[-1]     # 分数 = 最后一行
+```
+
+`score_block` 是组合分数或单因子分数，尾部出现空值是很常见的：`data/stock/pred_demo.parquet`
+没刷新（§70.159 / §70.160 / §70.161 都建立在这个文件「当天有分」的前提上）、某个因子断更、
+组合权重里有一条腿当天缺值。此时：
+
+- 分数行整行为 NaN ⇒ 名单**空**；
+- 日期仍是面板右端 ⇒ 页面显示「2026-12-04 · 没有符合条件的股票」。
+
+用户读到的是「今天真的选不出票」，事实是「这一批分数缺失」。**空名单有两种完全不同的原因，
+读数把它们合成了一种**——这是纪律 79（结构性缺项要显式）在时间维度上的复现。
+
+同一段的放量门槛 `am_row` / 换手 `turn_row` / `close_row` / `is_st` / ADX 过滤，
+修前也全部 `.iloc[-1]` ⇒ 选中一只票用的是**面板右端的行情**去判它可不可买，
+而这只票的分数来自**更早的一天**。同一份读数里「当日」有两个日期（纪律 65）。
+
+### 二、修复
+
+```python
+MAX_SIGNAL_STALE_DAYS = 20                      # 最多回看多少个交易日找「最后一个有分数的截面」
+def _last_scored_pos(block, max_lookback=MAX_SIGNAL_STALE_DAYS) -> int
+```
+
+- `sig_pos = _last_scored_pos(score_block)`：从尾部往回找最后一个「本行有有限值」的行；
+  20 个交易日内找不到（或整块全空）⇒ 退回面板右端 `n-1` 并告警，不改变极端情况下的旧行为；
+- `last_date = close.index[sig_pos]`：**日期跟随分数段**，返回给调用方的 `signal_date` 就是这个；
+- `lag_days = len(close.index) - 1 - sig_pos`，`> 0` 时打 stderr 告警；
+- 分数行整行无有限值时**单独再告警一次**，文案明确写「这不是『今天没信号』，是分数缺失」；
+- 同日所有切片（`am_row` / `turn_row` / `close_row` / `is_st` / ADX）统一改成 `iloc[sig_pos]`，
+  早期 ADX 过滤段同样不再 `.iloc[-1]`；
+- `score_cov_out` 新增 `last_date` / `panel_edge` / `lag_trading_days`
+  ——**滞后本身是口径，必须随读数一起交出去**（纪律 190）。
+
+### 三、守卫
+
+- **正常面板（`sig_pos == n-1`）行为与修前逐位相同**：`lag_days = 0`、无告警、
+  所有切片位置不变。这条是全仓回归的前提，缺了它整个改动不可信；
+- `tests/test_signals_signal_date.py`（5 项）：
+  `test_last_scored_pos_skips_trailing_empty_rows`（尾部 NaN 被跳过）、
+  `test_last_scored_pos_respects_lookback`（`[1.0] + [nan]*(MAX+2)` ⇒ 回看有上限）、
+  `test_signal_date_follows_score_section`（`close` 尾部 3 行为 NaN ⇒ 日期落在倒数第 4 天）、
+  `test_score_coverage_reports_lag`（`lag_trading_days == 3`、`last_row_finite == 全部只数`）、
+  `test_all_empty_warns_and_keeps_panel_edge`（整块全空 ⇒ 空名单 + 面板右端 + stderr 含「缺陷 JD」）。
+
+一处实现细节值得记：第一版测试用因子 `pred`，而 `pred` 会走 `_inject_pred_factor`
+去真实读 `data/stock/pred_demo.parquet`，于是测试「通过」是因为读到了真实文件而不是构造的 NaN。
+**换成 `mom20` + 构造 `close` 尾部 NaN 才真正测到边界**——纪律 63 的另一面：
+测试里的参数「有值」不等于「被测代码真的用它」。
+
+### 四、残余（同族，单独做）
+
+- `lag_trading_days` 是相对**面板自己的右端**算的，所以它看不见「面板本身落后」。
+  这条正是 §70.166 要解决的；
+- 20 个交易日的上限是「宁可报旧日期也不静默留空」的取舍：超过 20 天仍留空，但会告警到 stderr，
+  页面侧还需要把这个字段显示出来（UI 未做）。
+
+---
+
+## §70.165 组合分支对 `None` 取 dict：「按当前组合刷新」从 d8cdbfa7 起一直 500（缺陷 JE）
+
+### 一、定位
+
+`backend/routers/backtest.py::_compute_signals`：
+
+```python
+strat = None if is_composite else _resolve_strategy(strategy)
+...
+long_short = strat.get("long_short", False)      # ← 组合分支 strat 恒为 None
+short_n    = strat.get("short_n")
+```
+
+组合分支（`composite_weights` 非空 ⇒ `is_composite=True`）里 `strat is None`
+⇒ 必然 `AttributeError: 'NoneType' object has no attribute 'get'` ⇒ `POST /api/signals` 返回 500。
+
+触发面不是边缘：`static/src/views/Composite.vue::loadCompositeSignals` 的请求体只有
+`composite_weights` / `composite_directions`，**不带** `long_short` / `short_n`
+⇒ 组合页那个「按当前组合刷新出名单」的按钮从前端上线起就是坏的；单策略入口一切正常，
+所以平时完全看不出来。**一个只有一条腿被走到的分支，坏掉是静默的。**
+
+发现路径也值得记：这是写 §70.164 的探针（`probe_jd_signal_date.py` 直接调
+`bt._compute_signals(..., composite_weights=...)`）撞出来的，不是从代码审查里看出来的
+——**探针走一遍真实调用面，比读代码更容易撞到「另一条腿」的崩溃**。
+
+### 二、修复
+
+```python
+_strat = strat or {}
+if long_short is None:
+    long_short = bool(_strat.get("long_short", False))
+if short_n is None:
+    short_n = _strat.get("short_n")
+```
+
+- 组合口径没有策略字典 ⇒ 默认纯多头、`short_n` 保持 `None`
+  （**不悄悄补成 `top_n`**，那会把「不要求空腿」变成「空腿 = 满仓空」）；
+- 策略口径的默认值仍取自策略字典，行为逐位不变；
+- 显式传 `long_short=False` / `short_n=0` 必须原样生效——**0 不是缺值**
+  （AGENTS 红线 2 的同一个病根），所以判的是 `is None` 不是 `or`。
+
+### 三、守卫
+
+`tests/test_signals_composite_branch.py`（4 项）：
+
+- 结构守卫：`long_short = strat.get(...)` 这种裸调用不许再出现；
+- 功能守卫：组合请求 `err is None` 且真的有名单，`factor == "composite"`、
+  `ascending is False`、`long_short is False`、`short_n is None`；
+- 显式开关：`long_short=True, short_n=0` 时两个值都原样传到数据层（`short_n == 0`）；
+- 策略分支：`long_short` / `short_n` 仍等于策略字典里的值。
+
+### 四、残余
+
+- 前端 `Composite.vue` 仍不暴露 `long_short` 输入（本次只把默认值修对）；
+- 同族待查：`_compute_signals` 之外还有没有别的函数对「可能为 None 的策略字典」直接取键
+  ——本轮只按调用面逐个走了一遍 `/api/signals` 的两个入口。
+
+---
+
+## §70.166 名单链路的行情源是停更的陈面板，且没有任何新鲜度校验（缺陷 JF）
+
+### 一、定位
+
+`core/data/panel.py::load_signal_panel` 的 duck 分支读 `data/stock/panel.parquet`
+——这是每日刷新产物。刷新一停，这份文件就静止，而**没有任何代码检查它有多旧**。
+
+实测取证：
+
+| 项 | 读数 |
+|---|---|
+| `data/stock/panel.parquet` | 4,020,139 行 / 2015-01-05 → **2026-08-24** / mtime 2026-08-24 22:42 |
+| 本地日线湖 `data/quant_dataset/2026/2026/day/stock_daily.parquet` | 1,230,388 行 / 右端 **2026-12-04** |
+| 落后 | **102 个自然日**（约 70 个交易日） |
+
+⇒ 页面上的「最新名单」实际是**三个月前的名单**。
+
+更糟的是它不可见：§70.164 刚加的 `lag_trading_days` 是相对**信号面板自己的右端**算的，
+面板自己落后 ⇒ 滞后恒读 `0`，从此**没有任何读数能暴露「名单是旧的」**。
+这是纪律 63 的另一种形态：校验存在、参数有值、就是不生效——因为校验的参照系本身停在过去。
+
+修前探针（`artifacts\_tmp\probe_jd_signal_date.py`，真实数据、科技TMT、89 只、`mom20` 臂）：
+
+```
+signal_date 2026-08-24   panel_edge 未交出   lag 0   pool n_codes 89
+st_applied False         amount_q_dropped 10
+```
+
+### 二、修复
+
+```python
+SIGNAL_PANEL_STALE_DAYS = int(os.getenv("QUANT_SIGNAL_STALE_DAYS", "7"))   # 自然日
+def _prefer_fresh_signal_panel(df, start, end, codes) -> pd.DataFrame
+```
+
+接在 duck 分支 `return` 之前：
+
+1. 取预计算面板的 `max(date)`，与日线湖右端 `_pg_parquet_end()` 比较；
+2. `lag_days > SIGNAL_PANEL_STALE_DAYS` ⇒ **打可见告警**（含两个日期与「缺陷 JF」字样），
+   改读 `_load_panel_pg_parquet(start, end, codes)` 现算行情（同一套 `_finalize_stock_df`，
+   turn20 / am20 / `is_st` 回填都在里面）；
+3. **保守兜底**三种情况一律原样返回预计算面板：湖读取抛异常、湖返回空、落后在阈值内；
+4. 湖右端本身取不到（无当年度文件）⇒ 也要告警（`新鲜度校验失败`），不能静默按「新」处理
+   ——纪律：「`return None` 式降级必须在调用处留一行可见告警」。
+
+阈值给 env 开关而不是写死，是因为「多少天算旧」取决于数据管道的节奏（长假定假日历）；
+默认 7 个自然日＝跨一个周末仍算新。
+
+### 三、修复后的实测（同一探针、同一池、同一份分数）
+
+```
+警告: 名单链路的预计算面板停在 2026-08-24，日线湖已到 2026-12-04（落后 102 个自然日 > 7）
+      ⇒ 改读日线湖现算行情（缺陷 JF，§70.166）
+
+臂 pred  (composite_weights={"pred": 1.0}):
+  signal_date 2026-11-27   panel_edge 2026-12-04   lag_trading_days 5
+  last_row_finite 21/89    st_applied True
+  names ['600601','601728','600050','002027','600637','600707','002195','000100','002624','600588']
+臂 mom20 (composite_weights={"mom20": 1.0}):
+  signal_date 2026-12-04   lag 0   last_row_finite 89/89
+```
+
+两个读数是同一件事的两面，缺一不可：
+
+- `pred` 臂 `lag_trading_days=5` + `last_row_finite=21/89` ⇒ **§70.164 的滞后字段终于看得见东西了**
+  （修前恒 0），且 pred 素材本身只覆盖 21/89 只——这是 §70.161 的落点覆盖，两个缺陷正交；
+- `mom20` 臂 `lag 0` + `89/89` ⇒ **现算路径确实充满整块面板**，不是「换了个源但一样旧」；
+- `st_applied` 由 `False` 变 `True` ⇒ 陈面板时代 `is_st` 回填也一并失效，和 §70.78（缺陷 FA）
+  的覆盖边界是同一件事。
+
+### 四、守卫
+
+`tests/test_signal_panel_freshness.py`（6 项）：
+
+- 结构守卫：`load_signal_panel` 必须过 `_prefer_fresh_signal_panel`、模块里必须有
+  `SIGNAL_PANEL_STALE_DAYS`；
+- 落后即换源：`_pg_parquet_end` 打桩成 2026-12-04、预计算面板 2026-08-24 ⇒ 返回的
+  `max(date)` 是 2026-12-04，`codes` 原样传下去，stderr 含三个关键串；
+- **阈值内一个字节都不改**：`out is src` 且 stderr 为空（默认路径零变化，这条最重要）；
+- 湖失败退回旧面板且告警；
+- 湖右端取不到时仍然告警（`新鲜度校验失败`）；
+- 阈值可配。
+
+### 五、残余与真修
+
+- **这是代码侧的兜底，不是数据侧的治本**：`data/stock/panel.parquet` 需要恢复每日刷新
+  （写的是 2026-08-24 之后就没再动过）；现算路径每次多读一遍日线湖，比命中预计算面板慢，
+  面板恢复刷新后这条分支自然不会走到；
+- 同族待清点：还有哪些链条读这份陈面板（`grep panel.parquet`）——本轮只修了名单链路；
+- `data/stock/pred_demo.parquet` 同样需要重生成（§70.161 的落点覆盖 21/89 就是它）。

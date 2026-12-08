@@ -1,4 +1,4 @@
-"""缺陷 JE（§70.164）：`POST /api/signals` 带 `composite_weights` 必 500。
+"""缺陷 JE（§70.165）：`POST /api/signals` 带 `composite_weights` 必 500。
 
 `_compute_signals` 里 `strat = None if is_composite else _resolve_strategy(...)`，
 紧接着却**无条件** `strat.get("long_short", False)` ⇒ 组合分支（`strat is None`）

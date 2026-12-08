@@ -1478,7 +1478,7 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         composite_weights, universe)
     if composite_error:
         return None, {"error": composite_error}
-    # 缺陷 JE（§70.164）：组合分支里 `strat` 恒为 None，修前这里无条件
+    # 缺陷 JE（§70.165）：组合分支里 `strat` 恒为 None，修前这里无条件
     # `strat.get(...)` ⇒ POST /api/signals 带 `composite_weights` 必抛
     # AttributeError（HTTP 500）——「组合因子 → 出名单」这条路整条不可用，
     # 而前端 Composite.vue 的「按当前组合刷新」正好走它。

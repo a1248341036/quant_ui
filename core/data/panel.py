@@ -37,7 +37,7 @@ _panel_codes_cache: tuple[str, set] | None = None
 # 保留 800 个自然日（约 550 个交易日）足够覆盖全部滚动窗口。
 SIGNAL_LOOKBACK_DAYS = int(os.getenv("QUANT_SIGNAL_LOOKBACK_DAYS", "800"))
 
-# 缺陷 JF（§70.165）：名单链路最多容忍行情源落后日线湖多少个**自然日**。
+# 缺陷 JF（§70.166）：名单链路最多容忍行情源落后日线湖多少个**自然日**。
 # 预计算 `data/stock/panel.parquet` 是每日刷新产物，刷新一停就静默变成陈面板——
 # 实测该文件停在 2026-08-24，而本地日线湖已到 2026-12-04 ⇒ 「最新名单」实际是
 # 三个月前的名单，页面把它当最新交出去（§70.159/§70.161/§70.164 都建立在这个前提上）。
@@ -714,7 +714,7 @@ def load_panel(start: str | None = None, end: str | None = None,
 def _prefer_fresh_signal_panel(df: pd.DataFrame, start: str | None,
                                end: str | None,
                                codes: list[str]) -> pd.DataFrame:
-    """预计算面板明显落后日线湖时，改读日线湖（缺陷 JF，§70.165）。
+    """预计算面板明显落后日线湖时，改读日线湖（缺陷 JF，§70.166）。
 
     `_duck_panel_slice` 读的是 `data/stock/panel.parquet`（每日刷新产物，含 turn20/am20）。
     刷新一停，这份文件就静止不动，而名单链路对照的仍是它自己的右端 ⇒ 所有「滞后」
@@ -735,7 +735,7 @@ def _prefer_fresh_signal_panel(df: pd.DataFrame, start: str | None,
         return df
     print(f"警告: 名单链路的预计算面板停在 {pre_edge.date()}，日线湖已到 "
           f"{lake_edge.date()}（落后 {lag_days} 个自然日 > {SIGNAL_PANEL_STALE_DAYS}）"
-          f"⇒ 改读日线湖现算行情（缺陷 JF，§70.165）", file=sys.stderr)
+          f"⇒ 改读日线湖现算行情（缺陷 JF，§70.166）", file=sys.stderr)
     try:
         fresh = _load_panel_pg_parquet(start=start, end=end, codes=codes)
     except Exception as exc:
