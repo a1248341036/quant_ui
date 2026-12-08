@@ -21,9 +21,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from backend import services  # noqa: E402
+from backend.routers.paper import _stock_codes_by_universe  # noqa: E402
 from core import paper  # noqa: E402
 from core.engine import run_backtest  # noqa: E402
 from core.paper import storage as paper_storage  # noqa: E402
+from core.store import TECH_UNIVERSE  # noqa: E402
 from strategies.registry import STRATEGIES  # noqa: E402
 
 
@@ -43,7 +45,7 @@ def run_case(panel, codes_by_universe, codes, strat_name, freq, start, end) -> d
         if a["name"] == name:
             paper.delete_account(a["id"])
     acc = paper.create_account(name, strat_name, s["factor"], s["ascending"],
-                               "科技TMT", 50000, 3, freq,
+                               TECH_UNIVERSE, 50000, 3, freq,
                                risk_config=risk, start_date=start)
     try:
         r = paper.run_paper_trade(panel, codes_by_universe, acc["id"],
@@ -110,8 +112,13 @@ def run_case(panel, codes_by_universe, codes, strat_name, freq, start, end) -> d
 def main() -> int:
     data = services.load_data()
     panel = data["panel"]
-    codes = services.build_codes("科技TMT", True)
-    cbu = {"科技TMT": codes, "沪深300+中证500+中证1000": codes}
+    # 口径表直接取模拟盘链路的真源（缺陷 JQ）。修前这里是
+    # `cbu = {"科技TMT": codes, "沪深300+中证500+中证1000": codes}` —— 两个键指向
+    # **同一份科技TMT 代码表**：宽基那个键是假的（用宽基账户跑会静默按科技TMT 选股），
+    # 全A主板/全部A股则完全没有键。用例目前都走科技TMT 所以没暴露，但守卫的表本身
+    # 不能带假键（纪律 81/82）。
+    cbu = _stock_codes_by_universe()
+    codes = cbu[TECH_UNIVERSE]
     rows = [run_case(panel, cbu, codes, *case) for case in CASES]
     df = pd.DataFrame(rows)
     pd.set_option("display.max_columns", None)

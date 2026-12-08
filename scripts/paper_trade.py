@@ -20,8 +20,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core.data import (load_etf, load_etf_panel, load_panel, load_tech,  # noqa: E402
-                       load_universe)
+from backend.routers.paper import _stock_codes_by_universe  # noqa: E402
+from core.data import load_etf, load_etf_panel, load_panel  # noqa: E402
+from core.store import DEFAULT_UNIVERSE  # noqa: E402
 from core.paper import (  # noqa: E402
     account_events, account_equity, account_orders, account_positions,
     account_trades, create_account, delete_account, enrich_positions,
@@ -31,18 +32,20 @@ from core.strategy_pool import resolve_strategy  # noqa: E402
 from strategies.registry import STRATEGIES  # noqa: E402
 
 
-def build_codes_by_universe(exclude_kechuang: bool = True) -> dict[str, list[str]]:
-    panel = load_panel()
-    tech = load_tech()
-    uni = load_universe()
+def build_codes_by_universe() -> dict[str, list[str]]:
+    """`{池名: 代码表}`，股票池部分**直接取模拟盘链路的真源**（缺陷 JQ）。
+
+    修前这里手写两个键（科技TMT / 沪深300+中证500+中证1000），而 `--create` 能建出
+    四个股票池的账户（全A主板 / 全部A股 / 宽基 / 科技TMT，见 `core.store`）——
+    用 CLI 建一个「全部A股」账户后，`--run` 走 `run_paper_trade` 时
+    `codes_by_universe.get("全部A股")` = None ⇒ 每次运行报「未知股票池」，
+    与缺陷 JO（Web 链路）是同一个病的 CLI 副本。池名的真源在 `core.store`，
+    每个池的板块开关口径在 `backend.routers.paper.PAPER_STOCK_EXCLUDE_KECHUANG`，
+    这张表只能**派生**，不能再手写第三份（纪律 81/82）。
+    """
     etf = load_etf()
     etf_panel = load_etf_panel()
-    out = {}
-    for name, pool in (("科技TMT", tech), ("沪深300+中证500+中证1000", uni)):
-        codes = set(pool["code"]) & set(panel["code"].unique())
-        if exclude_kechuang:
-            codes = {c for c in codes if not c.startswith(("300", "301", "688", "689"))}
-        out[name] = sorted(codes)
+    out = dict(_stock_codes_by_universe())
     if len(etf) and len(etf_panel):
         etf_codes = sorted(set(etf["code"]) & set(etf_panel["code"].unique()))
         # 模拟盘同样过滤上市不足 60 个交易日的次新 ETF，避免上市初期炒作
@@ -69,7 +72,7 @@ def main() -> int:
     ap.add_argument("--event-strategy", dest="event_strategy", help="事件策略名")
     ap.add_argument("--start-date", dest="start_date",
                     help="事件账户模拟起始日（默认首次执行日）")
-    ap.add_argument("--universe", default="科技TMT", help="股票池")
+    ap.add_argument("--universe", default=DEFAULT_UNIVERSE, help="股票池")
     ap.add_argument("--capital", type=float, default=100000.0, help="初始资金")
     ap.add_argument("--top-n", type=int, default=3, dest="top_n", help="TopN")
     ap.add_argument("--freq", default="monthly", help="daily/weekly/monthly")

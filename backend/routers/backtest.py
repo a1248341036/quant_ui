@@ -1632,7 +1632,7 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
 
 
 @router.get("/signals")
-def signals(universe: str = "科技TMT", strategy: str = "低换手冷门", top_n: int = 10,
+def signals(universe: str = _DEFAULT_UNIVERSE, strategy: str = "低换手冷门", top_n: int = 10,
             composite_weights: str | None = None, composite_directions: str | None = None,
             long_short: bool | None = None, short_n: int | None = None,
             use_financial: bool = False,

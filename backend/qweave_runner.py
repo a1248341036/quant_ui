@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 
 from core import trading_config
+from core.store import WIDE_UNIVERSE
 from core.score_matrix import scores_to_engine_matrix
 from alphaagent.factor.window_config import BT_DEFAULT_START
 from core.qweave import (ALPHA_SETS, QWEAVE_WARMUP_CALENDAR_DAYS,
@@ -283,7 +284,7 @@ def run(req: dict) -> dict:
     horizons = [int(x) for x in (req.get("horizons") or [1, 5, 10, 20])]
     if not horizons or any(x <= 0 for x in horizons):
         raise ValueError("horizons 必须是正整数列表")
-    universe = req.get("universe") or "沪深300+中证500+中证1000"
+    universe = req.get("universe") or WIDE_UNIVERSE
     is_etf = str(universe).strip().upper() == "ETF"
     codes = services.build_codes(universe, bool(req.get("exclude_kechuang", True)))
     # 因子预热（缺陷 FJ / §70.88）：滚动窗口类因子（alpha158 最长 60 交易日）

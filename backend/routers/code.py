@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from core import trading_config
 from core import trading_config_store
+from core.store import WIDE_UNIVERSE
 from alphaagent.factor.window_config import BT_DEFAULT_START
 
 
@@ -46,7 +47,7 @@ class JQPreflightRequest(BaseModel):
 
 class QweaveRunRequest(BaseModel):
     code: str = ""
-    universe: str = "沪深300+中证500+中证1000"
+    universe: str = WIDE_UNIVERSE
     start: str = BT_DEFAULT_START
     end: str = ""
     alpha_set: str = "alpha158"

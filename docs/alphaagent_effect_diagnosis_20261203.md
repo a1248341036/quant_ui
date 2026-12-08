@@ -26057,3 +26057,126 @@ assert tuple(PAPER_STOCK_EXCLUDE_KECHUANG) == STOCK_UNIVERSE_CHOICES
 **一条常红项会让「全绿」这个信号失效**——后来的人要么习惯性忽略 FAILED 行，
 要么在别的分支上重复排查同一个红点。纪律 86：**常红测试要当缺陷修，不当噪音忍**；
 修法必须是「让用例回到它想测的那件事」，不是把断言改松。
+
+## §70.172 池名的真源收口了 Web，脚本里还留着三份手写副本（缺陷 JQ）
+
+JN（§70.169）把「池名 → 代码表」的真源收口到 `core.store`，JO（§70.170）让模拟盘按
+`STOCK_UNIVERSE_CHOICES` 派生分组与代码表。**这两条只覆盖 Web 链路**。收口后横扫
+`scripts/` + `backend/`，仍有三份**手写的池名副本**和五处**绕过真源的默认值**：
+
+| 位置 | 修前实现 | 认得的池名 |
+|---|---|---|
+| `scripts/performance_report.py` | 本地 `def build_codes()`：`科技TMT` → `load_tech()`，**其余全部** → `load_universe()` | 2 个（另一个是「所有名字」） |
+| `scripts/paper_trade.py` | `build_codes_by_universe()`：手写 `{"科技TMT": …, "沪深300+中证500+中证1000": …}`，再补 ETF | 2 个 + ETF |
+| `scripts/verify_paper_backtest_alignment.py` | `cbu = {"科技TMT": codes, "沪深300+中证500+中证1000": codes}` | 2 个，**且两个键指向同一份表** |
+
+**第三份是真缺陷里的真缺陷**：`cbu` 的两个键指向**同一份科技TMT 代码表**，于是「宽基」那个
+键是**假键**——用宽基账户跑对齐校验，会静默按科技TMT 选股，读数看着正常。用例当前都走科技TMT
+所以没暴露，但守卫本身的表不能带假键（纪律 81/82/85）。
+
+**后果一（可复现，与 JO 同构）**：`core.paper.account.create_account` 走 `normalize_universe`
++ `is_known_universe`，认的是 `core.store` 真源 ⇒ `scripts/paper_trade.py --create --universe
+全部A股` **建户成功**，随后 `--run` 时 `codes_by_universe.get("全部A股")` 取不到 ⇒
+`core/paper/rebalance.py` 直接返回 `未知股票池: 全部A股`。**JO 在 UI 上修好的同一个病，
+在 CLI 上原样存在**——用户看到的是「今天没成交」。
+
+**后果二**：`scripts/performance_report.py` 的分派是 **JM 修前**的形状（`else` 兜底宽基），
+所以 `--universe 全A主板` / `全部A股` / 任何拼错的名字都静默拿到 `universe.csv` 的 1800 只
+（实测修前四者同为 **1250** 只，含乱写池名 `乱写的池名XYZ`），且 `--universe` 的 `choices`
+只有两个选项 —— 用户连选都选不到。
+
+**五处默认值**（与 JN 同一类，但那次 sweep 漏了）：`backend/routers/backtest.py`
+`signals(universe: str = "科技TMT")`（JN 只扫了 `universe=` 形参，扫不到这个字面量）、
+`backend/routers/code.py` `QweaveRunRequest.universe`、`backend/qweave_runner.py`
+`req.get("universe") or "科技TMT"`、`scripts/paper_trade.py --universe`、
+`scripts/performance_report.py --universe`。
+
+**修复**：三份表全部**委托单一真源**，不再自己算。
+
+1. `scripts/performance_report.py`：删掉本地 `build_codes`，改 `from backend.services import
+   build_codes`；`--universe` 的 `default=DEFAULT_UNIVERSE, choices=list(STOCK_UNIVERSE_CHOICES)`；
+   顺手补齐 `--amount-q`（引擎默认 0.2，而门禁口径是 0，脚本此前根本传不了）。
+2. `scripts/paper_trade.py`：`build_codes_by_universe()` 改成 `dict(_stock_codes_by_universe())`
+   （模拟盘链路的真源），保留 ETF 那一段（60 日上市过滤），`--universe` 默认走 `DEFAULT_UNIVERSE`。
+3. `scripts/verify_paper_backtest_alignment.py`：`cbu = _stock_codes_by_universe()`、
+   `codes = cbu[TECH_UNIVERSE]`、建户用 `TECH_UNIVERSE` —— **假键消失**。
+4. 五处默认值改常量（`DEFAULT_UNIVERSE` / `WIDE_UNIVERSE`）。
+
+**取证**（`artifacts/_tmp/probe_jq_pools.py`，把旧实现原样搬进来当 legacy 臂；面板代码集统一
+取 `load_panel_codes()`，以隔离下面 §70.173 的面板变量）：
+
+- 科技TMT：旧 **89** / 新 **89**，双向差集 **0** ⇒ 既有读数零变化；
+- 宽基：旧 **1250** / 新 **1249**，`旧−新 = ['302132']`、`新−旧 = []` ⇒ 差的正是缺陷 HC 那条
+  （脚本手写的 `("300","301","688","689")` 前缀表漏了 302 创业板新段，`services` 早已改用
+  `boards.board_of`）⇒ **修前脚本口径比页面多留了一只创业板票**，这条是顺手收回来的；
+- 修前：`全A主板` / `全部A股` / `乱写的池名XYZ` **三者同为 1250**（= 宽基）；
+- 修后四池 **89 / 3212 / 5249 / 1249** 互不相同（`exclude_kechuang` 取
+  `PAPER_STOCK_EXCLUDE_KECHUANG` 的口径；「全部A股」用 `False` 才不是「全A主板」的假选项，
+  见 §70.170）；
+- 脚本表的键集合 `==` `STOCK_UNIVERSE_CHOICES`（顺序也一致）。
+
+**有意不动的边界**（写清楚，避免下次当成漏网）：`scripts/selftest.py` 里 ~14 处 `"科技TMT"`
+是**单点用法**（自检脚手架，池名与它刚建的那个账户一一对应），不是映射表；`"ETF"` /
+`"场外基金"` 的字面量比较（`backtest.py` / `lab_runner.py` / `qweave_runner.py` /
+`stacking_ops_service.py`）是**资产类型判定**而不是池名→代码表，语义 token 本身就是那个字面量。
+本次修的是「表」和「默认值」，不是把所有字符串换成常量。
+
+**三条纪律**：
+
+- **87** 修完「页面/服务」侧的单一真源，要再 grep 一遍**同名实现的副本**（本地
+  `def build_codes` / 手写 dict / `if universe == ...` 兜底链）——`scripts/` 与
+  `backend/*_runner.py` 是天然的第二战场。
+- **88** 副本里的**假键**比**缺键**危险：缺键当场报错（JO 的 `未知股票池`），假键静默按错池
+  跑出正常读数。凡「两个键指向同一份数据」的表，一律当缺陷处理。
+- **89** **默认值也是口径**。sweep 要按**值字面量** grep（`"科技TMT"`），只搜形参名
+  `universe=` 会漏掉 `universe: str = "科技TMT"` 这种默认值写法——JN 就是这么漏掉
+  `backtest.py::signals` 的。
+
+## §70.173 绩效报告脚本跑在另一份面板上：1800 只 / 无 adjfactor / 无 is_st（缺陷 JR）
+
+`scripts/performance_report.py::run_one` 修前是 `panel = load_panel()`——**不带窗口**。而
+`core/data/panel.py::_load_panel_impl` 里 `unbounded = start is None and end is None and
+codes is None`：为省内存（全量 1170 万行重构成 pandas 会 OOM），**无窗口一律走
+`_load_panel_precomputed()`**，读的是每日刷新产物 `data/stock/panel.parquet`。实测两者差一整代：
+
+| | 修前（`load_panel()` 无窗口） | 修后（带窗口） |
+|---|---|---|
+| 代码数 | **1800** | **5410** |
+| 列 | 13（**无 `adjfactor`、无 `is_st`**） | 15（**有**） |
+| 价格口径 | 前复权 | raw + `adjfactor` |
+| 行数 | —（1800 只 × 全区间） | 646 万（2021-03-22~2026-08-14） |
+
+页面 / 交付门禁走的是日线湖面板（同一份 `_load_panel_pg_parquet`，5249~5410 只、带
+`adjfactor`/`is_st`）⇒ **同一策略、同一池名，脚本与页面的读数根本不在一份面板上**。三类后果：
+
+1. **EC（§70.52 除权记账）在这条脚本里不生效**：没有 `adjfactor`，引擎按纪律⑭打印
+   「面板无 adjfactor，除权除息记账被跳过」后**退回旧口径** ⇒ 年化被系统性低估 1~9pp；
+2. **ED（§70.44 ST 5% 涨跌停带）失效**：没有 `is_st`，引擎只能按板块 10% 判限 ⇒ ST 涨停
+   还能买入、跌停还能卖出；
+3. **池名修好也拿不到全A**：`build_codes` 与面板代码集取交集，1800 只那份会把「全A主板」
+   「全部A股」**截断到 ≤1800**——§70.172 刚把池名接上真源，面板这一层又把结果按回去。
+
+**修复**：带窗口加载 + 把口径随读数打印出去。
+
+```python
+WARMUP_CALENDAR_DAYS = 620          # 引擎 warmup_days=400 是交易日，620 自然日覆盖
+panel = load_panel(start=_panel_start(start), end=end, price_basis="raw")
+codes = build_codes(universe, exclude_kechuang, panel=panel)   # 复用，避免二次加载
+print(f"[perf] … 代码 {len(codes)} 只 · 面板 {n} 只 / {d0}~{d1} / adjfactor=… / is_st=…")
+```
+
+`price_basis="raw"` 是引擎记账链的唯一成立口径（§70.65 缺陷 EN）；`start` 往前推 620 天是为了
+覆盖 `warmup_days=400` 个交易日的因子头部。实测代价：**18.6 秒 / 646 万行 / 5410 只**
+（远小于「预计算面板 + 少 3/4 个票」带来的口径损失）。
+
+**遗留（数据活，不是代码活）**：`data/stock/panel.parquet` 的每日刷新已停（右端 2026-08-14），
+`_load_panel_impl` 的 `unbounded` 分支仍会在**其它**调用点把这份旧文件当默认——本次只修调用点，
+不动加载器的默认（它服务的是「全量也要能跑」的显存约束）。恢复每日刷新、以及把 α 面板缓存重建到
+`end=2026-12-07`，另列在待办里。
+
+**两条纪律**：
+
+- **90** 「为省资源而设的退路」一旦成为**无参调用的默认**，它就是默认口径。凡加载器带
+  `unbounded` 分支，每个调用点都必须回答「我要的是全量旧文件还是带窗口的湖」，并在注释里写明。
+- **91** 脚本类读数必须**随读数打印面板指纹**（来源 / 代码数 / 日期区间 / 关键列有无）——
+  纪律 190 的脚本版。一份「年化 +X%」如果不带面板指纹，就无法判断能不能和页面读数同表。
