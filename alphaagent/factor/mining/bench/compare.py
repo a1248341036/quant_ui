@@ -93,6 +93,108 @@ def _config_identity(meta: dict[str, Any]) -> tuple[str | None, str | None]:
     return (spec or None, mode or None)
 
 
+_CONFIG_AXIS_SPEC = "research_spec_hash"
+_CONFIG_AXIS_MODE = "research_mode"
+
+
+def _config_compare(curr_meta: dict[str, Any], base_meta: dict[str, Any]) -> dict[str, Any]:
+    """判定两份 scorecard 是否同一口径 —— 「能不能同表比」的**唯一**实现。
+
+    背景（缺陷 ME / §70.215）：`config_matched`（判定总评）与 `format_one_page_report`
+    的报告头图标各写了一份，判据还不一样：总评走 `(research_spec_hash, research_mode)`
+    身份比对，报告头走**裸 `config_hash` 字符串**相等。同一个问题两个答案：
+      · 基线是老格式 `spec:<hash>|mode:<mode>`、新 run 写 12 位短哈希 ⇒ 总评可能 IMPROVED，
+        报告头却印 `[不一致] (不可直接比)`（当前基线恰好是老格式 ⇒ 每次新 bench run 必踩）；
+      · 短哈希相同而 spec 正文变过 ⇒ 总评 INVALID，报告头印 `[一致]`（往危险方向错）。
+
+    另一处（同族）：**逐轴比较，`None` 只表示「这一轴未知」，不是「不同」**。旧实现用
+    元组相等比较两个 `(spec, mode)`，任一侧缺 `research_mode` 就恒判不等 —— 实测 bench
+    台账 8 条记录里 7 条没有 `research_mode`，身份比较全部落在「不等」，只因为 spec 也确实
+    变了才没读出假不匹配。
+
+    返回 ``matched`` / ``known`` / ``decided_by`` / ``mismatched_axes`` / ``unknown_axes`` /
+    ``comparable_axes`` / ``curr`` / ``base`` / ``reason``：
+      · ``matched``：所有**可比**的轴都相等（且至少有一个轴可比），或落到哈希回落通路且相等；
+      · ``known``：判据是「有证据」的（有轴可比，或两侧都有 `config_hash`）；
+      · ``known=False and matched=False`` = 两侧都没有任何口径身份，既不能判同表也不能判
+        不同表（历史行为：不因此给 INVALID，只在报告里显式标未知）。
+    """
+    curr_spec, curr_mode = _config_identity(curr_meta)
+    base_spec, base_mode = _config_identity(base_meta)
+    curr_hash = str(curr_meta.get("config_hash") or "") or None
+    base_hash = str(base_meta.get("config_hash") or "") or None
+
+    mismatched: list[str] = []
+    compared: list[str] = []
+    unknown: list[str] = []
+    for axis, cv, bv in (
+        (_CONFIG_AXIS_SPEC, curr_spec, base_spec),
+        (_CONFIG_AXIS_MODE, curr_mode, base_mode),
+    ):
+        if cv and bv:
+            compared.append(axis)
+            if cv != bv:
+                mismatched.append(axis)
+        else:
+            unknown.append(axis)
+
+    out: dict[str, Any] = {
+        "curr": {"spec": curr_spec, "mode": curr_mode, "config_hash": curr_hash},
+        "base": {"spec": base_spec, "mode": base_mode, "config_hash": base_hash},
+        "mismatched_axes": mismatched,
+        "unknown_axes": unknown,
+        "comparable_axes": compared,
+    }
+    if mismatched:
+        out.update(matched=False, known=True, decided_by="identity", reason="identity_mismatch")
+        return out
+    if compared:
+        out.update(
+            matched=True,
+            known=not unknown,
+            decided_by="identity",
+            reason="identity_match" if not unknown else "identity_match_partial",
+        )
+        return out
+    # 两侧都没有任何口径身份轴（旧记录）：回落裸字符串比较，保持历史行为。
+    both_hash = bool(curr_hash and base_hash)
+    out.update(
+        matched=bool(both_hash and curr_hash == base_hash),
+        known=both_hash,
+        decided_by="config_hash",
+        reason=("hash_match" if both_hash and curr_hash == base_hash else "hash_mismatch") if both_hash else "identity_absent",
+    )
+    return out
+
+
+def same_config(config_hash: str | None, meta: dict[str, Any]) -> bool:
+    """「这条记录是否属于该配置」——把按 `config_hash` 过滤升级成同一判据。
+
+    供 `trend.get_metric_trend(config_hash=...)` 这类**按配置筛选**的读侧使用：直接比
+    字符串时，用户拿老格式 `spec:<hash>|mode:<mode>` 过滤会漏掉全部新格式 run（趋势表
+    静默变空，看起来像「这段时间没有 run」）。空 `config_hash` = 不过滤。
+    """
+    if not config_hash:
+        return True
+    return bool(_config_compare({"config_hash": str(config_hash)}, meta or {})["matched"])
+
+
+def config_group_key(meta: dict[str, Any]) -> str:
+    """配置分组键（趋势表「同配置段内 Δ 上一 run」用）。
+
+    `research_mode` 本身就在 `research_spec` 里、也被 `research_spec_hash` 覆盖，所以
+    有 spec hash 时按它分组即可；缺 spec 才退到 mode / 裸 hash。按裸 `config_hash` 分组
+    会让两套格式的同类 run 落在不同组里 ⇒ 每组第一条永远没有 Δ（看起来像「新增了基线」）。
+    """
+    meta = meta or {}
+    spec, mode = _config_identity(meta)
+    if spec:
+        return f"spec:{spec}"
+    if mode:
+        return f"mode:{mode}"
+    return str(meta.get("config_hash") or "unknown")
+
+
 def compare_scorecards(
     curr_sc: dict[str, Any],
     base_sc: dict[str, Any],
@@ -100,19 +202,11 @@ def compare_scorecards(
     abs_tol_pp: float = 1.5,
 ) -> dict[str, Any]:
     """对比两份 scorecard，产出指标对比明细与总评。"""
-    # 检查配置一致性：优先用 (research_spec_hash, research_mode) 身份比对，
-    # 两套 config_hash 格式混用时的假不匹配 / 假匹配见 _config_identity。
+    # 检查配置一致性：唯一判据见 _config_compare（报告头也走它，不许另写一份）。
     curr_meta = curr_sc.get("time_meta") or {}
     base_meta = base_sc.get("time_meta") or {}
-    curr_cfg_hash = curr_meta.get("config_hash")
-    base_cfg_hash = base_meta.get("config_hash")
-    curr_id = _config_identity(curr_meta)
-    base_id = _config_identity(base_meta)
-    if curr_id != (None, None) and base_id != (None, None):
-        config_matched = curr_id == base_id
-    else:
-        # 两侧都缺 spec/mode 身份（旧记录）时回落到原始字符串比较，保持历史行为。
-        config_matched = bool(curr_cfg_hash and base_cfg_hash and curr_cfg_hash == base_cfg_hash)
+    config_cmp = _config_compare(curr_meta, base_meta)
+    config_matched = bool(config_cmp["matched"])
 
     det_items = []
     ref_items = []
@@ -173,7 +267,10 @@ def compare_scorecards(
             ref_items.append(item)
 
     # 总评判定
-    if not config_matched and (curr_cfg_hash or base_cfg_hash):
+    # 「口径不可比」只看 config_cmp：旧实现额外要求 `curr_cfg_hash or base_cfg_hash`，
+    # 于是「身份已知且明确不同、但两侧都没有 config_hash」的对比会一路算成 IMPROVED/REGRESSED
+    # （假改善，缺陷 ME）。两侧身份全缺时不判 INVALID，只标 unknown_axes（历史行为）。
+    if not config_matched and bool(config_cmp["known"]):
         overall = "INVALID_CONFIG_MISMATCH"
     elif regressed_count > 0 and regressed_count >= improved_count:
         overall = "REGRESSED"
@@ -187,6 +284,7 @@ def compare_scorecards(
     return {
         "overall": overall,
         "config_matched": config_matched,
+        "config_identity": config_cmp,
         "improved_count": improved_count,
         "regressed_count": regressed_count,
         "deterministic_metrics": det_items,
@@ -215,8 +313,28 @@ def format_one_page_report(
         b_meta = base_sc.get("time_meta") or {}
         b_id = base_sc.get("run_id", "?")
         b_cfg = b_meta.get("config_hash") or "unknown"
-        cfg_icon = "[一致]" if b_cfg == cfg_hash else "[不一致] (不可直接比)"
-        lines.append(f"对比基线: {b_id} | 基线配置: {b_cfg} (当前配置: {cfg_hash} {cfg_icon})")
+        # 图标必须与总评同源（缺陷 ME）：优先用 diff_res 里已经算好的那一份，
+        # 没有就现场调同一个判定器，绝不在这里另写一份裸哈希比较。
+        cfg_cmp = None
+        if isinstance(diff_res, dict) and isinstance(diff_res.get("config_identity"), dict):
+            cfg_cmp = diff_res["config_identity"]
+        if cfg_cmp is None:
+            cfg_cmp = _config_compare(c_meta, b_meta)
+        if cfg_cmp.get("matched"):
+            icon = "[一致]" if cfg_cmp.get("known") else "[一致]（部分轴未知）"
+        elif cfg_cmp.get("known"):
+            icon = "[不一致] (不可直接比)"
+        else:
+            icon = "[未知] (两侧都缺口径身份，仅按指标读数对比)"
+        lines.append(f"对比基线: {b_id} | 基线配置: {b_cfg} (当前配置: {cfg_hash}) {icon}")
+        lines.append(
+            "配置判据: {} | 可比轴={} 不一致轴={} 未知轴={}".format(
+                cfg_cmp.get("reason"),
+                ",".join(cfg_cmp.get("comparable_axes") or []) or "-",
+                ",".join(cfg_cmp.get("mismatched_axes") or []) or "-",
+                ",".join(cfg_cmp.get("unknown_axes") or []) or "-",
+            )
+        )
     lines.append("=" * 72)
 
     if not base_sc or not diff_res:

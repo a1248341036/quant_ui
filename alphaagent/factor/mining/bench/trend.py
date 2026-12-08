@@ -8,7 +8,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from alphaagent.factor.mining.bench.compare import METRIC_SPECS, _extract_metric
+from alphaagent.factor.mining.bench.compare import (
+    METRIC_SPECS,
+    _extract_metric,
+    config_group_key,
+    same_config,
+)
 
 ROOT = Path(__file__).resolve().parents[4]
 UI_ROOT = ROOT / "logs" / "factor_mining" / "ui"
@@ -70,7 +75,9 @@ def get_metric_trend(
         created_at = t_meta.get("created_at") or ""
         cfg_hash = t_meta.get("config_hash") or f"{t_meta.get('model')}:{t_meta.get('research_spec_hash')[:8] if t_meta.get('research_spec_hash') else 'default'}"
 
-        if config_hash and cfg_hash != config_hash:
+        # 按配置过滤走与 compare 同一判据（缺陷 ME）：裸字符串比较会把另一套哈希格式的
+        # run 全部漏掉，趋势表静默变空。
+        if not same_config(config_hash, t_meta):
             continue
 
         val = _extract_metric(sc, metric_key)
@@ -82,6 +89,7 @@ def get_metric_trend(
             "commit": (t_meta.get("bench_commit") or "")[:8],
             "note": t_meta.get("bench_note") or "",
             "config_hash": cfg_hash,
+            "config_key": config_group_key(t_meta),
             "value": val,
         })
 
@@ -97,7 +105,9 @@ def get_metric_trend(
 
     results = []
     for r in run_records:
-        cfg = r["config_hash"]
+        # 分组键与「是否同一口径」同一判据（缺陷 ME）：按裸 config_hash 分组会让两套
+        # 哈希格式的同类 run 各成一段，每段第一条恒无 Δ。
+        cfg = r.get("config_key") or r["config_hash"]
         curr_v = r["value"]
         prev_v = prev_val_by_cfg.get(cfg)
 
@@ -139,7 +149,7 @@ def format_trend_table(metric_key: str, trend_items: list[dict[str, Any]]) -> st
 
     last_cfg = None
     for r in trend_items:
-        cfg = r["config_hash"]
+        cfg = r.get("config_key") or r["config_hash"]
         if last_cfg is not None and cfg != last_cfg:
             lines.append("  " + "·" * 78)
             lines.append(f"  [配置变更: {cfg}] (不跨配置段计算 Δ)")
