@@ -19,8 +19,17 @@ METRIC_SPECS = {
     "family_coverage": {"label": "信号族覆盖数", "category": "探索", "higher_is_better": True, "is_pp": False, "det": True},
     "operator_entropy": {"label": "算子分布熵", "category": "探索", "higher_is_better": True, "is_pp": False, "det": True},
     "structure_variety": {"label": "结构指纹多样率", "category": "探索", "higher_is_better": True, "is_pp": False, "det": True},
-    "prediction_coverage": {"label": "预测对账覆盖率", "category": "过程", "higher_is_better": True, "is_pp": True, "det": True},
-    "ablation_coverage": {"label": "门控消融覆盖率", "category": "过程", "higher_is_better": True, "is_pp": True, "det": True},
+    # 缺陷 MO / §70.225：这两个是**率**（值域 `[0,1]`，写侧算的是 `preds_count/total_evals`、
+    # `covered/required`），不是百分点。旧标注 `is_pp=True` 让它们走绝对百分点带
+    # `abs_tol_pp=1.5`——**带宽比整条值域（1.0）还宽** ⇒ `|Δ| <= 1.5` 恒真 ⇒ 这两栏在对比表里
+    # 结构上永远 `[=]`，一次都不会计进变好/变坏。实测 263 份 scorecard：34,191 个可比格里
+    # `|Δ|>1.5` 的 **0 个**；1532 对口径可比的对里 `prediction_coverage` 有差异的 **1037 格、
+    # 1037 格全判 `[=]`**（报告行于是印成「Δ 非零 + 无变化」），`ablation_coverage` 9/9 同样如此；
+    # 极端例 `0.0 → 1.0`（从没对账过 → 每次都对账）读作 `[=]`，而 `rel_delta` 明明是 `1.0`。
+    # 率的容差带必须按率的量纲给（相对带），百分点只属于真以「%」记的栏
+    # （`stage_one_yield_pct` / `gate_survival_pct` 的值是 10~100，pp 带才是对的）。
+    "prediction_coverage": {"label": "预测对账覆盖率", "category": "过程", "higher_is_better": True, "is_pp": False, "det": True},
+    "ablation_coverage": {"label": "门控消融覆盖率", "category": "过程", "higher_is_better": True, "is_pp": False, "det": True},
     "advisory_follow_rate": {"label": "死路提示遵循率", "category": "过程", "higher_is_better": True, "is_pp": False, "det": True},
     "tool_error_rate": {"label": "工具执行错误率", "category": "过程", "higher_is_better": False, "is_pp": False, "det": True},
     "dup_dead_end_rate": {"label": "撞已知死路率", "category": "过程", "higher_is_better": False, "is_pp": False, "det": True},
