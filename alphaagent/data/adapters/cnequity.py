@@ -552,6 +552,17 @@ def _find_cached_panel(
                             continue  # 缓存比请求旧太多 → 需要重建
                 except Exception:  # noqa: BLE001
                     pass
+            # ★ 实际覆盖预筛（缺陷 KP，docs §70.186）：meta 的 start/end 是**构建时请求
+            # 的区间**，数据滞后时会高估真实右端（实测 d0ce05c8 声明 2026-11-30 / 实际
+            # 2026-11-25）。请求窗口整段落在实际覆盖之外 ⇒ 裁剪后必为 0 行 ⇒ 不可能命中，
+            # 必须在**物化之前**跳过，否则白付一次整份物化（819 万行 / 3.32GB）再重建。
+            _cov = _cache_actual_range(path)
+            if _cov is not None and _window_beyond_coverage(req_start, req_end, _cov[0], _cov[1]):
+                logger.info(
+                    "CNE panel 缓存 %s 实际覆盖 [%s, %s] 与请求 [%s, %s] 不相交，跳过（缺陷 KP）",
+                    path.name, _cov[0], _cov[1], start, end,
+                )
+                continue
             try:
                 # 读取源优先级：matrix（行主序单 block，真零拷贝）
                 #   > arrow（列式，每列私有拷贝）> parquet（解压）。
@@ -696,6 +707,16 @@ def _find_cached_panel(
                         df = df.iloc[lo:hi_ex]
                     else:
                         df = df.loc[keep]
+            if len(df) == 0:
+                # 裁剪后 0 行（请求窗口落在缓存实际覆盖之外）⇒ 按未命中处理并**可见告警**，
+                # 不要返回空表：调用方拿到空表只能自己猜「是没数据还是没覆盖」（纪律 54）。
+                # 缺陷 KP，docs §70.186。
+                logger.warning(
+                    "CNE panel 缓存 %s 按请求窗口 [%s, %s] 裁剪后为 0 行"
+                    "（实际覆盖 [%s, %s]），视为未命中（缺陷 KP）",
+                    path.name, start, end, idx_min, idx_max,
+                )
+                continue
             logger.info(
                 "CNE adapter: panel 命中磁盘缓存 %s（%d 行, %d 列, 签名 %s, "
                 "已按请求窗口 [%s, %s] 裁剪）",
@@ -724,6 +745,53 @@ def _cache_date_range(path: Path) -> tuple[pd.Timestamp, pd.Timestamp] | None:
     if s.empty:
         return None
     return pd.Timestamp(s.min()), pd.Timestamp(s.max())
+
+
+# 缓存「实际」覆盖区间的记忆表（(路径, mtime) → (min, max)）。缺陷 KP。
+_ACTUAL_RANGE_MEMO: dict[tuple[str, float], tuple[pd.Timestamp, pd.Timestamp] | None] = {}
+
+
+def _cache_actual_range(path: Path) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """缓存**实际**覆盖区间（只读 datetime 列，~几十 MB；按 (路径, mtime) 记忆）。
+
+    为什么 meta 的 start/end 不够（缺陷 KP，docs §70.186）：meta 里的 ``end`` 是
+    **构建时请求的 end**，不是数据真实右端。数据滞后时两者相差 1~10 个自然日
+    （实测 2026-11-27：``d0ce05c8`` 声明 2026-11-30 / 实际 2026-11-25；
+    ``14d6bd65`` 声明 2026-11-29 / 实际 2026-11-27；``3af83473`` 声明 11-30 / 实际 11-20）。
+    于是「请求窗口整段落在数据右端之外」的请求能通过 meta 预筛，随后**整份物化**
+    （``d0ce05c8`` 819 万行 / 3.32GB，matrix 路径峰值 ~2GB）才发现裁剪后 0 行
+    ⇒ 白付一次物化，再进全量重建（AGENTS「原型/诊断脚本内存红线」正是这条链）。
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), float(st.st_mtime))
+    if key in _ACTUAL_RANGE_MEMO:
+        return _ACTUAL_RANGE_MEMO[key]
+    cov = _cache_date_range(path)
+    _ACTUAL_RANGE_MEMO[key] = cov
+    return cov
+
+
+def _window_beyond_coverage(
+    req_start: Any,
+    req_end: Any,
+    cov_min: Any,
+    cov_max: Any,
+) -> bool:
+    """请求窗口与该覆盖区间**完全不相交**（裁剪后必为 0 行）⇒ 该缓存不可能命中。
+
+    只做「不可能命中」这一侧的判定：请求起点晚于覆盖终点，或请求终点早于覆盖起点。
+    相交（含恰好贴边）一律返回 False，保持原有命中/容忍逻辑不变。
+    """
+    if req_start is not None and cov_max is not None:
+        if pd.Timestamp(req_start) > pd.Timestamp(cov_max):
+            return True
+    if req_end is not None and cov_min is not None:
+        if pd.Timestamp(req_end) < pd.Timestamp(cov_min):
+            return True
+    return False
 
 
 def _find_extendable_cache(
