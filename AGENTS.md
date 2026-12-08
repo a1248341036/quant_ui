@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **235 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **236 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.0k 行，§1–§70.191）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.1k 行，§1–§70.192）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -300,6 +300,23 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `annualized_excess_return_direction_source`。**纪律 196**：带方向的量按
   `EXCESS_CALIBERS`/`RETURN_CALIBERS` **登记表逐行清点**，别按缺陷记忆清点。
   回归 `tests/test_long_group_direction_source.py`（6 项）。
+- **方向标签「落库了但读侧一个字不显示」（§70.192，缺陷 KU）**：KR/KS/KT 三处把方向来源都写成
+  落库键了，**读侧三层一个都没接**——`_flatten` 只给十分位/毛值十分组写过规范键
+  （**优先级最高的 `engine_gate` / `topn_portfolio` 从来没写过**，它们的方向在
+  `engine_gate_ruler` 与嵌套 dict 里）、`_portfolio_view` 的 `caliber` 表 6 个浮点字段里
+  没有方向、前端连 `direction` 概念都没有（CSV 只有「超额年化/口径」）。⇒ 页面上
+  「超额 +12%」是 Q10 多头还是 Q1 反向、是样本内挑的还是 train 段定的，一律看不出来。
+  **处置**：`memory/constants.py` 新增 `DIRECTION_CALIBERS`（4 元组，行序 = `EXCESS_CALIBERS`
+  行序，键是**点号路径**）+ `CANONICAL_DIRECTION_SOURCE_KEY` / `CANONICAL_DIRECTION_IC_KEY`；
+  `_flatten` 新增 `_dig_path` + 块 ⑥b 按**登记表逐行**取值（缺键留空、`setdefault` 不抢已写值、
+  中间层非 dict 不抛）；`_portfolio_view` 新增 `_portfolio_caliber_directions` + `caliber` 的
+  `annualized_excess_return_direction_source/_direction_ic`（跟**超额选中的那个来源**走，
+  纪律 91）+ `portfolio_directions`（各档方向各自留档）；前端 `metricDirection` + 因子库/研究总结
+  两枚绿色标签 + CSV「超额方向」列（**缺键返回 `null`，旧记录不显示、不猜**）。
+  **默认值一字未改**（`in_sample_ic` 仍是各档默认）⇒ §70.62 四窗基线不用重跑；存量 861 条仍
+  不可回填（窗口 IC 没落库）。**纪律 198**：「写进库」≠「能被读到」——新增落库键必须点名读侧的
+  三个消费面（DB 扁平键 / API 视图字段 / 前端与导出列）并逐个 grep 到命中，**只一处命中 = 半交付**。
+  回归 `tests/test_portfolio_direction_view.py`（9 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

@@ -27949,3 +27949,128 @@ KR 修 gate、KS 修十分位，都是撞见一处修一处，于是第 4 个来
 逐位相同 / 负 IC 窗口方向 -1 / 显式 `direction=-1` 覆盖后读数真的换边且 `_ic` 留空 /
 自定义来源名（`train_ic`）透传 / 落库两道门（`_flatten` 块⑥ + `_compact` 白名单与透传）/
 规范键落在 `engine_gate` 档时不挂 `long_group` 的方向来源。
+
+---
+
+## §70.192 方向标签落库了，读侧一个字都不显示（缺陷 KU）
+
+> 前置：§70.186（KP，方向登记表清点）、§70.189（KR，门禁方向改 train 段 IC）、
+> §70.190（KS，十分位方向三键）、§70.191（KT，毛值十分组方向三键）。
+> 本节是那三处的**读侧那一半**：写侧全都在写了，读侧一个键都没接。
+
+### 一、现象：三个写侧、零个读侧
+
+2026-12-09 之前，方向来源在写侧有三个来源、三层键名：
+
+| 口径（`EXCESS_CALIBERS` 顺序即优先级） | 写侧产物 | 键路径 |
+|---|---|---|
+| `engine_gate`（交付门禁 / 实盘名单） | KR 起 | `ruler_extra["direction_source"]` ⇒ 摊平后 `engine_gate_ruler.direction_source` |
+| `topn_portfolio` | KR 起 | `topn_portfolio.direction_source` / `..._direction_ic` |
+| `quantile_top_group` | KS 起 | `quantile_portfolio.direction_source` / `..._direction_ric` |
+| `long_group`（毛值十分组） | KT 起 | `long_group_annual_excess_direction_source` / `..._direction_ic` |
+
+而读侧的三层**一个都没接**：
+
+1. `memory/schema.py::_flatten_backtest_metrics` 只给 ⑤（十分位）/ ⑥（毛值十分组）两档写过
+   规范键 `annualized_excess_return_direction_source`。**优先级最高、最常用的两档
+   （`engine_gate` / `topn_portfolio`）从来没写过**——它们的方向来源分别在
+   `engine_gate_ruler` 与嵌套 dict 里，不是原先 `_flatten` 看的地方。
+2. `backend/alphaagent_service.py::_portfolio_view` 的 `caliber` 表只有 6 个浮点字段 +
+   `annualized_return/excess_return(_source|_flag)` + `avg_daily_side_turnover(_source)`。
+   `_PV_BLOCK_FIELDS` 是 `("return","excess","sharpe","drawdown","overlap","turnover")`
+   ——**没有方向**。
+3. 前端 `static/src/utils/alphaagent.js` 只有 `CALIBER_SHORT/HINT` + `metricCaliber`，
+   没有任何 direction 概念；`FactorLibrary.vue` / `ResearchSummary.vue` 的标签只显示
+   「哪把尺子」，CSV 导出的列是 `超额年化 / 超额年化口径`。
+
+⇒ **方向标签止步于数据库**。页面上「年化超额 +12%」到底是 Q10 多头还是 Q1 反向、
+是样本内挑的还是 train 段定的，一律看不出来——而 KS 已实测存量 1,755 条带
+`rank_ic`+年化超额的记录里 **467 条（26.6%）站在反向那一边**（均值 +7.10% vs +15.03%），
+那批记录**事后不可识别**。
+
+这是 纪律 195（造键 + 两道门 + 回读真实落库）缺的**第三段**：造键、过门、落库都做了，
+**但没人读**。同一个「半交付」形状往上一层再出现一次：库里有了，页面没有。
+
+### 二、取证
+
+```python
+# 存量库（artifacts/alphaagent/research_memory.db, 68,584 行）
+带 long_group_annual_excess_return            861 行
+带任意 *direction* 键（顶层）                    0 行
+带 direction 键（topn_portfolio/quantile_portfolio/engine_gate 内部） 0 行
+带 engine_gate_ruler（memory_entries）            0 行   # 那 133+1 条在 factorzoo，不在本库
+```
+
+⇒ 存量 861 条**没有一条**能自证方向（KS/KT 已在正文写明不可回填：当时的窗口 IC 没落库）。
+
+代码层面的取证更直接：`grep annualized_excess_return_direction_source backend/ static/src/`
+修前命中 **0**（唯一消费者是 `_portfolio_view:1850` 那一行的
+`annualized_excess_return_source`，是「哪把尺子」不是方向）；前端 `metricDirection`
+**函数不存在**。
+
+### 三、处置：一张登记表 + 三层同源
+
+**(1) `memory/constants.py` 新增 `DIRECTION_CALIBERS`**（4 元组，行序 = `EXCESS_CALIBERS` 行序）：
+
+```python
+DIRECTION_CALIBERS = (
+    ("engine_gate", "engine_gate_ruler.direction_source", None, "..."),
+    ("topn_portfolio", "topn_portfolio.direction_source", "topn_portfolio.direction_ic", "..."),
+    ("quantile_top_group", "quantile_portfolio.direction_source", "quantile_portfolio.direction_ric", "..."),
+    ("long_group", "long_group_annual_excess_direction_source", "long_group_annual_excess_direction_ic", "..."),
+)
+CANONICAL_DIRECTION_SOURCE_KEY = "annualized_excess_return_direction_source"
+CANONICAL_DIRECTION_IC_KEY = "annualized_excess_return_direction_ic"
+```
+
+键名是**点号路径**，不是扁平键名——四个来源的落点形状本来就不一样（顶层扁平 / 嵌套 dict /
+再嵌一层 ruler），登记表若只记扁平名，`engine_gate` 那一行就写不出来，也就永远查不到它。
+
+**(2) 写侧：`_flatten_backtest_metrics` 新增块 ⑥b（表驱动）**
+
+新增 `_dig_path(payload, path)`（中间层不是 dict 就返回 `None`，**不抛**：口径标签缺不该让
+整条落库链挂掉），然后按登记表逐行清点：只有**该标签正是规范键来源**时才补规范键
+（纪律 89：同一份 payload 里同名量必须同源），已由 ⑤/⑥ 写过的保持原值（`setdefault` 语义）。
+`_compact_metrics` 补 `CANONICAL_DIRECTION_IC_KEY` 进浮点白名单（来源字符串早已在透传循环里）。
+
+**(3) 读侧：`_portfolio_view` 回传方向**
+
+- `_portfolio_caliber_directions(metrics)`：按登记表逐行取值，**只回传存在的**（缺键不补默认）。
+- `caliber["annualized_excess_return_direction_source"]` / `..._direction_ic`：跟**超额选中的
+  那个来源**走（纪律 91），摊平过的记录优先读规范键。
+- `caliber["portfolio_directions"]`：各档方向各自留档——「同一列里三档超额的符号约定可能
+  相反」这句话得能被验证。
+
+**(4) 前端：`metricDirection` + 两处标签 + CSV 一列**
+
+`DIRECTION_SHORT/HINT`（`train_ic:'train'` / `in_sample_ic:'窗内'` / `pooled_ic:'合并'` /
+`override:'显式'` / `default_positive:'默认多'` / `ic_unavailable:'IC缺'`，未登记原样透出）+
+`metricDirection(metrics)`；`FactorLibrary.vue` 超额列与 `ResearchSummary.vue` 超额列各加
+一枚绿色小标签（与蓝色口径标签并列、**换色**：「哪把尺子」和「方向谁定的」是两个问题）；
+CSV 导出补 `超额方向` 一列。缺键返回 `null` ⇒ 旧记录不显示、不猜。
+
+### 四、边界：读数一个字没改
+
+| 项 | 结果 |
+|---|---|
+| 任何 `_source` / 读数 / 默认方向 | **未改**（`in_sample_ic` 仍是各档默认，纪律 90） |
+| `§70.62` 四窗基线 | **不用重跑**（纯读侧 + 只补规范键，不参与任何计算） |
+| 存量 861 / 1,755 条记录 | 仍不可回填（窗口 IC 没落库），只是从此**新记录**可自证方向 |
+| 缺键行为 | 留空（`None`），不回落成 `in_sample_ic` —— 读侧不替写侧表态 |
+
+### 五、纪律 198
+
+**198 一个量「写进库」不等于「能被读到」——三处写侧标签之后必须点名读侧的三个消费面
+（DB 扁平键 / API 视图字段 / 前端与导出列），逐个 grep 到命中为止。**
+
+纪律 195 说的是「造键 + 两道门 + 回读落库」；KU 证明那还差一段：**落库了但读侧一个键都不显示，
+等于没交付**。而且这次的漏点恰好在**最常用那一档**（`engine_gate`，交付门禁与实盘名单用的
+就是它），因为写侧是按缺陷记忆逐个补的（KR 补 gate、KS 补十分位、KT 补毛值），
+补到 `_flatten` 时只接上了后两处 —— 这正是 纪律 196 想治的病。
+**验收形状**：`grep <新键>` 必须在**写侧、API、前端**三处都有命中；只有一处命中就是半交付。
+
+回归 `tests/test_portfolio_direction_view.py`（9 项）：登记表与 `EXCESS_CALIBERS` 逐行对齐 /
+`engine_gate` 从 `engine_gate_ruler` 取到 `train_ic` / `topn_portfolio` 取到 source+IC /
+**不借用落败档的方向来源**（纪律 89）/ 缺键留空 / 中间层非 dict 不抛 /
+`_portfolio_view` 回传获胜档方向 + `portfolio_directions` / 方向跟着获胜来源走（纪律 91）/
+未落方向时为 `None` 而非默认标签。
