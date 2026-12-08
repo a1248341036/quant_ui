@@ -142,7 +142,9 @@
               </td>
               <td :class="{ neg: (entry.metrics?.sharpe ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.sharpe ?? '—') }}</td>
               <td :class="{ neg: (entry.metrics?.excess_sharpe ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.excess_sharpe ?? '—') }}</td>
-              <td :class="{ neg: (entry.metrics?.annualized_return ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.annualized_return ?? '—') }}</td>
+              <td :class="{ neg: (entry.metrics?.annualized_return ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.annualized_return ?? '—')
+                }}<span v-if="retDirection(entry)" class="summary-caliber-tag summary-direction-tag"
+                      :title="retDirection(entry).hint">{{ retDirection(entry).short }}</span></td>
               <td :class="{ neg: (entry.metrics?.max_drawdown ?? 0) > 0 }">{{ formatMetricValue(entry.metrics?.max_drawdown ?? '—') }}</td>
               <td :title="turnoverHint(entry)">
                 {{ formatMetricValue(turnoverCaliber(entry)?.value ?? '—') }}
@@ -416,6 +418,15 @@ export default {
     excessDirection(entry) {
       return metricDirection(entry.metrics, 'annualized_excess_return')
     },
+    /** 「年化收益」这一格的方向（缺陷 KV，§70.193）。
+     *
+     * 绝对年化与超额取的是**同一侧**的收益，`direction=-1` 时那一侧是最低分组/Q1
+     * ⇒ 不带标签的「年化 +30%」会被读成「高分侧赚了 30%」。存量 1,817 条带年化的
+     * 记录里 467 条（25.7%）站在反向那一边，带方向键的 0 条 ⇒ 旧记录返回 null。
+     */
+    retDirection(entry) {
+      return metricDirection(entry.metrics, 'annualized_return')
+    },
     /** 「组合年换手」这一格的值 + 口径标签（缺陷 GQ）。
      *
      * 后端 `_flatten_backtest_metrics` 已经把这个键的两套单位分开了：
@@ -514,7 +525,7 @@ export default {
         }
         const num = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '' : Number(v)
         const cols = ['更新时间', '因子名称', '中台ID', '状态', '阶段', '训练IC', '验证IC', '盲测IC', 'ICIR', '覆盖率', '换手(截面自相关)',
-                      '年化超额', '年化超额口径', '夏普', '超额夏普', '年化收益', '最大回撤', '组合年换手', '组合年换手口径', '日重叠', '单调性',
+                      '年化超额', '年化超额口径', '年化超额方向', '夏普', '超额夏普', '年化收益', '年化收益方向', '最大回撤', '组合年换手', '组合年换手口径', '日重叠', '单调性',
                       '评估次数', '调仓', '研究档位', '数据面', '结论/拒绝原因', 'run_id']
         const data = out.map(e => [
           formatTime(e.updated_at), e.factor_name || '', e.factor_uid || '',
@@ -525,7 +536,9 @@ export default {
           num(e.metrics?.cs_pearson_autocorr),
           num(this.excessCaliber(e)?.value),
           this.excessCaliber(e)?.source || '',
+          this.excessDirection(e)?.source || '',
           num(e.metrics?.sharpe), num(e.metrics?.excess_sharpe), num(e.metrics?.annualized_return),
+          this.retDirection(e)?.source || '',
           num(e.metrics?.max_drawdown), num(this.turnoverCaliber(e)?.value),
           this.turnoverCaliber(e)?.source || '', num(e.metrics?.daily_overlap),
           num(e.metrics?.monotonicity), e.attempts || 1,

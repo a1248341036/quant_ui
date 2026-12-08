@@ -1849,6 +1849,14 @@ def _dig_path(payload: dict[str, Any] | None, path: str) -> Any:
     return node
 
 
+def _flat_text(payload: dict[str, Any] | None, key: str) -> str | None:
+    """取扁平字符串键（缺陷 KV）：缺键/空串/非字符串一律 None，不猜默认值。"""
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get(key)
+    return value if isinstance(value, str) and value else None
+
+
 def _portfolio_caliber_directions(metrics: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """按 `DIRECTION_CALIBERS` 登记表取出各口径「建仓方向是怎么定的」（缺陷 KU，§70.192）。
 
@@ -1896,12 +1904,28 @@ def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
     # 缺陷 KU：方向标签跟**超额选中的那个来源**走（纪律 91 的同一条要求）。
     # 摊平过的记录（`_flatten_backtest_metrics` 写的规范键）优先，其次查登记表路径。
     primary_direction = directions.get(primary_label) or {}
-    direction_source = primary_direction.get("source") or annotated.get(
-        "annualized_excess_return_direction_source"
+    # 缺陷 KV（§70.193）：兜底要读 `metrics`——`_annotated_portfolio_calibers` 返回的是
+    # **只含登记表键的新 dict**，库里的扁平方向键不在里面（KU 的 `annotated.get(...)`
+    # 因此恒为 None，扁平形状的记录方向标签实际没接上）。
+    direction_source = primary_direction.get("source") or _flat_text(
+        metrics, "annualized_excess_return_direction_source"
     )
     direction_ic = primary_direction.get("ic")
     if direction_ic is None:
-        direction_ic = _safe_float(annotated.get("annualized_excess_return_direction_ic"))
+        direction_ic = _safe_float(metrics.get("annualized_excess_return_direction_ic"))
+
+    # 缺陷 KV（§70.193）：**绝对年化那一列同样是方向调整量**（`direction=-1` 时那一侧
+    # 是最低分组/Q1）。方向是同一个组合的属性，但各自跟着**自己选中的来源**走
+    # ——两列的胜出来源可能是不同档（纪律 89/91），所以不共用上面那一份。
+    return_src = annotated.get("annualized_return_source")
+    return_label = str(return_src) if return_src else ""
+    return_direction = directions.get(return_label) or {}
+    return_direction_source = return_direction.get("source") or _flat_text(
+        metrics, "annualized_return_direction_source"
+    )
+    return_direction_ic = return_direction.get("ic")
+    if return_direction_ic is None:
+        return_direction_ic = _safe_float(metrics.get("annualized_return_direction_ic"))
 
     def _derived(field: str, fallback_label: str | None = None) -> tuple[float | None, str | None]:
         value = primary.get(field)
@@ -1934,6 +1958,11 @@ def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
         # 页面上一律看不出来（KS 存量 1,755 条里 467 条=26.6% 站在反向那一边）。
         "annualized_excess_return_direction_source": direction_source,
         "annualized_excess_return_direction_ic": direction_ic,
+        # 缺陷 KV（§70.193）：绝对年化那一列的方向也随读数返回——`direction=-1` 时
+        # 「年化 +30%」说的是**最低分组/Q1** 的收益，不是高分侧；存量 1,817 条带年化的
+        # 记录里 467 条（25.7%）站在反向那一边，且带方向键的 0 条。
+        "annualized_return_direction_source": return_direction_source,
+        "annualized_return_direction_ic": return_direction_ic,
         "sharpe": sharpe,
         "sharpe_source": sharpe_src,
         "max_drawdown": drawdown,

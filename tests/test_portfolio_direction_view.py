@@ -30,6 +30,8 @@ from alphaagent.factor.mining.memory.constants import (
     CANONICAL_DIRECTION_SOURCE_KEY,
     DIRECTION_CALIBERS,
     EXCESS_CALIBERS,
+    RETURN_DIRECTION_IC_KEY,
+    RETURN_DIRECTION_SOURCE_KEY,
 )
 from alphaagent.factor.mining.memory.schema import SchemaMixin
 from backend.alphaagent_service import _portfolio_view
@@ -172,3 +174,118 @@ def test_portfolio_view_direction_is_none_when_unrecorded():
     assert caliber["annualized_excess_return_direction_source"] is None
     assert caliber["annualized_excess_return_direction_ic"] is None
     assert caliber["portfolio_directions"] == {}
+
+
+# ── 4. 缺陷 KV（§70.193）：「绝对年化」那一列也要带方向 ─────────────────────
+
+
+def test_flatten_fills_return_direction_source():
+    """绝对年化与超额取的是**同一侧**的收益 ⇒ 那一列同样需要方向标签。
+
+    修前只有 `annualized_excess_return_direction_source`：`direction=-1` 时
+    「年化 +30%」说的是最低分组/Q1，页面上读起来却像「高分侧赚了 30%」。
+    """
+    flat = _flatten(
+        {
+            "engine_backtest": {"annual_return": 0.30, "excess_annual": 0.12},
+            "engine_gate_ruler": {"direction_source": "train_ic"},
+        }
+    )
+    assert flat["annualized_return_source"] == "engine_gate"
+    assert flat[RETURN_DIRECTION_SOURCE_KEY] == "train_ic"
+    assert flat[CANONICAL_DIRECTION_SOURCE_KEY] == "train_ic"
+
+
+def test_flatten_return_direction_keeps_its_own_winning_label():
+    """纪律 89/91：两列各自跟着**自己选中的来源**走。
+
+    这里年化来自绝对侧的 topn_portfolio、超额来自门禁 ⇒ 方向标签必须分别是
+    `in_sample_ic` 与 `train_ic`，不许互相借用。
+    """
+    flat = _flatten(
+        {
+            "excess_annual": 0.12,
+            "engine_gate_ruler": {"direction_source": "train_ic"},
+            "topn_portfolio": {
+                "annualized_return": 0.30,
+                "direction_source": "in_sample_ic",
+                "direction_ic": -0.07,
+            },
+        }
+    )
+    assert flat["annualized_return_source"] == "topn_portfolio"
+    assert flat[RETURN_DIRECTION_SOURCE_KEY] == "in_sample_ic"
+    assert flat[RETURN_DIRECTION_IC_KEY] == pytest.approx(-0.07)
+    assert flat[CANONICAL_DIRECTION_SOURCE_KEY] == "train_ic"
+
+
+def test_flatten_return_direction_empty_without_payload_label():
+    """存量/裸 payload（`_source == "payload"`）没有登记档 ⇒ 留空，不猜。"""
+    flat = _flatten({"engine_backtest": {"annual_return": 0.30}})
+    assert flat["annualized_return_source"] == "engine_gate"
+    assert RETURN_DIRECTION_SOURCE_KEY not in flat
+
+
+def test_portfolio_view_exposes_return_direction():
+    view = _portfolio_view(
+        {
+            "engine_gate": {"annual_return": 0.30, "excess_annual": 0.12},
+            "engine_gate_ruler": {"direction_source": "train_ic"},
+            "quantile_portfolio": {
+                "top_group_annualized_return": 0.40,
+                "top_group_annualized_excess_return": 0.20,
+                "direction_source": "in_sample_ic",
+                "direction_ric": -0.05,
+            },
+        }
+    )
+    caliber = view["caliber"]
+    assert caliber["annualized_return_source"] == "engine_gate"
+    assert caliber["annualized_return_direction_source"] == "train_ic"
+    # 顶层扁平副本也要带（页面/CSV 直接读顶层键）
+    assert view["annualized_return_direction_source"] == "train_ic"
+    # 超额那一列没被年化的方向污染
+    assert caliber["annualized_excess_return_direction_source"] == "train_ic"
+
+
+def test_portfolio_view_reads_flat_direction_from_db_record():
+    """库里的记录是**扁平形状**：方向键在 metrics 顶层，不在登记表路径上。
+
+    KU 的兜底读的是 `annotated`（只含登记表键的新 dict）⇒ 这条形状永远取不到；
+    KV 改成读 `metrics`，扁平记录的方向标签才真正接上读侧。
+    """
+    view = _portfolio_view(
+        {
+            "engine_backtest": {"annual_return": 0.30, "excess_annual": 0.12},
+            "annualized_excess_return_source": "engine_gate",
+            "annualized_excess_return_direction_source": "pooled_ic",
+            "annualized_excess_return_direction_ic": -0.02,
+            "annualized_return_source": "engine_gate",
+            "annualized_return_direction_source": "pooled_ic",
+            "annualized_return_direction_ic": -0.02,
+        }
+    )
+    caliber = view["caliber"]
+    assert caliber["annualized_excess_return_direction_source"] == "pooled_ic"
+    assert caliber["annualized_excess_return_direction_ic"] == pytest.approx(-0.02)
+    assert caliber["annualized_return_direction_source"] == "pooled_ic"
+    assert caliber["annualized_return_direction_ic"] == pytest.approx(-0.02)
+
+
+def test_compact_metrics_persists_both_direction_keys():
+    """两道门都要过（纪律 195）：造键 + 白名单，只改前者会「代码绿、库里 0 条」。"""
+    out = SchemaMixin._compact_metrics(
+        {
+            "annualized_return": 0.30,
+            "annualized_return_direction_source": "train_ic",
+            "annualized_return_direction_ic": -0.07,
+            "annualized_excess_return": 0.12,
+            "annualized_excess_return_direction_source": "train_ic",
+            "annualized_excess_return_direction_ic": 0.07,
+        }
+    )
+    assert out["annualized_return_direction_source"] == "train_ic"
+    assert out["annualized_return_direction_ic"] == pytest.approx(-0.07)
+    assert out["annualized_excess_return_direction_source"] == "train_ic"
+    assert out["annualized_excess_return_direction_ic"] == pytest.approx(0.07)
+

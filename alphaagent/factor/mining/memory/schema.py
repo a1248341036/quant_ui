@@ -26,6 +26,8 @@ from .constants import (
     EXCESS_CALIBERS,
     METRIC_SANITY_ABS_MAX,
     RETURN_CALIBERS,
+    RETURN_DIRECTION_IC_KEY,
+    RETURN_DIRECTION_SOURCE_KEY,
     TRADING_DAYS_PER_YEAR,
     TURNOVER_CALIBERS,
 )
@@ -934,6 +936,8 @@ class SchemaMixin:
             "long_group_annual_excess_direction_ic",
             # 缺陷 KU：规范键那条「年化超额」的定号统计量（来源同 KS/KT，见下）
             CANONICAL_DIRECTION_IC_KEY,
+            # 缺陷 KV：绝对年化那一列的方向调整量（来源同 KS/KT/KU，见下）
+            RETURN_DIRECTION_IC_KEY,
         ) + tuple(COLD_TRACK_METRIC_KEYS)
         out: dict[str, Any] = {key: value for key in keys if (value := _safe_float(metrics.get(key))) is not None}
         # 缺陷 DH：来源标签/可疑标记是字符串，`_safe_float` 会把它们全过滤掉 ⇒ 单独透传，
@@ -949,6 +953,8 @@ class SchemaMixin:
             "excess_annual_quantile_direction_source",
             "annualized_excess_return_direction_source",
             "long_group_annual_excess_direction_source",
+            # 缺陷 KV：绝对年化那一列的方向来源（字符串，必须与读数同行）
+            RETURN_DIRECTION_SOURCE_KEY,
         ):
             text = metrics.get(key)
             if isinstance(text, str) and text:
@@ -1091,17 +1097,25 @@ class SchemaMixin:
         #     这里按 `DIRECTION_CALIBERS` 逐行清点（纪律 196），只在该标签正是规范键来源
         #     时落规范键（纪律 89：同一份 payload 里同名量必须同源）；已由 ⑤/⑥ 写过的
         #     保持原值（`setdefault` 语义），存量读数不受影响。
-        winning_label = flat.get("annualized_excess_return_source")
-        if isinstance(winning_label, str) and winning_label:
+        #     ⑥c（缺陷 KV，docs §70.193）：**绝对年化那一列同样是方向调整量**，KU 只接了超额
+        #     一侧 ⇒ 「年化」这格永远说不清是哪一侧（`direction=-1` 时是最低分组/Q1）。
+        #     两列共用同一份方向素材，但各自跟着**自己选中的来源标签**走（纪律 89/91）。
+        for _canonical, _src_key, _ic_key in (
+            ("annualized_excess_return", CANONICAL_DIRECTION_SOURCE_KEY, CANONICAL_DIRECTION_IC_KEY),
+            ("annualized_return", RETURN_DIRECTION_SOURCE_KEY, RETURN_DIRECTION_IC_KEY),
+        ):
+            winning_label = flat.get(f"{_canonical}_source")
+            if not (isinstance(winning_label, str) and winning_label):
+                continue
             for _label, _src_path, _stat_path, _note in DIRECTION_CALIBERS:
                 if _label != winning_label:
                     continue
                 _dir_src = _dig_path(metrics, _src_path)
                 _dir_stat = _dig_path(metrics, _stat_path) if _stat_path else None
                 if isinstance(_dir_src, str) and _dir_src:
-                    flat.setdefault(CANONICAL_DIRECTION_SOURCE_KEY, _dir_src)
+                    flat.setdefault(_src_key, _dir_src)
                 if not _is_missing(_dir_stat):
-                    flat.setdefault(CANONICAL_DIRECTION_IC_KEY, _dir_stat)
+                    flat.setdefault(_ic_key, _dir_stat)
                 break
 
         # ④ 换手：日频事实与年化口径分开落（缺陷 GQ，docs §70.118）。

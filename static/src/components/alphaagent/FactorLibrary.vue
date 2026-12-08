@@ -94,7 +94,10 @@
             {{ formatMetricValue(retCaliber(f)?.value ?? '—') }}<span
               v-if="retCaliber(f)?.short" class="lib-caliber-tag"
               :class="{ suspect: retCaliber(f).suspect }"
-              :title="retCaliber(f).hint">{{ retCaliber(f).short }}</span>
+              :title="retCaliber(f).hint">{{ retCaliber(f).short }}</span><span
+              v-if="retDirection(f)"
+              class="lib-caliber-tag lib-direction-tag"
+              :title="retDirection(f).hint">{{ retDirection(f).short }}</span>
           </td>
           <td :class="{neg: (excessCaliber(f)?.value ?? 0) < 0}">
             {{ formatMetricValue(excessCaliber(f)?.value ?? '—') }}<span
@@ -420,6 +423,12 @@ export default {
     excessDirection(f) {
       return metricDirection(f?.metrics, 'annualized_excess_return')
     },
+    // 缺陷 KV（§70.193）：**绝对年化那一列同样是方向调整量**——`direction=-1` 时
+    // 「组合年化 +30%」是最低分组/Q1 的收益，不是高分侧。与超额同一份素材，
+    // 但跟着年化自己选中的来源走（两列的胜出来源可能不同档）。
+    retDirection(f) {
+      return metricDirection(f?.metrics, 'annualized_return')
+    },
     sharpeHint(f) {
       const src = f?.metrics?.sharpe_source
       return src ? `夏普口径：${caliberHint(src)}` : '夏普口径未标（该条目没有 engine_gate/topn/quantile 组合读数）'
@@ -467,7 +476,7 @@ export default {
       }
       const cols = ['加入时间', 'factor_id', '中台ID', '名称', '数据面', '融合', '调仓频率', '研究档位', '准入状态', '审查判定',
                     'Train IC', 'Val IC', '盲测 IC', '盲测保留', '全区间 IC', 'ICIR', 'RankIC', 'Coverage',
-                    '组合年化', '组合年化口径', '超额年化', '超额年化口径', '超额方向', '夏普', 'val保留比', 'val多头超额',
+                    '组合年化', '组合年化口径', '组合年化方向', '超额年化', '超额年化口径', '超额方向', '夏普', 'val保留比', 'val多头超额',
                     'Label', 'Expr']
       const num = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '' : Number(v)
       const data = rows.map(f => [
@@ -479,6 +488,9 @@ export default {
         num(f.metrics?.ic), num(f.metrics?.icir),
         num(f.metrics?.rank_ic), num(f.metrics?.factor_coverage),
         num(f.annualized_return), caliberShort(f.metrics?.annualized_return_source),
+        // 缺陷 KV（§70.193）：年化那一列的方向也要导出——`direction=-1` 时这一格是
+        // 最低分组/Q1 的收益，不带方向的历史 CSV 读起来像「高分侧赚了这么多」。
+        f.metrics?.annualized_return_direction_source || '',
         num(f.annualized_excess_return), caliberShort(f.metrics?.annualized_excess_return_source),
         // 缺陷 KU（§70.192）：导出的表也要带「方向谁定的」——只带口径标签的话，
         // 「+12% 是 Q10 多头还是 Q1 反向」在 CSV 里同样不可分辨。

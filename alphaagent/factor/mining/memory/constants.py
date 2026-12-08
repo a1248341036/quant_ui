@@ -306,6 +306,20 @@ DIRECTION_CALIBERS: tuple[tuple[str, str, str, str], ...] = (
 CANONICAL_DIRECTION_SOURCE_KEY = "annualized_excess_return_direction_source"
 CANONICAL_DIRECTION_IC_KEY = "annualized_excess_return_direction_ic"
 
+# ── 「绝对年化」的方向来源（缺陷 KV，2026-12-09）──
+# KU 只把方向标签接到「年化超额」这一列上，**绝对年化那一列同样是方向调整量**：
+# `RETURN_CALIBERS` 的三档（engine_gate / topn_portfolio / quantile_top_group）拿的都是
+# 「选中的那一侧」的收益——`direction=-1` 时那一侧是最低分组/Q1，不是高分侧。
+# 实测（68,584 行存量、1,817 条带 `annualized_return`）：其中有 `rank_ic` 的 1,755 条里
+# **467 条（25.7%）的 `rank_ic<0`** ⇒ 这些记录的「年化」是**反向那一侧**的读数，
+# 而带任何方向键的记录 **0 条**。于是页面上「年化 +30%」读起来像「高分侧赚了 30%」，
+# 实际可能是「最低分组涨了 30%」——与超额那列同族、且更容易被误读（超额至少还有个
+# 「相对谁」的语感）。
+# 方向是**同一个组合**的属性，两列共用同一份素材，但各自跟着**自己选中的来源标签**走
+# （纪律 89/91：同名量必须同源；两列的胜出来源可能不同档）。
+RETURN_DIRECTION_SOURCE_KEY = "annualized_return_direction_source"
+RETURN_DIRECTION_IC_KEY = "annualized_return_direction_ic"
+
 # 年化收益/超额的「口径可疑」界限：|值| > 300%/年 即标记，**只标记不裁剪**。
 # 取证（缺陷 DH 二）：存量 1817 条带 `annualized_excess_return` 的记录里有 17 条
 # |值| > 300%（最大 2400%），同记录 `long_group` 同量级（24.00 vs 36.36）、
