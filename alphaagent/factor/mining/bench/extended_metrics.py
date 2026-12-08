@@ -320,13 +320,18 @@ def compute_extended_metrics(
     unique_fingerprints: set[str] = set()
 
     # 过程控制
+    # 缺陷 MJ / §70.220 第二现场：两个「率」的分子与分母曾**不是同一母体**——
+    # 分母数「被判违例的评估次数」，分子数「凡撞上违例指纹的评估次数」（后者的
+    # verdict 可以是任意值甚至没有），于是比率会破界：存量实测
+    # `post_contradiction_violation_rate = 1.3252`（>1）、`advisory_follow_rate = -14.4444`（<0）；
+    # 活算 60 个 run 里也有 1.7 / -1.25 / -0.25。率一旦不可能落在 [0,1]，读数就是错的。
+    # 修法（纪律「分子与分母必须来自同一条序列」）：**两个计数都降到「表达式」这一层**，
+    # 分子是分母的子集，值域由构造保证。
     contradicted_fingerprints: set[str] = set()
-    post_contradiction_violations = 0
-    contradicted_eval_count = 0
+    repeated_contradicted_fingerprints: set[str] = set()
 
     dead_end_fingerprints: set[str] = set()
-    repeated_after_dead_end = 0
-    dead_end_advisory_count = 0
+    repeated_after_dead_end_fingerprints: set[str] = set()
 
     ablation_required_count = 0
     ablation_covered_count = 0
@@ -539,10 +544,10 @@ def compute_extended_metrics(
                     pc = res.get("prediction_check")
                     p_verdict = pc.get("verdict") if isinstance(pc, dict) else None
                     if fp in contradicted_fingerprints:
-                        post_contradiction_violations += 1
+                        # 同一表达式在被数据否定之后又被提交 ⇒ 记一次重复（按表达式去重）
+                        repeated_contradicted_fingerprints.add(fp)
                     if p_verdict == "contradicted":
                         contradicted_fingerprints.add(fp)
-                        contradicted_eval_count += 1
 
                     # 记忆 advisory 遵循检测
                     ma = res.get("memory_advisory")
@@ -551,10 +556,9 @@ def compute_extended_metrics(
                         for a in ma.get("advisories") or []:
                             if a.get("kind") == "duplicate_known_dead_end":
                                 has_dead_end = True
-                                dead_end_advisory_count += 1
                                 break
                     if fp in dead_end_fingerprints:
-                        repeated_after_dead_end += 1
+                        repeated_after_dead_end_fingerprints.add(fp)
                     if has_dead_end:
                         dead_end_fingerprints.add(fp)
 
@@ -903,7 +907,11 @@ def compute_extended_metrics(
         "eval_latency_p50_s": p50_lat,
         "eval_latency_p95_s": p95_lat,
         "timing_ms_mean": timing_breakdown,
-        "budget_hit_rate": 1.0 if cand_stored > 0 else 0.0,
+        # 缺陷 MJ / §70.220：`budget_hit_rate` 曾写 `1.0 if cand_stored > 0 else 0.0`——
+        # 一个**二元标记**顶着「rate」的名，而它逐 run 只有一个观测（不是率），
+        # 值与 `funnel.candidate_stored > 0` 完全等价，全仓零消费者、queue 里也无人读。
+        # 306 份实测 262/262 是 `0.0`（其余 44 份无 cost 块），读起来像「预算触顶率 0%」。
+        # 按 MA/§70.212 的最小改动原则连键一起删，需要二元标记的读者直接看 `candidate_stored`。
     }
 
     # ─────────────────────────────────────────────────────────────
@@ -912,7 +920,18 @@ def compute_extended_metrics(
     preds_count = sum(1 for a in eval_attempts if a["has_prediction"])
     pred_coverage = round(preds_count / total_evals, 4)
 
-    post_violation_rate = round(post_contradiction_violations / max(1, contradicted_eval_count), 4) if contradicted_eval_count else 0.0
+    # 缺陷 MJ / §70.220：这两个「率」此前把**没发生**印成读数——没有任何
+    # `prediction_check.verdict == contradicted` 的评估时写 `0.0`（读成「预测对账一条没违约」），
+    # 没有任何 `duplicate_known_dead_end` 建议时写 `1.0`（读成「死路提示 100% 被遵循」）。
+    # 实测 306 份 scorecard：`0.0` 有 107 份、`1.0` 有 124 份；抽 120 个 run 与轨迹对齐后
+    # `0.0` 的 28/28 母体为空、`1.0` 的 31/36 母体为空（其余 5 份才是「真的全遵循」）。
+    # 缺值口径与 MI/MA 同族（纪律 218/221/243/248）：没发生 ⇒ `None`，母体随读数走。
+    # 分母同样换到「表达式」这一层（第二现场）：分子 ⊆ 分母，值域由构造保证在 [0, 1]。
+    contradicted_n = len(contradicted_fingerprints)
+    repeated_contradicted_n = len(repeated_contradicted_fingerprints)
+    post_violation_rate = (
+        round(repeated_contradicted_n / contradicted_n, 4) if contradicted_n else None
+    )
     # 缺陷 MI / §70.219：`if ablation_required_count else 1.0` 会把「一次门控评估都没
     # 发生」印成「消融覆盖 100%」（纪律 218/243/248 同族）。没发生就 `None`，
     # 母体与来源一起给出去，让「没要求」「要求了但没测」「要求了且测了」三态可分辨。
@@ -921,7 +940,14 @@ def compute_extended_metrics(
         if ablation_required_count else None
     )
 
-    advisory_follow = round(1.0 - (repeated_after_dead_end / max(1, dead_end_advisory_count)), 4) if dead_end_advisory_count else 1.0
+    # 同一条「没发生 ≠ 好读数」：没有 dead-end 建议时给 `None`，不印 100%。
+    # 分母换到「表达式」层（第二现场）：死路建议命中过的表达式数 vs 其中又被重复提交的。
+    dead_end_advised_n = len(dead_end_fingerprints)
+    repeated_dead_end_n = len(repeated_after_dead_end_fingerprints)
+    advisory_follow = (
+        round(1.0 - (repeated_dead_end_n / dead_end_advised_n), 4)
+        if dead_end_advised_n else None
+    )
 
     gap_med = round(float(statistics.median(attempt_gaps)), 4) if attempt_gaps else None
     gap_p10 = round(float(percentile(attempt_gaps, 10)), 4) if attempt_gaps else None
@@ -933,6 +959,10 @@ def compute_extended_metrics(
     process_block = {
         "prediction_coverage": pred_coverage,
         "post_contradiction_violation_rate": post_violation_rate,
+        # 母体随读数走（纪律 222）：分子/分母都给，才能分辨「没发生过」与「发生且零违规」。
+        # 计数单位是**表达式**（结构指纹去重），不是评估次数——修前两者单位不同，比率会破界。
+        "post_contradiction_contradicted_n": contradicted_n,
+        "post_contradiction_violation_n": repeated_contradicted_n,
         "ablation_coverage": ablation_cov,
         # 母体与来源随读数走（纪律 221/222）：单看一个比率无法分辨
         # 「没发生门控评估」与「发生了但一次没测」。
@@ -940,6 +970,8 @@ def compute_extended_metrics(
         "ablation_covered_n": ablation_covered_count,
         "ablation_hinted_n": ablation_hinted_count,
         "advisory_follow_rate": advisory_follow,
+        "dead_end_advisory_n": dead_end_advised_n,
+        "repeated_after_dead_end_n": repeated_dead_end_n,
         # 缺陷 MH / §70.218：`tool_error_rate` 在 `METRIC_SPECS` 里是**可判定**栏
         # （`det: True`，参与变好/变坏计数），而 scorecard 里从来没人写过这个键——
         # 306/306 份实测全空，`_extract_metric` 只能读成 None ⇒ 这一栏在报告里
