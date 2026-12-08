@@ -20,6 +20,19 @@ UI_ROOT = ROOT / "logs" / "factor_mining" / "ui"
 BENCH_DIR = ROOT / "artifacts" / "alphaagent" / "bench"
 
 
+def immediate_scorecard(run_id: str, bm: dict[str, Any], ext: dict[str, Any]) -> dict[str, Any]:
+    """把「即时轻量计算」的两份结果拼成一份 scorecard 形状。
+
+    缺陷 MH（§70.218）：这里原来是一份**手写指标块清单**（`headline`/`exploration`/
+    `dynamics`/`quality`/`cost`/`process`/`integrity`），与 `compare._extract_metric`
+    的白名单重复（纪律 241），且同样漏了 `cognition` ⇒ 即时算出来的这份 scorecard
+    比落盘的那份少一个块 ⇒ 趋势表在这类 run 上又多一列读不到。改成**顶层块全收**。
+    """
+    sc: dict[str, Any] = {"run_id": run_id, "summary": bm}
+    sc.update({k: v for k, v in ext.items() if isinstance(v, dict)})
+    return sc
+
+
 def get_metric_trend(
     metric_key: str,
     last: int = 20,
@@ -56,18 +69,7 @@ def get_metric_trend(
                 from alphaagent.factor.mining.bench.extended_metrics import compute_extended_metrics
                 bm = compute_run_metrics(d.name, d)
                 ext = compute_extended_metrics(d.name, d, base_metrics=bm)
-                sc = {
-                    "run_id": d.name,
-                    "summary": bm,
-                    "time_meta": ext.get("time_meta", {}),
-                    "headline": ext.get("headline", {}),
-                    "exploration": ext.get("exploration", {}),
-                    "dynamics": ext.get("dynamics", {}),
-                    "quality": ext.get("quality", {}),
-                    "cost": ext.get("cost", {}),
-                    "process": ext.get("process", {}),
-                    "integrity": ext.get("integrity", {}),
-                }
+                sc = immediate_scorecard(d.name, bm, ext)
             except Exception:
                 continue
 

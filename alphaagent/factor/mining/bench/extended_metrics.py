@@ -921,6 +921,20 @@ def compute_extended_metrics(
         "post_contradiction_violation_rate": post_violation_rate,
         "ablation_coverage": ablation_cov,
         "advisory_follow_rate": advisory_follow,
+        # 缺陷 MH / §70.218：`tool_error_rate` 在 `METRIC_SPECS` 里是**可判定**栏
+        # （`det: True`，参与变好/变坏计数），而 scorecard 里从来没人写过这个键——
+        # 306/306 份实测全空，`_extract_metric` 只能读成 None ⇒ 这一栏在报告里
+        # **整列不存在**。值其实早就算好了（`run_metrics.compute_run_metrics`
+        # 的 `m["tool_error_rate"]`，就在 `bm` 里），差的是这一行透传。
+        # 母体一并给出（纪律 222）：`n_tool_results == 0` 时是「没调用过工具」，
+        # 值必须是 None 而不是 0.0。
+        "tool_error_rate": (
+            round(float(bm["tool_error_rate"]), 4)
+            if isinstance(bm.get("tool_error_rate"), (int, float)) else None
+        ),
+        "tool_error_result_n": (
+            int(bm["n_tool_results"]) if isinstance(bm.get("n_tool_results"), (int, float)) else None
+        ),
         "near_miss_progress": {
             "median_gap": gap_med,
             "p10_gap": gap_p10,

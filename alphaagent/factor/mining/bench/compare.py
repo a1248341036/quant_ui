@@ -42,20 +42,54 @@ METRIC_SPECS = {
 }
 
 
+# 分组优先级：`headline` 是汇总视图（同一量的「已折算」形态），排在所有明细块前面；
+# 其余按 scorecard schema 的历史书写顺序，保证同一 key 在多块里都有时取值稳定。
+# **这个元组只决定「先看谁」，不决定「能看谁」**——见 `_group_names`。
+_GROUP_PRIORITY = (
+    "funnel", "summary", "exploration", "dynamics", "quality", "cost", "process", "integrity", "cognition",
+)
+
+# 顶层 dict 但**不是指标块**的：身份/元数据、失败原因直方图。列在这里只是为了让查找顺序
+# 干净，不承担「完整性」责任——漏一个也不会让指标消失，只会让它多扫一个块。
+_NON_METRIC_BLOCKS = ("time_meta", "gate_failure_reasons", "stage_one_failure_reasons")
+
+
+def _group_names(sc: dict[str, Any]) -> list[str]:
+    """scorecard 里所有「指标块」的名字：优先顺序在前，其余字典块按字母序补在后面。
+
+    缺陷 MH（§70.218）：这里原来是一份**手写白名单**，而 scorecard 至今有 11 个顶层块
+    （`cognition` 从 §70.213 起就带着 `dup_dead_end_rate`，实测 306/306 份都有值）——
+    白名单漏一个块 ⇒ 那个块里的每个指标在 compare/trend/报告里**一格都读不到**，
+    而 `benchmark_agent_run.py` / `finalize_run.py` 又直接 `sc["cognition"]` 读得好好的，
+    于是「CLI 有人话读数、指标表里整列不存在」。白名单按定义会漏（纪律 208），
+    改成**跟着 scorecard 自己走**：凡是 dict 值的顶层块都算指标块。
+    """
+    known = [g for g in _GROUP_PRIORITY if isinstance(sc.get(g), dict)]
+    extra = [
+        g for g, v in sc.items()
+        if g not in _GROUP_PRIORITY and g not in _NON_METRIC_BLOCKS and isinstance(v, dict)
+    ]
+    return known + sorted(extra)
+
+
 def _extract_metric(sc: dict[str, Any], key: str) -> float | None:
-    """从 scorecard 递归或多层级提取指标标量值。"""
+    """从 scorecard 多层级提取指标标量值（`headline` 优先，其后逐块查找）。
+
+    返回 `None` 只表示「这份 scorecard 在这个 key 上没有可读读数」；**`0.0` 是读数**
+    （纪律 243：没测过 ≠ 零 ≠ 最低档），调用方不得再用 `or` 兜底。
+    """
     # 优先从 headline 取
     hl = sc.get("headline") or {}
-    if key in hl and hl[key] is not None:
+    if isinstance(hl, dict) and key in hl and hl[key] is not None:
         try:
             return float(hl[key])
         except Exception:
             pass
 
-    # 分组查找
-    for grp in ("funnel", "summary", "exploration", "dynamics", "quality", "cost", "process", "integrity"):
-        b = sc.get(grp) or {}
-        if key in b and b[key] is not None:
+    # 其余指标块（含未来新增的块，不依赖手写清单）
+    for grp in _group_names(sc):
+        b = sc.get(grp)
+        if isinstance(b, dict) and key in b and b[key] is not None:
             try:
                 return float(b[key])
             except Exception:

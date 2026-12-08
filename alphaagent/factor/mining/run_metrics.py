@@ -291,7 +291,12 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     m["error_breakdown"] = dict(sorted(tool_errors.items(), key=lambda kv: -kv[1]))
     m["advisory_breakdown"] = dict(sorted(advisories.items(), key=lambda kv: -kv[1]))
     m["dup_dead_end"] = advisories.get("duplicate_known_dead_end", 0)
-    m["dup_dead_end_rate"] = round(advisories.get("duplicate_known_dead_end", 0) / max(1, n_eval + n_submit), 3)
+    # 缺陷 MH / §70.218：分母为 0 时是「一次评估/提交都没有」，不是「撞死路率 0%」
+    # （纪律 218）。`max(1, ...)` 会把 0 次尝试印成实测零。
+    m["dup_dead_end_rate"] = (
+        round(advisories.get("duplicate_known_dead_end", 0) / (n_eval + n_submit), 3)
+        if (n_eval + n_submit) else None
+    )
 
     delivered = stored + candidate_stored
     m["minutes_per_delivered"] = round(m["wall_minutes"] / delivered, 1) if delivered else None
@@ -589,7 +594,9 @@ def generate_scorecard(
             "ablation_flipped_signal": av.get("conditioning_flipped_signal", 0),
             "ablation_neutral": av.get("neutral", 0),
             "ablation_unverifiable": av.get("unverifiable", 0),
-            "dup_dead_end_rate": m.get("dup_dead_end_rate") or 0.0,
+            # 缺陷 MH / §70.218：这里原来是 `m.get(...) or 0.0` ⇒ 「没算过」被印成
+            # 「撞死路率 0.0」（纪律 218）。缺值原样透传，前端/报表按 None 渲染 `—`。
+            "dup_dead_end_rate": m.get("dup_dead_end_rate"),
         },
         "exploration": ext.get("exploration") or {},
         "dynamics": ext.get("dynamics") or {},
