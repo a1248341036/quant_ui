@@ -168,18 +168,41 @@ def test_archive_params_records_effective_values_over_request_values():
     assert params["universe"] == req.universe
 
 
+# 对比端点真正「结构性不支持」的字段 —— 只有这 7 个，全部属于**单策略端点专有**的
+# 输入形态，不是漏补的引擎旋钮（缺陷 KE / KF 已把 `long_short` / `short_n` /
+# `short_cost_rate` / `analyze` 补进 `CompareRequest`；FO 补了 12 个引擎旋钮）。
+#
+# 修前这条守卫拿 `long_short` 当「缺字段」的代表 ⇒ KE 一落地它就红，而红的原因不是
+# 代码退化、是断言把旧规格固化了。**手写清单必然漏掉第 N+1 个**（纪律 66/100），所以
+# 这里改写成「结构推导 + 一份显式白名单」：差集必须**恰好**等于这 7 个，多一个少一个都红
+# —— 少一个说明有人把只属于单策略端点的字段塞进了对比端点，多一个说明对比端点漏了字段。
+_COMPARE_STRUCTURAL_ABSENT = frozenset({
+    "strategy",        # 单策略端点按名字取策略表（对比端点用 `strategies` 列表）
+    "alpha_factor_id", "alpha_library", "alpha_ascending",   # alpha 因子库三件套
+    "composite_name", "composite_weights", "composite_directions",  # 复合策略
+})
+
+
 def test_absent_field_means_unsupported():
     """字段是模型自己声明的：「端点没有」= 键不存在（不再塞哨兵字符串）。
 
-    FO（§70.93）之后对比端点已补齐 12 个引擎旋钮，「缺字段」的代表只能是**结构性**
-    差异（多空 / 复合 / analyze 本来只属于单策略端点），不能再用修前那批旋钮——那样
-    断言会把缺陷当成规格固定住。
+    「缺字段」只允许是**结构性**差异 —— 差集必须恰好等于
+    `_COMPARE_STRUCTURAL_ABSENT`（见上）。引擎旋钮在对比端点上缺一个就是缺陷
+    （FO/KE/KF 都是这类），不能再拿它们当「不支持的例子」，否则断言会
+    把缺陷当成规格固定住。
     """
+    absent = (set(bt.BacktestRequest.model_fields)
+              - set(bt.CompareRequest.model_fields))
+    assert absent == set(_COMPARE_STRUCTURAL_ABSENT), (
+        f"对比端点缺失字段变了：多出 {sorted(absent - _COMPARE_STRUCTURAL_ABSENT)}、"
+        f"少了 {sorted(_COMPARE_STRUCTURAL_ABSENT - absent)}")
+
     params = bt._archive_params(bt.CompareRequest(
         start="2024-01-02", end="2024-06-28"))
-    for name in ("long_short", "short_n", "short_cost_rate",
-                 "composite_weights", "analyze"):
-        assert name not in params
+    # 归档 = 请求模型的全部字段，一个不多一个不少（FN 的结构锁）
+    assert set(params) == set(bt.CompareRequest.model_fields)
+    for name in _COMPARE_STRUCTURAL_ABSENT:
+        assert name not in params, f"{name} 是单策略端点专有字段，不该进对比归档"
     # None 是合法取值，与「不支持」不是一回事
     assert params["max_weight"] is None
 
