@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **238 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **239 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.3k 行，§1–§70.194）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.3k 行，§1–§70.195）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -356,6 +356,15 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   顺带修 **`scripts/gen_defect_index.py` 的状态列**：标题里的「，YYYY-MM-DD 已修」注记此前不进
   「最终状态」，`KQ~KW` 一族全显示 `—`（读起来像未处置）⇒ 新增 `_HDR_STATUS` 兜底（表格状态列
   仍优先），描述里不再重复日期。
+- **验收守卫把「已修缺陷」的旧规格固化（§70.195，缺陷 KX）**：`test_backtest_archive_caliber.py::
+  test_absent_field_means_unsupported` 拿 `long_short` / `short_n` / `short_cost_rate` / `analyze`
+  当「对比端点不支持」的代表，而这四个正是 **KE（§70.180）+ KF（§70.181）修好的东西** ⇒ 该断言从
+  修复落地那天起**永远红**，成为全仓唯一一条与任何人无关的失败（假红训练所有人忽略红）。**处置**：
+  改成「结构差集 + 白名单」——`BacktestRequest.model_fields − CompareRequest.model_fields` 必须
+  **恰好**等于 7 个单策略端点专有字段（`strategy` / alpha 三件套 / 复合策略三件套），并加
+  `set(params) == set(CompareRequest.model_fields)` 的归档完备性锁。**纪律 202**：断言「端点不支持 X」
+  时 X 不许写字段名，必须写成「两个声明的差集 + 白名单」——手写清单不只**会漏**（纪律 66/100），
+  还会**过期**，而过期假红比漏测更贵。回归 `tests/test_backtest_archive_caliber.py`（12 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

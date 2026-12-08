@@ -28263,3 +28263,74 @@ _pick(flat.get("excess_annual"), eb_m.get("excess_annual"), ...)
 `engine_backtest` 后备仍认 / 两键并存时认生产键 / `metrics` 分支可读 / pre-gate 值不再
 冒充门禁 / 引擎腿两种键名 / 四列来源标签随胜出腿走 / `excess_sharpe` 的引擎腿 /
 0.0 不是缺值 / payload 值只标 `payload` / 全缺不留假标签 / 四键活过 `_compact_metrics`。
+
+---
+
+## §70.195 验收守卫把「已修缺陷」的旧规格固化：唯一一条常红、且红得没意义（缺陷 KX，2026-12-09 已修）
+
+### 一、症状：一条与任何人都无关的红
+
+`tests/test_backtest_archive_caliber.py::test_absent_field_means_unsupported`
+断言「对比端点的归档里没有这五个键」：
+
+```python
+for name in ("long_short", "short_n", "short_cost_rate",
+             "composite_weights", "analyze"):
+    assert name not in params
+```
+
+实测它红在第一个名字上：
+
+```
+E  AssertionError: assert 'long_short' not in {'universe': '科技TMT', 'strategies': [...],
+   'top_n': 3, 'capital': 100000.0, ...}
+```
+
+而 `long_short` 之所以在归档里，是**三次修复的目的**：FO（§70.93）给对比端点补了 12 个
+引擎旋钮；KE（§70.180）把 `long_short` / `short_n` / `short_cost_rate` 补进
+`CompareRequest`（修前 pydantic `extra="ignore"` 静默丢掉，请求体里写着 `long_short=true`
+净值逐位不变）；KF（§70.181）补了 `analyze`。⇒ **五分之四的「缺字段代表」都已被修好**，
+断言断言的是缺陷本身。这条红在本轮基线里是**唯一一条非本次改动引入的失败**（用
+`git stash` 复现过），也就是它已经红了一段时间、且永远不会自己变绿。
+
+### 二、修复：从「手写缺字段清单」改成「结构差集 + 白名单」
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| 「端点不支持」的判据 | 手写 5 个字段名，其中 4 个已被补齐 | 两个请求模型的**字段差集** |
+| 差集内容 | 未校验 | 必须**恰好**等于 7 个结构性字段（多/少都红） |
+| 归档完备性 | 无守卫 | `set(params) == set(CompareRequest.model_fields)` |
+
+7 个真正结构性缺字段（全部是**单策略端点专有的输入形态**，不是漏补的引擎旋钮）：
+
+```
+strategy                                                    # 单策略端点按名字取策略表
+alpha_factor_id / alpha_library / alpha_ascending           # alpha 因子库三件套
+composite_name / composite_weights / composite_directions   # 复合策略
+```
+
+这条守卫的价值从「记住 5 个名字」升级成「任何一侧的字段集合动了就红」：多出一个说明
+有人把单策略端点专有字段塞进了对比端点（**对比页是「哪个策略好」的决策面，多进来的
+字段要么没生效、要么悄悄改了排序口径**），少一个说明对比端点又漏了旋钮（FO/KE/KF 的
+病）。差别在于：修前的红**指向过去**，修后的红**指向变化**。
+
+### 三、边界
+
+| 项 | 结果 |
+|---|---|
+| 生产代码 | **零改动**（只改测试） |
+| 归档形状 / 任何读数 | **未改**（`set(params) == set(model_fields)` 只是把既有事实钉住） |
+| 该文件用例数 | 11 → **12**，全绿 |
+
+### 四、纪律 202
+
+**202 断言「某端点不支持 X」时，X 不许写字段名，必须写成「两个声明的差集 + 白名单」。
+只要断言里出现具体字段名当「不支持的例子」，那处断言就会在下次补齐时变成假红——而假红
+比漏测更贵：它训练所有人把红当常态，真回归就混在里面。**
+
+同一条纪律的反面：验收守卫本身也要有「守卫」，即**对清单的清单做结构校验**（这里是
+`BacktestRequest.model_fields − CompareRequest.model_fields`）。纪律 66/100 说的是
+「两份手写清单必然漏掉第 N+1 个」，本条补的是它的另一侧——**手写清单不只漏，还会过期**：
+漏了下次有人补，过期了没人会去删。凡「列举式断言」都要问一句「这个列表还会不会变」。
+
+回归 `tests/test_backtest_archive_caliber.py`（12 项）。
