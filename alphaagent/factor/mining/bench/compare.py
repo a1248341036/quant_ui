@@ -53,6 +53,11 @@ _GROUP_PRIORITY = (
 # 干净，不承担「完整性」责任——漏一个也不会让指标消失，只会让它多扫一个块。
 _NON_METRIC_BLOCKS = ("time_meta", "gate_failure_reasons", "stage_one_failure_reasons")
 
+# 相对容差的分母下限（缺陷 MN / §70.224）：`max(|base|,|curr|)` 落在该尺度内即「两侧都是零」，
+# 此时相对变化率没定义，直接算「无变化」。它只处理「0 vs 0」，不再像旧实现那样把
+# 「0 → 0.42」也吞成无变化（旧守卫 `abs(base) > 1e-6 else 0.0` 就是那个病灶）。
+_REL_BAND_EPS = 1e-9
+
 
 def _group_names(sc: dict[str, Any]) -> list[str]:
     """scorecard 里所有「指标块」的名字：优先顺序在前，其余字典块按字母序补在后面。
@@ -253,7 +258,14 @@ def compare_scorecards(
     rel_tol: float = 0.10,
     abs_tol_pp: float = 1.5,
 ) -> dict[str, Any]:
-    """对比两份 scorecard，产出指标对比明细与总评。"""
+    """对比两份 scorecard，产出指标对比明细与总评。
+
+    容差带（缺陷 MN / §70.224）：`is_pp` 的指标按**绝对**百分点带 `abs_tol_pp` 判，
+    其余按**对称相对**带 `|Δ| / max(|base|,|curr|) <= rel_tol` 判。分母必须是对称的
+    `max(|base|,|curr|)`，否则 `compare(A,B)` 与 `compare(B,A)` 的判定不互为镜像
+    （见 §70.224 的存量读数：21.4% 的可比格不满足反对称），「从 0 涨上来」更会被
+    直接读成「无变化」。`item["rel_delta"]` 跟这个分母走，值域落在 `[-1, 1]`。
+    """
     # 检查配置一致性：唯一判据见 _config_compare（报告头也走它，不许另写一份）。
     curr_meta = curr_sc.get("time_meta") or {}
     base_meta = base_sc.get("time_meta") or {}
@@ -287,7 +299,13 @@ def compare_scorecards(
 
         if base_v is not None and curr_v is not None:
             delta = curr_v - base_v
-            rel_delta = delta / abs(base_v) if abs(base_v) > 1e-6 else 0.0
+            # 相对容差必须几何对称（缺陷 MN / §70.224）：分母取 `max(|base|,|curr|)`，
+            # 于是 compare(A,B) 与 compare(B,A) 的判定互为镜像。旧实现用 `delta/|base|`，
+            # 并在 `|base| <= 1e-6` 时把比率**强制成 0.0** ⇒ ①任何「从 0 涨上来」的变化
+            # 都被读成「无变化」（实测存量 64,729/547,341 格 = 11.8%）；②交换基线后同一对
+            # run 判定会翻面（实测 117,330/547,341 格 = 21.4% 不满足反对称）。
+            band_denom = max(abs(base_v), abs(curr_v))
+            rel_delta = delta / band_denom if band_denom > _REL_BAND_EPS else 0.0
             item["delta"] = round(delta, 4)
             item["rel_delta"] = round(rel_delta, 4)
 
