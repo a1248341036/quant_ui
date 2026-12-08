@@ -29458,3 +29458,235 @@ max **0.8482**、`≥0.40` 占 **74.5%**。
 `skipped`/`error` 可区分、脏数据（字符串/`NaN`/`inf`）记 `unparsable` 不入样本、
 **来源计数之和 = 见过的报告数**）。
 
+## §70.208 漏斗头条那两处「率」：读的键没人写，写出来又接错母体（缺陷 LM，2026-12-09 已修）
+
+### 一、现场：103/103 个 run 印 `0.00%`
+
+bench 头条（`bench/extended_metrics.py` 的 `headline`）那两格是**用户看「效果」时第一眼**：
+
+| 字段 | 前端标签（`MetricsPanel.vue` L333/377） | 修前读数 |
+|---|---|---|
+| `stage_one_yield_pct` | 海选过线率 | **`0.00%`**（`backfill_report.json` 里 103/103 `CONSTANT_ZERO`） |
+| `gate_survival_pct` | 实盘门存活率 | **`0.00%`** |
+
+而同一份 `backfill_report.json` 的 `funnel.stage_one_yield_pct` **最大 1.39%** ⇒ 两个「同一个量」
+的读数差一个数量级，说明它们根本不是同一个量的两种算法，而是**两条互不相通的来源链**。
+
+### 二、根因一：读侧读了没人写的键（LM）
+
+修前读侧：
+
+```python
+raw = bm.get("funnel", {}).get("stage_one_yield_pct")
+```
+
+而生产端 `run_metrics._parse_steps` 只写 **8 个阶段计数键**（`stage_one_pass` / `stage_one_fail` /
+`stage_two_pass` / `stage_two_fail` / `gate_pass` / `gate_fail` / `promoted` / `blind_fail`），
+**从来没有 `stage_one_yield_pct` 这个键**。于是 `.get(...) or 0.0` 的兜底把「键不存在」
+印成「实测为零」（纪律 218/221 的教科书案例）。
+
+### 三、根因二：补上写侧后，第一条折算法接错了母体（LX 的母体部分）
+
+第一版修法（本轮进线时的形状）用 JSONL 自数：
+
+```python
+s1_yield, s1_src = _resolve_funnel_pct(fn, "stage_one_yield_pct", "stage_two_pass", _cand_self, _unique_den)
+```
+
+- 分子 `_cand_self` = `submit_factor` 结果里 `candidate_stored` 为真的次数；
+- 分母 `_unique_den` = 去重训练表达式数（上万）；
+- 而**分母里的 `stage_two_pass`（base_counts 档的分子）属二阶段**。
+
+这三样都不是「海选」阶段的量。实测 245 个 run 的 `steps.log`（见下节）：
+
+```
+stage_one_pass 66   stage_one_fail 426   ⇒ 海选过线率 = 66/492 = 13.41%
+stage_two_pass 1    stage_two_fail 15
+gate_pass 0         gate_fail 16
+candidate_stored 0（全部 run）
+```
+
+`candidate_stored` 全为 0、`stage_two_pass` 合计 1 ⇒ 旧公式照样印 **`0.00%`**。
+**这就是「修了读侧还是 0」的原因：两个独立缺陷叠在一起。**
+
+### 四、修法：每一档用自己的计数对，且读数带来源
+
+`_resolve_funnel_pct` 的签名从「一个 count_key + 一个分母」改成「**分子键集 + 分母键集**」，
+调用点逐档点名自己的母体：
+
+```python
+s1_yield, s1_src = _resolve_funnel_pct(
+    fn, "stage_one_yield_pct",
+    ("stage_one_pass",), ("stage_one_pass", "stage_one_fail"),   # 海选自己
+    _s1_self_ok, _s1_self_den,
+)
+g_surv, g_surv_src = _resolve_funnel_pct(
+    fn, "gate_survival_pct",
+    ("gate_pass",), ("gate_pass", "gate_fail"),                  # 实盘门自己
+    _g_self_ok, _g_self_den,
+)
+s2_inv, s2_inv_src = _resolve_funnel_pct(
+    fn, "stage_two_invocation_pct",
+    ("stage_two_pass", "stage_two_fail"), ("stage_one_pass",),   # 二阶段调用率
+    _s2_self_den, _s1_self_ok,
+)
+```
+
+四档按可信度返回**来源标签**（`base_pct` / `base_counts` / `self_counted` / `absent`），
+随读数一起进 `headline.funnel_source`；`self` 档的样本也从「入库条数」改成**阶段判定原样留档**
+——`submits` 每条新增 `stage_one_passed` / `stage_two_passed` / `gate_passed` 三个字段
+（取自 `delivery_check` 与 `engine_backtest.passed`），**`None`（这一档没跑）与 `False`（跑了没过）
+必须分开**。
+
+同时新增两条**漏点读数**：`stage_two_invocation_pct`（真进二阶段的次数 / 海选通过次数）
+与 `dropped_before_stage_two`（差值计数）。语料合计 **24.24% / 50 次**——见 §70.209。
+
+### 五、实测：同一个语料三档读数的对照
+
+| 读数 | 修前 | 修后（`base_pct` 缺失 → `base_counts` 折算法） |
+|---|---|---|
+| 海选过线率（`stage_one_yield_pct`） | `0.00%` | **`13.41%`**（66/492） |
+| 实盘门存活率（`gate_survival_pct`） | `0.00%` | **`0.00%`**（0/16，**真零**：门跑过 16 次、0 次通过） |
+| 二阶段调用率（新增） | — | **`24.24%`**（16/66） |
+| `dropped_before_stage_two`（新增） | — | **`50`** |
+
+两处「0」的性质完全不同：**修前的 0 是键不存在，修后的 0 是 0/16 的真零**（分母非零即来源
+`base_counts`）。这正是纪律 221 要能分辨的差别。
+
+单 run 对照（`0615b49844b8`，海选 1 过 0 不过）：`stage_one_yield_pct = 100.0`（`base_pct`）、
+`gate_survival_pct = None`（门没跑过，来源 `absent`）、`stage_two_invocation_pct = 0.0`、
+`dropped_before_stage_two = 1` ⇒ **「门没跑过」与「门跑了没过」不再都印成 0.0**。
+
+### 六、读侧三处「None → 0.0」一并对齐
+
+写侧修好之后，`gate_survival_pct` 会**合法地**是 `None`，而三处读侧还在把 `None` 变 0：
+
+1. `bench/ledger.py`：`hl.get("gate_survival_pct", 0.0)` → `hl.get(...)`（CSV 空单元格）；
+   `late_gain_share` / `unsubmitted_passing_rate` 同改（LM 的 `late_gain_share` 单位修正后同样会缺值）。
+2. `scripts/benchmark_agent_run.py`：新增 `_pct_text()`（`None` → `N/A`），替换三处
+   `{:.1f}%` 直出（`--run` 的两行、`--compare` 的两行、`--list` 的 Gate% 列）。
+   `--compare` 的循环里加「任一侧为 `None` 就整行印 `N/A`」分支——否则
+   `"{:.1f}%".format(None)` **直接抛 TypeError**。
+3. `bench/compare.py` 与前端 `MetricsPanel.vue` 早已按 `null → —` 处理，无需改。
+
+### 七、两条纪律
+
+**纪律 223**：**同一个统计量的「写侧补上了」与「口径接对了」是两件事**——补写侧只能把
+`0.00` 变成「有数字」，如果分子分母不在同一个阶段，那个数字照样是错的。凡新增一处「率」的
+分母，必须能回答「**这个分母里的元素，是否每一个都真的被这一阶段判过**」；
+答不上来就说明母体接错了（`candidate_stored` / 评估次数 / 入库条数都不等于「海选判过的次数」）。
+
+**纪律 224**：**修好一个「永远 0」之后，必须重新审一遍它的读侧**——读侧往往已经被那个 0
+「养」出了 `or 0.0` 的兜底、`{:.1f}%` 的直出、`int()` 的截断；写侧开始产出 `None` 的那一天，
+这些兜底会同时变成**静默的假零**或**直接抛异常**。清单方式是：对 `headline` 每个键 grep
+`.get(<键>, 0` 与 `format(`，逐个改成「缺值留空」。
+
+回归 `tests/test_funnel_headline_source.py`（**12 项**：正交性计数解析、海选母体 ≠ 0、
+阶段没跑 → `None`、漏点计数、旧形状三档、四档来源优先级、headline 自洽、无 funnel →
+全 `absent`、写侧日志顺序与 `delivery_check.orthogonality`）。
+
+---
+
+## §70.209 海选过线之后，75.8% 的因子在这里静默蒸发（缺陷 LX，2026-12-09 已修）
+
+### 一、现场：`steps.log` 的步数对不上
+
+把 245 个 run 的 `steps.log` 按步名清点（字段 index 3，不是 index 2）：
+
+| 步名 | 次数 |
+|---|---|
+| `submit.stage_one` | **492**（通过 66 / 失败 426） |
+| `submit.orthogonality` | **0**（修前根本没有这一步） |
+| `submit.review` | **16** |
+| `submit.candidate_stored` | **16** |
+| `submit.stage_two` | **16** |
+| `submit.engine_gate` | **16** |
+
+**66 次海选通过里只有 16 次（24.2%）走到了 review ⇒ 50 次（75.8%）在 `stage_one` 与 `review`
+之间消失**，`steps.log` 里一行都没有。这批 run 的 `console.log` 里
+`orthogonality` / `OfflineOrthogonality` / `correlation_threshold` 命中 **22/26**，
+可恢复的 payload 里 `skipped_reason` 一律是
+`offline_orthogonality_failed:correlation_threshold`、`error_type=OfflineOrthogonalityError`、
+`promotion_status=offline_orthogonality_blocked`。
+
+### 二、根因：那个分支的两个出口都不打日志
+
+`delivery/submit.py`（修前 L1147-1160）：
+
+```python
+if orthogonality_hook is not None:
+    orthogonality = orthogonality_hook()          # ← 打了什么都不留痕
+payload["offline_orthogonality"] = orthogonality
+if not bool(orthogonality.get("passed")):
+    payload["promotion_status"] = "offline_orthogonality_blocked"
+    payload["skipped_reason"] = f"offline_orthogonality_failed:{reason}"
+    ...
+    return payload                                  # ← 直接返回，无 log_step
+```
+
+**它是海选之后第一个能退回的分支**，而通过、拦截两条路径都只写进 payload。后果不止「少一行日志」：
+
+1. 漏斗每一档率都读 `steps.log` ⇒ 「没人走到二阶段」被读成「没人过海选」，
+   与 §70.208 的母体错位叠在一起，把 13.41% 印成 0.00%；
+2. `delivery_check.stage_two` 此时是 `{"passed": False, "fail_reasons": []}` ⇒
+   下游看到「二阶段不过」但**原因清单是空的**，归因无从下手；
+3. 22/26 个 run 的痕迹只留在 `console.log`（stdout 镜像）里，`run_*.jsonl` 又不带 payload
+   ⇒ 事后统计根本数不出来。
+
+### 三、修法：两个出口都落日志，卡在哪一档写在它自己的字段上
+
+```python
+if orthogonality_hook is not None:
+    orthogonality = orthogonality_hook()
+    log_step(
+        "submit.orthogonality", name,
+        passed=bool(orthogonality.get("passed")),
+        hook="configured",
+        reason=str(orthogonality.get("error") or orthogonality.get("skipped_reason") or "") or None,
+        max_corr=orthogonality.get("max_abs_corr"),
+        ms=_stage_ms(),
+    )
+```
+
+拦截分支额外写 `payload["delivery_check"]["orthogonality"] = {"passed": False, "fail_reasons": [reason]}`。
+
+**关键取舍**：**不往 `stage_two.fail_reasons` 里塞这条原因**。`stage_two.passed=False` 的原义是
+「未通过」，在这一刻是**「还没跑」**；把正交性原因写进 `fail_reasons` 等于伪造成
+「二阶段判它不合格」，下一个读的人会去查二阶段的判据，而那一步从未发生。卡在哪一档，
+就写在哪一档的字段上。
+
+### 四、修完才看得见的读数（新增两条）
+
+`run_metrics._parse_steps` 新增 `ortho_pass` / `ortho_fail` 两键（匹配 `submit.orthogonality |`
+行、按 ` passed=True` 分档），并在派生块里输出：
+
+| 字段 | 语料实测 | 含义 |
+|---|---|---|
+| `stage_two_invocation_pct` | **24.24%** | 真进到二阶段的次数 / 海选通过次数 |
+| `dropped_before_stage_two` | **50** | 海选过线但没到二阶段的次数 |
+| `ortho_den` | 0（存量） | 正交性判过的次数；**存量 run 结构性为 0**（这一步修前不写日志），新 run 才有 |
+
+`ortho_den` 存量全 0 是**已知且不可回填**的：日志当时没写，事后无法反推。新 run 会正常产出。
+
+### 五、边界与影响
+
+- 只加日志与 `delivery_check` 字段，**不改任何判定**：拦截条件、阈值、返回码一字未动；
+- 存量 run 不回填（`submit.orthogonality` 行不存在于历史 `steps.log`）⇒
+  **跨 2026-12-09 的漏斗率不可同表**：修前的 `dropped_before_stage_two` 等于全部过线数，
+  修后才是真漏点；
+- 不碰引擎/净值链 ⇒ **§70.62 四窗基线（z +1.68/+1.90/+2.46/+2.27）一字未动**。
+
+### 六、两条纪律
+
+**纪律 225**：**每一个 `return payload` 之前都要有一行 `log_step`**——尤其是「能退回」的分支。
+判据不是「这段代码重不重要」，而是「**它的出口会不会让后面某一档看起来没被调用过**」。
+清点方式是拿 `steps.log` 的步名直方图去对代码里的返回分支，**数得出来的分支才算被覆盖**
+（本次 66 vs 16 就在直方图里，一眼可见）。
+
+**纪律 226**：**「没跑」不许写成「判它不过」**。`passed=False` 是有歧义的状态码：它既可能是
+「判过了，不过」，也可能是「还没轮到它」。凡是有跳过分支的流水线，跳过必须在**自己的字段**
+上留痕（`orthogonality` / `skipped_reason` / `promotion_status`），
+不许借用下一阶段的 `fail_reasons` 当垃圾桶——那样会把「未知」写成「已知的坏结果」，
+比空着更贵（纪律 204 的「错标签比空标签贵」同族）。
+
+回归 `tests/test_funnel_headline_source.py`（写侧顺序断言 + `delivery_check.orthogonality` 存在性）。

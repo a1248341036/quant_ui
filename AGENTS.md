@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **251 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **253 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.5k 行，§1–§70.207）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.7k 行，§1–§70.209）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -527,6 +527,46 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 222**：**字段名里的样本母体要能被读到**——有条件抽样的统计量必须让读者看到条件
   （字段名/标签/随读数输出 `n` 与来源），「中位 0.51（n=55，仅过训练筛）」不是「中位 0.51」。
   回归 `tests/test_novelty_corr_source.py`（7 项）。
+- **漏斗头条那两处「率」：键没人写，写出来又接错母体（§70.208，缺陷 LM）**：bench 头条
+  `stage_one_yield_pct` / `gate_survival_pct`（前端「海选过线率」「实盘门存活率」）长期印
+  `0.00%`（`backfill_report.json` 103/103 `CONSTANT_ZERO`），而 `funnel.stage_one_yield_pct`
+  最大 1.39% ⇒ 两条互不相通的来源链。**两处根因叠在一起**：①读侧读的
+  `funnel.stage_one_yield_pct` **生产端从来不写**（`run_metrics._parse_steps` 只写 8 个阶段
+  计数键），`.get(...) or 0.0` 把缺键印成实测零；②第一版折算把分子取 `candidate_stored`
+  （实测恒 0）、分母取去重表达式数（上万），**三样都不是「海选判过的次数」** ⇒ 修了读侧
+  还是 0。**处置**：`_resolve_funnel_pct(fn, pct_key, num_keys, den_keys, ...)` 逐档点名自己的
+  **分子键集/分母键集**（海选 `stage_one_pass`/`stage_one_pass+fail`、实盘门 `gate_pass`/
+  `gate_pass+fail`、二阶段调用 `stage_two_*`/`stage_one_pass`），四档来源标签
+  `base_pct`/`base_counts`/`self_counted`/`absent` 进 `headline.funnel_source`；`submits` 每条
+  新增 `stage_one_passed`/`stage_two_passed`/`gate_passed`（`None`＝这档没跑 与 `False`＝跑了
+  没过 必须分开）；新增 `stage_two_invocation_pct` + `dropped_before_stage_two`。
+  **实测 245 run**：`0.00%/0.00%` → **13.41% / 0.00%（0/16 真零）/ 24.24% / 漏 50 次**。
+  读侧三处 `None→0.0` 一并对齐（`ledger.py` 去 `or 0.0`、`benchmark_agent_run.py` 新增
+  `_pct_text` 印 `N/A` 并加「任一侧为 None 整行 N/A」分支，否则 `format(None)` 直接抛）。
+  **纪律 223**：写侧补上 ≠ 口径接对——新增一个「率」的分母必须能答「**分母里每个元素是否
+  都真被这一阶段判过**」；**纪律 224**：修好一个「永远 0」之后必须重审它的读侧（`or 0.0`
+  兜底 / `{:.1f}%` 直出 / `int()` 截断会同时变成假零或异常）。回归
+  `tests/test_funnel_headline_source.py`（12 项）。
+- **海选过线之后 75.8% 的因子静默蒸发（§70.209，缺陷 LX）**：245 run 的 `steps.log` 直方图
+  `submit.stage_one` **492 次（过 66）**，而 `submit.review`/`stage_two`/`engine_gate`/
+  `candidate_stored` **各 16 次** ⇒ 66 次过线里 **50 次（75.8%）在 `stage_one` 与 `review`
+  之间消失**，日志一行都没有；`console.log` 里 22/26 命中 `orthogonality`/
+  `OfflineOrthogonality`/`correlation_threshold`，payload 一律
+  `skipped_reason=offline_orthogonality_failed:correlation_threshold`、
+  `promotion_status=offline_orthogonality_blocked`。根因：`submit.py` 的
+  `if orthogonality_hook is not None:` 分支**通过/拦截两个出口都只写 payload、不写 `log_step`**，
+  而它是海选后第一个能退回的分支 ⇒ 漏斗每档率都读 `steps.log`，于是「没人走到二阶段」被读成
+  「没人过海选」（与 LM 的母体错位叠加成 0.00%）；且 `delivery_check.stage_two` 是
+  `{"passed": False, "fail_reasons": []}` ⇒ 下游看到「不过」但原因清单为空。
+  **处置**：hook 调用后即 `log_step("submit.orthogonality", ..., passed=..., max_corr=..., ms=...)`；
+  拦截分支额外写 `payload["delivery_check"]["orthogonality"]`；`_parse_steps` 新增
+  `ortho_pass`/`ortho_fail` 与 `ortho_den`。**关键取舍：不往 `stage_two.fail_reasons` 塞这条
+  原因**——`stage_two.passed=False` 的原义在这一刻是「还没跑」，塞进去等于伪造成「二阶段判它
+  不合格」。**纪律 225**：每个 `return payload` 前都要有一行 `log_step`，判据是「它的出口会不会
+  让后面某一档看起来没被调用过」，清点方式是拿步名直方图对代码返回分支；**纪律 226**：
+  「没跑」不许写成「判它不过」——跳过必须在**自己的字段**上留痕，不许借下一阶段的
+  `fail_reasons` 当垃圾桶（错标签比空标签贵）。存量 `ortho_den` 结构性为 0（当时没写日志、
+  不可回填）⇒ **跨 2026-12-09 的漏斗率不可同表**；不碰引擎/净值链，§70.62 四窗基线一字未动。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /
