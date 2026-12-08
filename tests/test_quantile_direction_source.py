@@ -177,7 +177,8 @@ def test_engine_gate_source_does_not_get_quantile_direction_label():
     from alphaagent.factor.mining.memory.schema import SchemaMixin
 
     flat = SchemaMixin._flatten_backtest_metrics(
-        {"excess_annual": 0.21},
+        # 缺陷 KW（§70.194）：引擎那一档在 `engine_gate` 里，扁平 `excess_annual` 不算。
+        {"engine_gate": {"excess_annual": 0.21}},
         {"quantile_portfolio": {"top_group_annualized_excess_return": 0.05,
                                 "direction_source": "in_sample_ic",
                                 "direction_ric": 0.02,

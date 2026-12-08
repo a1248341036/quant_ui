@@ -65,7 +65,9 @@ def test_flatten_fills_engine_gate_direction_source():
     """
     flat = _flatten(
         {
-            "excess_annual": 0.12,
+            # 缺陷 KW（§70.194）：引擎那一档的真名是 `engine_gate`（提交路径写这里），
+            # 扁平 `excess_annual` 是门禁前的读数、不再冒充门禁口径。
+            "engine_gate": {"excess_annual": 0.12},
             "annual_return": 0.30,
             "engine_gate_ruler": {"direction_source": "train_ic"},
         }
@@ -97,7 +99,7 @@ def test_flatten_does_not_borrow_direction_from_a_losing_label():
     """
     flat = _flatten(
         {
-            "excess_annual": 0.12,
+            "engine_gate": {"excess_annual": 0.12},
             "engine_gate_ruler": {"direction_source": "train_ic"},
             "long_group_annual_excess_return": 0.30,
             "long_group_annual_excess_direction_source": "in_sample_ic",
@@ -109,7 +111,7 @@ def test_flatten_does_not_borrow_direction_from_a_losing_label():
 
 def test_flatten_leaves_direction_empty_when_absent():
     """缺键就是缺：读侧不替写侧表态（`in_sample_ic` 不该被猜出来）。"""
-    flat = _flatten({"excess_annual": 0.12})
+    flat = _flatten({"engine_gate": {"excess_annual": 0.12}})
     assert flat["annualized_excess_return_source"] == "engine_gate"
     assert CANONICAL_DIRECTION_SOURCE_KEY not in flat
 
@@ -118,7 +120,7 @@ def test_flatten_tolerates_non_dict_intermediate():
     """路径中间层不是 dict 时不许抛（口径标签缺不该让整条落库链挂掉）。"""
     flat = _flatten(
         {
-            "excess_annual": 0.12,
+            "engine_gate": {"excess_annual": 0.12},
             "engine_gate_ruler": "not-a-dict",
         }
     )
@@ -204,7 +206,7 @@ def test_flatten_return_direction_keeps_its_own_winning_label():
     """
     flat = _flatten(
         {
-            "excess_annual": 0.12,
+            "engine_gate": {"excess_annual": 0.12},
             "engine_gate_ruler": {"direction_source": "train_ic"},
             "topn_portfolio": {
                 "annualized_return": 0.30,

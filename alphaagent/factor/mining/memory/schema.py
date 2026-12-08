@@ -107,6 +107,22 @@ def _pick(*values: Any) -> Any:
     return None
 
 
+def _pick_labelled(legs: tuple[tuple[str, Any], ...]) -> tuple[Any, str | None]:
+    """按顺序挑第一个「真给了」的腿，并把**它的来源标签**一起返回。
+
+    缺陷 KW（docs §70.194）：`sharpe` / `excess_sharpe` / `max_drawdown` 三列一直
+    混着三个口径（十分位组内 / topN 组合 / 引擎净值）而没有任何标签——相邻的
+    `annualized_excess_return` 有 `*_source`，这三列没有，于是「夏普 1.9」既可能是
+    Q10 组内毛口径、也可能是可交易净值口径，跨记录一比就错。
+    这里只多返回一个标签，**不改挑选顺序**（纪律 90：先让读数带来源，不擅改读数）。
+    全缺时返回 `(None, None)`；`0.0` 是合法读数（走 `_is_missing` 判缺，AGENTS 红线 2）。
+    """
+    for label, value in legs:
+        if not _is_missing(value):
+            return value, label
+    return None, None
+
+
 def _dig_path(payload: dict[str, Any] | None, path: str) -> Any:
     """按点号路径取值：`"engine_gate_ruler.direction_source"`。
 
@@ -947,6 +963,13 @@ class SchemaMixin:
                 text = metrics.get(f"{canonical}{suffix}")
                 if isinstance(text, str) and text:
                     out[f"{canonical}{suffix}"] = text
+        # 缺陷 KW（docs §70.194）：派生三列（夏普 / 超额夏普 / 回撤）与持仓重叠的来源标签
+        # 同样是字符串——`_flatten` 造了键不算完，这里不过一道就是「代码绿、库里 0 条」
+        # （纪律 195/198 的两道门）。
+        for key in ("sharpe_source", "excess_sharpe_source", "max_drawdown_source", "daily_overlap_source"):
+            text = metrics.get(key)
+            if isinstance(text, str) and text:
+                out[key] = text
         # 缺陷 KS：方向来源也是字符串，且必须与读数同行——否则「+4.5% 的十分位超额」
         # 到底是 Q10 多头还是 Q1 反向，落库后无从分辨（存量 1,755 条记录 0 条带方向）。
         for key in (
@@ -980,7 +1003,27 @@ class SchemaMixin:
         flat = dict(metrics)
         qp = profile_metrics.get("quantile_portfolio") if isinstance(profile_metrics, dict) else None
         tp = profile_metrics.get("topn_portfolio") if isinstance(profile_metrics, dict) else None
-        eb = profile_metrics.get("engine_backtest") if isinstance(profile_metrics, dict) else None
+        # 引擎那一档的真名是 `engine_gate`（缺陷 KW，docs §70.194）：
+        #   - 提交路径 `submit.py` 把门禁指标写成 `metrics["engine_gate"]`
+        #     （`_eg_metrics_patch` / `enriched_metrics["engine_gate"] = eb["metrics"]`），
+        #     `engine_backtest` 只作为 **payload 顶层** 存在（`payload["engine_backtest"]`），
+        #     而 ingestion 交给这里的是 `result["metrics"]` ⇒ 抓不到那个顶层键；
+        #   - 全仓没有任何 `@metric("engine_backtest")` 插件，profile_metrics 里这个键
+        #     **从来没有生产者**。
+        #   于是修前 `eb` 恒为空：`excess_annual_engine_gate` / `annualized_return_engine_gate`
+        #   永远缺，`EXCESS_CALIBERS` 的第一优先级形同虚设，规范键只能落到 topn/quantile。
+        #   保留 `engine_backtest` 作为后备（历史 payload / 单测的旧形状仍然认）。
+        eb = None
+        for _src in (profile_metrics, metrics):
+            if not isinstance(_src, dict):
+                continue
+            for _key in ("engine_gate", "engine_backtest"):
+                _cand = _src.get(_key)
+                if isinstance(_cand, dict) and _cand:
+                    eb = _cand
+                    break
+            if eb is not None:
+                break
         qp = qp if isinstance(qp, dict) else {}
         tp = tp if isinstance(tp, dict) else {}
         eb = eb if isinstance(eb, dict) else {}
@@ -988,8 +1031,11 @@ class SchemaMixin:
 
         # ① 各来源各写显式键（None = 该来源没给，允许后面来源补；0.0 是真值）
         explicit = {
+            # 只认引擎腿：修前这里还有 `flat.get("excess_annual")` 兜底，那是**门禁之前**
+            # （stage_one 合并窗口）的读数，却挂着 `engine_gate` 标签 ⇒ 同名量不同源
+            # （纪律 89）。库内实测 `excess_annual` 扁平键 0 条，去掉它不减任何覆盖。
             "excess_annual_engine_gate": _pick(
-                flat.get("excess_annual"), eb_m.get("excess_annual"), eb_m.get("annualized_excess_return")
+                eb_m.get("excess_annual"), eb_m.get("annualized_excess_return")
             ),
             "annualized_return_engine_gate": _pick(eb_m.get("annual_return"), eb_m.get("annualized_return")),
             "excess_annual_topn_portfolio": tp.get("annualized_excess_return"),
@@ -1027,17 +1073,46 @@ class SchemaMixin:
                         canonical, value, METRIC_SANITY_ABS_MAX, canonical,
                     )
 
-        # ③ 其余派生指标：保持原优先级（qp → tp → eb），仅把 setdefault 换成
-        #    「缺值或 None 才填」——原写法会被 None 占位挡住后面的来源。
-        for key, value in (
-            ("sharpe", _pick(qp.get("top_group_sharpe"), tp.get("sharpe"), eb_m.get("sharpe"))),
-            ("excess_sharpe", _pick(qp.get("top_group_excess_sharpe"), tp.get("excess_sharpe"))),
-            ("max_drawdown", _pick(qp.get("top_group_max_drawdown"), tp.get("max_drawdown"), eb_m.get("max_drawdown"))),
-            ("monotonicity", qp.get("monotonicity")),
-            ("daily_overlap", _pick(tp.get("daily_overlap"), eb_m.get("daily_overlap"))),
-        ):
-            if not _is_missing(value) and _is_missing(flat.get(key)):
+        # ③ 其余派生指标：**保持原优先级**（qp → tp → eb，纪律 90：不擅改读数），
+        #    仅把 setdefault 换成「缺值或 None 才填」——原写法会被 None 占位挡住后面的来源。
+        #    缺陷 KW（docs §70.194）两处修正：
+        #      a) `excess_sharpe` 修前只有 qp / tp 两条腿，兄弟键 `sharpe` 与
+        #         `max_drawdown` 都带引擎腿 ⇒ 同一个循环里三列口径不一致（漏一列，
+        #         正是「手挑白名单必漏第 N+1 个」的又一次复现）；
+        #      b) 三列一律补 `*_source`（标签与 `EXCESS_CALIBERS` 同一个词表），
+        #         否则「夏普 1.9」说不清是十分位组内毛口径还是可交易净值口径。
+        _DERIVED_LEGS: tuple[tuple[str, tuple[tuple[str, Any], ...]], ...] = (
+            ("sharpe", (
+                ("quantile_top_group", qp.get("top_group_sharpe")),
+                ("topn_portfolio", tp.get("sharpe")),
+                ("engine_gate", eb_m.get("sharpe")),
+            )),
+            ("excess_sharpe", (
+                ("quantile_top_group", qp.get("top_group_excess_sharpe")),
+                ("topn_portfolio", tp.get("excess_sharpe")),
+                ("engine_gate", eb_m.get("excess_sharpe")),
+            )),
+            ("max_drawdown", (
+                ("quantile_top_group", qp.get("top_group_max_drawdown")),
+                ("topn_portfolio", tp.get("max_drawdown")),
+                ("engine_gate", eb_m.get("max_drawdown")),
+            )),
+            ("daily_overlap", (
+                ("topn_portfolio", tp.get("daily_overlap")),
+                ("engine_gate", eb_m.get("daily_overlap")),
+            )),
+        )
+        for key, legs in _DERIVED_LEGS:
+            value, label = _pick_labelled(legs)
+            if label is None:  # 三条腿全缺：这个来源没给，不留假标签
+                continue
+            if _is_missing(flat.get(key)):
                 flat[key] = value
+                flat[f"{key}_source"] = label
+            elif not flat.get(f"{key}_source"):
+                flat[f"{key}_source"] = "payload"
+        if _is_missing(flat.get("monotonicity")) and not _is_missing(qp.get("monotonicity")):
+            flat["monotonicity"] = qp.get("monotonicity")
 
         # ⑤ 方向来源跟着读数走（缺陷 KS，docs §70.190）。quantile 的 top_group 方向
         #    默认是**本次评估窗口自己的**全样本 RankIC 符号（in-sample 选择：抽两边更好

@@ -158,7 +158,9 @@ def test_direction_label_absent_when_canonical_is_another_caliber():
 
     flat = SchemaMixin._flatten_backtest_metrics(
         {
-            "excess_annual": 0.21,
+            # 缺陷 KW（§70.194）：引擎那一档在 `engine_gate` 里；扁平 `excess_annual`
+            # 是门禁前的读数，不再冒充门禁口径 ⇒ 这里必须用生产的那个键名。
+            "engine_gate": {"excess_annual": 0.21},
             "long_group_annual_excess_return": 0.30,
             "long_group_annual_excess_direction": 1,
             "long_group_annual_excess_direction_source": "in_sample_ic",
