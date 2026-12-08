@@ -75,7 +75,7 @@
                   class="abcd-metric-row"
                   :class="{ active: trendMetric === m.key }"
                   @click="selectTrendMetric(m.key)"
-                  :title="'点击在下方折线图查看 ' + m.name + ' 的逐 Run 趋势'"
+                  :title="(m.hint ? m.hint + '\n\n' : '') + '点击在下方折线图查看 ' + m.name + ' 的逐 Run 趋势'"
                 >
                   <span class="abcd-metric-name">{{ m.name }}</span>
                   <span class="abcd-metric-val">{{ formatMetricVal(m, getSpark(m.key).lastVal) }}</span>
@@ -341,7 +341,13 @@ export default {
           metrics: [
             { key: 'temporal_stability', name: '月度符号稳定性', isPct: true, higherGood: true },
             { key: 'claim_implementation_consistency', name: '机制算子一致率', isPct: true, higherGood: true },
-            { key: 'max_corr_median', name: '库内相关中位', isPct: false, higherGood: false },
+            {
+              key: 'max_corr_median',
+              name: '库内相关中位',
+              isPct: false,
+              higherGood: false,
+              hint: '样本 = 通过训练筛的评估（每次评估对「正式库 + 候选库 + 候选注册表」抽样面板取最大 |Spearman|），不是全部评估过的因子。显示 — 表示该 run 没有合格样本（看 library_novelty.n_samples_by_source 区分「库为空」与「没通过训练筛」）。',
+            },
           ],
         },
         {

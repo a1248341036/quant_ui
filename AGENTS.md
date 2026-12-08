@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **250 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **251 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.4k 行，§1–§70.206）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.5k 行，§1–§70.207）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -508,6 +508,25 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   尺子——清点是 grep `int(len(x)*q)` / `round(q*(n-1))` / `np.percentile` 三种形状**再回读侧**看
   它们有没有并排出现在同一 dict/同一表；**纪律 220**：小样本的分位必须是分位——n<1/q 时近邻秩
   就是 min/max，要么换插值、要么在输出里标 `n`。回归 `tests/test_percentile_convention.py`（25 项）。
+- **「库内相关」那三格：读侧一直在读、写侧从来没写（§70.207，缺陷 LL）**：`extended_metrics`
+  的 `library_novelty.max_corr_median` / `max_corr_p90` / `pct_above_0_4`（前端「库内相关中位」）
+  长期印 `—`，不是「样本少」而是**消费了一个没有生产者的键**——只读 `submit_factor` 结果里的
+  `production_similarity` / `similarity`，而 `submit.py` 里那是**局部变量**，40 run / 47 次提交
+  实测带这两个键的 **0 条**。真源在**评估阶段**：`evaluate_factor` 的
+  `similar_existing.max_abs_corr`（`_orthogonality_check` 对「正式库 + 候选库 + 统一大库 +
+  候选注册表」抽样面板取最大 |Spearman|，**只在 `ok and passed` 上产出**）。⇒ 新增内部
+  `_collect_novelty_corr(report, source)` 统一收样本并按来源计数（`eval_similar_existing` /
+  `submit_similarity`（旧轨迹兼容）/ `absent` / `skipped` / `error` / `unparsable`），输出加
+  `library_novelty.n_samples_by_source`，前端该格加悬停说明。**实测**（最近 40 run / 5,355 次评估，
+  `passed` 55 次、全在 1 个 run）：修前 0/40 run 有样本 → 修后该 run **n=55、中位 0.5151、
+  P90 0.6972、≥0.40 占 74.5%**。**两条限缩**：①母体是「过了训练筛的因子」（§70.28 候选池全体
+  中位 0.3480，差异是选择效应不是库变脏）；②只有 1 个 run 有样本 ⇒ 现在还不是跨 run 趋势量。
+  只动报表层，§70.62 四窗基线一字未动。**纪律 221**：「没有读数」必须能分清「样本没有」与
+  「键没人写」——读侧每次 `res.get("某键")` 都要答「谁写、什么条件写、不写时挂什么」，
+  并把这三种情况落进**来源计数**，只留一个 `n_samples` 等于把三件事压成同一个 `0`；
+  **纪律 222**：**字段名里的样本母体要能被读到**——有条件抽样的统计量必须让读者看到条件
+  （字段名/标签/随读数输出 `n` 与来源），「中位 0.51（n=55，仅过训练筛）」不是「中位 0.51」。
+  回归 `tests/test_novelty_corr_source.py`（7 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

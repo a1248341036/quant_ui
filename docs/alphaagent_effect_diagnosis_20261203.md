@@ -29310,3 +29310,151 @@ P90/P95/P10 不是同一个估计量**。这不是舍入差，n 小的时候是*
 单点与 0/100 边界、越界 `ValueError`；n=5/n=10 的极值退化硬断言；旧公式对照；AST 扫描器
 阳性/阴性对照 + 全树零下标式分位；四个调用点的源码锁；`compare.py` 的 P50/P95 两列成对存在）。
 
+
+## §70.207 「库内相关」那个格子：读侧一直在读，写侧从来没写（缺陷 LL，2026-12-09 已修）
+
+### 一、现场：三个格子永远是 `—`
+
+`extended_metrics` 的 C 组「产出质量」里有三格：
+
+| 字段 | 报表名 | 修前读数 |
+|---|---|---|
+| `library_novelty.max_corr_median` | 库内相关中位（前端 `MetricsPanel.vue` L344） | **`—`** |
+| `library_novelty.max_corr_p90` | —（趋势/回测侧） | **`—`** |
+| `library_novelty.pct_above_0_4` | —（诊断侧） | **`—`** |
+
+LJ 那一轮实测已经露出苗头：40 个 run 里 `max_corr_p90` **零变化**，原因写在 `n_samples` 里——
+**40/40 个 run 的 `n_samples` 都是 0**。当时的判断是「样本太少」，本轮追下去才发现不是：
+**样本在库里躺着，只是消费了一个从来没有生产者的键。**
+
+### 二、根因：两个键，零个写者
+
+修前代码（`extended_metrics.py`，`submit_factor` 分支）：
+
+```python
+sim_rep = res.get("production_similarity") or res.get("similarity")
+```
+
+两条证据链都断在这里：
+
+1. **写侧 grep**：`production_similarity` 全仓 7 处命中，全部在 `delivery/submit.py` 里，
+   而它是 `_eg` 流水线内的**局部变量**（`submit.py:1001/1018/1024/1044/1051`），
+   **从未写进任何 tool result**。
+2. **语料实测**（最近 40 个 run 的 `run_*.jsonl`）：`submit_factor` 结果 **47 条**，
+   带 `production_similarity` / `similarity` 的 **0 条**（`submit_with_similarity=0`）。
+
+⇒ 这是纪律 207 的第二个实例（第一个是 LC 的 `daily_side_turnover_source`）：
+**读侧有消费者、写侧没有生产者，键恒空，而这个空被渲染成「没有读数」**，看起来像「库太干净」。
+
+### 三、真源：评估阶段的 `similar_existing`
+
+生产者其实一直存在，只是在**另一个工具**的结果里（`agent/agentscope_tools.py:879-907`）：
+`evaluate_factor` 在 `ok and passed` 时跑一次 `_orthogonality_check`，把结果挂成
+
+```python
+result["similar_existing"] = {
+    "max_abs_corr": ortho.get("max_abs_corr"),
+    "top": similar,
+    "compared_factors": ortho.get("compared_factors"),
+}
+```
+
+`max_abs_corr` 的口径（`_orthogonality_check`，L361-508）：对 **抽样面板**
+（`_sample_orthogonality_panel(visible_panel)`，不泄漏 train/val 边界之外的未来）把新因子与
+**正式库（`production_dir("technical")`）+ 候选库（`candidate_dir("technical")`）+ 统一大库
+（`FACTORZOO_DIR`）+ 候选注册表**逐个算 |Spearman| 取最大。库里没有可比对象时走
+`{"skipped": reason}`，异常时走 `{"error": ...}`——两个分支都**不带** `max_abs_corr`。
+
+语料实测（40 run / 5,355 次评估）：
+
+| 项 | 数 |
+|---|---|
+| 评估次数 | 5,355 |
+| `ok` | 3,921 |
+| **`passed`** | **55** |
+| 带 `similar_existing.max_abs_corr` | **55**（与 `passed` 1:1） |
+| `similar_existing.skipped` | 0 |
+| `similar_existing.error` | 0 |
+| 有样本的 run | **1**（`ef50557f0186`，55 个样本全在这里） |
+
+⇒ 键名 `similar_existing.max_abs_corr` 是「评估阶段、只对过训练筛的因子、抽样面板口径」。
+**它不是「全部评估过的因子」的母体**，这条口径必须写进输出（见下）。
+
+### 四、处置：换成有生产者的键 + 让 `n=0` 可解释
+
+1. `extended_metrics` 新增内部 `_collect_novelty_corr(report, source)`：一个入口收样本、
+   一个 `Counter` 记来源。分支穷举，**任何报告都必须落进某一格**：
+
+   | 分支 | 条件 | 含义 |
+   |---|---|---|
+   | `eval_similar_existing` | 评估结果带 `max_abs_corr` | 正常样本（新真源） |
+   | `submit_similarity` | 提交结果带 `production_similarity`/`similarity` | **兼容旧轨迹**，现值上 0 生产者 |
+   | `absent` | 没有这个报告 | 该次评估没通过训练筛（正交召回只在 `passed` 上跑） |
+   | `skipped` | `{"skipped": reason}` | 库为空 / 可见区间不可知（`empty_factor_libraries` 等） |
+   | `error` | `{"error": ...}` | 正交检查抛异常（不该发生，但降级要可见） |
+   | `unparsable` | 非数值 / `NaN` / `inf` | 脏数据，**不当 0**（纪律 218） |
+
+2. 输出加一格 `library_novelty.n_samples_by_source`（`dict`，按次数降序）。
+   **只报 `n_samples=0` 无法区分「库是空的」与「没通过训练筛」**，这两个结论的动作完全不同：
+   前者要去灌库，后者说明这一轮评估质量整体不过线。
+
+3. 前端 `MetricsPanel.vue` 的「库内相关中位」加悬停说明（点明母体是「过了训练筛的因子」，
+   以及 `—` 的两种含义）；`abcd-metric-row` 的 `title` 改为 `hint + 原提示`，
+   没写 `hint` 的指标渲染不变。
+
+4. **硬编码 0.40 不动**：`pct_above_0_4` 的键名自带阈值，且它对应 `stage_two` 的交付线
+   （DX / §70.28 定调「0.40 ⇒ 共享截面方差 16%，冗余本身就该拦」），不是分位刻度。
+
+### 五、实测指纹（同一份最近 40 个 run）
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| 有样本的 run | **0 / 40** | **1 / 40**（`ef50557f0186`） |
+| `n_samples`（该 run） | 0 | **55** |
+| `max_corr_median` | `—` | **0.5151** |
+| `max_corr_p90` | `—` | **0.6972**（线性插值；旧的不插值写法给 0.7029） |
+| `pct_above_0_4` | `—` | **0.745** |
+| 来源计数（40 run 合计） | 无此字段 | `absent` 5,395 / `eval_similar_existing` 55 |
+
+55 个样本的分布：min **0.0807**、P10 **0.3161**、P50 **0.5151**、P90 **0.6972**、
+max **0.8482**、`≥0.40` 占 **74.5%**。
+
+**两条必须一起读的限缩**（否则这三个数字会被读成「库内冗余严重」）：
+
+1. **样本母体是「过了训练筛的因子」**。§70.28 量的候选池全体 p25/中位/p75/p95 =
+   0.2937 / **0.3480** / 0.4039 / 0.4646；这里的 0.5151 高得多，不是同一个母体——
+   通过海选的因子本来就更靠近库内已有机制（选择效应），**不是库变脏了**。
+2. **只有 1 个 run 有样本**。这一格现在**不是跨 run 可比的趋势量**，要等有更多 run 产出
+   `passed` 才有分布意义。`n_samples` 与 `n_samples_by_source` 必须与读数一起看。
+
+**跨 2026-12-09 的这三个字段不可同表**：修前是「永远 `—`」（结构性缺失），修后是
+「有条件抽样」。前者不是「0」，后者也不是「同一个量的前后值」。
+
+### 六、边界：只动报表层
+
+`similar_existing` 是**评估工具已经在算**的增益信息（LLM 在评估阶段就看得到
+`similarity_warning`），本次只是把 bench 的消费点改成同一个真源：
+
+- 不新增任何计算、不改 `_orthogonality_check` 的抽样面板、不改 `similar_existing` 的形状；
+- 不碰引擎/净值链 ⇒ **§70.62 四窗引擎基线（z +1.68/+1.90/+2.46/+2.27）一字未动**；
+- 存量 `ext_metrics` 不回填（`n_samples_by_source` 是新增键，旧产物没有它，
+  读侧缺键按 `{}` 处理，不猜）。
+
+### 七、两条纪律
+
+**纪律 221**：**「没有读数」必须能分清是「样本没有」还是「键没人写」**——读侧每出现一次
+`res.get("某键")`，当场回答三个问题：谁写这个键（`grep` 到生产者函数体，不是只 grep 键名）、
+在什么条件下写（`ok and passed`？分支里？）、不写时挂什么（`None` / `skipped` / 完全不出现）。
+三个问题的答案要落进输出的**来源计数**里；只留一个 `n_samples` 等于把三种完全不同的情况
+压成同一个 `0`（纪律 207 的强化版——207 管「有没有写」，221 管「为什么没写能不能看出来」）。
+
+**纪律 222**：**字段名里的样本母体要能被读到**——`max_corr_median` 这个名字不含
+「仅过训练筛的因子」，读者会默认它是「全部评估」的中位。凡是**有条件抽样**的统计量，
+要么把条件写进字段名/标签，要么把样本量与来源计数**和读数一起输出**；
+「中位 0.51（n=55，仅过训练筛）」与「中位 0.51」是两个不同的结论。
+
+回归 `tests/test_novelty_corr_source.py`（**7 项**：评估侧收集生效且来源正确、
+中位/P90 与线性插值逐点一致、旧提交侧当兼容来源、缺报告记 `absent` 且读数保持 `None`、
+`skipped`/`error` 可区分、脏数据（字符串/`NaN`/`inf`）记 `unparsable` 不入样本、
+**来源计数之和 = 见过的报告数**）。
+

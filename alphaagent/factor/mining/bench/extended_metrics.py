@@ -256,8 +256,40 @@ def compute_extended_metrics(
     # 产出质量统计
     temporal_stability_samples: list[float] = []
     novelty_max_corrs: list[float] = []
+    # 每个样本取自哪个工具结果（缺陷 LL / 纪律 207）：读侧必须能回答「谁写这个键」，
+    # 否则「n_samples=0」看不出是「库太干净」还是「消费的键没人生产」。
+    novelty_corr_sources: Counter[str] = Counter()
     claim_consistency_matches = 0
     claim_consistency_total = 0
+
+    def _collect_novelty_corr(report: Any, source: str) -> None:
+        """收一个相似度报告进「库内相关」样本，并按来源计数（缺陷 LL / 纪律 207）。
+
+        `n_samples=0` 有两种完全不同的原因——「库是空的（skipped/empty_factor_libraries）」
+        与「消费的键根本没人生产（absent/no_corr_key）」——只报样本数会让二者不可区分。
+        """
+        if not isinstance(report, dict):
+            novelty_corr_sources["absent"] += 1
+            return
+        raw = report.get("max_abs_corr")
+        if raw is None:
+            if report.get("skipped"):
+                novelty_corr_sources["skipped"] += 1
+            elif report.get("error"):
+                novelty_corr_sources["error"] += 1
+            else:
+                novelty_corr_sources["no_corr_key"] += 1
+            return
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            novelty_corr_sources["unparsable"] += 1
+            return
+        if not math.isfinite(value):
+            novelty_corr_sources["unparsable"] += 1
+            return
+        novelty_corr_sources[source] += 1
+        novelty_max_corrs.append(value)
 
     for e in ev:
         evt = e.get("event")
@@ -433,7 +465,14 @@ def compute_extended_metrics(
                             pos_ratio = sum(1 for v in m_ics if v > 0) / len(m_ics)
                             temporal_stability_samples.append(pos_ratio)
 
-                    # 记录单次评估摘要
+                    # 库内相关（缺陷 LL / §70.207）：真源是**评估阶段**的
+                    # `similar_existing.max_abs_corr`（agent/tools 里 `_orthogonality_check`
+                    # 抽样面板对「正式库 + 候选库 + 候选注册表」取的最大 |Spearman|），
+                    # 只在 `ok and passed` 的评估上产出。修前这里只读 `submit_factor` 的
+                    # `production_similarity` / `similarity`，而**submit 结果从不写这两个键**
+                    # ⇒ 40 run / 47 次提交实测 0 命中，`max_corr_median` 长期是 `—`。
+                    _collect_novelty_corr(res.get("similar_existing"), "eval_similar_existing")
+
                     eval_attempts.append({
                         "turn": current_turn,
                         "expr": expr_str,
@@ -454,13 +493,12 @@ def compute_extended_metrics(
                     is_prod = bool(res.get("stored"))
                     sub_verdict = res.get("verdict")
 
-                    # 收集正式库相似度
-                    sim_rep = res.get("production_similarity") or res.get("similarity")
-                    if isinstance(sim_rep, dict) and sim_rep.get("max_abs_corr") is not None:
-                        try:
-                            novelty_max_corrs.append(float(sim_rep["max_abs_corr"]))
-                        except Exception:
-                            pass
+                    # 兼容旧轨迹：早期版本把相似度挂在 submit 结果上，现值上无生产者
+                    # （`submit.py` 的 `production_similarity` 是局部变量，不进 tool result）。
+                    _collect_novelty_corr(
+                        res.get("production_similarity") or res.get("similarity"),
+                        "submit_similarity",
+                    )
 
                     submits.append({
                         "turn": current_turn,
@@ -621,6 +659,11 @@ def compute_extended_metrics(
     # 分位必须与中位同一把尺子（缺陷 LJ / 纪律 219）：修前 P90/P95/P10 是
     # `sorted(x)[int(len(x)*q)]`，n=5 时「P90」返回最大值、n=10 时「P95」返回最大值、
     # 「P10」返回最小值 ⇒ 与同表里的 `statistics.median` 不是同一个估计量。
+    # 样本来源必须可解释（缺陷 LL / §70.207）：修前只读 submit 侧一个从未被写入的键
+    # ⇒ 40 run 实测 n 恒为 0、这三个格子永远是 `—`；现在读评估阶段
+    # `similar_existing.max_abs_corr`（库=正式库+候选库+候选注册表，抽样面板口径，
+    # **只覆盖通过训练筛的因子**）⇒ 读数从此有样本，但**母体是「过了训练筛的因子」**，
+    # 不是「全部评估过的因子」，跨 2026-12-09 的旧 `—` 与新数字不可当作「同一个量的前后值」。
     max_corr_med = round(float(statistics.median(novelty_max_corrs)), 4) if novelty_max_corrs else None
     max_corr_p90 = round(float(percentile(novelty_max_corrs, 90)), 4) if novelty_max_corrs else None
     pct_above_40 = round(sum(1 for c in novelty_max_corrs if c >= 0.40) / len(novelty_max_corrs), 4) if novelty_max_corrs else None
@@ -636,6 +679,9 @@ def compute_extended_metrics(
             "max_corr_p90": max_corr_p90,
             "pct_above_0_4": pct_above_40,
             "n_samples": len(novelty_max_corrs),
+            # 样本来自哪里、为什么可能是 0（缺陷 LL）：键名即口径，
+            # 见 `_collect_novelty_corr` 的分支。
+            "n_samples_by_source": dict(novelty_corr_sources.most_common()),
         },
         "marginal_portfolio_contribution": None,
     }
