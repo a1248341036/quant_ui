@@ -431,7 +431,13 @@ export default {
     },
     sharpeHint(f) {
       const src = f?.metrics?.sharpe_source
-      return src ? `夏普口径：${caliberHint(src)}` : '夏普口径未标（该条目没有 engine_gate/topn/quantile 组合读数）'
+      if (src) return `夏普口径：${caliberHint(src)}`
+      // 缺陷 LA（§70.198）：有值但没标签 ≠ 没有读数——存量记录在口径登记表之前落库，
+      // 来源不可反推（KW 之后的记录才有 `sharpe_source`），两种情形必须分开说。
+      if (f?.metrics?.sharpe != null) {
+        return '夏普口径未标（该条目在口径登记表之前落库，来源不可反推，要标签需重跑）'
+      }
+      return '夏普：该条目没有引擎净值/top-N 净值/十分位组内读数'
     },
     async loadFactors() {
       this.lib.loading = true

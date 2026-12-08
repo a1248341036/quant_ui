@@ -140,18 +140,34 @@
                 <span v-if="excessDirection(entry)" class="summary-caliber-tag summary-direction-tag"
                       :title="excessDirection(entry).hint">{{ excessDirection(entry).short }}</span>
               </td>
-              <td :class="{ neg: (entry.metrics?.sharpe ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.sharpe ?? '—') }}</td>
-              <td :class="{ neg: (entry.metrics?.excess_sharpe ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.excess_sharpe ?? '—') }}</td>
+              <td :class="{ neg: (entry.metrics?.sharpe ?? 0) < 0 }" :title="derivedHint(entry, 'sharpe', '夏普')">
+                {{ formatMetricValue(entry.metrics?.sharpe ?? '—')
+                }}<span v-if="derivedCaliber(entry, 'sharpe')?.short" class="summary-caliber-tag"
+                        :title="derivedHint(entry, 'sharpe', '夏普')">{{ derivedCaliber(entry, 'sharpe').short }}</span>
+              </td>
+              <td :class="{ neg: (entry.metrics?.excess_sharpe ?? 0) < 0 }" :title="derivedHint(entry, 'excess_sharpe', '超额夏普')">
+                {{ formatMetricValue(entry.metrics?.excess_sharpe ?? '—')
+                }}<span v-if="derivedCaliber(entry, 'excess_sharpe')?.short" class="summary-caliber-tag"
+                        :title="derivedHint(entry, 'excess_sharpe', '超额夏普')">{{ derivedCaliber(entry, 'excess_sharpe').short }}</span>
+              </td>
               <td :class="{ neg: (entry.metrics?.annualized_return ?? 0) < 0 }">{{ formatMetricValue(entry.metrics?.annualized_return ?? '—')
                 }}<span v-if="retDirection(entry)" class="summary-caliber-tag summary-direction-tag"
                       :title="retDirection(entry).hint">{{ retDirection(entry).short }}</span></td>
-              <td :class="{ neg: (entry.metrics?.max_drawdown ?? 0) > 0 }">{{ formatMetricValue(entry.metrics?.max_drawdown ?? '—') }}</td>
+              <td :class="{ neg: (entry.metrics?.max_drawdown ?? 0) > 0 }" :title="derivedHint(entry, 'max_drawdown', '最大回撤')">
+                {{ formatMetricValue(entry.metrics?.max_drawdown ?? '—')
+                }}<span v-if="derivedCaliber(entry, 'max_drawdown')?.short" class="summary-caliber-tag"
+                        :title="derivedHint(entry, 'max_drawdown', '最大回撤')">{{ derivedCaliber(entry, 'max_drawdown').short }}</span>
+              </td>
               <td :title="turnoverHint(entry)">
                 {{ formatMetricValue(turnoverCaliber(entry)?.value ?? '—') }}
                 <span v-if="turnoverCaliber(entry)?.short" class="summary-caliber-tag"
                       :class="{ suspect: turnoverCaliber(entry)?.suspect }">{{ turnoverCaliber(entry).short }}</span>
               </td>
-              <td>{{ formatMetricValue(entry.metrics?.daily_overlap ?? '—') }}</td>
+              <td :title="derivedHint(entry, 'daily_overlap', '日重叠')">
+                {{ formatMetricValue(entry.metrics?.daily_overlap ?? '—')
+                }}<span v-if="derivedCaliber(entry, 'daily_overlap')?.short" class="summary-caliber-tag"
+                        :title="derivedHint(entry, 'daily_overlap', '日重叠')">{{ derivedCaliber(entry, 'daily_overlap').short }}</span>
+              </td>
               <td>{{ formatMetricValue(entry.metrics?.monotonicity ?? '—') }}</td>
               <td class="summary-attempts">{{ entry.attempts || 1 }}</td>
               <td class="summary-freq">
@@ -457,6 +473,26 @@ export default {
       if (daily != null) parts.push(`同记录的日频单边换手 ${daily}`)
       return parts.join('；')
     },
+    /** 派生四列（夏普 / 超额夏普 / 最大回撤 / 日重叠）的值 + 口径标签（缺陷 LA，§70.198）。
+     *
+     * 后端的写侧（缺陷 KW）早已把这四列的 `*_source` 随读数落库、`_portfolio_view`
+     * 也把它们摊进 `caliber`，但这个页面四格一直只渲染**裸数字**：同一列里
+     * `engine_gate`（引擎净值，含成本/拒单/整手）、`topn_portfolio`（top-N 净值）、
+     * `quantile_top_group`（十分位组内，无整手/无拒单）是三个不同的量，差着成本，
+     * 不带标签读不出这一格是谁（纪律 91/198 同族——写进库 ≠ 能被读到）。
+     * 缺 `_source` 返回 null ⇒ 存量记录不显示角标、不猜（与 KU/KV/KZ 同一条规则）。
+     */
+    derivedCaliber(entry, canonical) {
+      return metricCaliber(entry.metrics, canonical)
+    },
+    derivedHint(entry, canonical, label) {
+      const c = this.derivedCaliber(entry, canonical)
+      if (!c) return `${label}：该条目没有组合层读数（多数评估段不算组合净值）`
+      if (!c.source) {
+        return `${label}：口径未标（该条目在口径登记表之前落库，来源不可反推，要标签需重跑）`
+      }
+      return `${label}口径：${c.hint || caliberShort(c.source)}`
+    },
     stageLabel(stage) {
       // 指标来自挖掘循环内的评估段；盲测段（真正的 OOS）刻意不回流记忆，防止多重检验污染
       // evaluate_factor=独立评估工具调用；submit_factor=提交链路；full=全窗口评估；
@@ -525,7 +561,9 @@ export default {
         }
         const num = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '' : Number(v)
         const cols = ['更新时间', '因子名称', '中台ID', '状态', '阶段', '训练IC', '验证IC', '盲测IC', 'ICIR', '覆盖率', '换手(截面自相关)',
-                      '年化超额', '年化超额口径', '年化超额方向', '夏普', '超额夏普', '年化收益', '年化收益方向', '最大回撤', '组合年换手', '组合年换手口径', '日重叠', '单调性',
+                      '年化超额', '年化超额口径', '年化超额方向', '夏普', '夏普口径', '超额夏普', '超额夏普口径',
+                      '年化收益', '年化收益方向', '最大回撤', '最大回撤口径', '组合年换手', '组合年换手口径',
+                      '日重叠', '日重叠口径', '单调性',
                       '评估次数', '调仓', '研究档位', '数据面', '结论/拒绝原因', 'run_id']
         const data = out.map(e => [
           formatTime(e.updated_at), e.factor_name || '', e.factor_uid || '',
@@ -537,10 +575,14 @@ export default {
           num(this.excessCaliber(e)?.value),
           this.excessCaliber(e)?.source || '',
           this.excessDirection(e)?.source || '',
-          num(e.metrics?.sharpe), num(e.metrics?.excess_sharpe), num(e.metrics?.annualized_return),
+          num(e.metrics?.sharpe), this.derivedCaliber(e, 'sharpe')?.source || '',
+          num(e.metrics?.excess_sharpe), this.derivedCaliber(e, 'excess_sharpe')?.source || '',
+          num(e.metrics?.annualized_return),
           this.retDirection(e)?.source || '',
-          num(e.metrics?.max_drawdown), num(this.turnoverCaliber(e)?.value),
-          this.turnoverCaliber(e)?.source || '', num(e.metrics?.daily_overlap),
+          num(e.metrics?.max_drawdown), this.derivedCaliber(e, 'max_drawdown')?.source || '',
+          num(this.turnoverCaliber(e)?.value),
+          this.turnoverCaliber(e)?.source || '',
+          num(e.metrics?.daily_overlap), this.derivedCaliber(e, 'daily_overlap')?.source || '',
           num(e.metrics?.monotonicity), e.attempts || 1,
           e.rebalance_freq || '', e.research_mode || '',
           this.facetText(e), e.conclusion || e.error || '', e.last_run_id || '',

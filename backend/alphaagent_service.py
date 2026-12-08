@@ -1715,6 +1715,9 @@ _PV_CALIBER_FIELDS: dict[str, dict[str, Any]] = {
         "return": ("annual_return",),
         "excess": ("excess_annual",),
         "sharpe": ("sharpe",),
+        # 缺陷 LA（§70.198）：`excess_sharpe` 此前**不是**块字段 ⇒ 页面上「超额夏普」这一格
+        # 任何页面都拿不到口径来源（KW 已把四列 `*_source` 落库，读侧只搬了 sharpe/回撤/换手）。
+        "excess_sharpe": ("excess_sharpe",),
         "drawdown": ("max_drawdown",),
         "overlap": ("daily_overlap",),
         # 缺陷 HE（§70.132）：换手**不在** `gate.metrics` 里（`run_engine_gate` 的 metrics
@@ -1728,6 +1731,7 @@ _PV_CALIBER_FIELDS: dict[str, dict[str, Any]] = {
         "return": ("annualized_return",),
         "excess": ("annualized_excess_return",),
         "sharpe": ("sharpe",),
+        "excess_sharpe": ("excess_sharpe",),
         "drawdown": ("max_drawdown",),
         "overlap": ("daily_overlap",),
         "turnover": ("avg_daily_side_turnover",),
@@ -1737,6 +1741,7 @@ _PV_CALIBER_FIELDS: dict[str, dict[str, Any]] = {
         "return": ("top_group_annualized_return",),
         "excess": ("top_group_annualized_excess_return",),
         "sharpe": ("top_group_sharpe",),
+        "excess_sharpe": ("top_group_excess_sharpe",),
         "drawdown": ("top_group_max_drawdown",),
         "overlap": (),
         "turnover": ("avg_daily_side_turnover",),
@@ -1746,13 +1751,16 @@ _PV_CALIBER_FIELDS: dict[str, dict[str, Any]] = {
         "return": (),
         "excess": (),
         "sharpe": (),
+        "excess_sharpe": (),
         "drawdown": (),
         "overlap": (),
         "turnover": (),
     },
 }
 
-_PV_BLOCK_FIELDS: tuple[str, ...] = ("return", "excess", "sharpe", "drawdown", "overlap", "turnover")
+_PV_BLOCK_FIELDS: tuple[str, ...] = (
+    "return", "excess", "sharpe", "excess_sharpe", "drawdown", "overlap", "turnover"
+)
 
 
 def _portfolio_caliber_blocks(metrics: dict[str, Any]) -> dict[str, dict[str, float | None]]:
@@ -1938,8 +1946,36 @@ def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
                 return value, fallback_label
         return None, None
 
-    sharpe, sharpe_src = _derived("sharpe", "quantile_top_group")
-    drawdown, drawdown_src = _derived("drawdown", "quantile_top_group")
+    def _derived_labelled(
+        field: str, canonical: str, fallback_label: str | None = None
+    ) -> tuple[float | None, str | None]:
+        """派生量取「值 + 口径标签」，两块素材按优先级取。
+
+        ① 口径块（registry 形状：`quantile_portfolio` / `topn_portfolio` / `engine_gate`）；
+        ② 扁平规范键 + 其 `_source`（记忆层形状：`_flatten_backtest_metrics` 写的
+           `sharpe` / `excess_sharpe` / `max_drawdown` / `daily_overlap` 与四个标签，缺陷 KW）。
+        没有第 ② 步时，摊平过的记录这四格全是 None —— 库里明明有值和标签，页面上
+        却是空的（写侧交付了、读侧没接，纪律 198）。标签缺就回 None，不猜来源。
+        """
+        value, src = _derived(field, fallback_label)
+        if value is not None:
+            return value, src
+        flat = _safe_float(metrics.get(canonical))
+        if flat is None:
+            return None, None
+        return flat, _flat_text(metrics, f"{canonical}_source")
+
+    sharpe, sharpe_src = _derived_labelled("sharpe", "sharpe", "quantile_top_group")
+    # 缺陷 LA（§70.198）：四列派生量的口径标签此前止步于数据库（KW 把它们写进了
+    # `metrics_json`）——`caliber` 只搬了 sharpe/回撤/换手三个，`excess_sharpe` 与
+    # `daily_overlap` 既没有块字段也没有返回值 ⇒ 页面上「超额夏普」「日重叠」两格
+    # 永远是裸数字（同一列里 engine_gate 净值 / topn 净值 / 十分位组内是三个量，
+    # 差着成本与整手，纪律 91 同族）。
+    excess_sharpe, excess_sharpe_src = _derived_labelled(
+        "excess_sharpe", "excess_sharpe", "quantile_top_group"
+    )
+    drawdown, drawdown_src = _derived_labelled("drawdown", "max_drawdown", "quantile_top_group")
+    overlap, overlap_src = _derived_labelled("overlap", "daily_overlap", "quantile_top_group")
     turnover, turnover_src = _derived("turnover", "quantile_top_group")
 
     qp = metrics.get("quantile_portfolio") if isinstance(metrics.get("quantile_portfolio"), dict) else {}
@@ -1965,8 +2001,14 @@ def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
         "annualized_return_direction_ic": return_direction_ic,
         "sharpe": sharpe,
         "sharpe_source": sharpe_src,
+        "excess_sharpe": excess_sharpe,
+        "excess_sharpe_source": excess_sharpe_src,
         "max_drawdown": drawdown,
         "max_drawdown_source": drawdown_src,
+        # 缺陷 LA（§70.198）：日重叠同理——它是「相邻调仓持仓重合度」，只有组合层有
+        # （十分位组内是空元组 ⇒ 组内记录这一格必然缺值），不带标签会被当成同一把尺。
+        "daily_overlap": overlap,
+        "daily_overlap_source": overlap_src,
         "avg_daily_side_turnover": turnover,
         "avg_daily_side_turnover_source": turnover_src,
         # 全部口径的原始读数：页面上要「两个数一起看」时有据可查，不必再回 registry 翻
