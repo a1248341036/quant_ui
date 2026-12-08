@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **234 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **235 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（27.9k 行，§1–§70.190）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.0k 行，§1–§70.191）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -286,6 +286,20 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   （与 KR 同一把尺，标 `override`）。**新增指标键要过两道门**——`_flatten` 造键 +
   `_compact_metrics` 白名单（浮点白名单 / 字符串透传），只改前者则「代码绿、库里 0 条」。
   回归 `tests/test_quantile_direction_source.py`（12 项）。
+- **读「毛值十分组多头超额」（`long_group`）前（§70.191，缺陷 KT）**：这是
+  `EXCESS_CALIBERS` 里第 4 个年化超额来源，`ingest.compute_ingest_metrics` 给
+  `long_group_annual_excess_return` 定方向用的是**被评估窗口自己的 Pearson IC**
+  （`IngestPolicy` 的 eval 窗口 = `train_start ~ val_end`，ingest 看不到 val 起点）
+  ⇒ 与 KR/KS 同族，但连来源标签都没有：存量 861 条记录里方向键 **0 条**。
+  现在三键随读数返回并落库（`long_group_annual_excess_direction` /
+  `_direction_source` / `_direction_ic`），来源 ∈ `in_sample_ic`（默认）/
+  `override`（调用方显式传，可自定名如 `train_ic`，`_ic` 留空）/ `ic_unavailable`
+  （窗口 IC 非有限，沿用历史的 `-1`）。**默认读数一字未改**；有 `metrics_train` 的
+  链路应传 `direction=sign(train IC)`（改那条调用链要单独 A/B）。
+  `_flatten` 块⑥只在规范键来自 `long_group` 时才写
+  `annualized_excess_return_direction_source`。**纪律 196**：带方向的量按
+  `EXCESS_CALIBERS`/`RETURN_CALIBERS` **登记表逐行清点**，别按缺陷记忆清点。
+  回归 `tests/test_long_group_direction_source.py`（6 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

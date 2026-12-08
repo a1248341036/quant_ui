@@ -27831,3 +27831,121 @@ direction = 1 if len(ric_vals) == 0 or mean(ric_vals) >= 0 else -1
 `direction` / **AST 守卫「实现里每个返回字典都展开 `_direction_keys`」**（只走本函数体、不进
 嵌套函数）/ 落库侧 `_flatten` + `_compact` 双门都在 / 规范键落 `engine_gate` 档时不挂十分位
 方向来源。
+
+
+## §70.191 毛值十分组多头超额的方向也是拿被评估窗口自己挑的，同样一个字没落库（缺陷 KT，2026-12-09 已修）
+
+`compute_ingest_metrics` 的倒数第二步给 `long_group_annual_excess_return` 定建仓方向：
+
+```python
+metrics["long_group_annual_excess_return"] = annualized_long_group_excess_return(
+    factor_series,
+    eval_panel[policy.label_col],
+    direction=1 if float(metrics["ic"]) >= 0.0 else -1,   # ← 被评估窗口自己的 Pearson IC
+    holding_days=holding_days,
+)
+```
+
+`annualized_long_group_excess_return`（`metrics/ic.py:449`）本身是干净的——`direction` 是**必填
+kwarg**，函数内部从不自选方向。脏的是**调用点**：方向由「算完 IC 之后回头看 IC 符号」决定，
+而 `IngestPolicy.eval_start = train_start`、`eval_end = val_end`（`factor/types.py:42-52`）
+⇒ **这条超额的评估窗口就是它被报告的那个窗口**，与 KR（§70.189，裁决输入取自被裁决窗口）、
+KS（§70.190，报告口径取自被评估窗口）同族，是本家族的**第 9 个成员**，也是四个
+「年化超额」来源里唯一没被清点过的那个。
+
+### 一、为什么它一直没被抓到：四个来源，只有它没有来源标签
+
+`constants.py::EXCESS_CALIBERS` 就是这张登记表（顺序即优先级），逐个来源问「方向从哪来」：
+
+| 超额来源（`EXCESS_CALIBERS`） | 方向怎么定 | 来源标签 | 状态 |
+|---|---|---|---|
+| `excess_annual_engine_gate` | `submit.py::_gate_direction`：**train 段** IC 优先，缺则合并窗口 | `train_ic` / `pooled_ic` / `default_positive` | KR（§70.189）已修 |
+| `excess_annual_topn_portfolio` | 调用方 `params["direction"]`，否则本窗口 IC | `in_sample_ic` / `override` | KR（§70.189）已修 |
+| `excess_annual_quantile_top_group` | 本窗口全样本 **RankIC** 符号 | `in_sample_ic` / `override` | KS（§70.190）已修 |
+| `long_group_annual_excess_return` | 本窗口 **Pearson IC** 符号 | **没有** | **KT（本节）** |
+
+KR/KS 是「遇到一处修一处」修出来的，所以第 4 个来源根本没有被想起；本节是靠这张 4 行登记表
+做一次全量清点才定位到的（纪律 196 的由来）。
+
+### 二、取证
+
+1. **存量库里方向不可识别**：`memory_entries` 68,584 行中带 `long_group_annual_excess_return`
+   的 **861** 条，带 `long_group_annual_excess_direction*` 的 **0** 条（与 KS 记的 1,755 条带
+   `rank_ic` 的十分位读数同样 0 条同构）。
+2. **全树符号选择 sweep**：对 `alphaagent/` 用
+   `direction\s*=\s*1 if|1 if .*>= ?0 else -1|sign\(|>= 0 else 1|> 0 else -1` 扫描，29 处命中，
+   逐处判「定方向的样本来自哪一段」：
+
+   | 命中点 | 定方向用的样本 | 判定 |
+   |---|---|---|
+   | `factor/ingest.py:187` | 被评估窗口（=train_start~val_end） | **本节缺陷** |
+   | `evaluation/plugins.py:363` | 调用方 / 本窗口，已带 `direction_source` | KR 已修 |
+   | `stacking/model.py:627` | 折内 `train_rows` 的 `mean_ic` | 干净 |
+   | `mining/_dispatch.py:658` | `min_train_abs_ic` 守卫下的 train IC | 干净 |
+   | `mining/param_stability.py:181` | `base_train_ic` | 干净 |
+   | `submit.py:984` | `metrics_train["ic"]` | KR 合规 |
+   | `submit.py:910-911`、`delivery_checker.py:420-421` | train 与 val 的符号**一致性比较**，不选方向 | 干净 |
+   | `dataset.py:290`、`operators.py:382`、`_precheck.py`、`rotation/*`、`eval/prediction.py` | 非方向用途（符号解析/命名/规则判定） | 干净 |
+
+   ⇒ 修掉本处之后，「用被报告窗口挑自己的方向」在 `alphaagent/` 里**清零**。
+3. **同一份 payload 里的现场违例（纪律 89 的实例）**：`submit.py:984-997` 用 **train 符号**的
+   `dir_sign` 算 `val_long_excess` 并送门禁，而同一份 payload 的
+   `long_group_annual_excess_return` 用的是**窗口符号** ⇒ 一条记录里两个「超额」同名字段、
+   方向不同源、且后者不带任何标签。修完本节后两者都能自证来源。
+
+### 三、处置：标来源 + 开 override 通道，不动读数（纪律 90）
+
+`compute_ingest_metrics` 新增两个 keyword-only 参数与三个返回键：
+
+| 键 | 含义 |
+|---|---|
+| `long_group_annual_excess_direction` | 实际用的方向（`+1` 多头组取最高箱，`-1` 取最低箱） |
+| `long_group_annual_excess_direction_source` | `in_sample_ic`（默认，本窗口 Pearson IC）/ `override`（调用方显式传）/ `ic_unavailable`（窗口 IC 非有限，沿用历史的 `-1`） |
+| `long_group_annual_excess_direction_ic` | 定方向用的**那个** IC（只有 `in_sample_ic` 分支非空） |
+
+三条分支的口径，逐条对齐历史行为：
+
+- `direction=None` 且 IC 有限 ⇒ 与旧代码逐位相同（`1 if ic >= 0 else -1`），源标 `in_sample_ic`。
+- `direction=None` 且 IC 非有限 ⇒ 旧代码 `nan >= 0.0` 为假，方向恒为 `-1`；**保持 `-1` 不变**，
+  只把这种情况标成 `ic_unavailable`——否则「方向 -1」会被读成「窗口 IC 为负」。
+- 显式 `direction` ⇒ 源标 `override`（调用方可自定名，例如 `train_ic`），
+  `long_group_annual_excess_direction_ic` **留空**：挑方向用的统计量在调用方那一侧，
+  拿窗口自己的 IC 去填就是又一次同名不同源（纪律 89）。
+
+落库侧两道门缺一不可（纪律 195）：
+
+1. `memory/schema.py::_flatten_backtest_metrics` 新增块 **⑥ 毛值十分组多头超额的建仓方向也随读数走**
+   ——并且**只当**规范键 `annualized_excess_return_source == long_group` 时才写
+   `annualized_excess_return_direction_source`（规范键落在 `engine_gate` / `topn_portfolio` /
+   `quantile_top_group` 档时不挂这一路的来源）。
+2. `memory/schema.py::_compact_metrics`：两个数值键进浮点白名单、来源字符串进透传循环。
+   只做第 1 步会「代码绿、库里 0 条」——这正是 §70.190 第二次修复踩过的坑。
+
+### 四、为什么不动默认值，以及真解在哪
+
+- 改默认（恒用 train 符号）**会改掉 861 条存量读数的符号**，是口径变更，要单独 A/B + 基线重跑；
+  而收益只是让一个本来就判不动的量换个符号（§70.59 已证 σ 结构决定了这一点）。
+- **研究模式结构性拿不到 train 窗口**：`IngestPolicy` 只有 `train_start` / `val_end`，ingest 层
+  看不到 val 的起点，所以 `in_sample_ic` 是这个层的天花板。真解在**调用方**：有 `metrics_train`
+  的链路（`submit.py` 的三段评估）可以传
+  `direction=1 if metrics_train["ic"] >= 0 else -1, direction_source="train_ic"`，
+  本次的 `override` 通道就是给它留的入口——但**改那条调用链要单独一轮**，本节只交付通道与标签。
+
+**影响面：零净值影响、零默认读数变化**（默认分支的读数与直接调用
+`annualized_long_group_excess_return(..., direction=±1)` 逐位相同，回归里以 `rel=1e-12` 断言）
+⇒ **§70.62 四窗基线不用重跑**。存量 861 条**不可回填**（窗口 IC 没落库，且当时的阈值/成本口径
+与现在不一致），只能重跑。
+
+### 五、纪律 196
+
+**196 一个量有几把「定方向的尺子」，就要有几份来源标签——按「来源登记表」清点，不按「缺陷记忆」清点。**
+KR 修 gate、KS 修十分位，都是撞见一处修一处，于是第 4 个来源（毛值十分组）谁也没想起来。
+正确动作是：改动任何带「方向」的量之前，先打开它所属的登记表（`EXCESS_CALIBERS` /
+`RETURN_CALIBERS` / `TURNOVER_CALIBERS`），逐行问「方向/口径从哪来、标签在哪」，
+全表过完再动手；并把这一行 sweep 正则留档（`direction\s*=\s*1 if|1 if .*>= ?0 else -1|sign\(`），
+下次新增来源时直接重跑。
+
+回归 `tests/test_long_group_direction_source.py`（6 项）：默认分支三键齐备且读数与直接调用
+逐位相同 / 负 IC 窗口方向 -1 / 显式 `direction=-1` 覆盖后读数真的换边且 `_ic` 留空 /
+自定义来源名（`train_ic`）透传 / 落库两道门（`_flatten` 块⑥ + `_compact` 白名单与透传）/
+规范键落在 `engine_gate` 档时不挂 `long_group` 的方向来源。
