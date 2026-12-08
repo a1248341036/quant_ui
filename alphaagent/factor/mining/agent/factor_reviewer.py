@@ -172,7 +172,9 @@ class FactorReviewer:
         metric_precheck = self._metric_precheck(expr, stage=stage)
         if metric_precheck is not None:
             self.emit("factor_review", {"turn": turn, "factor_name": factor_name, "multi_line_expr": expr, **metric_precheck})
-            log_step("review", f"{factor_name} metric_precheck verdict=revise stage={stage}")
+            log_step("review", f"{factor_name} metric_precheck verdict=revise stage={stage}",
+                     source=metric_precheck.get("source"),
+                     novelty=metric_precheck.get("novelty"))
             if has_comment:
                 self.reviews[key] = metric_precheck
             return metric_precheck

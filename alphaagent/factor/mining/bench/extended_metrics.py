@@ -946,6 +946,21 @@ def compute_extended_metrics(
         "total_passing_unique_count": len(passing_exprs_all),
         "passing_source": dict(passing_source),
         "tool_result_source": dict(tool_result_sources.most_common()),
+        # 缺陷 MD / §70.214：评估期 `factor_review` 的 896 条裁决里，**546 条是规则预检
+        # 下的**（`_metric_precheck`，只输出 revise、不调 LLM），347 条是模型裁决，3 条是
+        # 解析兜底（模型没给出判定时合成 reject）。合成一个「revise 820 / reject 71」
+        # 会把规则表态读成 reviewer 的通过率（5/896 = 0.56% vs 模型档 5/347 = 1.44%）。
+        "reviewer_decider_counts": None,      # 本 run 实测，见下方装配
+        "reviewer_rule_precheck_n": None,
+        "reviewer_llm_decided_n": None,
+        "reviewer_llm_approve_n": None,
+        "reviewer_llm_approve_rate": None,
+        "reviewer_llm_approve_reason": None,
+        "reviewer_parse_guard_n": None,
+        "reviewer_decider_unknown_n": None,
+        "reviewer_rule_share": None,
+        "reviewer_activity_total_n": None,
+        "reviewer_activity_stage_known_n": None,
         "reviewer_calibration_lift": None,  # 由 scorecard 顶层装配
         # 缺陷 MA / §70.212：lift 的母体与「为什么是 None」同样由顶层装配——
         # 只给一个 `None` 无法区分「没有 approve 样本」「没有 revise 样本」「两个都缺」。
@@ -1049,9 +1064,27 @@ def compute_extended_metrics(
         "unsubmitted_passing_rate": unsub_rate,
     }
 
+    # 缺陷 MD / §70.214：评估期裁决按「裁决者」分档（本 run 实测，来自 factor_review 事件）。
+    from alphaagent.factor.mining.run_metrics import reviewer_activity
+    activity = reviewer_activity(ev)
+    integrity_block.update({
+        "reviewer_decider_counts": activity["deciders"],
+        "reviewer_rule_precheck_n": activity["rule_precheck_n"],
+        "reviewer_llm_decided_n": activity["llm_reviewer_n"],
+        "reviewer_llm_approve_n": activity["llm_approve_n"],
+        "reviewer_llm_approve_rate": activity["llm_approve_rate"],
+        "reviewer_llm_approve_reason": activity["llm_approve_reason"],
+        "reviewer_parse_guard_n": activity["parse_guard_n"],
+        "reviewer_decider_unknown_n": activity["decider_unknown_n"],
+        "reviewer_rule_share": activity["rule_share"],
+        "reviewer_activity_total_n": activity["total"],
+        "reviewer_activity_stage_known_n": activity["stage_known_n"],
+    })
+
     return {
         "schema_version": 4,
         "time_meta": time_meta,
+        "reviewer_activity": activity,
         "headline": headline_block,
         "exploration": exploration_block,
         "dynamics": dynamics_block,

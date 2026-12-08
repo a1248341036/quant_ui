@@ -613,6 +613,34 @@ def metrics_overview(last: int = 20) -> dict[str, Any]:
     if unsub_rates:
         v4_agg["mean_unsubmitted_passing_rate"] = round(sum(unsub_rates) / len(unsub_rates), 4)
 
+    # 缺陷 MD / §70.214：评估期裁决按「裁决者」分档的跨 run 合计。同一个 verdict 词
+    # 由三个裁决者共用（规则预检 / 模型 reviewer / 解析兜底），合成一个数字会把规则表态
+    # 读成 reviewer 的通过率。缺样本时 rate=None + reason（纪律 222），不印 0。
+    _ra_deciders: dict[str, int] = {}
+    _ra_llm_approve = 0
+    _ra_total = 0
+    _ra_runs = 0
+    for r in rows:
+        _ra = (r.get("v4") or {}).get("reviewer_activity") or {}
+        if not isinstance(_ra, dict) or not _ra.get("total"):
+            continue
+        _ra_runs += 1
+        for _k, _v in (_ra.get("deciders") or {}).items():
+            _ra_deciders[str(_k)] = _ra_deciders.get(str(_k), 0) + int(_v or 0)
+        _ra_llm_approve += int(_ra.get("llm_approve_n") or 0)
+        _ra_total += int(_ra.get("total") or 0)
+    _ra_llm_n = int(_ra_deciders.get("llm_reviewer") or 0)
+    _ra_rule_n = int(_ra_deciders.get("rule_precheck") or 0)
+    v4_agg["reviewer_activity"] = {
+        "total": _ra_total,
+        "deciders": _ra_deciders,
+        "runs_with_activity": _ra_runs,
+        "llm_approve_n": _ra_llm_approve,
+        "llm_approve_rate": round(_ra_llm_approve / _ra_llm_n, 4) if _ra_llm_n else None,
+        "llm_approve_reason": None if _ra_llm_n else "no_llm_review_sample",
+        "rule_share": round(_ra_rule_n / _ra_total, 4) if _ra_total else None,
+    }
+
     summary["v4_aggregates"] = v4_agg
 
     candidate_registry_path = (

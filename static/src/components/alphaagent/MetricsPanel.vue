@@ -237,6 +237,15 @@
               {{ calRejectReasonText(data.reviewer_calibration.calibration) }}
             </span>
           </p>
+          <p class="metrics-cal-line" title="同一个 verdict 词由三个裁决者共用：规则预检（只输出 revise，不调 LLM）、模型 reviewer（唯一能输出 approve 的一档）、解析兜底（模型没给出可解析判定时合成 reject）。把三者合成一个分母，规则的表态就会被读成 reviewer 的通过率。">
+            评估期裁决者：规则预检 {{ actN('rule_precheck') }} · 模型 {{ actN('llm_reviewer') }} · 解析兜底 {{ actN('parse_guard') }}
+            <span v-if="data.summary.v4_aggregates.reviewer_activity?.decider_unknown_n > 0" style="margin-left:6px">
+              · 未标 {{ data.summary.v4_aggregates.reviewer_activity.decider_unknown_n }}
+            </span>
+            <span style="margin-left:8px">
+              模型 approve {{ actRateText() }}
+            </span>
+          </p>
         </div>
 
         <!-- ── 每 run 明细（图表固定紧凑高度 + 表格内部滚动，避免按 run 数线性撑高页面） ── -->
@@ -675,6 +684,21 @@ export default {
       }
       if (reason == null && (cal || {}).reject_n == null) return 'reject 桶：库内无记录'
       return 'reject 桶为空'
+    },
+    // 评估期裁决者分档（缺陷 MD）：缺键印 '-'，不印 0。
+    actN(decider) {
+      const ra = (this.data && this.data.summary && this.data.summary.v4_aggregates
+        && this.data.summary.v4_aggregates.reviewer_activity) || {}
+      const v = (ra.deciders || {})[decider]
+      return v == null ? '-' : v
+    },
+    actRateText() {
+      const ra = (this.data && this.data.summary && this.data.summary.v4_aggregates
+        && this.data.summary.v4_aggregates.reviewer_activity) || {}
+      if (ra.llm_approve_rate == null) {
+        return ra.llm_approve_reason === 'no_llm_review_sample' ? 'n/a（没有模型裁决样本）' : 'n/a'
+      }
+      return `${(ra.llm_approve_rate * 100).toFixed(2)}%（${ra.llm_approve_n ?? '-'}/${ra.deciders?.llm_reviewer ?? '-'}）`
     },
     renderCharts() {
       if (!window.echarts || !this.data) return

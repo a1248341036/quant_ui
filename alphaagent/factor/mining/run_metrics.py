@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 import statistics
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -719,4 +719,91 @@ def reviewer_calibration(candidate_registry: Path, production_registry: Path) ->
             "stage_validation_n": stage_counts["validation"],
             "stage_unknown_n": stage_counts["unknown"],
         },
+    }
+
+
+# ── 评估期裁决的「裁决者」维度（缺陷 MD）────────────────────────────
+# `factor_review` 事件里的 `verdict` 是**三个不同裁决者**共用的一个词表：
+#   ① `research_spec_metric_precheck` —— 纯规则（train/val IC、ICIR、coverage、
+#      保留比、符号一致性、EvaluationProfile 规则）当场判 `revise`，**不调 LLM**；
+#   ② `agentscope_factor_reviewer` —— 模型裁决；`_repaired` 是同一模型输出经正则
+#      捞回来的（判定仍来自模型文本，算同档）；
+#   ③ `reviewer_parse_guard` —— **格式故障兜底**，模型没给出可解析的 verdict，
+#      合成一个 `reject`。它不是任何人下的判断，单独一档。
+# 读侧把三者当同一个「revise/reject」数了两年，量级差 2.6 倍（实测 546 : 347）。
+REVIEW_DECIDER_RULE = "rule_precheck"
+REVIEW_DECIDER_LLM = "llm_reviewer"
+REVIEW_DECIDER_PARSE_GUARD = "parse_guard"
+REVIEW_DECIDER_UNKNOWN = "unknown"
+
+REVIEW_DECIDER_ALIASES: dict[str, str] = {
+    "research_spec_metric_precheck": REVIEW_DECIDER_RULE,
+    "agentscope_factor_reviewer": REVIEW_DECIDER_LLM,
+    "agentscope_factor_reviewer_repaired": REVIEW_DECIDER_LLM,
+    "reviewer_parse_guard": REVIEW_DECIDER_PARSE_GUARD,
+}
+
+
+def normalize_review_decider(value: Any) -> str:
+    """`factor_review.source` → 裁决者档位。未知/缺失一律 `unknown`，不按日期猜。"""
+    key = str(value or "").strip()
+    if not key:
+        return REVIEW_DECIDER_UNKNOWN
+    return REVIEW_DECIDER_ALIASES.get(key, REVIEW_DECIDER_UNKNOWN)
+
+
+def reviewer_activity(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """评估期 `factor_review` 事件按「裁决者」分档（缺陷 MD，2026-12-10）。
+
+    为什么必须分档：同一个 `approve` 有三套母体——
+      - 规则预检：只会输出 `revise`（分母含它 = 任何一个「通过率」被结构性压低）；
+      - 模型裁决：唯一真能输出 `approve` 的一档；
+      - 解析兜底：只会输出 `reject`（模型没给出判定，不是判定结果）。
+    修前 `reviewer approve 率` 读成 5/896 = 0.56%，分档后是 **5/347 = 1.44%**，
+    `reject 71` 里还有 3 条是兜底合成的。全部样本来自 validation 阶段
+    （`_metric_precheck` 在 `stage != validation` 时直接返回 None）。
+
+    读数一律带母体（纪律 222）：`llm_approve_rate` 为 None 时给出
+    `llm_approve_reason`，把「没有模型裁决」与「模型裁决里没有 approve」分开。
+    """
+    by_decider: Counter[str] = Counter()
+    by_pair: dict[str, Counter[str]] = defaultdict(Counter)
+    novelty_by_decider: dict[str, Counter[str]] = defaultdict(Counter)
+    total = 0
+    for e in events or []:
+        if not isinstance(e, dict) or e.get("event") != "factor_review":
+            continue
+        decider = normalize_review_decider(e.get("source"))
+        verdict = str(e.get("verdict") or "").strip().lower() or "none"
+        by_decider[decider] += 1
+        by_pair[decider][verdict] += 1
+        novelty_by_decider[decider][str(e.get("novelty") or "none").strip().lower() or "none"] += 1
+        total += 1
+
+    llm_n = int(by_decider.get(REVIEW_DECIDER_LLM) or 0)
+    llm_approve_n = int(by_pair[REVIEW_DECIDER_LLM].get("approve") or 0)
+    llm_approve_rate = round(llm_approve_n / llm_n, 4) if llm_n else None
+    if llm_approve_rate is None:
+        llm_approve_reason = "no_llm_review_sample"
+    else:
+        llm_approve_reason = None
+    rule_n = int(by_decider.get(REVIEW_DECIDER_RULE) or 0)
+    return {
+        "total": total,
+        "deciders": dict(by_decider.most_common()),
+        "by_decider": {k: dict(v) for k, v in by_pair.items()},
+        "novelty_by_decider": {k: dict(v) for k, v in novelty_by_decider.items()},
+        "rule_precheck_n": rule_n,
+        "llm_reviewer_n": llm_n,
+        "parse_guard_n": int(by_decider.get(REVIEW_DECIDER_PARSE_GUARD) or 0),
+        "decider_unknown_n": int(by_decider.get(REVIEW_DECIDER_UNKNOWN) or 0),
+        # 规则预检占全部裁决的份额：越高，"reviewer 的通过率"越是规则的表态。
+        "rule_share": round(rule_n / total, 4) if total else None,
+        "llm_approve_n": llm_approve_n,
+        "llm_approve_rate": llm_approve_rate,
+        "llm_approve_reason": llm_approve_reason,
+        # 全样本 approve 率（旧读法，保留以便与历史数字对账；口径已标明含规则档）
+        "approve_rate_all_deciders": round(
+            sum(int(c.get("approve") or 0) for c in by_pair.values()) / total, 4) if total else None,
+        "stage_known_n": sum(1 for e in (events or []) if isinstance(e, dict) and e.get("stage")),
     }
