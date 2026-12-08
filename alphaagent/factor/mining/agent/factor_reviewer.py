@@ -174,7 +174,12 @@ class FactorReviewer:
             self.emit("factor_review", {"turn": turn, "factor_name": factor_name, "multi_line_expr": expr, **metric_precheck})
             log_step("review", f"{factor_name} metric_precheck verdict=revise stage={stage}",
                      source=metric_precheck.get("source"),
-                     novelty=metric_precheck.get("novelty"))
+                     # 规则层不产新颖性证据，这里恒为 None（缺陷 MG，§70.217）；
+                     # 同时记下「用了哪些量裁决、哪些量没有证据」，否则事后无法判定
+                     # 这条 revise 是真未达标还是缺值被读成了 0。
+                     novelty=metric_precheck.get("novelty"),
+                     evidence_used=",".join(metric_precheck.get("evidence_used") or []) or None,
+                     evidence_missing=",".join(metric_precheck.get("evidence_missing") or []) or None)
             if has_comment:
                 self.reviews[key] = metric_precheck
             return metric_precheck
@@ -219,12 +224,7 @@ class FactorReviewer:
         )
         raw = "\n".join(observer.completed_texts).strip()
         verdict = self._parse_verdict(raw)
-        required_novelty = {"low": 0, "medium": 1, "high": 2}
-        if required_novelty.get(str(verdict.get("novelty")), 0) < required_novelty.get(str(review_policy.get("minimum_novelty", "medium")), 1):
-            verdict["verdict"] = "revise"
-            verdict.setdefault("required_changes", []).append(
-                f"当前新颖性低于本次 ResearchSpec 要求的 {review_policy.get('minimum_novelty', 'medium')}。"
-            )
+        self._apply_novelty_gate(verdict, review_policy)
         self.emit("factor_review", {"turn": turn, "factor_name": factor_name, "multi_line_expr": expr, **verdict})
         log_step(
             "review",
@@ -236,6 +236,48 @@ class FactorReviewer:
         if has_comment:
             self.reviews[key] = verdict
         return verdict
+
+    #: 新颖性档位 → 序数。**只有这三个字面量是「表态」**（缺陷 MG，§70.217）。
+    _NOVELTY_LEVELS = {"low": 0, "medium": 1, "high": 2}
+
+    @classmethod
+    def _apply_novelty_gate(cls, verdict: dict[str, Any], review_policy: dict[str, Any]) -> dict[str, Any]:
+        """把「新颖性低于 ResearchSpec 要求」落成 revise。
+
+        旧写法 `required_novelty.get(str(verdict.get("novelty")), 0)` 把**任何未知取值**
+        （`None`、缺键、自由文本）一律读成最低档 ⇒ 「模型没表态」被当成「模型说它不新颖」，
+        凭空压一条 revise。缺值与低值是两件事：只有**两侧都表态**（模型给出合法档位、
+        policy 给出合法档位）才比较，否则不判。
+        """
+        model_level = str(verdict.get("novelty") or "").strip().lower()
+        required_level = str(review_policy.get("minimum_novelty", "medium")).strip().lower()
+        if model_level in cls._NOVELTY_LEVELS and required_level in cls._NOVELTY_LEVELS:
+            if cls._NOVELTY_LEVELS[model_level] < cls._NOVELTY_LEVELS[required_level]:
+                verdict["verdict"] = "revise"
+                verdict.setdefault("required_changes", []).append(
+                    f"当前新颖性低于本次 ResearchSpec 要求的 {required_level}。"
+                )
+        return verdict
+
+    @staticmethod
+    def _precheck_summary(entry: dict[str, Any]) -> dict[str, Any]:
+        """取证据条目里的指标摘要——与 `_extract_eval_metrics` 同一把尺。
+
+        旧写法只认 `entry["summary"]`，而真实评估结果有 `summary` 为空、指标落在
+        `metrics.cross_sectional_core` 的形状（实测 421 条 `evaluate_factor` 如此）
+        ⇒ 每个量都读成「缺失」，再被 `or 0` 说成未达标。**证据缺位不该由读侧自负**。
+        """
+        summary = entry.get("summary")
+        if not isinstance(summary, dict) or not summary:
+            summary = entry.get("metrics")
+        if not isinstance(summary, dict):
+            return {}
+        core = summary.get("cross_sectional_core")
+        if isinstance(core, dict):
+            merged = dict(core)
+            merged.update({k: v for k, v in summary.items() if k != "cross_sectional_core"})
+            return merged
+        return summary
 
     def _metric_precheck(self, expr: str, *, stage: str = "validation") -> dict[str, Any] | None:
         if stage != "validation":
@@ -251,38 +293,106 @@ class FactorReviewer:
         val = (evidence.get("val") or [])[-1:]
         if not train or not val:
             return None
-        train_summary = train[0].get("summary") if isinstance(train[0].get("summary"), dict) else {}
-        val_summary = val[0].get("summary") if isinstance(val[0].get("summary"), dict) else {}
+        train_summary = self._precheck_summary(train[0])
+        val_summary = self._precheck_summary(val[0])
         policy = self.policy.get("evaluation_policy", {})
         from alphaagent.factor.mining.research_spec import DEFAULT_RESEARCH_SPEC
         _ep = DEFAULT_RESEARCH_SPEC["evaluation_policy"]
-        train_ic = float(train_summary.get("ic") or 0)
-        val_ic = float(val_summary.get("ic") or 0)
-        train_icir = float(train_summary.get("icir") or 0)
-        coverage = float(train_summary.get("factor_coverage") or 0)
+
+        def _thr(key: str) -> float:
+            value = policy.get(key, _ep[key])
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return float(_ep[key])
+
+        def _num(summary: dict[str, Any], key: str) -> float | None:
+            """证据里**有没有**这个量。
+
+            **缺值不是 0**（缺陷 MG，§70.217）。旧写法 `float(summary.get(k) or 0)` 让
+            「这条评估没算出 IC」与「IC 恰好等于 0」在下面每个比较里完全等价 ⇒
+            凭空产出「训练集 abs(IC) 未达标」「训练集 abs(ICIR) 未达标」
+            「训练集 Coverage 未达标」，并顺带把 `0 × val_ic = 0 ≤ 0` 读成
+            「方向不一致」——一次 val 评估最多伪造 5 条理由与一个 revise。
+            非数值（`"-"` / `"unknown"` / NaN）同样归「无证据」，且**不抛**。
+            """
+            value = summary.get(key)
+            if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            value = float(value)
+            return None if value != value else value
+
+        train_ic = _num(train_summary, "ic")
+        val_ic = _num(val_summary, "ic")
+        train_icir = _num(train_summary, "icir")
+        coverage = _num(train_summary, "factor_coverage")
+
         reasons: list[str] = []
-        if abs(train_ic) < float(policy.get("min_train_abs_ic", _ep["min_train_abs_ic"])):
-            reasons.append("训练集 abs(IC) 未达到 ResearchSpec 门槛。")
-        if abs(train_icir) < float(policy.get("min_train_icir", _ep["min_train_icir"])):
-            reasons.append("训练集 abs(ICIR) 未达到 ResearchSpec 门槛。")
-        if coverage < float(policy.get("min_train_coverage", _ep["min_train_coverage"])):
-            reasons.append("训练集 Coverage 未达到 ResearchSpec 门槛。")
-        if abs(val_ic) < float(policy.get("min_val_abs_ic", _ep["min_val_abs_ic"])):
-            reasons.append("验证集 abs(IC) 未达到 ResearchSpec 门槛。")
-        if abs(val_ic) / max(abs(train_ic), 1e-12) < float(policy.get("min_val_ic_retention_ratio", _ep["min_val_ic_retention_ratio"])):
-            reasons.append("验证集相对训练集的 IC 保留比例不足。")
-        if policy.get("require_sign_consistency", True) and train_ic * val_ic <= 0:
-            reasons.append("训练集与验证集 IC 方向不一致。")
+        checked: list[str] = []
+        missing: list[str] = []
+
+        if train_ic is None:
+            missing.append("train.ic")
+        else:
+            checked.append("train.ic")
+            if abs(train_ic) < _thr("min_train_abs_ic"):
+                reasons.append("训练集 abs(IC) 未达到 ResearchSpec 门槛。")
+        if train_icir is None:
+            missing.append("train.icir")
+        else:
+            checked.append("train.icir")
+            if abs(train_icir) < _thr("min_train_icir"):
+                reasons.append("训练集 abs(ICIR) 未达到 ResearchSpec 门槛。")
+        if coverage is None:
+            missing.append("train.factor_coverage")
+        else:
+            checked.append("train.coverage")
+            if coverage < _thr("min_train_coverage"):
+                reasons.append("训练集 Coverage 未达到 ResearchSpec 门槛。")
+        if val_ic is None:
+            missing.append("val.ic")
+        else:
+            checked.append("val.ic")
+            if abs(val_ic) < _thr("min_val_abs_ic"):
+                reasons.append("验证集 abs(IC) 未达到 ResearchSpec 门槛。")
+        # 保留比只在「两侧 IC 都有值、且训练侧不贴 0」时才是一个量。
+        # 旧写法 `abs(val)/max(abs(train), 1e-12)`：train 缺失 ⇒ 分母 1e-12 ⇒ 比值爆表
+        # ⇒ **恒通过**，与同一个缺值在 abs(IC) 上的「恒不达标」正好相反。同一个缺值
+        # 在两处取相反的默认值，是这条缺陷的第二半（纪律 218 同族）。
+        if train_ic is None or val_ic is None:
+            missing.append("val.ic_retention")
+        elif abs(train_ic) < 1e-9:
+            missing.append("val.ic_retention")
+        else:
+            checked.append("val.ic_retention")
+            if abs(val_ic) / abs(train_ic) < _thr("min_val_ic_retention_ratio"):
+                reasons.append("验证集相对训练集的 IC 保留比例不足。")
+        # 符号一致性是**两个数**的比较：任一侧无值就不成立（0 参与乘积恒 ≤ 0）。
+        if bool(policy.get("require_sign_consistency", True)):
+            if train_ic is None or val_ic is None:
+                missing.append("sign_consistency")
+            else:
+                checked.append("sign_consistency")
+                if train_ic * val_ic <= 0:
+                    reasons.append("训练集与验证集 IC 方向不一致。")
         for rule in val[0].get("rule_results", []) if isinstance(val[0].get("rule_results"), list) else []:
             if isinstance(rule, dict) and rule.get("passed") is False:
+                checked.append("profile_rule")
                 reasons.append(
                     f"EvaluationProfile 规则未通过：{rule.get('metric')} {rule.get('op')} {rule.get('expected')}。"
                 )
         if not reasons:
+            # 有证据且都过（或全无证据）⇒ 不表态，交模型审查（原逻辑）。
             return None
         return {
             "verdict": "revise",
-            "novelty": "medium",
+            # 规则层对新颖性**没有任何证据**：不表态，而不是填一个 `"medium"`
+            # （缺陷 MG，§70.217）。旧值是被造出来的（§70.214 记 546 条 medium），
+            # 它还会被 `review()` 拿去和 `minimum_novelty` 比 ⇒ 用没测过的值压分。
+            "novelty": None,
+            "novelty_evidence": "rule_layer_no_novelty",
+            "evidence_used": sorted(set(checked)),
+            "evidence_missing": sorted(set(missing)),
             "canonical_form": "统计验证未满足本次 ResearchSpec",
             "reasons": reasons,
             "required_changes": ["修改经济机制或信号结构后重新完成 train/val 评估。"],
