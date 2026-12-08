@@ -6,13 +6,19 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .calibration import _parent_bucket
-from .constants import BASELINE_HALF_LIFE_DAYS, POSITIVE_VERDICTS_READ
+from .constants import (
+    BASELINE_HALF_LIFE_DAYS,
+    LEGACY_DAILY_TURNOVER_CEILING,
+    LEGACY_TURNOVER_BACKFILL_KEY,
+    POSITIVE_VERDICTS_READ,
+)
 from .diagnostics import _SUCCESS_SIGNATURES, _extract_fail_detail, _match_signature, _now, _parse_args, _rebuild_conclusion, _safe_float
 from .expressions import (
     _structure_fingerprint,
@@ -23,6 +29,9 @@ from .expressions import (
     expression_windows,
     extract_edit_motif,
 )
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class BackfillMixin:
@@ -191,6 +200,119 @@ class BackfillMixin:
                     "UPDATE memory_entries SET metrics_json = ? WHERE id = ?",
                     updates,
                 )
+        return summary
+
+    # ── 换手口径一次性回填（缺陷 KZ） ──
+
+    def _ensure_turnover_caliber_backfill(self, conn: sqlite3.Connection) -> None:
+        """一次性给存量 `annual_turnover` 补 `legacy_daily` 口径标签（缺陷 KZ）。
+
+        只在 `store_meta` 没标记时扫一次全表，写完标记就再也不会进这里（每次开库
+        只多一条 SELECT）。GQ（§70.119）把「日频旧值」标出来这件事只对**新写入**
+        生效，存量 1,817 条（2026-12-09 实测：带 `annual_turnover` 的记录里带
+        `annual_turnover_source` 的 0 条）一个标签都没有，于是读侧两处同时失真：
+
+        1. 研究总结「组合年换手」列拿不到 source ⇒ 不显示「日频旧」角标，
+           `0.33` 被当年值读，实际约 16 倍/年（weekly 口径差 244/5 ≈ 49 倍）；
+        2. `advisory._RECENT_SORT_EXPRS["annual_turnover"]` 的 CASE 要求
+           `annual_turnover_source IS NOT NULL` ⇒ 按换手排序时存量全部当缺值沉底。
+
+        判据是**可判的**、不是猜：GQ 之前唯一的写入路径是
+        `flat.setdefault("annual_turnover", qp.get("avg_daily_side_turnover"))`
+        ⇒ 这些值一律是「每次调仓单边换手」（= 日频单边换手），与 `daily_side_turnover`
+        同一个量。补的是标签 + 同值落到 `daily_side_turnover`（与 GQ 的 `_flatten`
+        逐键一致），**值一个字节都不改**。超过 `LEGACY_DAILY_TURNOVER_CEILING`
+        的记录跳过并计数——宁可留空标签，也不要给错标签。
+        """
+        fresh = conn.execute(
+            "SELECT 1 FROM store_meta WHERE k = ?", (LEGACY_TURNOVER_BACKFILL_KEY,)
+        ).fetchone()
+        if fresh is not None:
+            return
+        summary = self.backfill_turnover_caliber(conn=conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO store_meta(k, v) VALUES (?, '1')",
+            (LEGACY_TURNOVER_BACKFILL_KEY,),
+        )
+        if summary["applied"] or summary["skipped_looks_annual"]:
+            _LOGGER.info(
+                "存量换手口径回填（缺陷 KZ）：扫描 %d 条，补标签 %d 条，疑似年化跳过 %d 条",
+                summary["scanned"], summary["applied"], summary["skipped_looks_annual"],
+            )
+
+    def backfill_turnover_caliber(
+        self, conn: sqlite3.Connection | None = None, *, apply: bool = True
+    ) -> dict[str, Any]:
+        """给 GQ 之前落库的 `annual_turnover` 补口径标签（幂等，可 dry-run）。
+
+        `apply=False` 只统计不写库（预演），返回同一个 dict。判据与安全阀见
+        :meth:`_ensure_turnover_caliber_backfill` 的文档。
+        """
+        summary: dict[str, Any] = {
+            "scanned": 0,
+            "candidates": 0,
+            "applied": 0,
+            "skipped_labeled": 0,
+            "skipped_non_numeric": 0,
+            "skipped_looks_annual": 0,
+            "sample_ids": [],
+        }
+
+        def _run(conn_: sqlite3.Connection) -> None:
+            rows = conn_.execute(
+                "SELECT id, metrics_json FROM memory_entries WHERE metrics_json IS NOT NULL"
+            ).fetchall()
+            summary["scanned"] = len(rows)
+            updates: list[tuple[str, str]] = []
+            for row in rows:
+                try:
+                    metrics = json.loads(row["metrics_json"] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(metrics, dict) or "annual_turnover" not in metrics:
+                    continue
+                if metrics.get("annual_turnover_source"):
+                    summary["skipped_labeled"] += 1
+                    continue
+                value = metrics.get("annual_turnover")
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    summary["skipped_non_numeric"] += 1
+                    continue
+                if not math.isfinite(float(value)):
+                    summary["skipped_non_numeric"] += 1
+                    continue
+                if abs(float(value)) > LEGACY_DAILY_TURNOVER_CEILING:
+                    summary["skipped_looks_annual"] += 1
+                    continue
+                summary["candidates"] += 1
+                if len(summary["sample_ids"]) < 5:
+                    summary["sample_ids"].append(row["id"])
+                # 与 GQ 的 _flatten 逐键一致：只在缺键时补，不覆盖已有值（纪律 90）。
+                metrics.setdefault("annual_turnover_source", "legacy_daily")
+                metrics.setdefault("annual_turnover_flag", "daily_caliber")
+                if metrics.get("daily_side_turnover") in (None, ""):
+                    metrics["daily_side_turnover"] = value
+                updates.append((json.dumps(metrics, ensure_ascii=False), row["id"]))
+            if apply and updates:
+                conn_.executemany(
+                    "UPDATE memory_entries SET metrics_json = ? WHERE id = ?", updates
+                )
+                summary["applied"] = len(updates)
+
+        if conn is not None:
+            _run(conn)
+        elif apply:
+            with self._open() as own:
+                _run(own)
+        else:
+            # 预演走**只读**连接：`_open()` 会顺带触发 `_ensure_turnover_caliber_backfill`
+            # 的一次性迁移 ⇒ 「dry-run 结果却是已回填」，读数与写库顺序自相矛盾。
+            ro = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=30)
+            ro.row_factory = sqlite3.Row
+            try:
+                _run(ro)
+            finally:
+                ro.close()
         return summary
 
     @staticmethod

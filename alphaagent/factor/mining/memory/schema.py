@@ -506,6 +506,9 @@ class SchemaMixin:
 
         self._migrate_legacy_json(conn)
         self._ensure_data_version(conn)
+        # 缺陷 KZ：存量 `annual_turnover` 的口径标签一次性回填（`store_meta` 标记守卫，
+        # 写过就不再扫全表；`data_version` 不动，避免重放其它迁移）。
+        self._ensure_turnover_caliber_backfill(conn)
         conn.commit()
         self._schema_ready = True
 

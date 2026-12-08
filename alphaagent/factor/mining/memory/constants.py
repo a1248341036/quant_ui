@@ -229,6 +229,19 @@ DAILY_TURNOVER_CALIBERS: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
+# 存量换手口径一次性回填（缺陷 KZ，2026-12-09）。
+# GQ 起 `_flatten_backtest_metrics` 只对**新写入**打 `annual_turnover_source` /
+# `daily_caliber` 标记；此前落库的 `annual_turnover`（2026-12-09 实测 1,817 条，占
+# 带换手键记录的 100%）一个标签都没有 ⇒ 研究总结「组合年换手」列不显示「日频旧」角标、
+# 服务端排序把存量全当缺值沉底。判据不是猜：GQ 之前唯一的写入路径是
+# `flat.setdefault("annual_turnover", qp.get("avg_daily_side_turnover"))`，所以这些值
+# 一律是日频单边换手，与 `daily_side_turnover` 同一个量 —— 补标签、值一个字节不改。
+# 幂等标记落在 `store_meta` 的这个键上（写过就不再扫全表）：
+LEGACY_TURNOVER_BACKFILL_KEY = "turnover_caliber_backfill_v1"
+# 安全阀：日频单边换手 20 倍/年已是极端（存量实测最大 1.796），超过它更像年化值 ⇒
+# 这种记录跳过不猜（宁可留空标签，也不要给错标签——纪律⑨/纪律 89）。
+LEGACY_DAILY_TURNOVER_CEILING = 20.0
+
 # 交易日/年：与 `core/metrics.py::periods_per_year` 默认值同源（不是日历天 365）。
 # 用来把「每次调仓单边换手」折算成年换手：× 244 / holding_days。
 TRADING_DAYS_PER_YEAR = 244
