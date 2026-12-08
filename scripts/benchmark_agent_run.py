@@ -23,6 +23,7 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOG_ROOT = PROJECT_ROOT / "logs" / "factor_mining" / "ui"
 
+from alphaagent.factor.mining.bench.compare import compare_scorecards as _bench_compare
 from alphaagent.factor.mining.run_metrics import generate_scorecard
 
 
@@ -33,6 +34,12 @@ def _pct_text(value: Any) -> str:
     而这些字段此前一律 `{:.1f}%` 直出 ⇒ 要么崩在 `None` 上，要么把「没读数」印成「零」。
     """
     return f"{float(value):.1f}%" if isinstance(value, (int, float)) else "N/A"
+
+
+def _pct_of(block: dict[str, Any], key: str, scale: float = 100.0) -> str:
+    """比例读数（0~1）渲染成百分比；缺值印 `N/A`（`None * 100` 会直接抛 TypeError）。"""
+    val = _metric_num(block, key, scale)
+    return f"{val:.1f}%" if val is not None else "N/A"
 
 
 def _load_or_gen_scorecard(run_id: str) -> dict[str, Any] | None:
@@ -64,19 +71,19 @@ def print_scorecard(sc: dict[str, Any]) -> None:
     print("=" * 68)
 
     print("\n1. 产出效率 (Efficiency)")
-    print(f"  - 评估吞吐:          {sm.get('eval_throughput', 0):.2f} eval/min")
-    print(f"  - 墙钟耗时:          {sm.get('wall_time_minutes', 0):.1f} min")
-    print(f"  - 算力利用率:        {(sm.get('compute_utilization', 0) * 100):.1f}% (工具执行占比)")
-    print(f"  - LLM 缓存命中率:    {(sm.get('cache_hit_rate', 0) * 100):.1f}%")
-    print(f"  - Token 转化效率:    {sm.get('token_factor_yield', 0):.2f} 候选因子 / 100k Token")
-    print(f"  - 语法自愈成功率:    {(sm.get('valid_attempt_ratio', 0) * 100):.1f}%")
+    print(f"  - 评估吞吐:          {_cell(_metric_num(sm, 'eval_throughput'), 'num')} eval/min")
+    print(f"  - 墙钟耗时:          {_cell(_metric_num(sm, 'wall_time_minutes'), 'num')} min")
+    print(f"  - 算力利用率:        {_pct_of(sm, 'compute_utilization')} (工具执行占比)")
+    print(f"  - LLM 缓存命中率:    {_pct_of(sm, 'cache_hit_rate')}")
+    print(f"  - Token 转化效率:    {_cell(_metric_num(sm, 'token_factor_yield'), 'num')} 候选因子 / 100k Token")
+    print(f"  - 语法自愈成功率:    {_pct_of(sm, 'valid_attempt_ratio')}")
 
     print("\n2. 质量漏斗转化 (Quality Funnel)")
-    u_eval = fn.get("unique_train_evaluated", 0)
-    cand = fn.get("candidate_stored", 0)
-    prod = fn.get("production_stored", 0)
-    s1_yield = fn.get("stage_one_yield_pct", 0)
-    g_surv = fn.get("gate_survival_pct", 0)
+    u_eval = _cell(_metric_num(fn, "unique_train_evaluated"), "int")
+    cand = _cell(_metric_num(fn, "candidate_stored"), "int")
+    prod = _cell(_metric_num(fn, "production_stored"), "int")
+    s1_yield = _metric_num(fn, "stage_one_yield_pct")
+    g_surv = _metric_num(fn, "gate_survival_pct")
     print(f"  - 独特尝试训练:      {u_eval} 次")
     print(f"  - 入候选池:          {cand} 个 (海选过线率: {_pct_text(s1_yield)})")
     print(f"  - 晋升正式库:        {prod} 个 (实盘存活率: {_pct_text(g_surv)})")
@@ -94,7 +101,7 @@ def print_scorecard(sc: dict[str, Any]) -> None:
     ratio_str = f"{p_ratio:.1f}%" if p_ratio is not None else "N/A"
     print(f"  - 预测对账证实率:    {ratio_str} ({p_conf} 证实 / {p_contra} 证伪 / {cg.get('prediction_partial', 0)} 部分吻合)")
     print(f"  - 消融复合算子增益:  +{cg.get('ablation_added_value', 0)} 增益 / -{cg.get('ablation_destroyed_value', 0)} 损毁 / {cg.get('ablation_flipped_signal', 0)} 信号反转")
-    print(f"  - 撞已知死路率:      {(cg.get('dup_dead_end_rate', 0) * 100):.1f}%")
+    print(f"  - 撞已知死路率:      {_pct_of(cg, 'dup_dead_end_rate')}")
 
     if gf:
         print("\n4. 实盘 Engine Gate 拦截归因 (Why Failed)")
@@ -107,49 +114,126 @@ def print_scorecard(sc: dict[str, Any]) -> None:
     print("=" * 68)
 
 
+def _metric_num(block: dict[str, Any], key: str, scale: float = 1.0) -> float | None:
+    """取一个数值读数；缺键 / `None` / 非数值一律返回 `None`（不冒充 0，纪律 218）。"""
+    if not isinstance(block, dict):
+        return None
+    raw = block.get(key)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw) * scale
+    except (TypeError, ValueError):
+        return None
+    return val if val == val else None  # NaN ⇒ 未知
+
+
+def _cell(value: float | None, kind: str) -> str:
+    """把一个读数渲染成表格单元格；缺值印 `N/A`，绝不印成 0。"""
+    if value is None:
+        return "N/A"
+    if kind == "pct":
+        return f"{value:.1f}%"
+    if kind == "int":
+        return f"{value:.0f}"
+    return f"{value:.2f}"
+
+
+def _delta_text(delta: float | None, kind: str, lower_is_better: bool) -> str:
+    """变动列：**单位必须跟着量走**。
+
+    百分比类读数相减得到的是**百分点**，印成 `+10.8%` 会被读成相对提升（纪律 218 同族：
+    单位错比缺值更贵）。`None` ⇒ `N/A`。
+    """
+    if delta is None:
+        return "N/A"
+    if round(delta, 4) == 0:
+        return "="
+    good = (delta < 0) if lower_is_better else (delta > 0)
+    tag = "[+]" if good else "[-]"
+    body = f"{delta:+.2f}pp" if kind == "pct" else (f"{delta:+.0f}" if kind == "int" else f"{delta:+.2f}")
+    return f"{body} {tag}"
+
+
+def _comparability_line(sc_a: dict[str, Any], sc_b: dict[str, Any]) -> tuple[str, str]:
+    """「这两个 run 能不能同表比」——**不再由本脚本自行回答**（纪律 239）。
+
+    同一个问题在 `bench/compare.py::_config_compare` 已有一份判据（缺陷 ME / §70.215），
+    本脚本此前**完全不判口径**，直接把两个 run 的读数相减并印 `[+]`/`[-]`——跨口径
+    （report vs technical、spec 改版）的对比会被读成「改动有效」。
+
+    返回 `(证据行, 状态)`，状态 ∈ `match`（身份全等）/ `partial`（可比轴相等但有的轴没有
+    证据——纪律 240：未知 ≠ 不同，仍允许相减但必须标注）/ `mismatch`（有证据且不同）/
+    `unknown`（两侧都没有任何证据）/ `error`（判据故障）。
+    """
+    try:
+        diff = _bench_compare(sc_b, sc_a)
+    except Exception as exc:  # noqa: BLE001 — 判据故障不许静默当成"可比"
+        return f"配置判据: 不可用（{type(exc).__name__}: {exc}）", "error"
+    ident = diff.get("config_identity") or {}
+    axes = " | 可比轴={} 不一致轴={} 未知轴={}".format(
+        ",".join(ident.get("comparable_axes") or []) or "-",
+        ",".join(ident.get("mismatched_axes") or []) or "-",
+        ",".join(ident.get("unknown_axes") or []) or "-",
+    )
+    matched = bool(ident.get("matched"))
+    known = bool(ident.get("known"))
+    if matched and known:
+        state, verdict = "match", "可比"
+    elif matched:
+        state, verdict = "partial", "可比（部分轴未知）"
+    elif known:
+        state, verdict = "mismatch", "口径不同"
+    else:
+        state, verdict = "unknown", "口径未知（两侧都无身份证据）"
+    return f"配置判据: {ident.get('reason', 'unknown')}（{verdict}）{axes}", state
+
+
 def compare_scorecards(sc_a: dict[str, Any], sc_b: dict[str, Any]) -> None:
     id_a = sc_a.get("run_id", "Run-A")[:10]
     id_b = sc_b.get("run_id", "Run-B")[:10]
-    sm_a, sm_b = sc_a.get("summary", {}), sc_b.get("summary", {})
-    fn_a, fn_b = sc_a.get("funnel", {}), sc_b.get("funnel", {})
-    cg_a, cg_b = sc_a.get("cognition", {}), sc_b.get("cognition", {})
+    sm_a, sm_b = sc_a.get("summary") or {}, sc_b.get("summary") or {}
+    fn_a, fn_b = sc_a.get("funnel") or {}, sc_b.get("funnel") or {}
+    cg_a, cg_b = sc_a.get("cognition") or {}, sc_b.get("cognition") or {}
 
     print("=" * 72)
     print(f"【AlphaAgent 性能与质量双 Run 横向对比】 {id_a} vs {id_b}")
     print("=" * 72)
+    caliber_line, caliber_state = _comparability_line(sc_a, sc_b)
+    print(f"  {caliber_line}")
+    delta_allowed = caliber_state in ("match", "partial")
+    if caliber_state == "partial":
+        print("  [~] 部分轴无证据：变动列照给，但只对有证据的那几轴成立")
+    elif not delta_allowed:
+        print("  [!] 口径不可比 ⇒ 变动列不给方向（跨口径相减不是「提升」）")
     fmt_row = f"  {'{:<28}':<28} | {'{:<16}':<16} | {'{:<16}':<16} | {'{:<10}'}"
 
     print(fmt_row.format("度量指标", f"Run-A ({id_a})", f"Run-B ({id_b})", "变动/提升"))
     print("-" * 78)
 
     metrics_to_comp = [
-        ("评估吞吐 (eval/min)", sm_a.get("eval_throughput", 0), sm_b.get("eval_throughput", 0), False, "{:.2f}"),
-        ("墙钟总时长 (min)", sm_a.get("wall_time_minutes", 0), sm_b.get("wall_time_minutes", 0), True, "{:.1f}"),
-        ("算力利用率 (%)", sm_a.get("compute_utilization", 0) * 100, sm_b.get("compute_utilization", 0) * 100, False, "{:.1f}%"),
-        ("Token 因子转化率", sm_a.get("token_factor_yield", 0), sm_b.get("token_factor_yield", 0), False, "{:.2f}"),
-        ("语法自愈率 (%)", sm_a.get("valid_attempt_ratio", 0) * 100, sm_b.get("valid_attempt_ratio", 0) * 100, False, "{:.1f}%"),
-        ("海选过线率 (%)", fn_a.get("stage_one_yield_pct", 0), fn_b.get("stage_one_yield_pct", 0), False, "{:.1f}%"),
-        ("实盘 Gate 存活率 (%)", fn_a.get("gate_survival_pct", 0), fn_b.get("gate_survival_pct", 0), False, "{:.1f}%"),
-        ("正式库产出数", fn_a.get("production_stored", 0), fn_b.get("production_stored", 0), False, "{:d}"),
-        ("候选池产出数", fn_a.get("candidate_stored", 0), fn_b.get("candidate_stored", 0), False, "{:d}"),
-        ("预测证实率 (%)", cg_a.get("confirmed_ratio_pct") or 0, cg_b.get("confirmed_ratio_pct") or 0, False, "{:.1f}%"),
-        ("撞死路率 (%)", cg_a.get("dup_dead_end_rate", 0) * 100, cg_b.get("dup_dead_end_rate", 0) * 100, True, "{:.1f}%"),
+        ("评估吞吐 (eval/min)", _metric_num(sm_a, "eval_throughput"), _metric_num(sm_b, "eval_throughput"), False, "num"),
+        ("墙钟总时长 (min)", _metric_num(sm_a, "wall_time_minutes"), _metric_num(sm_b, "wall_time_minutes"), True, "num"),
+        ("算力利用率 (%)", _metric_num(sm_a, "compute_utilization", 100.0), _metric_num(sm_b, "compute_utilization", 100.0), False, "pct"),
+        ("Token 因子转化率", _metric_num(sm_a, "token_factor_yield"), _metric_num(sm_b, "token_factor_yield"), False, "num"),
+        ("语法自愈率 (%)", _metric_num(sm_a, "valid_attempt_ratio", 100.0), _metric_num(sm_b, "valid_attempt_ratio", 100.0), False, "pct"),
+        ("海选过线率 (%)", _metric_num(fn_a, "stage_one_yield_pct"), _metric_num(fn_b, "stage_one_yield_pct"), False, "pct"),
+        ("实盘 Gate 存活率 (%)", _metric_num(fn_a, "gate_survival_pct"), _metric_num(fn_b, "gate_survival_pct"), False, "pct"),
+        ("正式库产出数", _metric_num(fn_a, "production_stored"), _metric_num(fn_b, "production_stored"), False, "int"),
+        ("候选池产出数", _metric_num(fn_a, "candidate_stored"), _metric_num(fn_b, "candidate_stored"), False, "int"),
+        ("预测证实率 (%)", _metric_num(cg_a, "confirmed_ratio_pct"), _metric_num(cg_b, "confirmed_ratio_pct"), False, "pct"),
+        ("撞死路率 (%)", _metric_num(cg_a, "dup_dead_end_rate", 100.0), _metric_num(cg_b, "dup_dead_end_rate", 100.0), True, "pct"),
     ]
 
-    for label, val_a, val_b, lower_is_better, fmt_spec in metrics_to_comp:
-        if val_a is None or val_b is None:
-            print(f"  {label:<28} | {'N/A':<16} | {'N/A':<16} | {'N/A':<10}")
-            continue
-        val_a_s = fmt_spec.format(val_a)
-        val_b_s = fmt_spec.format(val_b)
-        delta = val_b - val_a
-        if abs(delta) < 1e-4:
-            chg = "="
+    for label, val_a, val_b, lower_is_better, kind in metrics_to_comp:
+        val_a_s = _cell(val_a, kind)
+        val_b_s = _cell(val_b, kind)
+        if not delta_allowed:
+            chg = "口径未知" if caliber_state in ("unknown", "error") else "不可比"
+        elif val_a is None or val_b is None:
+            chg = "N/A"
         else:
-            good = (delta < 0) if lower_is_better else (delta > 0)
-            sign = "+" if delta > 0 else ""
-            delta_s = fmt_spec.format(delta)
-            chg = f"{sign}{delta_s} {'[+]' if good else '[-]'}"
+            chg = _delta_text(val_b - val_a, kind, lower_is_better)
         print(fmt_row.format(label, val_a_s, val_b_s, chg))
     print("=" * 72)
 
@@ -188,9 +272,16 @@ def main() -> int:
             sc = _load_or_gen_scorecard(d.name)
             if not sc:
                 continue
-            sm = sc.get("summary", {})
-            fn = sc.get("funnel", {})
-            print(f"{d.name:<14} | {sc.get('created_at','')[:16]:<16} | {sm.get('eval_throughput',0):.2f}/m   | {fn.get('unique_train_evaluated',0):<6} | {fn.get('candidate_stored',0):<6} | {fn.get('production_stored',0):<6} | {_pct_text(fn.get('gate_survival_pct'))}")
+            sm = sc.get("summary") or {}
+            fn = sc.get("funnel") or {}
+            # 每个格子都过缺值守卫：`.get(k, 0)` / `{:.2f}` 直出遇到 `None` 会崩或印成零（纪律 218）
+            throughput = _metric_num(sm, "eval_throughput")
+            thr_s = f"{throughput:.2f}/m" if throughput is not None else "N/A"
+            print(f"{d.name:<14} | {sc.get('created_at','')[:16]:<16} | {thr_s:<10} | "
+                  f"{_cell(_metric_num(fn, 'unique_train_evaluated'), 'int'):<6} | "
+                  f"{_cell(_metric_num(fn, 'candidate_stored'), 'int'):<6} | "
+                  f"{_cell(_metric_num(fn, 'production_stored'), 'int'):<6} | "
+                  f"{_pct_text(fn.get('gate_survival_pct'))}")
         return 0
 
     parser.print_help()
