@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **265 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **266 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.0k 行，§1–§70.221）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.1k 行，§1–§70.222）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -448,6 +448,24 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   都会把「没测到」变成「测到了且为零/为好」，兜底只许给 `None` + 「为什么是 None」的来源标签，
   `else 1.0` 是其中唯一朝**好**的方向撒谎的，优先级最高。
   回归 `tests/test_funnel_rate_single_definition.py`（**10 项**）+ 相关 7 个文件共 **154 项**。
+- **`summary` 四个「率」：母体为空印 1.0/0.0/0.1，真值 >1 被夹成 1.0（§70.222，缺陷 ML）**：
+  MK 的处置清单第 5 条「三处假兜底改 `None`」**只写了文档、代码没动**（纪律 255 的来历）。
+  306 份 `scorecard.json`：四个率**没有一份是 `None`**、`compute_utilization` `1.0`×176、
+  `token_factor_yield` `0.0`×294、`valid_attempt_ratio` `1.0`×85、`wall_time_minutes` 恰好 `0.1`×33，
+  而 `tool_minutes`/`output_k_tokens`/`n_tool_results` 在 `summary` 里 **306/306 缺失** ⇒ 读数无法复核。
+  抽 80 run 活算：`compute_utilization` 真值 **42/80 大于 1**（最高 **2.542**，并行工具调用 ⇒ 逐次
+  `elapsed_seconds` 累加 > 墙钟跨度）、`wall_minutes==0` **7/80**、`n_tool_results==0` **25/80**、
+  `output_k==0` **25/80**。**处置**：`or 0.1` / `else 1.0` / `else 0.0` / `or 0.0` 四处假兜底改 `None`；
+  **`compute_utilization` 换名 `tool_time_ratio` 并去掉 `min(1.0, ·)`**（名字带 utilization 就承诺
+  `[0,1]`，而这个量构造上可以 >1 —— 纪律 253）；`cache_hit_rate` 的 `or 1` / `max(1, ·)` 两处伪分母
+  改成 `input_tokens > 0` 才除；母体随读数落盘（`tool_minutes`/`output_k_tokens`/`n_tool_results`/
+  `n_tool_errors`）。读侧三处保留旧键兜底（`_TOOL_TIME_KEYS`）、`benchmark_agent_run.py` 单 run 卡片
+  与对比表标签改「工具耗时/墙钟 (>100% = 并行工具调用)」、`backend` 的 `total_cache_hit_rate`
+  改 `_weighted_cache_hit_rate`（只对有读数的 run 加权）。存量不回填、跨界不可同表；
+  只动报表层 ⇒ §70.62 四窗基线不用重跑。**纪律 255**：**文档里写「已修」必须与代码逐条对撞**
+  ——把文档里每个「修前字面量」拿去 grep 代码，命中即文档在撒谎；写「已修」必须同时写
+  回归测试文件名 + 项数。回归 `tests/test_summary_rate_mother_population.py`（**8 项**）+
+  `tests/test_benchmark_agent_compare.py` 共 **129 项**，全仓 `pytest tests` exit 0。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

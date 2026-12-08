@@ -30941,7 +30941,8 @@ summary 也是 0、`n_eval` 退化为 0 ⇒ `max(1, 0) = 1`），于是那 84 �
 4. **旧口径换名保留**（它是一个真实的量，只是名字不对）：`candidate_store_rate_pct`
    = 入库候选 ÷ 评过的表达式（母体 `unique_train_evaluated`）、
    `candidate_to_production_pct` = 正式 ÷ 候选（母体 `candidate_stored`）。
-5. 三处假兜底改 `None`。
+5. 三处假兜底改 `None`。（**订正：本条当时只写了清单，代码与测试都没落地**；
+   2026-12-11 由 §70.222（编号 ML）补上。纪律 255 就是为这一步漏掉而立的。）
 
 **读侧**（`scripts/bench.py`）：台账「海选过线率」列缺值印 `—`（原来是
 `float(r.get(...) or 0.0)`，把缺值印成 `0.0%`）。
@@ -30975,3 +30976,113 @@ summary 也是 0、`n_eval` 退化为 0 ⇒ `max(1, 0) = 1`），于是那 84 �
 `tests/test_finalize_run.py` / `test_bench.py` / `test_bench_metric_readability.py`（69）/
 `test_ablation_contract_passthrough.py`（13）/ `test_process_rate_mother_population.py`（16）/
 `test_bench_config_identity.py` 共 **154 项**全绿。
+
+## §70.222 `summary` 四个「率」：母体为空时印 1.0 / 0.0 / 0.1，真值大于 1 时被夹成 1.0（缺陷 ML，2026-12-11 已修）
+
+### 一、现场：306 份 `scorecard.json` 里四个率的分布
+
+`§70.221`（缺陷 MK）的处置清单第 5 条写的是「三处假兜底改 `None`」，**但代码里一直没落地**
+——这是本缺陷的第一现场，也是纪律 255 的来历。直接量 306 份真实 `scorecard.json`：
+
+| 字段 | 有数 | `None` | 高频值 | 最大值 | 母体 |
+|---|---|---|---|---|---|
+| `compute_utilization` | 306 | 0 | **`1.0` × 176**、`0.0` × 84 | **1.0**（夹取上限） | 未落盘 |
+| `token_factor_yield` | 306 | 0 | **`0.0` × 294** | 2.34 | 未落盘 |
+| `valid_attempt_ratio` | 306 | 0 | **`1.0` × 85** | 1.0 | 未落盘 |
+| `cache_hit_rate` | 306 | 0 | `0.0` × 84 | 0.9355 | 未落盘 |
+| `wall_time_minutes` | 306 | 0 | **`0.1` × 33** | 42744.4 | 未落盘 |
+
+四个率**没有任何一份是 `None`**，同时 `tool_minutes` / `output_k_tokens` / `n_tool_results`
+在 306 份 `summary` 里**全部缺失** ⇒ 这 306 份读数**一个都无法用手上的数据复核**。抽 80 个
+run 用 `compute_run_metrics` 活算（`testtmp/ml_live.py`），逐项对上：
+
+| 项 | 活算结果 | 落盘是什么 |
+|---|---|---|
+| `compute_utilization` 真值 | **42/80 大于 1.0**（1.035 ~ **2.542**） | 一律 `1.0` |
+| `wall_minutes == 0`（事件不足 2 条） | **7/80** | `0.1`（`or 0.1` 的下限） |
+| `n_tool_results == 0` | **25/80** | `valid_attempt_ratio = 1.0`（最好取值） |
+| `output_k_tokens == 0` | **25/80** | `token_factor_yield = 0.0` |
+| `input_tokens == 0` | 0/80 | `cache_hit_rate = 0.0` |
+
+### 二、根因：四件套各朝不同方向撒谎，其中一件夹住了真值
+
+```python
+wall_min = m.get("wall_minutes") or 0.1                       # ① 造一个没到过的下限
+eval_throughput = round(n_eval / wall_min, 2)                 # ① 喂进吞吐
+valid_attempt_ratio = ... if n_results else 1.0               # ② 没测到印成「最好」
+token_factor_yield = ... if output_k > 0 else 0.0             # ③ 没测到印成「零产出」
+compute_util = round(min(1.0, tool_min / wall_min), 3)        # ④ 夹住真值，且名字与量不符
+"cache_hit_rate": m.get("cache_hit_rate") or 0.0              # ⑤ 上游 None 被抹成 0
+```
+
+- **①`or 0.1`**：`compute_run_metrics` 在第 151 行给「事件不足 2 条」的 run 写 `0.0`，落库时被
+  `or` 吃掉换成 `0.1`——于是「没测到耗时」变成「跑了 6 秒钟」，并顺带把 `eval_throughput`
+  的分母钉死在 0.1。306 份里恰好 **33 份**是 `0.1`。
+- **②`else 1.0`**：`valid_attempt_ratio` 的母体是「工具调用次数」。一次都没调工具的 run
+  （25/80）印 **100% 成功**——四件套里唯一朝**好**的方向撒谎的，优先级最高。
+- **③`else 0.0`**：`token_factor_yield` 的母体是 `output_k_tokens`。一个 token 都没产出的 run
+  （25/80）印「每个 100k token 拿到零候选」，读起来像「模型很笨」，其实是「没有产出可计」。
+- **④`min(1.0, ·)`**：这条最毒。`tool_minutes` 是**逐次工具调用的 `elapsed_seconds` 累加**，
+  `wall_minutes` 是**墙钟跨度**；并行工具调用时前者天然大于后者。活算 42/80 大于 1（最高
+  **2.542** = 2.5 倍并行），全部被夹成 `1.0`。于是 `1.0` 在这份语料里同时意味着「刚好用满」
+  和「用超了但被夹住」两种事实——`§70.221` 修的 `max(1, n_eval)` 是「造一个分母」，
+  这里是「砍掉一个分子」的同族病（纪律 252）。
+- **⑤`or 0.0`**：上游 `compute_run_metrics` 两处用 `or 1` / `max(1, input_tokens)` 兜分母
+  （L157 / L438），把「没有 input token」算成命中率 `0%`；`summary` 再 `or 0.0` 二次抹平
+  ⇒ 一个 `None` 经过两次兜底，读侧永远看不到「没测到」。
+
+### 三、修法：母体为 0 一律 `None`，比值不夹，名字与量对齐
+
+**写侧**（`alphaagent/factor/mining/run_metrics.py`）：
+
+1. `wall_min`：`or 0.1` 删掉，`>0` 才取值否则 `None`；`wall_time_minutes` / `eval_throughput`
+   随之 `None`（不再有 `0.1 min` 与「除以 0.1」）。
+2. `valid_attempt_ratio` / `token_factor_yield`：母体为 0 ⇒ `None`。
+3. **`compute_utilization` 换名 `tool_time_ratio` 并去掉 `min(1.0, ·)`**（纪律 253：名字带
+   utilization 就承诺 `[0,1]`，而这个量构造上可以大于 1）。读数含义写进注释：`>1` = 并行。
+4. `cache_hit_rate`：L157 `or 1` → `input_tokens > 0` 才除；L438 `max(1, ·)` 同理；
+   `summary` 里改成**原样透传**。
+5. **母体随读数落盘**（纪律 251）：`summary` 新增 `tool_minutes` / `output_k_tokens` /
+   `n_tool_results` / `n_tool_errors`——从此这 4 个率可以就地复核，不必再读整条轨迹。
+
+**读侧**（三处，全部保留旧键兜底，存量 scorecard 照旧可读）：
+
+- `scripts/benchmark_agent_run.py`：新增 `_TOOL_TIME_KEYS = ("tool_time_ratio", "compute_utilization")`
+  + `_first_num` / `_pct_of_any`，单 run 卡片标签从「算力利用率 (工具执行占比)」改为
+  「工具耗时/墙钟 (>100% = 并行工具调用)」，对比表同一列随之改名；缺值仍印 `N/A`。
+- `scripts/finalize_run.py`：`_bench_subset` 改带 `tool_time_ratio` + 母体三项。
+- `backend/routers/alphaagent.py`：`total_cache_hit_rate` 从「`sum(k * (rate or 0))`」改为
+  `_weighted_cache_hit_rate(rows)`——**只对有读数的 run 加权，分子分母同一批 run**，
+  一个可用的都没有才 `None`。修前那个 `or 0` 看起来无害（`input_k_tokens == 0` 时权重也是 0），
+  实际是把「未知」计成「最差」的一次乘法。
+
+### 四、读数变化与对账边界
+
+- **`scorecard.summary` 会出现 `None`**（前端 `formatMetricVal` / `formatMetricVal` 已把
+  `None` 渲染成 `-`；CLI 印 `N/A` / `—`，全部核对过）。看到 `-` 请读成「这次没测到」，
+  不要读成「零」或「满分」。
+- **`compute_utilization` 从此不再出现在新 `scorecard.json` 里**；存量 306 份只有旧键，
+  读侧按旧键兜底仍能读出，但**它们的 `1.0` 是夹出来的**，不得与新 `tool_time_ratio` 同表比较。
+- **新 run 的 `tool_time_ratio` 会明显大于 1**（这批语料 42/80），这是修正而非异常。
+- 存量 **不回填**：母体三项本来就没落盘，`compute_utilization` 的真值不可反推（要重读整条轨迹
+  的 `elapsed_seconds`）。跨 2026-12-11 的这四个率**不可同表**。
+- 只动报表层，引擎、净值链、任何阈值**未触碰** ⇒ §70.62 四窗基线不用重跑。
+
+**纪律 255**：**文档里写「已修」必须与代码逐条对撞**——把文档里每个「修前字面量」
+（本次是 `or 0.1` / `else 1.0` / `else 0.0` / `min(1.0, ` / `or 0.0`）拿去 grep 一遍代码，
+**命中即文档在撒谎**。`§70.221` 处置第 5 条就是在这一步被抓住的：清单写了、代码没动、
+测试也没写，于是四个率继续按老样子落盘 306 份。写「已修」时同时写「回归测试文件名 +
+项数」，否则无法对撞。
+
+**复现**：`testtmp/ml_summary_rates.py`（306 份四个率的分布 + `wall_time_minutes` 的 `0.1`
+计数）、`testtmp/ml_live.py`（抽 80 个 run 活算，逐 run 打印机 `compute_utilization` 真值与
+落盘值、母体是否为空的三个计数）。
+**回归**：`tests/test_summary_rate_mother_population.py`（**8 项**：母体全空 ⇒ 四个率全
+`None`、旧键与 `0.1`/`1.0` 两个假读数都不出现、母体随读数落盘、缓存命中真的 0 仍是 `0.0`、
+无 input token ⇒ `cache_hit_rate is None`、墙钟 1 分钟 / 工具 2 分钟 ⇒ `tool_time_ratio == 2.0`
+不被夹、正常 run 四个率都给出数字、`valid_attempt_ratio` 与 `tool_error_rate` 同母体）；
+`tests/test_benchmark_agent_compare.py`（新增 1 项：存量旧键 `compute_utilization` 仍读出
+`100.0%`，标签改动后的 `N/A (并行工具调用)` 渲染）；连同 `tests/test_run_scorecard.py`（41）/
+`test_finalize_run.py` / `test_funnel_headline_source.py` / `test_funnel_rate_single_definition.py`（10）/
+`test_ablation_contract_passthrough.py`（13）/ `test_bench_metric_readability.py`（69）/
+`test_alphaagent_metrics.py` 共 **129 项**全绿，全仓 `pytest tests` **exit 0**。
