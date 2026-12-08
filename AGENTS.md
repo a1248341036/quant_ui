@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **233 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **234 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（27.7k 行，§1–§70.189）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（27.9k 行，§1–§70.190）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -273,6 +273,19 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   研究口径 `plugins.topn_portfolio` 拿不到 train 窗口 ⇒ 标 `in_sample_ic` 并回传 `direction_ic`，
   调用方可传 `params["direction"]` 显式覆盖（标 `override`）；**改它的默认值要单独 A/B**。
   回归 `tests/test_gate_direction_source.py` / `tests/test_topn_portfolio_direction.py`。
+- **读十分位口径的「年化超额」前（§70.190，缺陷 KS）**：`quantile_portfolio_metrics`
+  `direction=None` 时用**被评估窗口自己**的全样本 RankIC 符号挑方向 ⇒ `top_group_*` 实际是
+  `max(Q10,Q1)`、`long_side` 随之变。存量 1,755 条带 `rank_ic`+年化超额的记录里
+  **467 条（26.6%）站在反向那一边**（均值 +7.10% vs +15.03%），而 `direction` / `*_source`
+  落库 **0 条** ⇒ 那 26.6% 事后不可识别。现在三个键随读数返回并落库：
+  `direction_source`（`in_sample_ic` / `override`）、`direction_ric`、`direction_ric_days`，
+  全部 6 个返回分支都带；`_flatten_backtest_metrics` 搬到
+  `excess_annual_quantile_direction_*`，且**只当**规范键来自 `quantile_top_group` 时才写
+  `annualized_excess_return_direction_source`（纪律 89）。**默认值一字未改**
+  （改它=改口径，要单独 A/B）；需要诚实样本外方向请传 `direction=sign(train 段 RankIC)`
+  （与 KR 同一把尺，标 `override`）。**新增指标键要过两道门**——`_flatten` 造键 +
+  `_compact_metrics` 白名单（浮点白名单 / 字符串透传），只改前者则「代码绿、库里 0 条」。
+  回归 `tests/test_quantile_direction_source.py`（12 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

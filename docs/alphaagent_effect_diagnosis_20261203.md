@@ -27727,3 +27727,107 @@ sign(train)  != sign(val):   0/152
 - `tests/test_topn_portfolio_direction.py`（4 项）：正/负 in-sample 符号与 `direction_ic`
   同号 / 显式 `direction` 覆盖后标 `override` 且 `direction_ic` 为空 /
   成功返回字典也必须含三键（AST）。
+
+
+## §70.190 十分位口径的「建仓方向」是拿被评估窗口自己挑的，而这条信息一个字都没落库（缺陷 KS，2026-12-09 已修）
+
+`quantile_portfolio_metrics(direction=None)` 在**算出读数之后**用同一窗口的全样本截面 RankIC
+符号决定方向：
+
+```python
+ric_vals = daily_ric.to_numpy(...)                       # 本窗口逐日 RankIC
+direction = 1 if len(ric_vals) == 0 or mean(ric_vals) >= 0 else -1
+...
+"long_side": f"Q{n_groups}" if direction >= 0 else "Q1",
+```
+
+而 `plugins.quantile_portfolio` 只在调用方显式给 `params["direction"]` 时才传方向，研究模式
+（`submit.py` 的 `reported["quantile_portfolio"]`、评估引擎的插件输出）**一律 `direction=None`**
+⇒ **每一条十分位读数的「多头边」都是样本内自适应挑出来的**：`top_group_*` 报告的是
+`max(Q10, Q1)`，方向变了 `long_side` 也跟着变，但**方向本身既没返回、也没落库**。
+
+这与 KR（§70.189）同族，但更隐蔽：KR 是「裁决输入取自被裁决窗口」，KS 是「**报告口径**取自被
+评估窗口」——读者看到的是一个数字，看不到这个数字站在哪一边。
+
+### 一、存量的量化取证（真实库 68,584 行）
+
+`artifacts/_tmp/probe_ks_scale.py` 扫 `memory_entries.metrics_json`：
+
+| 量 | 结果 |
+|---|---|
+| 同时有 `rank_ic` 与年化超额的记录 | **1,755** |
+| `direction` 字段落库 | **0** |
+| `*_direction_source` 字段落库 | **0** |
+| `rank_ic < 0`（即 top_group 实际是 **Q1**） | n=**467**（**26.6%**），均值 **+7.10%**、中位 **+2.01%**、p10 −9.23%、p90 +15.74% |
+| `rank_ic >= 0`（top_group 是 Q10） | n=**1288**，均值 **+15.03%**、中位 **+4.53%**、p10 −9.42%、p90 +21.08% |
+
+⇒ **存量的十分位年化超额读数里，每 4 条就有 1 条是「反向那一边」的数**，而两侧的中位差
+**+2.52pp**、均值差 **7.93pp** 说明这不是无偏噪声：负 IC 组的超额系统性更低，与「按符号翻转后
+读数被 `max(Q10,Q1)` 抬了一档」一致。DH（§70.111）已经把「研究总结的年化超额」这一列的胜者
+固定为 `quantile_top_group`，于是这 26.6% 的翻转读数**直接进过研究总结**，且
+**方向标签缺失 ⇒ 事后不可识别、不可换算**。
+
+### 二、处置：标来源，不动读数（纪律 90）
+
+改默认（比如恒取 Q10，或改用 train 段符号）**会改掉每一条十分位读数**，那是口径变更，必须
+单独 A/B；而本次的正解是**让来源随读数返回**：
+
+`metrics/portfolio.py::quantile_portfolio_metrics` 现在在方向选定处同时生成三个键，
+并**展开进全部 6 个返回分支**（成功 / `insufficient_data` / 分箱塌缩两处 / `depth_only` 两处）：
+
+| 键 | 含义 |
+|---|---|
+| `direction_source` | `in_sample_ic`（按本窗口 RankIC 挑，研究模式默认） / `override`（调用方显式传 `direction`） |
+| `direction_ric` | 挑方向用的**那个**全样本 RankIC 均值（`override` 时也照算，便于对账） |
+| `direction_ric_days` | 参与判别的天数；为 0 时表示方向是兜底正号（没有判别信息） |
+
+`long_side` 本来就有（`Q{n_groups}` / `Q1`），现在它与 `direction_source` 一起构成
+「这条读数站哪一边 + 凭什么站那边」的完整披露。
+
+落库侧两处缺一不可（第一版只做了前者，`_check` 之后才发现库里仍然是 0 条）：
+
+1. `memory/schema.py::_flatten_backtest_metrics` 新增块 **⑤ 方向来源跟着读数走**：把
+   `quantile_portfolio` 的 `direction_source` / `direction_ric` / `direction_ric_days` 搬到
+   `excess_annual_quantile_direction_*`；并且**只当**规范键
+   `annualized_excess_return_source == quantile_top_group` 时才写
+   `annualized_excess_return_direction_source`（规范键落在 `engine_gate` / `topn_portfolio`
+   档时不挂十分位的来源，纪律 89「同名量必须同源」）。
+2. `memory/schema.py::_compact_metrics` 的白名单：`_safe_float` 只放行白名单里的浮点键、
+   字符串要走单独的透传循环 ⇒ 不补白名单的话，`_flatten` 里加的三个键**到库门口就被滤掉**，
+   表现为「代码里有、库里没有」。这一条是本次的第二次修复。
+
+### 三、为什么不动默认值
+
+- 改默认 = 改口径：存量 1,755 条读数全部作废、§70.62 基线要重跑，而**收益只是让一个本来
+  就不可裁决的量换个符号**（z 判不动，§70.59 已证 σ 结构决定了这一点）。
+- 真解在**调用方**：需要诚实样本外方向的下游应传 `direction=sign(train 段 RankIC)`
+  （与 KR 同一把尺），本次的 `override` 通道就是给它留的入口，`direction_source="override"`
+  会在读数里留痕。
+- 研究模式拿不到 train 窗口 ⇒ `in_sample_ic` 是**结构性**的，不是疏忽；把它标出来比假装
+  它不存在好——「这是一个样本内自适应的数」本身就是研究口径的一部分。
+
+### 四、影响面
+
+**零净值影响、零默认读数变化**：本节只新增返回值键与落库键，`direction` 的计算逻辑一字未改
+⇒ **§70.62 四窗基线不用重跑**，KR 的休眠证明（152 条候选 `sign(pooled)==sign(train)==sign(val)`
+0 处不一致）同样适用于本节。存量 68,584 行的方向**不可回填**（`rank_ic` 只在部分记录里，
+且阈值/成本口径与当时不一致），只能重跑。
+
+### 五、两条新纪律
+
+**194 样本内自适应选择必须带标签。** 凡是「按被评估窗口自己挑方向 / 挑参数 / 挑切点」的量，
+返回值必须自报：①选择是什么（`direction` / `long_side`）；②用什么统计量挑的（`direction_ric`）；
+③判别的样本量（`direction_ric_days`）。缺任一项，这条读数就**不可解释也不可对账**——它与
+「参数固定」的读数是同一个字段名，混在表里会直接得出错误结论（本节的 26.6% 就是）。
+
+**195 新增指标键要过两道门，不是一道。** `_flatten_backtest_metrics` 造键只是第一道；
+`_compact_metrics` 的浮点白名单 / 字符串透传是第二道。只改第一道，代码与单测都绿，
+**数据库里仍然是 0 条**——验收必须回读一次真实落库结果（`probe_ks_scale.py` 那种扫描），
+不能只看函数返回值。
+
+回归 `tests/test_quantile_direction_source.py`（12 项）：`in_sample_ic` 标注 / 负向时
+`long_side==Q1` / `override` 覆盖且标 `override` / `direction_ric` 符号与 `direction` 一致
+（±1 两档）/ `insufficient_data`、分箱塌缩、`depth_only` 三个分支都带三键 / 公开包装转发
+`direction` / **AST 守卫「实现里每个返回字典都展开 `_direction_keys`」**（只走本函数体、不进
+嵌套函数）/ 落库侧 `_flatten` + `_compact` 双门都在 / 规范键落 `engine_gate` 档时不挂十分位
+方向来源。
