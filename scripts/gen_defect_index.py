@@ -30,6 +30,11 @@ OUT = Path("docs/alphaagent_defect_index.md")
 _ROW = re.compile(r"^\|\s*(?:\*\*)?([A-Z]{2})(?:（新）)?(?:\*\*)?\s*\|(.+)$")
 # 行内引用：缺陷 XX
 _INLINE = re.compile(r"缺陷\s*([A-Z]{2})")
+# 标题里的状态注记：`…（缺陷 KW，2026-12-09 已修）`。
+# 只在**没有表格状态列**时兜底用 —— 缺陷 KW/KU/KV 一族全部只有标题注记，
+# 修前索引的「最终状态」列对它们一律显示「—」，读起来像「还没处置」。
+# 形状严格钉成「，YYYY-MM-DD 已修」，避免把正文里的任意叙述当状态。
+_HDR_STATUS = re.compile(r"缺陷\s*[A-Z]{2}[、，,]\s*(20\d{2}-\d{2}-\d{2})\s*(已修|已结案)")
 # 复核清单问题里的圈号（顺序即提问顺序）
 _MARK = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖"
 # 「§36.7 清单第 N 问」/「§36.7 新增第 X 问」这类小节标题
@@ -146,6 +151,12 @@ def parse_questions(lines: list[str]) -> list[tuple[str, str]]:
     return sorted(found.items(), key=lambda kv: _MARK.index(kv[0]))
 
 
+def _hdr_status(raw: str) -> str:
+    """标题里的状态注记 → 状态列文本（`2026-12-09 已修`）。找不到就空串。"""
+    m = _HDR_STATUS.search(raw)
+    return f"{m.group(1)} {m.group(2)}" if m else ""
+
+
 def parse_defects(lines: list[str]) -> dict[str, list[dict]]:
     """抽取全部缺陷编号，返回 {编号: [记录...]}，记录按行号排序。
 
@@ -184,7 +195,8 @@ def parse_defects(lines: list[str]) -> dict[str, list[dict]]:
                     {
                         "line": lineno,
                         "desc": _clean(raw)[:160],
-                        "status": "",
+                        # 标题上的「，YYYY-MM-DD 已修」注记就是状态（表格状态列优先）
+                        "status": _hdr_status(raw),
                         "cols_n": 0,
                     }
                 )
@@ -233,6 +245,8 @@ def _desc_of(code: str, raw: str) -> str:
             s = re.sub(r"[（(]\s*[、，,]\s*", "（", s)
             s = re.sub(r"[、，,]\s*[）)]", "）", s)
             s = re.sub(r"[（(]\s*[）)]\s*$", "", s).strip()
+    # 状态注记已经进了「最终状态」列（`_hdr_status`），描述里不再重复一遍日期
+    s = re.sub(r"[（(]\s*20\d{2}-\d{2}-\d{2}\s*已(?:修|结案)\s*[）)]\s*$", "", s).strip()
     return s.strip()
 
 

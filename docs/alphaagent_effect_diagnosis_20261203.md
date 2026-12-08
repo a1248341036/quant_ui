@@ -28159,3 +28159,107 @@ KU 的教训是「落库了但读侧不显示」；KV 的教训是**范围没按
 `_flatten` 补年化方向 / 两列各跟自己的胜出来源（纪律 89/91）/ 无登记档时留空 /
 `_portfolio_view` 回传年化方向 + 顶层扁平副本 / **扁平形状记录能读到方向**（KU 哑弹）/
 `_compact_metrics` 两键都活过白名单与字符串门。
+## §70.194 优先级最高的那一档「从来没被读到过」——引擎腿的键名没人生产（缺陷 KW，2026-12-09 已修）
+
+### 一、症状：三把尺子只接上两把
+
+`EXCESS_CALIBERS` / `RETURN_CALIBERS` 的行序 = 优先级，**第一行就是 `engine_gate`**
+（交付门禁 / 实盘名单那一把尺子，唯一的净值口径）。而 `_flatten_backtest_metrics`
+取引擎腿的方式是：
+
+```python
+eb = profile_metrics.get("engine_backtest")   # 修前
+```
+
+**全仓没有任何 `@metric("engine_backtest")` 插件**——`memory/` 的 metric 插件注册表里
+只有 `cross_sectional_core` / `size_neutral_decay` / `monthly_robustness` / `mls_fmb` /
+`ic_series_diagnostics` / `long_short_portfolio` / `topn_portfolio` / `quantile_portfolio` /
+`state_conditional_ic` / `industry_*`，`engine_backtest` 不在其中。提交路径写的键名是
+**`engine_gate`**：
+
+| 位置 | 写的是什么 | 形状 |
+|---|---|---|
+| `submit.py::_eg_metrics_patch` | `metrics["engine_gate"] = dict(_eg)` | `metrics` 下的**嵌套 dict** |
+| `submit.py::enriched_metrics` | `enriched_metrics["engine_gate"] = eb["metrics"]` | 同上（正式库入库前） |
+| `submit.py:1256` | `payload["engine_backtest"] = engine_gate_result` | **payload 顶层**（与 `metrics` 平级） |
+| `ingestion.record_tool_result` | 交给 `_flatten` 的是 `result["metrics"]` | 够不到那个顶层键 |
+
+⇒ `eb` 恒为 `{}`，`eb_m` 恒为 `{}`。后果三条，全在**读数层**：
+
+1. `excess_annual_engine_gate` / `annualized_return_engine_gate` **永远是空键**——登记表第一档形同虚设；
+2. 规范键只能落到 `topn_portfolio` / `quantile_top_group`，而 `_compact_metrics` 的
+   白名单把嵌套 dict 过滤掉 ⇒ **库内 68,584 条记录里 `engine_gate` 嵌套键 0 条、
+   `*_engine_gate` 扁平键 0 条**（`excess_annual` 扁平键同样 0 条），读数来源之谜不是
+   存量数据问题，是**这条腿从来没工作过**；
+3. 修前 `excess_annual_engine_gate` 还有一个「兜底」：
+
+```python
+_pick(flat.get("excess_annual"), eb_m.get("excess_annual"), ...)
+```
+
+   `flat["excess_annual"]` 是**门禁之前**（stage_one 合并窗口）的读数，却挂着
+   `engine_gate` 标签 ⇒ **同名量不同源**（纪律 89）。库内 `excess_annual` 扁平键实测
+   **0 条** ⇒ 这个兜底从未产出过读数，只是把一条错误的对应关系写在代码里。
+
+同一循环里还有第三类不一致（`③` 派生指标块）：`sharpe` 与 `max_drawdown` 都带
+`eb_m` 腿，夹在中间的 `excess_sharpe` **没有** ⇒ 三列口径互不一致，且全都没有来源标签：
+
+| 列 | 库内有值 | 带来源标签 |
+|---|---|---|
+| `sharpe` | 1,808 | **0** |
+| `excess_sharpe` | 1,805 | **0** |
+| `max_drawdown` | 1,817 | **0** |
+
+「夏普 1.9」既可能是十分位组内毛口径、也可能是可交易净值口径，跨记录一比就错。
+
+### 二、修复：认对键名 + 只认真引擎 + 三列补来源
+
+**写侧**（`alphaagent/factor/mining/memory/schema.py`）：
+
+1. 引擎腿按 `("engine_gate", "engine_backtest")` 顺序解析，且允许从
+   `profile_metrics` 与 `metrics` 两处取（ingestion 的 `summary` 分支两者不同源）；
+   `engine_backtest` 保留作后备，历史 payload 与旧单测的旧形状仍然认。
+2. `excess_annual_engine_gate` **只认引擎腿**（`eb_m["excess_annual"]` →
+   `eb_m["annualized_excess_return"]`），删掉 pre-gate 的 `flat["excess_annual"]` 兜底
+   （纪律 89；实测 0 条覆盖损失）。
+3. `③` 派生指标块改成「腿 + 标签」四列清点（纪律 196/199）：`sharpe` / `excess_sharpe` /
+   `max_drawdown` / `daily_overlap` 各三条腿，用新增的 `_pick_labelled` 同时返回
+   **胜出的值**与**胜出的标签**；`excess_sharpe` 补上引擎腿（漏列补齐）。
+   **挑选顺序一字未动**（qp → tp → eb）——只让读数带来源，不擅改读数（纪律 90）。
+4. `_compact_metrics` 两道门同时补（纪律 195）：`sharpe_source` / `excess_sharpe_source` /
+   `max_drawdown_source` / `daily_overlap_source` 进字符串透传；只改 `_flatten` 一个门的
+   结果是「代码绿、库里 0 条」（纪律 198）。
+
+**测试夹具的一处订正**：`test_portfolio_direction_view` / `test_quantile_direction_source` /
+`test_long_group_direction_source` 里有 7 处用**扁平 `excess_annual`** 构造「引擎那一档」，
+那正是本条缺陷的形状（靠兜底冒充）⇒ 全部改成 `{"engine_gate": {"excess_annual": ...}}`，
+与生产同源。这不是「为了让测试变绿而改测试」，而是把夹具从「不存在的形状」搬到「生产的形状」。
+
+### 三、边界：默认口径一个字没改
+
+| 项 | 结果 |
+|---|---|
+| 挑选顺序 / 任何默认值 | **未改**（qp → tp → eb 原样，纪律 90） |
+| 已有读数的取值 | **未改**（只有「原本恒为空」的引擎腿开始有值） |
+| `§70.62` 四窗基线 | **不用重跑**（四窗走 `run_backtest` 直读门禁 metrics，不经 `_flatten`） |
+| 存量 68,584 条 | **不可回填**（嵌套 `engine_gate` 从未落进 `metrics_json`） |
+| 未来记录的**唯一行为变化** | 规范键会按登记表落到 `engine_gate` 那一档（这才是 DH 写下的意图） |
+
+### 四、纪律 200
+
+**200 「登记表第一行」必须有一条端到端证据链——键名、生产者、落库键、读侧消费面四段
+全对上，才算这道优先级真的存在；只有表格顺序等于空头支票。**
+
+`EXCESS_CALIBERS` 的第一档从 DH（§70.116）写下那天起就是 `engine_gate`，一年多里
+`grep engine_backtest` 处处有它（submit 的 payload、单测的夹具、`_flatten` 的
+`eb = profile_metrics.get(...)`），看起来处处对上，**唯独没有任何生产者把门禁指标放进
+那个键**。判据形状：优先级表的每一行都要能回答「谁写这个键」——答不出来就是死行；
+这次三条死行（超额/年化/超额夏普）全部伪装成「代码里有」，因为**夹具照抄了 `_flatten`
+的期望形状而不是生产者的真实形状**（同一个错误被单测固化了一年多）。
+**顺带记一条 201**：`excess_annual` 这类「上游 patch 名」不得当口径键用——它表达的是
+「哪个阶段算的」，不是「哪把尺子量的」，两者一旦混用，来源标签就是假的。
+
+回归 `tests/test_memory_engine_leg_caliber.py`（**15 项**）：`engine_gate` 生产形状可读 /
+`engine_backtest` 后备仍认 / 两键并存时认生产键 / `metrics` 分支可读 / pre-gate 值不再
+冒充门禁 / 引擎腿两种键名 / 四列来源标签随胜出腿走 / `excess_sharpe` 的引擎腿 /
+0.0 不是缺值 / payload 值只标 `payload` / 全缺不留假标签 / 四键活过 `_compact_metrics`。

@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **237 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **238 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.2k 行，§1–§70.193）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.3k 行，§1–§70.194）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -333,6 +333,29 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   补任何方向/口径标签前先数「有几张登记表共用同一批来源路径」（`EXCESS_CALIBERS` 与
   `RETURN_CALIBERS` 是两张），有两张就必须循环两列。
   回归 `tests/test_portfolio_direction_view.py`（9 → **15 项**）。
+- **优先级最高的那一档「从来没被读到过」：引擎腿的键名没人生产（§70.194，缺陷 KW）**：
+  `_flatten_backtest_metrics` 取引擎腿找的是 `profile_metrics["engine_backtest"]`，而**全仓没有
+  这个键的生产者**——提交路径写的是 `metrics["engine_gate"]`（`submit._eg_metrics_patch` /
+  `enriched_metrics["engine_gate"]`），`engine_backtest` 只作为 **payload 顶层**存在，而
+  `ingestion` 交进去的是 `result["metrics"]` ⇒ `eb_m` 恒空。后果：`excess_annual_engine_gate` /
+  `annualized_return_engine_gate` **永远缺**（库内 68,584 条实测 `*_engine_gate` 扁平键 **0 条**、
+  嵌套 `engine_gate` **0 条**），`EXCESS_CALIBERS`/`RETURN_CALIBERS` 第一优先级形同虚设，规范键
+  只能落到 topn/quantile；且修前 `excess_annual_engine_gate` 还拿**门禁之前**的 `flat["excess_annual"]`
+  顶包却挂 `engine_gate` 标签（纪律 89；该扁平键实测 **0 条**，删掉零覆盖损失）。
+  **`③` 派生块第三处不一致**：`sharpe`/`max_drawdown` 有引擎腿、夹在中间的 `excess_sharpe` 没有，
+  且三列**全无来源标签**（库内 1,808/1,805/1,817 条、带标签 0 条）。**处置**：引擎腿按
+  `("engine_gate","engine_backtest")` 解析（`profile_metrics` 与 `metrics` 两处都试，旧形状兼容）；
+  `excess_annual_engine_gate` 只认引擎腿；新增 `_pick_labelled`，四列（`sharpe`/`excess_sharpe`/
+  `max_drawdown`/`daily_overlap`）改成「腿+标签」清点、`excess_sharpe` 补引擎腿、
+  `_compact_metrics` 字符串门补四个 `*_source`。**挑选顺序与任何默认值一字未改**（纪律 90）
+  ⇒ §70.62 基线不用重跑，存量不可回填；**唯一行为变化**是未来记录的规范键会按登记表落到
+  `engine_gate`（这才是 DH 写下的意图）。**纪律 200**：登记表的第一行必须有「键名—生产者—
+  落库键—读侧」四段证据链，只有表格顺序等于空头支票（这次三条死行被单测夹具照抄
+  `_flatten` 的期望形状固化了：夹具用了 7 处并不存在的扁平 `excess_annual` 形状，已一并订正）。
+  回归 `tests/test_memory_engine_leg_caliber.py`（15 项）。
+  顺带修 **`scripts/gen_defect_index.py` 的状态列**：标题里的「，YYYY-MM-DD 已修」注记此前不进
+  「最终状态」，`KQ~KW` 一族全显示 `—`（读起来像未处置）⇒ 新增 `_HDR_STATUS` 兜底（表格状态列
+  仍优先），描述里不再重复日期。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /
