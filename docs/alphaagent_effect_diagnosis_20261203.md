@@ -27952,7 +27952,7 @@ KR 修 gate、KS 修十分位，都是撞见一处修一处，于是第 4 个来
 
 ---
 
-## §70.192 方向标签落库了，读侧一个字都不显示（缺陷 KU）
+## §70.192 方向标签落库了，读侧一个字都不显示（缺陷 KU，2026-12-09 已修）
 
 > 前置：§70.186（KP，方向登记表清点）、§70.189（KR，门禁方向改 train 段 IC）、
 > §70.190（KS，十分位方向三键）、§70.191（KT，毛值十分组方向三键）。
@@ -28074,3 +28074,88 @@ CSV 导出补 `超额方向` 一列。缺键返回 `null` ⇒ 旧记录不显示
 **不借用落败档的方向来源**（纪律 89）/ 缺键留空 / 中间层非 dict 不抛 /
 `_portfolio_view` 回传获胜档方向 + `portfolio_directions` / 方向跟着获胜来源走（纪律 91）/
 未落方向时为 `None` 而非默认标签。
+
+## §70.193 「绝对年化」那一列同样是方向调整量，方向标签一个字都没有（缺陷 KV，2026-12-09 已修）
+
+### 一、症状：四分之一的历史年化读数站在反向那一边
+
+KU（§70.192）把**年化超额**的方向来源接上了读侧，同一份 `caliber` 里紧挨着的
+`annualized_return`（年化收益）却仍然只有一个口径标签 `annualized_return_source`，
+没有任何方向信息。而这个量**天生就是方向调整量**：`RETURN_CALIBERS` 的三档
+（`annualized_return_engine_gate` / `annualized_return_topn_portfolio` /
+`annualized_return_quantile_top_group`）拿的都是「选中的那一侧」收益 ——
+`direction = -1` 时那一侧是最低分组 / Q1，「组合年化 +30%」说的不是高分侧。
+
+库内实测（`research_memory.db`，只读）：
+
+| 项 | 数量 |
+|---|---|
+| 带 `annualized_return`（规范键）的记录 | **1,817** |
+| 其中带 `rank_ic`、可反推方向的 | **1,755** |
+| 其中 `rank_ic < 0` ⇒ 读数属反向侧 | **467（25.7%）** |
+| 带任一 `*_direction_source` 键的 | **0** |
+
+⇒ 这不是「少一个好看的标签」，而是**四分之一的读数主语搞反了**：把它读成「打分高的那批票
+赚了 30%」在 467 条记录上是相反的结论。且它与超额那一列**同源**——同一侧的收益，
+两列只差一个基准，一列有方向、一列没有，完全是补齐顺序的产物（KR→gate、KS→十分位、
+KT→毛值，三次都只补了超额那一份）。
+
+### 二、修复：写侧通用化 + 读侧镜像 + 三个消费面
+
+**写侧**（`memory/constants.py` / `memory/schema.py`）：
+
+1. `constants.py` 在 `CANONICAL_DIRECTION_*` 之后新增
+   `RETURN_DIRECTION_SOURCE_KEY = "annualized_return_direction_source"` 与
+   `RETURN_DIRECTION_IC_KEY = "annualized_return_direction_ic"`，并写明「绝对年化那一列
+   同样是方向调整量、存量 467 条反向」的依据。
+2. `_flatten_backtest_metrics` 的 ⑥b 块从「只处理超额」改成**两列同一个循环**：按
+   `DIRECTION_CALIBERS` 登记表（纪律 196，不手挑）逐档比对「这一列**选中的来源**是哪一档」，
+   命中后取该档的方向路径 —— 超额走 `CANONICAL_DIRECTION_*`、年化走 `RETURN_DIRECTION_*`。
+   两列**各跟自己的胜出来源走**（纪律 89/91）：年化可能来自 `topn_portfolio`、超额来自
+   `engine_gate`，方向标签必须分别是 `in_sample_ic` / `train_ic`。
+3. `_compact_metrics` 两道门同时补（纪律 195）：浮点白名单加 `RETURN_DIRECTION_IC_KEY`、
+   字符串透传元组加 `RETURN_DIRECTION_SOURCE_KEY`。
+
+**读侧**（`backend/alphaagent_service.py`）：
+
+4. `_portfolio_view` 加年化侧的镜像解析：`annualized_return_source` → 登记表方向 →
+   `caliber["annualized_return_direction_source"/"_direction_ic"]`，并随
+   `return {**caliber 扁平}` 一起到达前端/导出。
+5. **顺带修掉 KU 的一个哑弹**：KU 的兜底读的是 `annotated`（`_annotated_portfolio_calibers`
+   返回的是**只含登记表键的新 dict**），所以库里的扁平方向键（`annualized_excess_return_
+   direction_source`）其实读不到——用真实记录实测 KU 路径 400 条全部 `0` 命中。现改为读
+   `metrics`，两列都加了 `_flat_text` 兜底，并补一条回归钉住扁平形状。
+
+**前端/导出（三个消费面，纪律 198）**：
+
+6. `FactorLibrary.vue`：年化列加方向小标签（复用 `metricDirection(metrics,
+   'annualized_return')`），CSV 补 `组合年化方向` 列；
+7. `ResearchSummary.vue`：年化列加方向标签，导出补 `年化收益方向`（并把 KU 漏掉的研究总结
+   `年化超额方向` 一起补上——同一张表两列都缺，只补一列等于半交付）；
+8. 缺键仍返回 `null` ⇒ 旧记录不显示、不猜。
+
+### 三、边界：读数一个字没改
+
+| 项 | 结果 |
+|---|---|
+| 任何读数 / `_source` / 默认方向 | **未改**（`in_sample_ic` 仍是各档默认，纪律 90） |
+| `§70.62` 四窗基线 | **不用重跑**（纯标签，不参与任何计算） |
+| 存量 1,817 条 | 仍不可回填（窗口 IC 没落库），只是新记录从此可自证方向 |
+| 真实记录回读 | 400 条抽样：超额/年化方向命中 **0/0**（与「存量 0 条带键」一致，不伪造） |
+
+### 四、纪律 199
+
+**199 同一个量的「另一列」不会自己继承标签——凡补一列的方向/口径标签，先把同源的
+兄弟列按登记表清点一遍（这次是「年化超额」补完忘了「绝对年化」，四条腿同源、只补了三条）。**
+
+KU 的教训是「落库了但读侧不显示」；KV 的教训是**范围没按登记表清点**：`EXCESS_CALIBERS`
+与 `RETURN_CALIBERS` 是两张并列的登记表（三档一档之差），`DIRECTION_CALIBERS` 也只写了超额
+那一张 —— 缺陷编号是按「谁先被想起」补的，于是同一个方向标签在超额上补全、在年化上一个
+字都没有，而两者取的是**同一侧**收益。
+**验收形状**：补任何一个方向/口径标签之前，先数「有几张登记表共用同一批来源路径」
+（这次是 `EXCESS_CALIBERS` 与 `RETURN_CALIBERS`）；有两张就必须循环两列，不许写成单列。
+
+回归 `tests/test_portfolio_direction_view.py`（原 9 项 → **15 项**）：新增
+`_flatten` 补年化方向 / 两列各跟自己的胜出来源（纪律 89/91）/ 无登记档时留空 /
+`_portfolio_view` 回传年化方向 + 顶层扁平副本 / **扁平形状记录能读到方向**（KU 哑弹）/
+`_compact_metrics` 两键都活过白名单与字符串门。

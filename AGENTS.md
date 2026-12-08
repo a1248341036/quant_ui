@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **236 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **237 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.1k 行，§1–§70.192）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.2k 行，§1–§70.193）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -317,6 +317,22 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   不可回填（窗口 IC 没落库）。**纪律 198**：「写进库」≠「能被读到」——新增落库键必须点名读侧的
   三个消费面（DB 扁平键 / API 视图字段 / 前端与导出列）并逐个 grep 到命中，**只一处命中 = 半交付**。
   回归 `tests/test_portfolio_direction_view.py`（9 项）。
+- **「绝对年化」那一列同样是方向调整量，方向标签一个字都没有（§70.193，缺陷 KV）**：KU 只接了
+  超额那一列，紧挨着的 `annualized_return` 仍只有口径标签。而 `RETURN_CALIBERS` 三档拿的都是
+  「**选中的那一侧**」收益 ⇒ `direction=-1` 时「组合年化 +30%」说的是最低分组/Q1。库内实测：
+  带 `annualized_return` 的 **1,817** 条里 **1,755** 条有 `rank_ic`，其中 **467 条（25.7%）为负**
+  ＝读数属反向侧，而带方向键的 **0 条**。**处置**：`constants.py` 新增
+  `RETURN_DIRECTION_SOURCE_KEY` / `RETURN_DIRECTION_IC_KEY`；`_flatten` 块⑥b 从「只处理超额」
+  改成**两列同一个循环**（按 `DIRECTION_CALIBERS` 登记表，两列**各跟自己的胜出来源**走，
+  纪律 89/91）；`_compact_metrics` 两道门同时补；`_portfolio_view` 加年化侧镜像解析并进 `caliber`；
+  前端因子库/研究总结各加年化方向标签、CSV 补「组合年化方向」「年化收益方向」两列（顺手把 KU
+  漏掉的研究总结「年化超额方向」补上）。**顺带修 KU 的一个哑弹**：KU 兜底读的是 `annotated`
+  （只含登记表键的新 dict）⇒ 库里**扁平形状**的方向键永远取不到（真实记录 400 条实测 0 命中），
+  现改读 `metrics` + `_flat_text`。**默认值一字未改**（`in_sample_ic` 仍是各档默认）
+  ⇒ §70.62 基线不用重跑；存量不可回填。**纪律 199**：同一个量的「另一列」不会自己继承标签——
+  补任何方向/口径标签前先数「有几张登记表共用同一批来源路径」（`EXCESS_CALIBERS` 与
+  `RETURN_CALIBERS` 是两张），有两张就必须循环两列。
+  回归 `tests/test_portfolio_direction_view.py`（9 → **15 项**）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /
