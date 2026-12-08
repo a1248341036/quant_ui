@@ -30758,3 +30758,108 @@ DSL 子表达式是多行文本（实测中位几百字符、长尾过千），�
 `test_interaction_type_inference.py` / `test_memory_component_ablation_switches.py` /
 `test_reviewer_ablation_packet.py` / `test_bench_metric_readability.py` /
 `test_benchmark_agent_compare.py` / `test_bench_config_identity.py` 共 **225 项**全绿。
+
+## §70.220 三个「率」把「没发生」印成读数，另两个的分子分母根本不是同一母体（缺陷 MJ，2026-12-10 已修）
+
+### 一、现场一：母体为空时印 0% 与 100%
+
+`bench/extended_metrics.py` 的 `process` 块里有两个「率」，兜底都写成了**成功态**：
+
+```python
+post_violation_rate = round(violations / max(1, contradicted_eval_count), 4) if contradicted_eval_count else 0.0
+advisory_follow   = round(1.0 - repeated / max(1, dead_end_advisory_count), 4) if dead_end_advisory_count else 1.0
+```
+
+- `post_contradiction_violation_rate`：一次 `prediction_check.verdict == "contradicted"` 都没发生时写
+  **`0.0`** ⇒ 读起来是「预测对账一条没违约」；
+- `advisory_follow_rate`：一次 `duplicate_known_dead_end` 建议都没发出时写 **`1.0`**
+  ⇒ 读起来是「死路提示 100% 被遵循」。而它在 `compare.METRIC_SPECS` 里是
+  `det: True / higher_is_better: True`，于是这个**凭空造出来的好读数**会直接计进「变好」那一栏。
+
+306 份真实 `scorecard.json` 的分布：`post_contradiction_violation_rate` 有 **`0.0` ×107**、`None` ×44、
+其余 140 个互不相同的值；`advisory_follow_rate` 有 **`1.0` ×124**、`None` ×44、其余 119 个值。
+
+只看到「`0.0` 有 107 份」还不能定罪（`0.0` 也可能是实测零）。定罪靠**把读数与轨迹母体对齐**
+（`testtmp/mj_join.py`，抽 120 个 run，`tool_results` 一律走
+`resolve_tool_result_rows(e, run_path)` 读回来）：
+
+| 读到的值 | 母体（轨迹侧）为空 | 结论 |
+|---|---|---|
+| `post_contradiction_violation_rate == 0.0` | **28 / 28** | 全部是「一条 contradicted 评估都没有」 |
+| `advisory_follow_rate == 1.0` | **31 / 36** | 31 份是伪造的 100%，只有 5 份是「真的全遵循」 |
+
+⇒ **同一个 `1.0` 有两种完全不同的含义**，读表的人无法分辨。
+
+### 二、现场二：两个率的分子与分母不是同一母体（值域破界）
+
+修掉兜底之后，活算立刻暴露出更严重的一层：这两个「率」的**分子与分母单位不同**——
+分母数的是「评估次数」（`contradicted_eval_count` / `dead_end_advisory_count`），
+分子数的是「凡撞上已标记指纹的评估」（`post_contradiction_violations` /
+`repeated_after_dead_end`，其自身 verdict 可以是任意值甚至没有）⇒ 分子可以大于分母，
+比率**破界**。存量实测：
+
+- `post_contradiction_violation_rate = 1.3252`（>1，`bc0090d8255b`）；
+- `advisory_follow_rate = -0.0748`（`1bcda380c469`）与 **`-14.4444`**（`bc0090d8255b`）。
+
+存量里破界只有 3 格（306 份里的 1 + 2），但**活算 60 个 run 立刻出现** `1.7` / `-1.25` / `-0.25`
+——存量那 3 格只是「历史 run 恰好没触发」，不是问题很小。一个「率」既可能 170% 也可能 −1444%，
+说明它从一开始就没有定义好的母体（纪律㉞：分子与分母必须来自同一条序列）。
+
+### 三、现场三：`budget_hit_rate` 是一个二元标记顶着「率」的名字
+
+```python
+"budget_hit_rate": 1.0 if cand_stored > 0 else 0.0
+```
+
+逐 run 只有**一个观测**（存没存下候选），值与 `funnel.candidate_stored > 0` 完全等价，
+却被叫成 rate。306 份实测：`0.0` **262/262**（其余 44 份没有 `cost` 块）——整个语料只有两个
+取值（0 与 1），读起来像「预算触顶率 0%」。全仓 `grep` 只有一个命中（生产者自己），
+`METRIC_SPECS` 里没有它，前端也没有消费者 ⇒ 按 MA/§70.212 的先例**连键一起删**，
+需要二元标记的读者直接看 `funnel.candidate_stored`。
+
+### 四、处置
+
+**写侧**（`alphaagent/factor/mining/bench/extended_metrics.py`）：
+
+1. 缺值三态：`contradicted_n == 0` ⇒ `post_contradiction_violation_rate = None`；
+   `dead_end_advised_n == 0` ⇒ `advisory_follow_rate = None`（纪律 218/221/243/248 同族）。
+2. **计数单位统一降到「表达式」层**（结构指纹去重），分子按构造是分母的子集：
+   - `contradicted_fingerprints` / `repeated_contradicted_fingerprints`；
+   - `dead_end_fingerprints` / `repeated_after_dead_end_fingerprints`；
+   - `post_contradiction_violation_rate = repeated/contradicted`、
+     `advisory_follow_rate = 1 − repeated/advised`，值域由构造保证在 `[0, 1]`。
+3. 母体随读数走：`post_contradiction_contradicted_n` / `post_contradiction_violation_n` /
+   `dead_end_advisory_n` / `repeated_after_dead_end_n`（单位 = 表达式数）。
+4. 删除 `cost.budget_hit_rate`（零消费者 + 名不副实）。
+
+**读侧**不动：`MetricsPanel.formatMetricVal` 对 `null` 已经渲染 `-`，
+`MetricsPanel` 的 `adv_follow` 摘要行也已经是 `!= null` 判断；
+`compare._extract_metric` 对缺值返回 `None`（对比表那一格显示 `—`，而不是 `0%` / `100%`）。
+
+### 五、读数变化与对账边界
+
+- 存量 306 份 **不回填**（轨迹里 `prediction_check` 与 `memory_advisory` 的原始分布虽然在，
+  但「表达式指纹」要重算整条序列，且分母口径已经换了定义）⇒ **跨 2026-12-10 的两个率不可同表**。
+- 行为边界 2026-12-10：`死路提示遵循率` 从此只有「有建议时」才有数；`预测对账违约率` 同理。
+  `compare` 的变好/变坏计数里不再出现伪造的「变好」。
+- 只动报表层，引擎、净值链、任何阈值都**未触碰** ⇒ §70.62 四窗基线不用重跑。
+
+**纪律 251**：**一个「率」必须同时给出母体与计数单位**——只给比率，读表的人无法区分
+「没发生」「发生了且为零」「分母数的是 A、分子数的是 B」三种情形；凡 `*_rate` / `*率`
+落库，必须配 `*_n`（母体）并写明单位（评估次数 / 表达式数 / 轮次数）。
+**纪律 252**：**字段名带 rate/率的量，值域必须由构造保证在 `[0, 1]`**——实测出现
+`1.3252` 与 `-14.4444` 不是数据脏，是分子分母来自两条不同序列；**先看单位再看数值**，
+把 `max(1, 分母)` 当作万能兜底只会把「不可能的值」变成「看起来正常的值」。
+
+**复现**：`testtmp/mj_rates.py`（306 份三分率分布）、`testtmp/mj_join.py 120`（读数 × 母体
+联合分布）、`testtmp/mj_range.py`（值域破界统计）、`testtmp/mj_census2.py 60`（修后活算 vs
+存档对撞）、`testtmp/mj_live.py 8`（逐 run 打印三态）。
+**回归**：`tests/test_process_rate_mother_population.py`（**16 项**：母体为空 ⇒ `None`、
+发生且零违规 ⇒ `0.0` 且母体非零、同指纹重复 ⇒ `1/1`、重复但不带 verdict ⇒ 仍 ≤1、
+死路建议后重复 ⇒ `0.0` 且不为负、三态下值域恒在 `[0,1]`、`budget_hit_rate` 在所有块里都不存在、
+`cost` 真正该有的两个成本率仍在、读侧 `_extract_metric` 拿到 `None`）；
+连同 `tests/test_bench_metric_readability.py`（69）/
+`test_ablation_contract_passthrough.py`（13）/ `test_benchmark_agent_compare.py` /
+`test_bench_config_identity.py` / `test_percentile_convention.py` /
+`test_median_helper_hygiene.py` / `test_admit_caliber_gate.py` /
+`test_caliber_single_source.py` 共 **199 项**全绿。

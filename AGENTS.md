@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **263 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **264 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.8k 行，§1–§70.219）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.9k 行，§1–§70.220）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -399,6 +399,28 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   （`ablation_check` 有没有），不是看 `arguments_raw` 里有没有这个字段（本次正好相反：
   参数 16,584 有、结果 0 有，只看参数会得出「一切正常」）。
   回归 `tests/test_ablation_contract_passthrough.py`（**13 项**）。
+- **三个「率」把「没发生」印成读数，另两个的分子分母根本不是同一母体（§70.220，缺陷 MJ）**：
+  `extended_metrics` 的 `process` 块两处兜底都写成**成功态**——一次
+  `prediction_check.verdict=="contradicted"` 都没有时写 `0.0`（读成「一条没违约」）、
+  一次 `duplicate_known_dead_end` 建议都没发时写 `1.0`（读成「死路提示 100% 被遵循」），
+  而后者在 `METRIC_SPECS` 里是 `det: True / higher_is_better: True` ⇒ 伪造的好读数直接计进
+  「变好」栏。306 份 `scorecard.json`：`0.0`×107、`1.0`×124；抽 120 个 run **把读数与轨迹母体
+  对齐**（`resolve_tool_result_rows`）后 `0.0` 的 **28/28**、`1.0` 的 **31/36** 母体为空
+  ⇒ 同一个 `1.0` 有两种含义。**修掉兜底后暴露出第二层**：分子数「撞上已标记指纹的评估次数」、
+  分母数「评估次数」，两者单位不同 ⇒ 比率破界，存量实测 `1.3252`、`-0.0748`、**`-14.4444`**，
+  活算 60 个 run 立刻出现 `1.7` / `-1.25` / `-0.25`（纪律㉞：分子分母必须同源）。
+  第三个是 `cost.budget_hit_rate`：`1.0 if cand_stored>0 else 0.0`，逐 run 只有一个观测、
+  值与 `funnel.candidate_stored>0` 等价，全语料只有 0/1 两个取值、零消费者（按 §70.212 先例删键）。
+  **处置**：母体为空 ⇒ `None`；**两个计数都降到「表达式」层**（结构指纹去重，分子⊆分母、
+  值域由构造保证在 `[0,1]`）；母体随读数走（`*_contradicted_n` / `*_violation_n` /
+  `dead_end_advisory_n` / `repeated_after_dead_end_n`）；删 `budget_hit_rate`。读侧不动
+  （前端 `null` 已渲染 `-`，`_extract_metric` 缺值返回 `None`）。存量不回填、行为边界
+  2026-12-10 跨界不可同表；只动报表层 ⇒ §70.62 四窗基线不用重跑。
+  **纪律 251**：一个「率」必须同时给出**母体与计数单位**（评估次数 / 表达式数 / 轮次数），
+  否则读表的人分不清「没发生」「发生且为零」「分子分母数的是两样东西」；
+  **纪律 252**：字段名带 rate/率的量，**值域必须由构造保证在 `[0,1]`**——出现 `>1` 或 `<0`
+  不是数据脏，是分子分母来自两条序列，`max(1, 分母)` 只会把不可能的值变成看起来正常的值。
+  回归 `tests/test_process_rate_mother_population.py`（**16 项**）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。
