@@ -167,9 +167,14 @@ def test_same_caliber_when_fee_identical():
 
     # 口径段必须**两侧都在**：`eval_params` 缺一侧就是「口径未知」不是「相同」
     # （缺陷 GL / 纪律 163），所以这里显式带上它。
+    # `thresholds` 同一条纪律的第二个段：两侧都没落盘时 `verdict` 是
+    # `unknown_threshold`（判定线未知），不是 `same_caliber`——本用例问的是
+    # 「费用口径相同 ⇒ 同口径」，判据段必须齐，否则它测的是另一件事。
     def _rep(**kw):
         return {"gate": {"ruler": {"source": "submit"},
                          "eval_params": {"amount_q": 0.2, "top_n": 10},
+                         "thresholds": {"min_excess_annual": 3.0,
+                                        "min_excess_sharpe": 0.5},
                          "fee_caliber": _run(**kw).get("fee_caliber")}}
 
     out = build_diff(_rep(), _rep())

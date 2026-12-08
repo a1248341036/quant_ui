@@ -25909,3 +25909,151 @@ def is_known_universe(name) -> bool: ...    # 归一化后判在不在真源里
 - **两条新纪律**：**82** 凡「名字 → 行为」的映射，**UI 侧的每一份副本都要有对账测试**
   （把前端当第二真源来审，否则它永远在评审盲区）；**83** 结构性重叠必须**随读数返回**
   （`same_as` / `known` / `n_codes` 都在响应里），让页面自己说出「这个选项和那个是一个池」。
+
+## §70.170 模拟盘能建「全部A股」的户，建完每跑必报「未知股票池」（缺陷 JO）
+
+§70.169 把池名的真源收口到 `core.store`，并且给 `Paper.vue` 的股票池下拉补上了
+**全部A股**。那一步只对账了「UI 送出的名字 ⊆ 后端认识的名字」，没对账
+「**这个页面这条链路**，每个能选的名字是不是真的有实现分支」。本节补上那一半，
+度量结果是一条**建得出户、跑不动**的链路。
+
+### 一、复现链（四步，全程无报错）
+
+1. 模拟盘页面股票池选「全部A股」建户 → `POST /api/paper/accounts` 返回 `ok`；
+2. 点「运行」→ `POST /api/paper/run`；
+3. `paper_run` 把账户分进 **normal 分组**（判定是手写字面量
+   `universe not in ("ETF", JQ_UNIVERSE)`）；
+4. normal 分组拿 `codes_map = _stock_codes_by_universe()`，而那个函数**只写死了三个键**：
+
+```python
+out = {
+    TECH_UNIVERSE: services.build_codes(TECH_UNIVERSE, True),
+    "沪深300+中证500+中证1000": services.build_codes(..., True),
+}
+try:
+    out[JQ_UNIVERSE] = _jq_mainboard_codes()     # 全A主板
+except Exception: ...
+return out                                       # ← 没有「全部A股」
+```
+
+`core/paper/rebalance.py` 第一句是 `codes = codes_by_universe.get(acc["universe"])`，
+取到 `None` ⇒ `return {**base, "processed": "error", "message": f"未知股票池: {…}"}`
+（因子腿与事件腿各一份，两处同款）。页面上这条错误落在单账户行里，读起来像
+「今天没成交」，而不是「这个池不存在」。
+
+实测四个股票池在修前代码表里的规模（`exclude_kechuang` 取本节口径，见三）：
+
+| 池名 | `Paper.vue` 里有选项 | 修前代码表 | 修后代码表 |
+|---|---|---|---|
+| 科技TMT | ✅ | 89 | 89 |
+| 全A主板 | ✅ | 3212（`try` 分支） | 3212 |
+| **全部A股** | ✅（§70.169 刚加） | **缺键 ⇒ 该池账户恒 error** | 5249 |
+| 沪深300+中证500+中证1000 | ✅ | 1249 | 1249 |
+
+### 二、为什么是缺陷（不是「补一个 key」就完）
+
+1. **「名字 → 代码表」是全仓第三份副本**。第一份在 `core.store`（池名真源），
+   第二份在 `backend/services/common.build_codes`（实现分支），这一份在模拟盘路由里
+   手写。§70.169 立的纪律 82 说的是「名字→行为的映射，**UI 侧每份副本都要有对账**」，
+   而这份副本在**后端**，于是它躲过了那条对账——因为它长得像「内部实现细节」。
+2. **建户不校验池名**。`account_create` 只挡了「场外基金尚未接入」，其余任意字符串都能
+   建成功。错误延后到每一次运行，且以「单账户 error」而不是「请求失败」的形态出现
+   ——**最像正常业务的一天**：账户名还在、净值还在、只是不再动了。
+3. **分组判定是第四份手写字面量**（`("ETF", JQ_UNIVERSE)` / `== "ETF"` / `== JQ_UNIVERSE`
+   各一份）。加一个池就落进 normal 分组却不在代码表里，正是本节的形态；
+   反过来，谁把代码表补全而忘了分组，新池会被**当成普通股票腿**跑（口径静默变化）。
+4. **顺带查出的第五处**：全A主板账户的代码表来自
+   `sorted(jq_panel["code"].unique())`，而 `_jq_panel()` 的面板是**所有池的并集**
+   ⇒ 该账户的候选域会随「别的池新增了什么」而变化（今天由 `caliber["board"]` 的
+   主板过滤兜住，但那是另一个旋钮在替它兜）。
+
+### 三、修复：代码表由真源派生，分组由代码表派生
+
+`backend/routers/paper.py`：
+
+1. 新增**口径表**（每个池名一个固定的板块开关，附 `assert` 与真源同集合）：
+
+```python
+PAPER_STOCK_EXCLUDE_KECHUANG: dict[str, bool] = {
+    TECH_UNIVERSE: True,        # 存量账户按这个池在跑，改它 = 换池
+    MAINBOARD_UNIVERSE: False,  # 只看 board_of=="main"，剔科创是空操作
+    ALL_A_UNIVERSE: False,      # 取 True 会被剥成主板 3212，与「全A主板」逐位相同
+    WIDE_UNIVERSE: True,        # 存量账户同上
+}
+assert tuple(PAPER_STOCK_EXCLUDE_KECHUANG) == STOCK_UNIVERSE_CHOICES
+```
+
+**为什么「全部A股」必须 `False`**：模拟盘账户表里没有 `exclude_kechuang` 字段，池只能由
+**名字**决定，所以每个名字必须有固定取值；而取 `True` 会让它退化成「全A主板」
+（§70.168 的 `same_as`），那个选项就成了假选项。
+
+2. `_stock_codes_by_universe()` 改为**遍历 `STOCK_UNIVERSE_CHOICES`** 生成，全A主板走
+   进程内缓存的 `_jq_mainboard_codes()`，**逐个池 try/except**（单个池读失败不连坐其它池，
+   原实现只对全A主板做了这件事），未收录的名字打可见告警。
+3. 新增 `_account_universe` / `_is_etf_account` / `_is_mainboard_account` /
+   `_is_stock_universe` 四个小函数，全部走 `normalize_universe`（旧名
+   「全部股票」「科技行业」「场外科技基金」自动归一）。
+4. `paper_run` 的分组改成从代码表派生：`stock_ids` = 在代码表键里且非主板，
+   `etf_ids` / `jq_ids` 由 `_is_*_account` 判；`normal_ids` 改名 `stock_ids`。
+5. `_jq_panel` 路径的池改成 `{JQ_UNIVERSE: _jq_mainboard_codes()}`（不再是面板并集）。
+6. `account_create` 先归一池名，再**在建户时就挡住**不认识的池名：
+   `不支持的股票池: '…'; 可选 [科技TMT, 全A主板, 全部A股, 宽基, ETF]`。
+
+### 四、守卫
+
+`tests/test_paper_universe_map.py`（9 项）：
+
+- **闭合**：代码表键集合 == `STOCK_UNIVERSE_CHOICES`；
+- **非空**：每个池的代码表都非空（`rebalance` 的 `if not codes` 分支不会被命中）；
+- **口径表**：与真源同集合；「全部A股」必须是 `False`（并显式钉住科技TMT/宽基为 `True`，
+  防止有人「顺手统一」把存量账户的池换掉）；
+- **透传**：每个池传给 `build_codes` 的开关 == 口径表的值（防止表里写了不传）；
+- **UI ⊆ 代码表**：直接扫 `Paper.vue` 的 `<option>`，每个股票选项都必须在代码表里有键
+  （这条是本节的钉子，也是 §70.169 那条对账缺的那一半）；
+- **分组完备**：四个股票池 + ETF + 场外基金 一起喂 `paper_run`，四个股票池与 ETF 都必须
+  被某个分组接手，且交出去的 `codes_map` 里必有对应键；场外基金不许进任何分组；
+- **建户挡错误**：乱写的池名 / 旧名「场外基金」都在建户阶段返回 `error`；
+- **旧名归一**：`_account_universe` / `_is_etf_account` / `_is_mainboard_account` 对旧名、
+  带空格的池名、缺字段的账户都给出正确判定。
+
+相邻套件：`test_paper_*`（12 个文件）+ `test_universe_choices_ui` + `test_build_codes_universe`
+全绿；全套件见 §70.171 的说明。
+
+### 五、残余与代价
+
+- **全A主板与全部A股在模拟盘里仍然同池**：`caliber["board"]` 默认 `"main"`
+  （§70.109 的已修默认），任何股票账户建仓前都要过 `boards_mod.filter_codes`，
+  于是 5249 只被削到 3212 只。**这不是本节引入的**：`board` 是账户级旋钮，
+  且 `risk_caliber` 会把「该账户 board vs 回测页默认」逐项打进日志与读数（缺陷 GI/HF）。
+  要真的买科创/创业，得在账户 `risk_config` 里显式 `board="all"`。
+- **normal 路径的面板变大**：并集从 ~3400 只涨到 5249 只（≈2.9M 行 × 11 列）。
+  与回测页自己那份 5249 只面板同量级，属于既有先例；但**账户数多时首次运行会明显变慢**。
+- **`全部A股` 的池在两次 `build_codes` 里可以不同**：`GET /api/backtest/universes`
+  是按请求的 `exclude_kechuang` 算的（默认 `True` ⇒ 3212），模拟盘这张口径表是
+  `False` ⇒ 5249。两者都对自己那条链路正确，但**读数不可互相对照**——这正是纪律 58
+  「双口径收口成常量 + 注释」要防的那种误读，注释已写在这张表上方。
+- **新纪律 84**：池名/枚举这类「名字」的副本，**后端也可能有第二份**——凡
+  `xxx_CODES_BY_UNIVERSE` / `NAME_TO_*` 形状的手写字面量字典，都要有一条
+  「键集合 == 真源」的断言，且**必须建在模块导入期**（越早炸越好，别等到用户点运行）。
+- **新纪律 85**：分组/分派处的字面量（`("ETF", JQ_UNIVERSE)` 这种）要与**数据表的键**
+  同源，否则「表里加了、分派没加」与「分派加了、表里没加」是同一类缺陷的两个方向。
+
+## §70.171 套件里有一条常红测试，等于该守卫一直失效（缺陷 JP）
+
+承 §70.170 的全套件回归：`tests/test_engine_fee_caliber.py::test_same_caliber_when_fee_identical`
+**在 `main`（`6b76eefa`）上就是红的**（已用 `git stash` 单手回滚 `paper.py` 复验，
+与本节的改动无关）。红的原因是**纪律 163 落地后用例没跟上**：
+
+- `scripts/diff_run_caliber.py::verdict` 的现行规则是「两侧都没落 `thresholds` ⇒
+  判 `unknown_threshold`（判定线未知），不是 `same_caliber`」（同一条纪律在
+  `eval_params` / `fee_caliber` 上早就执行过，注释里写着 §70.152）；
+- 而该用例的桩只给了 `ruler.source` / `eval_params` / `fee_caliber`，
+  **没有 `thresholds`** ⇒ 期望 `same_caliber` 必然落空。
+
+修法只有一行级：桩里补上两侧相同的 `thresholds`（`min_excess_annual` / `min_excess_sharpe`），
+它问的「费用口径相同 ⇒ 同口径」才真的是它测的东西。
+
+**为什么这算缺陷而不是「测试写错了」**：这套件是多 agent 共用的回归门，
+**一条常红项会让「全绿」这个信号失效**——后来的人要么习惯性忽略 FAILED 行，
+要么在别的分支上重复排查同一个红点。纪律 86：**常红测试要当缺陷修，不当噪音忍**；
+修法必须是「让用例回到它想测的那件事」，不是把断言改松。

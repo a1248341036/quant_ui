@@ -13,7 +13,9 @@ from backend import services
 from core.data import load_etf_panel
 from core import paper as paper_core
 from core.strategy_pool import resolve_strategy as resolve_pool_strategy
-from core.store import MAINBOARD_UNIVERSE, TECH_UNIVERSE
+from core.store import (ALL_A_UNIVERSE, ETF_UNIVERSE, FUND_UNIVERSE, MAINBOARD_UNIVERSE,
+                        STOCK_UNIVERSE_CHOICES, TECH_UNIVERSE, WIDE_UNIVERSE,
+                        normalize_universe)
 from core import trading_config
 
 
@@ -98,15 +100,67 @@ class RunRequest(BaseModel):
     dry_run: bool = False
 
 
+# 池名 → 是否剔科创/创业（模拟盘代码表的**口径表**，缺陷 JO/documents §70.170）。
+#
+# 为什么不是一律取 `trading_config.BACKTEST_EXCLUDE_KECHUANG`：模拟盘账户表里没有
+# `exclude_kechuang` 字段，池只能由**名字**决定，那就必须给每个名字一个固定取值。
+#   - 科技TMT / 宽基 沿用历史 True（存量账户已经按这个池在跑，改它等于换池）；
+#   - 全A主板 天然只看 `board_of == "main"`（排除科创/创业是空操作）；
+#   - **全部A股 必须 False**：若取 True，`build_codes` 会把它剥成主板 3212 只，
+#     与「全A主板」逐位相同（JN 的 `same_as` 折叠），这个选项就成了假选项。
+PAPER_STOCK_EXCLUDE_KECHUANG: dict[str, bool] = {
+    TECH_UNIVERSE: True,
+    MAINBOARD_UNIVERSE: False,
+    ALL_A_UNIVERSE: False,
+    WIDE_UNIVERSE: True,
+}
+assert tuple(PAPER_STOCK_EXCLUDE_KECHUANG) == STOCK_UNIVERSE_CHOICES, \
+    "PAPER_STOCK_EXCLUDE_KECHUANG 必须与 core.store.STOCK_UNIVERSE_CHOICES 同集合"
+
+
+def _account_universe(acc: dict) -> str:
+    """账户的池名（旧名先归一，与 `build_codes`/`storage` 读路径同一套归一化）。"""
+    raw = acc.get("universe") or TECH_UNIVERSE
+    return normalize_universe(str(raw))
+
+
+def _is_etf_account(acc: dict) -> bool:
+    return _account_universe(acc) == ETF_UNIVERSE
+
+
+def _is_mainboard_account(acc: dict) -> bool:
+    return _account_universe(acc) == MAINBOARD_UNIVERSE
+
+
+def _is_stock_universe(name: str) -> bool:
+    return normalize_universe(name) in PAPER_STOCK_EXCLUDE_KECHUANG
+
+
 def _stock_codes_by_universe() -> dict[str, list[str]]:
-    out = {
-        TECH_UNIVERSE: services.build_codes(TECH_UNIVERSE, True),
-        "沪深300+中证500+中证1000": services.build_codes("沪深300+中证500+中证1000", True),
-    }
-    try:
-        out[JQ_UNIVERSE] = _jq_mainboard_codes()
-    except Exception as exc:  # noqa: BLE001
-        print(f"[paper] 全A主板代码读取失败: {exc}", flush=True)
+    """`{池名: 代码表}`，键集合 = `core.store.STOCK_UNIVERSE_CHOICES`（缺陷 JO）。
+
+    修前这里手写两个键（科技TMT / 宽基）再加一个 try 里的全A主板——而 Paper.vue 的
+    股票池下拉框有四个股票选项。于是「全部A股」账户建得出来、跑不动：
+    `core.paper.rebalance._run_one_*` 拿 `codes_by_universe.get("全部A股")` = None
+    ⇒ 每次运行都返回 `已处理: error / 未知股票池: 全部A股`，用户看到的是「今天没成交」。
+    池名的真源在 `core.store`，这张表只能由它**派生**，不能再手写第二份（纪律 81/82）。
+    """
+    out: dict[str, list[str]] = {}
+    for name in STOCK_UNIVERSE_CHOICES:
+        try:
+            if name == MAINBOARD_UNIVERSE:
+                out[name] = _jq_mainboard_codes()   # 进程内缓存的主板池
+                continue
+            excl = PAPER_STOCK_EXCLUDE_KECHUANG.get(name)
+            if excl is None:
+                print(f"[paper] 池名 {name!r} 没有板块开关取值，按不剔除处理"
+                      f"（缺陷 JO，请同步 PAPER_STOCK_EXCLUDE_KECHUANG）", flush=True)
+                excl = False
+            out[name] = services.build_codes(name, excl)
+        except Exception as exc:  # noqa: BLE001
+            # 单个池读失败不能连坐其它池：缺键的账户会在 rebalance 里报「未知股票池」，
+            # 其余账户照常跑完（原实现只在全A主板这一处做了这件事）。
+            print(f"[paper] 股票池 {name!r} 代码读取失败: {exc}", flush=True)
     return out
 
 
@@ -121,14 +175,21 @@ def _stock_panel(codes: list[str], end: str | None = None) -> pd.DataFrame:
 
 def _panel_for_account(account_id: int) -> pd.DataFrame:
     acc = paper_core.get_account(account_id)
-    if acc and acc.get("universe") == "ETF":
+    if acc and _is_etf_account(acc):
         end_ts = pd.Timestamp.today()
         start = (end_ts - pd.Timedelta(days=800)).date().isoformat()
         return load_etf_panel(start=start, end=end_ts.date().isoformat())
-    if acc and acc.get("universe") == JQ_UNIVERSE:
+    if acc and _is_mainboard_account(acc):
         return _jq_panel()
-    universe = (acc or {}).get("universe", TECH_UNIVERSE)
-    codes = services.build_codes(universe, True)
+    universe = _account_universe(acc or {})
+    # 缺陷 JO：池 → 代码表只认 `_stock_codes_by_universe()`，不在这里第二次调
+    # `build_codes`（那会绕过 `PAPER_STOCK_EXCLUDE_KECHUANG` 的口径表，摘要面板
+    # 与实跑面板可能不是同一个池）。未收录的池名退回 build_codes 并留可见告警。
+    codes = _stock_codes_by_universe().get(universe)
+    if codes is None:
+        print(f"[paper] 账户 {account_id} 的池名 {universe!r} 未收录，摘要面板退回"
+              f" build_codes 默认口径（缺陷 JO）", flush=True)
+        codes = services.build_codes(universe, True)
     return _stock_panel(codes)
 
 
@@ -184,10 +245,18 @@ def accounts():
 @router.post("/paper/accounts")
 def account_create(req: AccountRequest):
     try:
-        if req.universe == "场外基金":
+        # 池名先归一（`场外科技基金` → `场外基金` 等旧名），否则下面的分派全部落空：
+        # 旧名账户会被当成股票腿建户，之后每次运行都在 rebalance 里找不到代码表。
+        _u = normalize_universe(req.universe)
+        if _u == FUND_UNIVERSE:
             return {"error": "场外基金模拟盘尚未接入，请先使用 ETF/股票池或回测验证基金策略"}
+        # 建户时就挡住不支持的池名（缺陷 JO）：修前任意池名都能建户成功，错误延后到
+        # 每次运行才以「已处理: error / 未知股票池」出现，用户看到的是「今天没成交」。
+        if _u != ETF_UNIVERSE and not _is_stock_universe(_u):
+            return {"error": f"不支持的股票池: {req.universe!r}；"
+                             f"可选 {list(PAPER_STOCK_EXCLUDE_KECHUANG) + [ETF_UNIVERSE]}"}
         risk = dict(req.risk_config or {})
-        if req.universe == "ETF":
+        if _u == ETF_UNIVERSE:
             from core.assets import ETF_PROFILE
             if "buy_cost" not in risk and req.buy_cost == trading_config.BUY_COST:
                 risk["buy_cost"] = ETF_PROFILE.buy_cost
@@ -317,13 +386,18 @@ def paper_run(req: RunRequest):
         if req.account_id is not None:
             accounts = [a for a in accounts if a["id"] == int(req.account_id)]
 
-        # 分离 AlphaAgent 因子账户与普通/ETF/全A主板 账户
+        # 分离 AlphaAgent 因子账户与普通/ETF/全A主板 账户。
+        # 缺陷 JO：分组此前是**手写字面量**（`not in ("ETF", JQ_UNIVERSE)` / `== "ETF"`
+        # / `== JQ_UNIVERSE`）——第三份「池名 → 走哪条面板」的真源，与代码表那张表
+        # 各自维护。加一个池（全部A股）就落进 normal 分组却不在代码表里 ⇒ 建得出户、
+        # 跑不动。现在两条判定都从代码表的键派生（纪律 81/82）。
         alpha_accs = [a for a in accounts if a.get("strategy_type") == "alpha"]
-        normal_ids = [a["id"] for a in accounts
-                      if a.get("strategy_type") != "alpha"
-                      and a.get("universe") not in ("ETF", JQ_UNIVERSE)]
-        etf_ids = [a["id"] for a in accounts if a.get("universe") == "ETF"]
-        jq_ids = [a["id"] for a in accounts if a.get("universe") == JQ_UNIVERSE]
+        stock_ids = [a["id"] for a in accounts
+                     if a.get("strategy_type") != "alpha"
+                     and _is_stock_universe(_account_universe(a))
+                     and not _is_mainboard_account(a)]
+        etf_ids = [a["id"] for a in accounts if _is_etf_account(a)]
+        jq_ids = [a["id"] for a in accounts if _is_mainboard_account(a)]
 
         out_accounts: list[dict] = []
         run_date = req.exec_date
@@ -366,14 +440,14 @@ def paper_run(req: RunRequest):
                 run_date = res.get("run_date")
                 out_accounts += res.get("accounts", [])
 
-        # ── 普通 + ETF 账户（原有路径） ──
-        if normal_ids:
+        # ── 普通股票账户（科技TMT / 宽基 / 全部A股 …，按代码表的键派生） ──
+        if stock_ids:
             codes_map = _stock_codes_by_universe()
             all_codes = sorted(set().union(*codes_map.values()))
             panel = _stock_panel(all_codes, req.exec_date)
             res = paper_core.run_paper_trade(
                 panel, codes_map,
-                account_ids=normal_ids, exec_date=req.exec_date,
+                account_ids=stock_ids, exec_date=req.exec_date,
                 dry_run=req.dry_run,
             )
             run_date = res.get("run_date")
@@ -382,7 +456,7 @@ def paper_run(req: RunRequest):
             end_ts = pd.Timestamp(req.exec_date) if req.exec_date else pd.Timestamp.today()
             start = (end_ts - pd.Timedelta(days=800)).date().isoformat()
             etf_panel = load_etf_panel(start=start, end=end_ts.date().isoformat())
-            etf_codes = {"ETF": services.build_codes("ETF", False)}
+            etf_codes = {ETF_UNIVERSE: services.build_codes(ETF_UNIVERSE, False)}
             res = paper_core.run_paper_trade(
                 etf_panel, etf_codes,
                 account_ids=etf_ids, exec_date=req.exec_date,
@@ -392,7 +466,10 @@ def paper_run(req: RunRequest):
             out_accounts += res.get("accounts", [])
         if jq_ids:
             jq_panel = _jq_panel(req.exec_date)
-            jq_codes = {JQ_UNIVERSE: sorted(jq_panel["code"].unique())}
+            # 池 = 代码表里「全A主板」这一键，不是「面板里出现过的代码」（缺陷 JO 同族）：
+            # 修前这里是 `sorted(jq_panel["code"].unique())`，而 `_jq_panel` 的池是**所有池
+            # 的并集** ⇒ 该账户的候选域会随「别的池新增了什么」而悄悄变化。
+            jq_codes = {JQ_UNIVERSE: _jq_mainboard_codes()}
             res = paper_core.run_paper_trade(
                 jq_panel, jq_codes,
                 account_ids=jq_ids, exec_date=req.exec_date,
