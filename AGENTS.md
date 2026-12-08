@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **264 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **265 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.9k 行，§1–§70.220）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.0k 行，§1–§70.221）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -421,6 +421,33 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 252**：字段名带 rate/率的量，**值域必须由构造保证在 `[0,1]`**——出现 `>1` 或 `<0`
   不是数据脏，是分子分母来自两条序列，`max(1, 分母)` 只会把不可能的值变成看起来正常的值。
   回归 `tests/test_process_rate_mother_population.py`（**16 项**）。
+- **同一句「海选过线率」三个数，落盘那把还自带造出来的分母（§70.221，缺陷 MK）**：
+  LX 修对了 `compute_run_metrics` 的阶段率、LM 补了读侧，但**生产端还有第二份实现**——
+  `run_metrics.build_scorecard` 用老公式又算一遍并**覆盖**：`stage_one_yield = 入库候选数 /
+  评过的表达式数`，分母三层兜底的最后一层是 `max(1, n_eval)`（**结构上保证分母 ≥1**）；
+  `gate_survival = 正式库数 / 候选数`，`else 0.0`。而 `finalize_run._bench_subset`、`bench.py`
+  台账、两个 ablation 脚本读的都是这份落盘值。同一个 run 于是有三个数（`2601a1d04e3e`）：
+  落盘 `0.3`（1/335）、`headline` `0.0`（旧键名缺失的假零）、活算 `m["funnel"]` **`11.11`**
+  （1 过线 / 9 次过线判定）。**实测**：306 份 `scorecard.json` 的 `funnel.stage_one_yield_pct`
+  **306/306 全是数字、294 份是 `0.0`**（真实上界只到 1.39%），`gate_survival_pct` **306/306
+  是 `0.0`**、`unique_train_evaluated == 1` 的 **84 份**（`max(1, 0)` 指纹）；抽 60 个 run 活算：
+  落盘 **60/60 是 `0.0`**，而规范阶段率 **6/60 非零**（50.0 / 22.22 / 15.38 / 28.57 / **100.0** /
+  50.0）、**22/60** 规范侧是 `None`（一次阶段判定都没发生）却被印成 `0.0`
+  ⇒「海选过线率」整列表压在地板上，这是「效果太差」里最刺眼的一格。**处置**：`funnel` 两个率
+  改成直接取 `m["funnel"]`（唯一真源）、母体随读数走（`stage_one_pass/fail`、`gate_pass/fail`、
+  `stage_two_invocation_pct`、`unique_train_source` ∈ `offline`/`summary`/`absent`）、
+  删掉 `max(1, n_eval)` 伪分母、旧口径换名保留（`candidate_store_rate_pct` /
+  `candidate_to_production_pct`）、`summary` 三处假兜底（`token_factor_yield ... else 0.0`、
+  `valid_attempt_ratio ... else 1.0`、`compute_utilization ... else 0.0`）改 `None`；
+  `bench.py` 缺值印 `—`。**读数变化**：落盘「海选过线率」从 0.0~0.5% 变成 10%~100%，
+  **不是模型变好，是把分母换回同一母体** ⇒ 跨 2026-12-10 的漏斗表不可同表；存量 306 份不回填
+  （阶段计数不在 scorecard 里）；只动报表层 ⇒ §70.62 四窗基线不用重跑。
+  **纪律 253**：**「同一个字面键名」不等于「同一个量」**——落库前把该键的**所有生产者**列成表
+  （值 / 分子 / 分母 / 计数单位 / 母体怎么取），只要有两张表不同母体就必须给不同名字；
+  **纪律 254**：**兜底不许改变可测性**——`max(1, X)` / `or 0` / `else 0.0` / `else 1.0` 四件套
+  都会把「没测到」变成「测到了且为零/为好」，兜底只许给 `None` + 「为什么是 None」的来源标签，
+  `else 1.0` 是其中唯一朝**好**的方向撒谎的，优先级最高。
+  回归 `tests/test_funnel_rate_single_definition.py`（**10 项**）+ 相关 7 个文件共 **154 项**。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

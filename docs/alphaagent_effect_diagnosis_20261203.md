@@ -30863,3 +30863,115 @@ advisory_follow   = round(1.0 - repeated / max(1, dead_end_advisory_count), 4) i
 `test_bench_config_identity.py` / `test_percentile_convention.py` /
 `test_median_helper_hygiene.py` / `test_admit_caliber_gate.py` /
 `test_caliber_single_source.py` 共 **199 项**全绿。
+
+## §70.221 同一句「海选过线率」三个数：落盘那把量的是另一个母体，还自带一个造出来的分母（缺陷 MK，2026-12-10 已修）
+
+### 一、现场：同一个字段名，三份文件里三个值
+
+`§70.209`（缺陷 LX）已经把 `compute_run_metrics` 里的阶段率改成「该阶段 pass ÷ (pass + fail)」，
+`§70.211`（缺陷 LM）把读侧那个「键名从来不存在 ⇒ 恒 `0.0`」的口子补上了。但**生产端还有第二份
+实现**：`run_metrics.generate_scorecard` 在把 `scorecard.json` 落盘时，自己又算了一遍
+`stage_one_yield_pct` / `gate_survival_pct`，用的是老公式，并且**覆盖**掉了正确的值：
+
+```python
+offline_unique = m.get("unique_train_exprs_count") or 0
+unique_train = offline_unique or cf.get("unique_train_evaluated") or max(1, n_eval)
+stage_one_yield = round((cand_stored / unique_train) * 100.0, 2) if unique_train else 0.0
+gate_survival  = round((prod_stored / cand_stored) * 100.0, 2) if cand_stored else 0.0
+...
+"funnel": {"stage_one_yield_pct": stage_one_yield, "gate_survival_pct": gate_survival, ...}
+```
+
+于是同一个名字在三处各有一个数（现算 `m["funnel"]` 对撞存量，`testtmp/mk_live.py`）：
+
+| run | 落盘 `funnel.stage_one_yield_pct` | 落盘 `headline.stage_one_yield_pct` | 活算 `m["funnel"]`（阶段口径） |
+|---|---|---|---|
+| `2601a1d04e3e` | **0.3**（1 候选 / 335 评过） | 0.0（旧键名缺失的假零） | **11.11**（1 过线 / 9 次过线判定） |
+| `302689988f70` | **0.51**（2 / 396） | 0.0 | **33.33**（2 / 6） |
+| `7a8b106fc40a` | **0.36**（1 / 280） | 0.0 | **20.0**（2 / 10） |
+
+而**真正被读的是落盘那把**：`scripts/finalize_run.py::_bench_subset` 读 `sc["funnel"]`、
+`scripts/bench.py` 的台账把 `stage_one_yield_pct` 当「海选过线率」列印、`scripts/run_ablation_study.py`
+与 `run_memory_ablation.py` 的 CSV 同键。`bench/extended_metrics._resolve_funnel_pct` 的第一优先档
+`base_pct` 读的是 `base_metrics["funnel"]`（即 `m["funnel"]`，正确的），所以**同一批 run 的
+`headline` 与磁盘 `funnel` 天然不一致**——这不是两个 run，是两条定义。
+
+### 二、现场二：`max(1, n_eval)` 让「一次都没评过」也能印出一个率
+
+`unique_train` 的第三层兜底是 `max(1, n_eval)`，**在结构上保证分母 ≥1**。306 份
+`scorecard.json` 实测 `funnel.unique_train_evaluated == 1` 的有 **84 份**（离线去重数为 0、
+summary 也是 0、`n_eval` 退化为 0 ⇒ `max(1, 0) = 1`），于是那 84 份印的是「0 / 1 = 0.00%」，
+读起来是「评过 1 条、没有一条过线」，实际是「这个 run 一条都没评过」。
+
+抽 60 个 run 活算（`testtmp/mk_census3.py`），落盘的 `stage_one_yield_pct`：
+
+- **60 / 60 全是 `0.0`**（`None` 0 份、非零 0 份）；
+- 而规范阶段率在 **6 / 60** 是非零：`control_rep1` 50.0、`factor_mining` 22.22、`homo_test` 15.38、
+  `soft_guide_test` 28.57、`0615b49844b8` **100.0**、`14f6e8dcd0ce` 50.0；
+- 另有 **22 / 60** 的规范侧是 `None`（一次阶段判定都没发生），落盘侧却印着 `0.0`。
+
+这就是「效果太差」里最刺眼的一格：**海选过线率整列表恒等于 0.00%**，因为它数的不是过线数，
+而是「入库候选数」——而候选入库本来就极稀有（全语料 `stored_candidate` 接近 0）。
+一个 10% 的真实过线率被印成 0.0%，作图时整条线压在地板上。
+
+### 三、现场三：三处同族的假兜底（同一个函数内）
+
+`build_scorecard` 里与上面同源的还有三处把「没发生」写成成功态/零态：
+
+| 字段 | 修前兜底 | 读起来 |
+|---|---|---|
+| `summary.token_factor_yield` | `... if output_k > 0 else 0.0` | 「每个 100k token 一个候选都没产出」 |
+| `summary.valid_attempt_ratio` | `... if n_results else 1.0` | 「成功率 100%」（一次调用都没有时） |
+| `summary.compute_utilization` | `... if wall_min > 0 else 0.0` | 「算力利用率 0%」 |
+
+`valid_attempt_ratio` 尤其危险：`1.0` 是**最好**的取值，而它是「一次工具调用都没有」的产物。
+
+### 四、处置
+
+**写侧**（`alphaagent/factor/mining/run_metrics.py::build_scorecard`）：
+
+1. **单一真源**：`funnel` 块的两个率改成直接取 `m["funnel"]`（`compute_run_metrics` 的阶段口径），
+   与 `extended_metrics` 的 `base_pct` 档同源同义；同一份 `scorecard.json` 里
+   `funnel` 与 `headline` 从此不再互相矛盾。
+2. **母体随读数走**（纪律 251）：`funnel` 块补 `stage_one_pass` / `stage_one_fail` / `gate_pass` /
+   `gate_fail` / `stage_two_invocation_pct`，并新增 `unique_train_source`
+   （`offline` / `summary` / `absent`）。
+3. **删掉伪分母**：`unique_train = offline or summary or max(1, n_eval)` 改为三态
+   （离线去重 → summary 兜底 → `None` + `absent`），`n_eval` 不再参与分母。
+4. **旧口径换名保留**（它是一个真实的量，只是名字不对）：`candidate_store_rate_pct`
+   = 入库候选 ÷ 评过的表达式（母体 `unique_train_evaluated`）、
+   `candidate_to_production_pct` = 正式 ÷ 候选（母体 `candidate_stored`）。
+5. 三处假兜底改 `None`。
+
+**读侧**（`scripts/bench.py`）：台账「海选过线率」列缺值印 `—`（原来是
+`float(r.get(...) or 0.0)`，把缺值印成 `0.0%`）。
+
+### 五、读数变化与对账边界
+
+- **落盘的「海选过线率」会显著变大**：从 0.0~0.5% 变成 10%~100%（阶段口径）。这不是模型变好，
+  是把分母换回同一个母体。**跨 2026-12-10 的漏斗表不可同表**，旧表里的 `0.00%` 一律不再引用。
+- 存量 306 份 `scorecard.json` **不回填**：阶段计数不在 scorecard 里（要重读 `steps.log`），
+  且定义已换 ⇒ 只能重跑或由新增的 `funnel.stage_one_pass` 在新 run 上重建。
+- 相对安全的旁证：`headline` 侧的正确值早就在，本次只是让它成为唯一一份
+  ⇒ **§70.62 四窗基线不用重跑**（只动报表层，引擎、净值链、任何阈值未触碰）。
+
+**纪律 253**：**「同一个字面键名」不等于「同一个量」**——落库前把该键的**所有生产者**列成表
+（值 / 分子 / 分母 / 计数单位 / 母体怎么取），只要有两张表不同母体，就必须给不同名字。
+本缺陷的形态最毒：两份实现都「看起来对」（各自都算了一个率），只有把两个数并排放才看得出来。
+**纪律 254**：**兜底不许改变可测性**——`max(1, X)` / `or 0` / `else 0.0` / `else 1.0` 这四件套
+都会把「没测到」变成「测到了且为零/为好」；兜底只允许输出 `None`，并且必须同时输出
+「为什么是 None」（本次是 `unique_train_source`）。`else 1.0` 是其中唯一朝**好**的方向撒谎的，
+优先级最高。
+
+**复现**：`testtmp/mk_census.py`（306 份落盘 vs headline 三方分布与 12 对分歧）、
+`testtmp/mk_census2.py`（分母指纹 `unique_train_evaluated == 1` 共 84 份）、
+`testtmp/mk_census3.py`（60 run 活算，落盘 60/60 为 0.0 而规范侧 6 个非零）、
+`testtmp/mk_live.py`（三个数并排，逐 run 打印）。
+**回归**：`tests/test_funnel_rate_single_definition.py`（**10 项**：落盘率 = 阶段折算值 +
+母体同随、旧口径改名后与率明确不同、缺分母 ⇒ `None` + `absent`、真实零分母 ⇒ `0.0`、
+门判一次没跑 ⇒ `gate_survival_pct is None` 而 `candidate_to_production_pct` 仍可读、
+离线去重优先于 summary、源码锁 `max(1, n_eval)` 不得回潮、值域参数化 4 例）；
+连同 `tests/test_run_scorecard.py`（钉住新键与三态）/
+`tests/test_finalize_run.py` / `test_bench.py` / `test_bench_metric_readability.py`（69）/
+`test_ablation_contract_passthrough.py`（13）/ `test_process_rate_mother_population.py`（16）/
+`test_bench_config_identity.py` 共 **154 项**全绿。
