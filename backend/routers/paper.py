@@ -13,6 +13,7 @@ from backend import services
 from core.data import load_etf_panel
 from core import paper as paper_core
 from core.strategy_pool import resolve_strategy as resolve_pool_strategy
+from core.store import MAINBOARD_UNIVERSE
 from core import trading_config
 
 
@@ -25,24 +26,18 @@ _jq_codes_cache: list[str] | None = None
 
 
 def _jq_mainboard_codes() -> list[str]:
-    """全A主板域代码(00/60 前缀, 与 CNE 日线数据域一致). 轻量读取."""
+    """全A主板域代码（与 `build_codes("全A主板")` 单一真源，缺陷 JM/§70.168）.
+
+    修前这里是**第二份**主板池定义：直接读 CNE 日线 parquet 的 00/60 前缀，并在
+    ``len(codes) > 2000`` 时提前 break（只扫最新的若干个年度文件）。实测两者当前
+    逐位相同（3212 只，双向差集均为 0），但两份定义随时会漂移——一份改了板块规则、
+    另一份不会跟着改（纪律 61/76）。现在统一走 `core.store.MAINBOARD_UNIVERSE`，
+    本地只保留进程内缓存（每进程一次 3000+ 代码的集合构造）。
+    """
     global _jq_codes_cache
     if _jq_codes_cache is not None:
         return _jq_codes_cache
-    import pyarrow.parquet as pq
-    years = sorted((PROJECT_ROOT / "data" / "quant_dataset").glob("[0-9]" * 4),
-                   reverse=True)
-    codes: set[str] = set()
-    for ydir in years:
-        f = ydir / ydir.name / "day" / "stock_daily.parquet"
-        if not f.exists():
-            continue
-        tbl = pq.read_table(f, columns=["ts_code"])
-        codes |= {s[:6] for s in tbl.column("ts_code").to_pylist()
-                  if s[:2] in ("00", "60")}
-        if len(codes) > 2000:
-            break
-    _jq_codes_cache = sorted(codes)
+    _jq_codes_cache = services.build_codes(MAINBOARD_UNIVERSE, False)
     return _jq_codes_cache
 
 

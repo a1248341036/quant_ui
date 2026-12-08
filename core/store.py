@@ -118,6 +118,14 @@ WIDE_UNIVERSE = "沪深300+中证500+中证1000"
 FUND_UNIVERSE = "场外基金"
 FUND_UNIVERSE_LEGACY = "场外科技基金"
 
+# 全市场口径（缺陷 JM，docs §70.168）。修前这三个名字在 `build_codes` 里都没有分支，
+# 全部落进 else ⇒ 读到的是 `data/stock/universe.csv` 的 **1800 只**
+# （= 沪深300+中证500+中证1000 的成分并集，占面板 5249 只的 34.3%），
+# 于是「全部股票」与「沪深300+中证500+中证1000」在下拉框里是两个选项、实际是同一个池。
+ALL_A_UNIVERSE = "全部A股"
+ALL_A_UNIVERSE_LEGACY = "全部股票"
+MAINBOARD_UNIVERSE = "全A主板"
+
 
 def normalize_universe(name: str) -> str:
     """归一化旧名，兼容存量账户/回测参数。
@@ -131,6 +139,8 @@ def normalize_universe(name: str) -> str:
         return TECH_UNIVERSE
     if name == FUND_UNIVERSE_LEGACY:
         return FUND_UNIVERSE
+    if name == ALL_A_UNIVERSE_LEGACY:
+        return ALL_A_UNIVERSE
     return name
 
 

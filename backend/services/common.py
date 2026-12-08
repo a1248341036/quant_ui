@@ -24,9 +24,10 @@ from core.data import (data_status, load_etf, load_etf_panel, load_fund,
                        load_tech, load_universe)
 from core.run_log import finish_run, start_run
 from core.updater import refresh_all
-from core.store import (DATA_DIR, ETF_FILE, ETF_PANEL_FILE, FUND_FILE,
-                        FUND_NAV_FILE, FUND_PANEL_FILE, INDEX_FILE, PANEL_FILE,
-                        TECH_FILE, UNIVERSE_FILE, normalize_universe)
+from core.store import (ALL_A_UNIVERSE, DATA_DIR, ETF_FILE, ETF_PANEL_FILE,
+                        FUND_FILE, FUND_NAV_FILE, FUND_PANEL_FILE, INDEX_FILE,
+                        MAINBOARD_UNIVERSE, PANEL_FILE, TECH_FILE, UNIVERSE_FILE,
+                        WIDE_UNIVERSE, normalize_universe)
 
 
 DATA_CACHE: dict[tuple, dict] = {}
@@ -239,7 +240,24 @@ def _load_stock_basic_industry() -> dict[str, str]:
 
 def build_codes(universe: str, exclude_kechuang: bool,
                 panel: pd.DataFrame | None = None) -> list[str]:
+    """按股票池名展开代码列表。
+
+    **口径（缺陷 JM，§70.168）**：修前这里只有「科技TMT / ETF / 场外基金」三个分支，
+    其余**任何**池名都落进 `else` 分支读 ``data/stock/universe.csv``（1800 只）——
+    那份文件正好是沪深300+中证500+中证1000 的成分并集，于是：
+
+    * 因子实验室下拉框里的「全部股票」与「沪深300+中证500+中证1000」是两个选项、
+      **同一个池**（实测逐位相同，Jaccard 1.000000）；
+    * 「全A主板」「全部A股」以及任何拼错的池名同样静默拿到 1800 只，不报错；
+    * 面板实际有 5249 只（main 3212 / chinext 1416 / star 621）⇒ 覆盖 **34.3%**，
+      且被漏掉的 3449 只不是随机子集（close 中位 15.00 vs 10.49 元）。
+
+    现在按「名字即口径」显式分支：全市场 → 面板全部代码；主板 → 面板里
+    ``boards.board_of == "main"``；宽基 → ``universe.csv``；未知名 → **可见告警**后
+    回退宽基（兼容存量账户里的历史池名，纪律 79/134）。
+    """
     universe = normalize_universe(universe)
+    all_a = False
     if universe == "科技TMT":
         codes = set(load_tech()["code"])
     elif universe == "ETF":
@@ -258,14 +276,23 @@ def build_codes(universe: str, exclude_kechuang: bool,
             return []
         codes = set(fund["code"]) & fund_nav_codes
         return sorted(codes)
+    elif universe in (ALL_A_UNIVERSE, MAINBOARD_UNIVERSE):
+        # 全市场口径不从 `universe.csv` 读——那份文件是指数成分快照，不是全市场。
+        codes = set()
+        all_a = True
     else:
+        if universe != WIDE_UNIVERSE:
+            print(f"警告: 未知股票池 {universe!r} ⇒ 回退宽基池 {WIDE_UNIVERSE}"
+                  "（1800 只指数成分，缺陷 JM）", file=sys.stderr)
         codes = set(load_universe()["code"])
     if panel is not None:
         panel_codes = set(panel["code"].unique())
     else:
         from core.data import load_panel_codes
         panel_codes = load_panel_codes()
-    codes &= panel_codes
+    codes = (codes & panel_codes) if not all_a else set(panel_codes)
+    if universe == MAINBOARD_UNIVERSE:
+        codes = {c for c in codes if boards.board_of(c) == "main"}
     if exclude_kechuang:
         # 排除科创板/创业板 —— 集合来自 `core.boards`（缺陷 HC，docs §70.130）。
         # 此前这里是手写的 ("300", "301", "688", "689")，**漏了 302**（创业板
