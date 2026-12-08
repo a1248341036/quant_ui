@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -173,6 +174,55 @@ def test_fold_diag_computed_before_gate(train_src: str):
     assert train_src.index("fold_diag = count_effective_folds") < train_src.index(
         'n_folds=fold_diag["effective"]'
     )
+
+
+def test_scores_scope_carries_effective_folds():
+    """`scores_scope` 是分数的口径指纹，读侧问「这份 OOS 池由几折拼出来」时也只认有效折。
+
+    不传 `folds_effective` 时**不写**该键——旧调用方不该凭空多出一个数字（纪律 163）。
+    """
+    mod = _load_train_module()
+    if mod is None:  # 训练脚本依赖较重，导入失败就跳过（源码级断言仍有覆盖）
+        pytest.skip("train_ml_composite 不可导入")
+    import numpy as np
+    import pandas as pd
+
+    idx = pd.MultiIndex.from_product(
+        [pd.bdate_range("2024-01-01", periods=6), ["000001.SZ"]], names=["datetime", "instrument"]
+    )
+    panel = pd.DataFrame({"x": np.arange(len(idx), dtype=float)}, index=idx)
+    folds = [
+        type("F", (), {"oos_dates": pd.DatetimeIndex([idx[3][0]])})(),
+        type("F", (), {"oos_dates": pd.DatetimeIndex([idx[4][0]])})(),
+    ]
+    values = np.full(len(idx), np.nan)
+    values[3] = 1.0  # 分数只覆盖第 1 折的 OOS 日 —— 第 2 折退化的写法
+    scope = mod._scores_scope(values, panel, folds, 5)
+    assert scope["n_folds"] == 2
+    assert "n_folds_effective" not in scope
+
+    scope2 = mod._scores_scope(values, panel, folds, 5, folds_effective=1)
+    assert scope2["n_folds"] == 2 and scope2["n_folds_effective"] == 1
+    assert scope2["n_days"] == 1 and scope2["n_codes"] == 1
+
+
+def _load_train_module():
+    """把 scripts/train_ml_composite.py 当模块导入（仅测试用，失败返回 None）。"""
+    spec = importlib.util.spec_from_file_location(
+        "train_ml_composite_mod", REPO_ROOT / "scripts" / "train_ml_composite.py"
+    )
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    old_argv = sys.argv[:]
+    sys.argv = ["train_ml_composite.py"]
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:  # noqa: BLE001 — 依赖缺失时跳过，不影响源码级断言
+        return None
+    finally:
+        sys.argv = old_argv
+    return mod
 
 
 # ── 3. admit_ml_runs 的读侧 ────────────────────────────────────────────────

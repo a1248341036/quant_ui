@@ -1796,7 +1796,9 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001 — 固化失败不阻断训练主流程
             print(f"[warn] served model 固化失败（训练产物不受影响）：{type(exc).__name__}: {exc}")
 
-    report["scores_scope"] = _scores_scope(stacked, panel, folds, args.label_days)
+    report["scores_scope"] = _scores_scope(
+        stacked, panel, folds, args.label_days, folds_effective=fold_diag["effective"]
+    )
     # 自报隔离口径 × 产物实际覆盖（§70.157 / 缺陷 FP）：`eval_mode`/`panel_end` 是
     # 标签，fold 的 OOS 与分数区间是产物；两者不一致时下游会把已消费的盲测段当成
     # 从未看过的证据。这里交叉校验并落盘，越界一律打可见告警（纪律 ①）。
@@ -2019,7 +2021,13 @@ def _isolation_check(
     return out
 
 
-def _scores_scope(values: np.ndarray, panel: pd.DataFrame, folds, label_days: int) -> dict:
+def _scores_scope(
+    values: np.ndarray,
+    panel: pd.DataFrame,
+    folds,
+    label_days: int,
+    folds_effective: int | None = None,
+) -> dict:
     """落 `scores.parquet` 的口径：这份分数是**折外 OOS 池**还是**全面板预测**。
 
     为什么要落（§70.156 / 缺陷 GM）：同一个文件名有两种可能的语义——`values` 在折内
@@ -2055,6 +2063,12 @@ def _scores_scope(values: np.ndarray, panel: pd.DataFrame, folds, label_days: in
     scope["n_days_outside_folds"] = int(len(outside))
     if len(outside):
         scope["outside_sample"] = [str(pd.Timestamp(d).date()) for d in outside[:5]]
+    # 折数两写（缺陷 LE 的读侧末位）：`n_folds` 原义仍是「切出来的折」，
+    # 但这份文件的下游（引擎/探针/门禁）读它时问的是「这份 OOS 池由几折拼出来」——
+    # 退化折不出预测 ⇒ 该问题的答案是 `n_folds_effective`。传 None 时**不写**该键，
+    # 不发明数字（纪律 163：没记 ≠ 记了且是）。
+    if folds_effective is not None:
+        scope["n_folds_effective"] = int(folds_effective)
     return scope
 
 
