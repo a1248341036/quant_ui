@@ -26894,3 +26894,88 @@ unsupported = {"amount_q": "不生效（候选域=传入的 codes，不做 am20 
 
 回归 `tests/test_compare_route.py::test_compare_carries_factor_quality_like_single_route`
 （两入口载荷相等 + 开关关闭时必须是 `None`）。
+
+## §70.182 「参数稳健性」分页跑的不是主回测页那条策略（缺陷 KL，2026-12-09 已修）
+
+### 一、取证
+
+同面板同窗（2024-07-01~2025-07-01 / `全部A股` / 2 折 / top_n=10 / 10 万），策略 `多空动量 20 日`
+（策略表定义 `long_short=True / short_n=3 / short_cost_rate=0.086`），只改「策略表旋钮在不在」：
+
+```
+A 修前扫页口径（engine_overrides 只有 exclude_st / price_ceiling）
+  fold1  annual −0.344810  sharpe  −0.794813  mdd −0.302831  end_nav 0.803820
+  fold2  annual −0.245315  sharpe  −0.449037  mdd −0.299085  end_nav 0.854721
+B 主回测口径（策略表旋钮已合并）
+  fold1  annual −0.885174  sharpe  −3.341919  mdd −0.735524  end_nav 0.335868
+  fold2  annual −0.568307  sharpe  −1.523156  mdd −0.381555  end_nav 0.663855
+逐指标最大差 = 2.547106（sharpe 一列）
+```
+
+修后直接调路由（`sweep(SweepRequest(mode="factor", strategy="多空动量 20 日", ...))`，不传任何
+策略旋钮）C 臂与 B 臂 **逐位相同（`max|C−B| = 0.000000e+00`）**，与 A 臂仍有 `max|C−A| = 2.547106`
+⇒ 修的是「路由没接上」，不是「引擎读不到」。
+
+**取证限制（不许当成反例引用）**：`冷门+行业分散`（策略表 `industry_cap=1`）在这一支探针上
+A ≡ B（逐位相同）。原因是 `services.load_data` 交给 walkforward 的 13 列面板**没有
+`industry_sw_l1`**，引擎打「行业字典只覆盖可选池 0.0%」后 `industry_cap` 本来就无处生效——
+这既不是「cap 无用」，也不是「修好了」。`industry_cap` 那一侧的证据在 §70.180（两入口
+nav 1.50 vs 1.32、delta 8.320e-02），本轮只为它补通道。
+
+### 二、根因
+
+三层叠起来的静默丢弃：
+
+1. `SweepRequest` 只有 16 个字段，`long_short / short_n / short_cost_rate /
+   industry_neutral / industry_cap / adx_filter / min_score` **一个都没有**
+   （pydantic `extra=ignore` ⇒ 传了也静默丢、零告警，纪律 122 的第五次复现）；
+2. `/sweep` 的 `factor` 与 `rolling` 两个分支**从不调用 `_merge_strategy_params`**——
+   全仓唯一那份「请求 > 策略表」合并规则在这条链路上一次也没执行过（纪律 66/121）；
+3. 于是通关到引擎的只有 `exclude_st` / `price_ceiling` 两个键，其余全走 `BacktestConfig`
+   默认 ⇒ 同一个策略名在扫描页是**纯多头现金支路**、在主回测页是**向量化多空支路**
+   （纪律 61「页面族」的反向形态：不是某个入口漏了字段，而是整条链路的合并规则缺席）。
+
+`engine_passthrough` 那层守卫一直是好的（白名单从 `BacktestConfig` 派生、未知键显式报错），
+所以这不是「通道堵了」，是**没有人往通道里放东西**。
+
+### 三、修法
+
+- `SweepRequest` 补 7 个 `| None = None` 字段（默认 None = 让策略表说话，与
+  `BacktestRequest` 同语义，不抄它的兜底默认）。
+- 新增 `_STRATEGY_TABLE_KNOBS` + `_strategy_table_overrides(req, strat)`：**不重写合并规则**，
+  只调 `_merge_strategy_params` 再把结果塞进透传通道。两道过滤——
+  ①`None` 不进通道（`industry_cap=None` 是「不设上限」、`short_n=None` 是「按名数推」，
+  **引擎的 None 与「没传」不是一件事**，红线 2）；②只放「策略表定义了」或「请求显式给了」的键，
+  否则合并规则的兜底默认（`long_short=False` / `industry_neutral=False`）会给每个策略都浮出
+  假改写（纪律 118/134）。
+- 两个调用点（`rolling` L2526 / `factor` L2570）统一成
+  `engine_overrides={**table_overrides, "exclude_st": …, "price_ceiling": …, **req.engine_overrides}`
+  ——`**table_overrides` 排最前，用户 `engine_overrides` 最后胜出；`save_run` 的 `params`
+  与两个模式的返回值都带 `strategy_overrides`（纪律 79：改了哪些口径必须随读数返回）。
+- 顺带修掉一处**从未被触发的 AttributeError**：`_merge_strategy_params` 直接读 `req.adx_filter` /
+  `req.min_score`（不是 `getattr`），`SweepRequest` 没这两个字段 ⇒ 合并规则在这条链路上
+  连调用都会炸。这不是「顺手加的字段」：策略表 `双均线多头 20/30 ADX25` 定义 `adx_filter=25`，
+  同样是扫描页丢掉的旋钮。
+
+### 四、三条纪律
+
+- **126 「同一个策略名」必须能追到同一份合并调用**。页面族纪律（61）只覆盖「多入口读同一字段」，
+  它拦不住「某条链路根本没有那个字段」；验收方式是 grep 合并函数的**调用点数**，不是看画像。
+- **127 新旋钮先问「两条支路都拿到了吗」**。`long_short` 一传就切引擎支路（cash ↔ vector），
+  两条支路的成交/成本/敞口语义完全不同 ⇒ 这类旋钮漏传不是「读数偏一点」，是**另一个组合**。
+- **128 探针的阴性结果必须先排除「面板缺列」**。本轮 `冷门+行业分散` 的 A ≡ B 是缺
+  `industry_sw_l1` 导致的空转，若当成「策略表确实没用」，会把一条真缺陷读成干净。
+
+### 五、遗留
+
+- `event` / `rolling_event` 两个模式走 `make_golden_cross` 这类**事件策略类**，不吃策略表，
+  本轮不动；它们也仍不吃 `exclude_st` / `price_ceiling`（`golden_cross_sweep` 没有这两个形参），
+  属另一条独立缺口，未修。
+- 前端「参数稳健性」页仍不暴露这 7 个输入框（与本轮 KE 一致：只让口径一致，不让「能改什么」变多）。
+- `/signals*` 仍走手写回落，不并入本合并规则（字段集不同，见 §70.180 五）。
+
+回归 `tests/test_sweep_strategy_table.py`（7 项：请求模型声明且默认 None / 策略表值进通道 /
+请求压过策略表 / `False` 不是缺值 / 空策略表不做事 / `sweep()` 两处 `engine_overrides`
+结构守卫且 `**table_overrides` 排最前 / 透传白名单接受这些键且未知键报错 / 响应带
+`strategy_overrides`）；语义守卫 `artifacts/_tmp/probe_kl_sweep_fixed.py`（A/B/C 三臂，判据
+`max|C−B|=0` 且 `max|C−A|>0`）。

@@ -249,6 +249,45 @@ def _merge_strategy_params(req, strat: dict | None) -> dict:
     return out
 
 
+# 策略表里可以定义、并且**必须进引擎**的旋钮（缺陷 KL / §70.182）。这份清单是
+# `_strategy_table_overrides`（扫描页的 `engine_overrides`）的候选集；口径画像那一侧
+# （`_strategy_supplied`）不抄清单，它由「请求模型字段 ∩ 策略表定义」结构推导
+# （纪律 66/100：两份手写清单必然漏掉第 N+1 个）。
+_STRATEGY_TABLE_KNOBS: tuple[str, ...] = (
+    "industry_cap", "industry_neutral", "long_short", "short_n", "short_cost_rate",
+    "adx_filter", "min_score",
+)
+
+
+def _strategy_table_overrides(req, strat: dict | None) -> dict:
+    """策略表补出来的生效旋钮 → `engine_overrides`（缺陷 KL / §70.182）。
+
+    「参数稳健性」分页（`/sweep` 的 factor / rolling）走 `core/walkforward.py`，
+    那条路只认 `buffer_ratio` / `no_trade_band` 两个显式形参 + 一个开放透传通道
+    `engine_overrides`（缺陷 FW）。而修前**没有人把策略表合并进来**：
+    策略表里 `多空动量 20 日` 定义的是 `long_short=True / short_n=3 /
+    short_cost_rate=0.086`，扫描页跑它时引擎收到的是默认 `long_short=False`
+    ⇒ **同名策略在主回测页是向量化多空支路、在扫描页是纯多头现金支路**
+    （实测两折 `annual` −34.5% vs −88.5%、`end_nav` 0.804 vs 0.336）。
+
+    合并规则不在这里重写：一律走 `_merge_strategy_params`（请求 > 策略表），
+    本函数只做「把结果塞进透传通道」这一件事。`None` 一律不进通道——引擎的
+    `None` 与「没传」语义不同（`industry_cap=None` 是「不设上限」，
+    `short_n=None` 是「按名数推」），不能拿来当缺值占位（AGENTS 红线 2）。
+    """
+    if not strat:
+        return {}
+    merged = _merge_strategy_params(req, strat)
+    # 只放「策略表定义了」或「请求显式给了」的键：合并规则的兜底默认（`long_short=False`
+    # 之类）不是口径，塞进通道等于用同一套值覆盖引擎默认，会让 `strategy_overrides`
+    # 在每个策略上都浮出无意义的假改写（纪律 118/134）。
+    return {
+        k: merged[k] for k in _STRATEGY_TABLE_KNOBS
+        if merged[k] is not None
+        and (getattr(req, k, None) is not None or k in strat)
+    }
+
+
 # 策略表补出来的值在口径画像里的说法（缺陷 KE）。这几个旋钮在请求里可以是 `None`
 # （= 没设），此时生效值来自**策略表定义**——画像报 `null` + 引擎跑 `True` 就是
 # 「画像与本腿自相矛盾」（`long_short=None` 而 `branch="vector"` 这种组合本身能自证）。
@@ -1875,6 +1914,23 @@ class SweepRequest(BaseModel):
     # （生产推分口径 close ≤ 10 元）。本分页走 `core/walkforward.py`，同样经
     # `engine_overrides` 透传（白名单从 `BacktestConfig` 派生）。
     price_ceiling: float = trading_config.GATE_PRICE_CEILING
+    # 策略表旋钮（缺陷 KL / §70.182）：「参数稳健性」分页与主回测页跑的是**同一条策略**，
+    # 而策略表里 `多空动量 20 日` / `多空低换手` 定义了 `long_short/short_n/short_cost_rate`、
+    # `冷门+行业分散` 定义了 `industry_cap`。修前这 5 个字段在本模型里一个都没有，
+    # 扫描页也就从不调用 `_merge_strategy_params` ⇒ **同名策略在两页是两个组合**
+    # （实测 `多空动量 20 日` 两折 `annual` −34.5% vs −88.5%、`end_nav` 0.804 vs 0.336）。
+    # 语义与 `BacktestRequest` 完全一致：`None` = 让策略表说话，给了值 = 请求压过策略表
+    # （`_merge_strategy_params` 唯一实现，本模型只是把字段补齐）。
+    industry_cap: int | None = None
+    industry_neutral: bool | None = None
+    long_short: bool | None = None
+    short_n: int | None = None
+    short_cost_rate: float | None = None
+    # `adx_filter` / `min_score` 同族：`_merge_strategy_params` 的合并规则里本来就有它们
+    # （策略表 `双均线多头 20/30 ADX25` 定义 `adx_filter=25`），本模型不给字段 ⇒ 合并规则
+    # 连调用都调不起来（`req.adx_filter` 直接 AttributeError），引擎更拿不到值。
+    adx_filter: float | None = None
+    min_score: float | None = None
     # 引擎旋钮开放透传（缺陷 FW，§70.99）：本模型只有 16 个字段，而主回测页
     # `BacktestRequest` 有 54 个、引擎 `BacktestConfig` 有 70 个 ⇒ 修前「参数稳健性」
     # 分页连 `position_scale`（AGENTS 红线 1 里唯一实证有效的回撤控制手段）都传不进来。
@@ -2472,6 +2528,10 @@ def sweep(req: SweepRequest):
         strat = _resolve_strategy(req.strategy)
         if strat is None:
             return {"error": f"未知策略: {req.strategy}"}
+        # 缺陷 KL / §70.182：策略表定义的旋钮必须跟着一起进引擎。
+        # 修前只透传 `exclude_st` / `price_ceiling` ⇒ `多空动量 20 日` 在本页是纯多头
+        # 现金支路、在主回测页是 `long_short=True` 的向量化多空支路（同一个策略名）。
+        table_overrides = _strategy_table_overrides(req, strat)
         windows, summary, param_history = rolling_train_test_factor(
             panel, codes, strat["factor"], strat["ascending"],
             req.start, req.end, req.capital,
@@ -2481,7 +2541,8 @@ def sweep(req: SweepRequest):
             # 缺陷 GG / §70.109：`exclude_st` 也必须进入**训练网格段与测试段**
             # （walkforward 两段都走同一份 passthrough），否则会变成「用 A 口径挑
             # 参数、用 B 口径报指标」（FC 踩过的同型坑）。显式 override 优先。
-            engine_overrides={"exclude_st": req.exclude_st,
+            engine_overrides={**table_overrides,
+                              "exclude_st": req.exclude_st,
                               "price_ceiling": req.price_ceiling,
                               **req.engine_overrides},
         )
@@ -2495,6 +2556,7 @@ def sweep(req: SweepRequest):
                 "no_trade_band": req.no_trade_band,
                 "exclude_st": req.exclude_st,
                 "price_ceiling": req.price_ceiling,
+                "strategy_overrides": table_overrides,
                 "engine_overrides": req.engine_overrides,
                 "universe": req.universe, "warmup_days": req.warmup_days,
                 "exclude_kechuang": req.exclude_kechuang,
@@ -2512,6 +2574,9 @@ def sweep(req: SweepRequest):
             "run_id": run_id,
             "mode": "rolling",
             "strategy": req.strategy,
+            # 缺陷 KL / §70.182（纪律 79）：策略表替你改了哪些口径必须随读数返回，
+            # 否则「加了 industry_cap 没反应」这类判读没有落点。
+            "strategy_overrides": table_overrides,
             "windows": services.clean_records(windows.to_dict(orient="records")),
             "summary": services.clean_records(summary.to_dict(orient="records")),
             "param_history": services.clean_records(
@@ -2521,11 +2586,14 @@ def sweep(req: SweepRequest):
     if strat is None:
         return {"error": f"未知策略: {req.strategy}"}
     from core.walkforward import walk_forward_factor
+    # 缺陷 KL / §70.182：与 rolling 分支同一条规则（同一份 `_strategy_table_overrides`）。
+    table_overrides = _strategy_table_overrides(req, strat)
     windows = walk_forward_factor(
         panel, codes, strat["factor"], strat["ascending"],
         req.start, req.end, req.capital, top_n=req.top_n, n_folds=req.folds,
         buffer_ratio=req.buffer_ratio, no_trade_band=req.no_trade_band,
-        engine_overrides={"exclude_st": req.exclude_st,
+        engine_overrides={**table_overrides,
+                          "exclude_st": req.exclude_st,
                           "price_ceiling": req.price_ceiling,
                           **req.engine_overrides},
     )
@@ -2539,6 +2607,7 @@ def sweep(req: SweepRequest):
             "no_trade_band": req.no_trade_band,
             "exclude_st": req.exclude_st,
             "price_ceiling": req.price_ceiling,
+            "strategy_overrides": table_overrides,
             "engine_overrides": req.engine_overrides,
             "universe": req.universe, "warmup_days": req.warmup_days,
             "exclude_kechuang": req.exclude_kechuang,
@@ -2555,6 +2624,7 @@ def sweep(req: SweepRequest):
         "run_id": run_id,
         "mode": "factor",
         "strategy": req.strategy,
+        "strategy_overrides": table_overrides,
         "windows": services.clean_records(windows.to_dict(orient="records")),
     }
 
