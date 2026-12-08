@@ -28415,3 +28415,90 @@ meta 声明区间不可信而按数据实际区间判（`test_declared_meta_is_n
    影响面包含 `tests/`。
 
 回归 `tests/test_promote_targeted_replay.py`（6 项）+ `tests/test_promote_funda_cache_gate.py`（12 项）。
+
+
+## 70.197 存量「组合年换手」既没标签也不进日频列：GQ 只对新写入生效（缺陷 KZ，2026-12-09 已修）
+
+### 一、症状
+
+GQ（§70.119）把「日频旧值」标出来这件事，**只在入库那一刻发生**：
+`_flatten_backtest_metrics` 给规范键 `annual_turnover` 打
+`annual_turnover_source = legacy_daily` + `annual_turnover_flag = daily_caliber`。
+此前落库的记录一条都没打。实测（`artifacts/alphaagent/research_memory.db`，68,584 行）：
+
+| 键 | 有值条数 |
+|---|---|
+| `annual_turnover` | **1,817** |
+| `annual_turnover_source` | **0** |
+| `annual_turnover_flag` | **0** |
+| `daily_side_turnover` | **0** |
+
+于是读侧只有一个后果，但足够致命：研究总结「组合年换手」这一格拿不到 source
+（`metricCaliber` 空 source → `caliberShort('')` → 空短标签 → 角标不渲染），
+单元格照样显示 `0.3301` 这种数字，表头却写着**年换手**。weekly 口径下差
+`244/5 ≈ 49` 倍 —— 用户读到「这批因子几乎不换手」，而实测成本是 8.36%/年
+（单边 46 倍/年，§70.32）⇒ **同一个页面用 1/49 的量级误导换手与成本判断**。
+
+值的分布证明「它们确实全是日频」而不是混了一批真年化：
+min 0.0032 / p05 0.0327 / p25 0.1142 / 中位 **0.3301** / p75 0.5482 / p95 1.2116 /
+max **1.7959**；`>1.0` 145 条，**`>3.0` 0 条、`>10` 0 条**。真年化换手在这批因子上一律
+是几十倍（§70.32/§70.39 实测 46~62.8 倍/年），所以 1.8 的上界足以排除「里面混了年化」。
+
+历史写入路径给出可判的结论，不是猜：`git show c920ea99:alphaagent/factor/mining/memory/schema.py`
+里是 `flat.setdefault("annual_turnover", qp.get("avg_daily_side_turnover"))` ——
+规范键直接吃 `avg_daily_side_turnover`（每次调仓单边换手），与 `daily_side_turnover`
+**同一个量**。
+
+**顺带订正一条误判**：`advisory._RECENT_SORT_EXPRS["annual_turnover"]` 的 CASE 要求
+`annual_turnover_flag IS NULL`，所以存量（含回填后）在**年换手排序里一律视为缺值**。
+这是 GQ 有意为之（「46 倍/年」与「0.19/日」不能比大小），**不是缺陷**，不动。
+
+### 二、修复：一次性回填，只加标签不改值
+
+1. `memory/constants.py`：`LEGACY_TURNOVER_BACKFILL_KEY = "turnover_caliber_backfill_v1"`
+   （`store_meta` 守卫标记）+ `LEGACY_DAILY_TURNOVER_CEILING = 20.0`（安全阀：
+   日频单边换手 20 倍/年已是极端，超过它更像年化值 ⇒ **跳过不猜**，宁可留空标签）。
+2. `memory/backfill.py`：`_ensure_turnover_caliber_backfill(conn)` —— 标记不在才扫全表，
+   写完标记就再也不进（每次开库只多一条 `SELECT`）；`backfill_turnover_caliber(conn=None,
+   apply=True)` 做实际工作：给缺 source 的 `annual_turnover` 补
+   `legacy_daily` / `daily_caliber`，并在 `daily_side_turnover` 缺键时把同值落过去
+   （与 GQ 的 `_flatten` 逐键一致），**值一个字节不改**；返回
+   `{scanned, candidates, applied, skipped_labeled, skipped_non_numeric,
+   skipped_looks_annual, sample_ids}`。
+3. `memory/schema.py`：`_ensure_schema` 在 `_ensure_data_version` 之后调用回填
+   ——**不升 `data_version`**（升版会重放其它迁移，而它们与本缺陷无关）。
+4. `apply=False` 走**只读连接**：`_open()` 会顺带触发那次一次性迁移，
+   否则「dry-run 却已经回填完」，读数与写库顺序自相矛盾（这条是本缺陷实施时踩到的）。
+
+### 三、边界与实测
+
+| 项 | 结果 |
+|---|---|
+| 备份 | `research_memory.db.bak-kz-20261209-020713`（394,457,088 B，`Copy-Item` 字节复制） |
+| 回填前 | `annual_turnover` 1,817 / `source` 0 / `flag` 0 / `daily_side_turnover` 0 |
+| 回填后 | `annual_turnover` **1,817** / `source` **1,817** / `flag` **1,817** / `daily_side_turnover` **1,817** |
+| 重跑 | `applied = 0`、`skipped_labeled = 1,817` ⇒ 幂等 |
+| 默认值 | **一字未改**（只加标签，不改任何读数）⇒ §70.62 四窗基线不用重跑 |
+| 年换手排序 | 行为不变（日频值仍视为缺值，设计如此） |
+| 日频排序 | 此前靠 `DAILY_TURNOVER_CALIBERS` 里的 `annual_turnover` 兜底，现在两列同值 |
+
+新纪律 **204**（见四）。
+
+### 四、纪律 204
+
+**204 「写侧修复」不等于「存量修复」：凡口径标签只在新写入时打，就必须配一次幂等的
+存量回填；回填必须自带守卫标记，且 `dry-run` 不得走「打开即迁移」的路径。**
+
+三条推论：
+
+1. **标签类修复最容易被漏**。口径修复（GQ/KR/KS/KT/KU/KV/KW）都是「以后写对」，
+   读侧却要服务整个存量库。判定方法很简单：修复落地后**立刻数一遍库里的标签条数**，
+   0 条就说明这条链路事实上还没修（纪律 198 的第一次实际命中就是这一类）。
+2. **回填的前置条件是可判的写入路径，不是「看起来差不多」**。这次能回填，是因为
+   GQ 之前只有一条 setdefault；若当时有两条来源（qp / tp / engine），存量就不可识别，
+   只能留空标签（同一天被否掉的 `sharpe` / 收益方向标签回填正属此类：`_flatten` 用的是
+   有序 `setdefault`，胜出的腿无法从存量值反推）。
+3. **安全阀要写成「跳过 + 计数」，不能写成「就近归类」**。错标签比空标签贵得多：
+   空标签只让这一格不显示角标，错标签会让用户按错的单位做决策。
+
+回归 `tests/test_memory_turnover_backfill.py`（7 项）。

@@ -248,13 +248,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **240 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **241 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.4k 行，§1–§70.196）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.4k 行，§1–§70.197）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -374,6 +374,23 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   4 个用例 + 只服务它们的夹具与 `import json`（文件 10 → 6 项）。**纪律 203**：删私有函数 / 改函数名时
   `grep` 要连 `tests/` 一起清点；删除验收守卫前必须先做映射，映射不全只能改不能删——`AttributeError`
   型假红比断言失败更毒（它只说明对象不存在，读报告的人会顺手 skip 掉整条失败线）。
+- **存量「组合年换手」既没标签也不进日频列（§70.197，缺陷 KZ）**：GQ（§70.119）把日频旧值
+  标成 `annual_turnover_source=legacy_daily` 这件事**只在入库那一刻发生**——此前落库的
+  1,817 条 `annual_turnover` 带 source 的 **0 条**（68,584 行库实测）⇒ 研究总结「组合年换手」
+  拿到空 source ⇒ **不渲染「日频旧」角标**，`0.33` 被当年值读，weekly 口径差 ≈49 倍
+  （真实成本 8.36%/年、单边 46 倍/年）。**回填可判**：GQ 之前唯一写入路径是
+  `flat.setdefault("annual_turnover", qp.get("avg_daily_side_turnover"))`（`git show c920ea99`），
+  值分布上界 1.7959（`>3` 为 0）也证明「全是日频」。**处置**：`constants.py` 加
+  `LEGACY_TURNOVER_BACKFILL_KEY` / `LEGACY_DAILY_TURNOVER_CEILING=20.0`；`backfill.py` 加
+  `_ensure_turnover_caliber_backfill`（`store_meta` 守卫，一次性）+ `backfill_turnover_caliber`
+  （只加标签与 `daily_side_turnover`，**值一字不改**；超阀跳过不猜；`apply=False` 走**只读连接**，
+  免得 `_open()` 顺手触发迁移）；`schema.py::_ensure_schema` 挂上去，**不升 `data_version`**。
+  实测 0/0/0 → **1,817/1,817/1,817**、重跑幂等。**边界**：年换手**排序**不受影响也不该改
+  （`_RECENT_SORT_EXPRS` 的 CASE 要求 `flag IS NULL`，日频值按设计视为缺值）。
+  **纪律 204**：「写侧修复」≠「存量修复」——口径标签只在新写入时打，就必须配一次带守卫标记的
+  幂等回填；回填的**前置条件是可判的写入路径**（多条来源就不可反推，只能留空标签，如
+  `sharpe` / 收益方向）；安全阀写成「跳过 + 计数」，**错标签比空标签贵**。
+  回归 `tests/test_memory_turnover_backfill.py`（7 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /
