@@ -71,6 +71,7 @@ import argparse
 import csv
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -228,6 +229,39 @@ def _freq(rep: dict[str, Any]) -> str:
     return str(g.get("freq") or "weekly").lower()
 
 
+# 决定「一条超额读数是什么口径」的键（写侧在 engine_gate 落 `ruler`，缺陷 GN/EJ/EC）：
+#   `adjust_corporate_actions` —— 是否把送转/分红注入股数（缺陷 EC，§70.52）；
+#   `bench_basis_cash`         —— 基准的估值边界（`close` = 收盘对收盘，缺陷 EJ，§70.62）；
+#   `exclude_st` / `st_mask`   —— 可买集合是否剔 ST / 分数是否施加 ST 掩码（缺陷 ED，§70.44）。
+# 前两个键是「这条读数能不能与 §70.62 基线同表」的判定依据；缺任一个 = 口径未知。
+CALIBER_KEYS = (
+    "adjust_corporate_actions",
+    "bench_basis_cash",
+    "exclude_st",
+    "st_mask",
+    "amount_q",
+)
+
+
+def _caliber(rep: dict[str, Any]) -> dict[str, Any]:
+    """从 `gate.ruler` 取口径标签。缺键就留空——不推断、不按 run 日期猜。"""
+    ruler = (rep.get("gate") or {}).get("ruler") or {}
+    out: dict[str, Any] = {k: ruler[k] for k in CALIBER_KEYS if k in ruler}
+    out["labeled"] = ("adjust_corporate_actions" in ruler) and ("bench_basis_cash" in ruler)
+    return out
+
+
+def _caliber_label(cal: dict[str, Any]) -> str:
+    """压成一行可比对的标签；口径未知单独一档，不与任何口径混。"""
+    if not cal.get("labeled"):
+        return "unknown"
+    ca = "CA" if cal.get("adjust_corporate_actions") else "noCA"
+    bb = str(cal.get("bench_basis_cash") or "-")
+    ex = cal.get("exclude_st")
+    st = "noST" if ex else ("ST" if ex is False else "ex?")
+    return f"{ca}/{bb}/{st}"
+
+
 def _gross_alpha(excess: float | None, turnover: float | None, freq: str) -> float | None:
     """净 alpha + 年成本 ≈ 毛 alpha（docs §52.2）。
 
@@ -263,6 +297,7 @@ def collect(
         nf = _folds(rep)
         to = _turnover(rep)
         freq = _freq(rep)
+        cal = _caliber(rep)
 
         # 两个筛子分开判，最后合成四态，这样输出能说清「为什么被拒」。
         bench_ok = verdict_bench == "FAIR"
@@ -295,6 +330,8 @@ def collect(
                 "excess_sharpe": m.get("excess_sharpe"),
                 "max_drawdown": m.get("max_drawdown"),
                 "gate_passed": gate.get("passed"),
+                "caliber": cal,
+                "caliber_label": _caliber_label(cal),
             }
         )
     return rows
@@ -349,6 +386,8 @@ def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float)
         )
 
     clean = [r for r in rows if r["state"] == "ADMIT"]
+    if any(str(r.get("caliber_label")) == "unknown" for r in rows):
+        print("  ⚠ 上表四行的净α/毛α中位同样是跨口径混算（存量 report 无口径标签，见下方「口径分布」）。")
     print()
     if not clean:
         print("干净池为空。检查 --fair-bench / --min-folds 是否过严。")
@@ -356,16 +395,32 @@ def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float)
 
     ex = [r["excess"] for r in clean if isinstance(r["excess"], (int, float))]
     gr = [r["gross"] for r in clean if isinstance(r["gross"], (int, float))]
-    print(f"== 干净池 n={len(clean)}（这就是「项目真实 alpha」的可复现答案）==")
+    groups = Counter(r["caliber_label"] for r in clean)
+    homogeneous = len(groups) == 1 and "unknown" not in groups
+    head = "这就是「项目真实 alpha」的可复现答案" if homogeneous else \
+        "**跨口径候选池** — 不是单一口径的答案，口径见下"
+    print(f"== 干净池 n={len(clean)}（{head}）==")
     if ex:
         print(f"  净 alpha 中位 {_fmt(sorted(ex)[len(ex) // 2])}  "
               f"合计为正 {sum(1 for x in ex if x > 0)}/{len(ex)}")
     if gr:
         print(f"  毛 alpha 中位 {_fmt(sorted(gr)[len(gr) // 2])}")
 
-    # 窗口集中度：干净池里有多少个 run 是同一窗口（独立样本的真正上限）。
-    from collections import Counter
+    # 口径分布（缺陷 LF）：这池里的「净 alpha 中位」只有在全部读数同口径时才算一个答案。
+    # 三条改读数的修复（EC 复权 / ED ST 涨跌停 / EJ 基准估值边界）都发生在 2026-12-06，
+    # 存量 run 的 `gate.ruler` 里没有那三个键 ⇒ 混算不可识别、也不可换算。
+    print(f"  口径分布 {len(groups)} 档：" + "，".join(f"`{k}`×{v}" for k, v in groups.most_common()))
+    unk = groups.get("unknown", 0)
+    if len(groups) > 1 or unk:
+        print("  ⚠ 跨口径混算：上面两个中位数把不同口径的读数放进了同一个平均。")
+        print(f"    口径未知 {unk}/{len(clean)} 条（`gate.ruler` 缺 `adjust_corporate_actions` /"
+              " `bench_basis_cash`）")
+        print("    §70.44（ST 涨跌停判定）让旧口径超额**偏乐观 6.0~14.5pp**、§70.52（复权）让旧口径")
+        print("    超额**偏悲观 0.75~6.13pp**，两个偏差都随窗口内送转/ST 分布摆动 ⇒ 不能换算、只能重跑。")
+        print("    ⇒ 该中位数是**候选池读数**，不是单一口径的答案；要干净的答案加 `--require-caliber`"
+              "（只留带口径标签的 run）。")
 
+    # 窗口集中度：干净池里有多少个 run 是同一窗口（独立样本的真正上限）。
     wins = Counter(r["window"] for r in clean)
     top_win, top_n = wins.most_common(1)[0]
     print(f"  窗口数 {len(wins)}，最大同窗口 {top_n} 个（{top_win}）")
@@ -373,8 +428,8 @@ def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float)
         print(f"  ⚠ 独立样本约 {len(wins)}~{len(clean)} 个，不能按 n={len(clean)} 报显著性")
 
     print()
-    print(f"{'run':44s} {'窗口':26s} {'fq':8s} {'folds':>5s} {'净α':>8s} {'毛α':>8s}")
-    print("-" * 106)
+    print(f"{'run':44s} {'窗口':26s} {'fq':8s} {'folds':>5s} {'净α':>8s} {'毛α':>8s}  {'口径':14s}")
+    print("-" * 122)
     for r in sorted(clean, key=lambda x: -(x["excess"] or -9e9)):
         nf = r["folds"]
         mark = "*" if r.get("folds_source") == "generated" else (
@@ -383,6 +438,7 @@ def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float)
         print(
             f"{r['run'][:44]:44s} {r['window']:26s} {r['freq']:8s} "
             f"{(nf if nf is not None else -1):4d}{mark} {_fmt(r['excess']):>8s} {_fmt(r['gross']):>8s}"
+            f"  {str(r.get('caliber_label', 'unknown')):14s}"
         )
     if any(r.get("folds_source") == "derived" for r in clean):
         print("  † 该 run 没有 `folds_effective` 键，但 `fold_metrics` 逐折条目在盘上 ⇒ 折数列由"
@@ -404,6 +460,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--csv", help="把全部 run 的判定结果写到 CSV")
     p.add_argument("--json", help="把全部 run 的判定结果写到 JSON")
     p.add_argument("--quiet", action="store_true", help="只输出 ADMIT 的 run id，每行一个")
+    p.add_argument("--require-caliber", action="store_true",
+                   help="只保留 `gate.ruler` 带复权+基准口径标签的 run（跨口径混算会被剔除）")
     args = p.parse_args(argv)
 
     if args.min_folds < 1:
@@ -418,6 +476,17 @@ def main(argv: list[str] | None = None) -> int:
     if not rows:
         print("没扫到任何 gate.enabled 的 report。", file=sys.stderr)
         return 1
+
+    if args.require_caliber:
+        kept = [r for r in rows if r["caliber"]["labeled"]]
+        dropped = len(rows) - len(kept)
+        if not kept:
+            print(f"没有一条 run 带口径标签（{len(rows)} 个全被剔除）"
+                  "——存量 report 的 `gate.ruler` 里没有 `adjust_corporate_actions` /"
+                  " `bench_basis_cash`，只能重跑才拿得到。", file=sys.stderr)
+            return 1
+        print(f"按 --require-caliber 剔除 {dropped} 个口径未知的 run，保留 {len(kept)} 个。")
+        rows = kept
 
     if args.quiet:
         for r in sorted(rows, key=lambda x: x["run"]):

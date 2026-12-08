@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **246 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **247 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.9k 行，§1–§70.201）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.9k 行，§1–§70.203）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -443,6 +443,19 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   半交付的成因；清点方式是**对每个 `*_source` / `*_flag` 做一次写侧 grep 计数**，0 即恒空。
   **纪律 208**：前端口径映射不许手列名字，按登记表逐行断言（手列白名单必漏）。
   回归 `tests/test_turnover_daily_source.py`（13 项）。
+- **准入选参的头条读数是跨口径混算（§70.203，缺陷 LG）**：`scripts/admit_ml_runs.py` 打出
+  「干净池 n=23，净 alpha 中位 +5.55%」并被当成「项目真实 alpha 的可复现答案」，而那三个数字
+  是 **94 个 run 的 `excess_annual` 直接排序取中位**——池里每一格来自不同时刻的引擎口径
+  （ED 偏乐观 6.0~14.5pp、EC 偏悲观 0.75~6.13pp、EJ 换了基准估值边界，三个偏差都随窗口内
+  送转/ST 分布摆动，**不能换算、只能重跑**）。写侧本有标签（`ruler["adjust_corporate_actions"]` /
+  `["bench_basis_cash"]`，GN/EC/EJ），但**存量 94 个 run 里 `gate.ruler` 非空的只有 8 个、
+  这 8 个一个都没落那两个键** ⇒ 带标签 **0/94**。**处置（只改读侧）**：`_caliber` 只从
+  `gate.ruler` 白名单取证、缺键留空不按日期猜；`labeled` 要求复权与基准**两键同时在**；
+  `caliber_label` 未知单独一档，报表加口径列 + 口径分布，池内多档或含未知就把头条改口成
+  「**跨口径候选池 — 不是单一口径的答案**」并打出两条偏差量级；`--require-caliber` 只留带标签的
+  run（**实测 94/94 全被剔除、退出码 1** ⇒ 要单口径答案只能重跑）。**纪律 214**：**候选池中位数
+  不是答案**——把一组 run 压成一个数字发布前先答「池内读数是否同口径」；跨口径平均不是精度问题，
+  是把**可识别的偏差**抹成**不可识别的噪声**。回归 `tests/test_admit_caliber_gate.py`（11 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /
