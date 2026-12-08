@@ -27,6 +27,10 @@ _VECTOR_DEAD_KNOBS: tuple[tuple[str, object, str], ...] = (
     ("max_swaps", 0, "硬换手上限"),
 )
 
+# 缺陷 KB（docs §70.177）：页面要随读数返回「这条支路吃不下哪些旋钮」，它必须读**同一张表**
+# 而不是再抄一份名字（纪律 100）。这里给一个公开别名，值就是上面这个 tuple 本身。
+VECTOR_DEAD_KNOBS = _VECTOR_DEAD_KNOBS
+
 
 def _requested_dead_knobs(cfg) -> list[tuple[str, object, str]]:
     """返回权重支路上「被显式请求却不会生效」的旋钮清单。

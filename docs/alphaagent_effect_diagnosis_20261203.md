@@ -26481,3 +26481,85 @@ ETF 那五条（字段 / 请求值 → 生效值 / 理由）与 `/backtest` 逐�
 「第一个形参叫 `req` 的顶层函数必须带 router 装饰器」形态守卫 / 真打一次小窗请求验
 `items[*].caliber` 四格齐全且 `leg=stock`）；冒烟 `artifacts/_tmp/smoke_ka.py`、
 审计 `artifacts/_tmp/audit_api_refs.py`。
+
+## §70.177 支路静默：`caliber` 说「已启用」，权重向量支路里那 8 个旋钮一行实现都没有（缺陷 KB）
+
+KA（§70.176）把执行口径画像接到了 `/backtest` 与 `/backtest/compare` 的每一条腿上，
+于是页面终于能读出「本次跑的是剔 ST + 价格上界 10 元 + 免调带 0.25 + 缓冲 0.50」。
+但那张画像有一个**没被问过的主语**：它按「有没有把值传进 `run_backtest`」判
+`delivered`，而 `run_backtest` **内部有两条完全不同的执行支路**。
+
+- **现金支路**（`cash_mode=True` 且 `long_short=False`）：整手撮合、最低佣金、成交额占比、
+  ATR 追踪止损、regime 降仓、波动率目标、硬换手上限，全部有实现。
+- **权重向量支路**（`cash_mode=False` 或 `long_short=True`）：按权重向量撮合，
+  「ATR 止损 / regime 降仓 / 波动率目标 / 硬换手上限」四族**一行实现都没有**，
+  最低佣金与冲击成本不可表达（缺陷 FZ），加权方式与单票上限只做等权（缺陷 FX）。
+
+三条缺陷 GE/FZ/FX 各自修过，都只在 **stderr** 打一行告警。而 `caliber` 是**随读数返回**
+的那份东西——纪律 79 要求「口径必须随读数返回」，这里的读数在 API 里、告警在下游日志
+里，页面读到的却是 `rules["chandelier_mult"] = {"value": 2.0, "delivered": True}`：
+**用户据此会得出「本次已启用 ATR 止损」，实际跑的是满仓等权。**
+
+这不是「参数有值 ≠ 生效」（纪律 63）的普通复现，而是它的**加强版**：
+**同一个旋钮名在一条支路上为真、在另一条上为假**，而画像不知道主语是谁。
+
+### 一、取证（`artifacts/_tmp/probe_kb.py`，科技TMT / 2025-06-02~06-20 / top3 周频）
+
+| 请求 | `caliber.branch` | `unsupported` 条数 | nav 最大偏差 |
+|---|---|---|---|
+| 默认（`cash_mode=True`） | `cash` | 0 | — |
+| `cash_mode=False` | `vector` | 0（全是默认值，没人碰就不报） | — |
+| `cash_mode=False` + 10 个功能旋钮 | `vector` | **15** | **0.000e+00** vs 上一行 |
+| `chandelier_mult=2`（现金支路） | `cash` | 0 | **1.007e-02** vs 默认 |
+
+第三行是核心：**10 个旋钮全部进 `unsupported`，而净值逐点相同**——画像说的是真话。
+第四行是**阳性对照**：同样一个 `chandelier_mult`，现金支路上真的改净值，
+⇒ 第三行的「不生效」不是「这条链路整体没接通」。
+
+### 二、修法：支路进画像，名字仍只有一个来源
+
+1. `core/engine/simulate.py` 把已有那张表公开成 `VECTOR_DEAD_KNOBS = _VECTOR_DEAD_KNOBS`
+   （同一对象，不是副本）——名字与理由的唯一真源仍在引擎里（纪律 100）。
+2. `backend/routers/backtest.py::_vector_leg_unsupported`：父旋钮**直接遍历引擎那张表**；
+   引擎表里没有、但同样做不到的项（FZ 的最低佣金/冲击成本、FX 的加权/单票上限、
+   现金支路专属的「超目标减仓」段）落在 `_VECTOR_LEG_EXTRA_NOTES`；
+   子参数（`chandelier_period` / `regime_scale` / `vol_target_lo|hi|window`）
+   **只在父旋钮被请求时跟着报**，父旋钮没动就不出现（`_VECTOR_LEG_SUB_KNOBS`）。
+3. 「有没有被请求」用 `_knob_requested`：`值 ≠ 引擎默认`，默认值取 `_engine_default`
+   ——**不在路由里手写 `weight_band=0.15` / `sell_down_to_target=False`**，
+   抄一份就是下一个「改了默认值这里不知道」（纪律 58/66）。
+4. `_backtest_caliber(..., branch=...)` 新增 `"branch"` 字段（`cash` / `vector` / `None`），
+   `/backtest` 与 `/compare` **两处调用点**合并 `unsupported`；场外基金腿只有一条路，
+   `branch=None` 且不叠支路判断（否则会把「基金腿不支持」与「支路不支持」混成一句话）。
+
+### 三、六条纪律
+
+- **105 「支路」要跟「腿」分开建模**。腿是资产类别（股票/ETF/场外基金），支路是同一份
+  面板上的执行方式；口径画像漏掉支路，比漏掉腿更隐蔽——因为它不产生第二条读数，
+  它让**同一条读数**的语义在两种参数下不同。
+- **106 「有没有把值传进引擎」是必要不充分的 `delivered` 判据**。传了不等于用了：
+  引擎里 `if cash_mode:` 这种分支之后，一半形参在另一半里是死变量。判据要能落到
+  「这条支路真的读了它」。
+- **107 stderr 告警不能替代响应字段**。告警是给人看的，`caliber` 是给程序/页面看的；
+  纪律 79 说的「随读数返回」指的是后者。已有告警的缺陷照样会在 UI 上表现为假声明。
+- **108 「默认值不报」要用引擎 dataclass 的默认值**。引擎侧 `_requested_dead_knobs`
+  就是这个判据（值 ≠ 默认才报），路由侧必须读同一个默认值，否则两边对「用户有没有表态」
+  的判断会分叉。
+- **109 子参数随父旋钮报告**。`regime_scale` 在 `regime_adx` 没被请求时本来就无效，
+  单独报它会把「你没开这个功能」写成「这个功能坏了」。
+- **110 阳性对照是这类修复的必备件**。只证明「权重支路不改净值」不够——可能整条支路
+  都没接通；必须在另一条支路上证明同一个旋钮真的改净值。
+
+### 四、遗留
+
+1. 前端仍未渲染 `caliber`（JZ/KA 的同一笔遗留）：本轮补的是 API 侧，
+   页面要显示「本支路不支持：chandelier_mult…」才算闭环。
+2. `/backtest/quantstats`（HTML）与 `/backtest/attribution`（事件腿专用形状）仍无
+   统一 `caliber`（纪律 104 那条清单未清）。
+3. `max_weight` 在权重支路里只做等权、`weight_mode` 恒等权——这两项是 FX 的已知限制，
+   本轮只让它们**可见**，没有实现加权（那是功能开发，不是披露修复）。
+
+回归 `tests/test_caliber_branch.py`（16 项：支路真值表 / 清单机械派生 /
+子参数随父 / 默认值不报 / 名字必须是真引擎字段 / 现金支路不误报 /
+路由里不许手抄父旋钮名单的源码守卫 / `branch` 字段 / 真打 `/backtest` 与
+`/backtest/compare` 并做净值语义守卫与阳性对照）；冒烟 `artifacts/_tmp/probe_kb.py`。

@@ -24,6 +24,7 @@ from core.composites import (FACTOR_OPTIONS, delete_composite,
 from core.data import load_signal_panel
 from core.engine import latest_signals, run_backtest
 from core.engine.config import BacktestConfig
+from core.engine.simulate import VECTOR_DEAD_KNOBS
 from core import trading_config
 from core.event_engine import run_event_backtest
 from core.fund_engine import FUND_STOCK_ONLY_CALIBERS, run_fund_backtest
@@ -374,6 +375,87 @@ _CALIBER_LEG_LABELS: dict[str, str] = {
     "fund": "场外基金腿",
 }
 
+# ── 支路（不是腿）：同一只股票，`cash_mode=False` 或 `long_short=True` 走的是
+# 「权重向量支路」（缺陷 KB / §70.177）──
+#
+# 两条支路吃的是**不同的旋钮子集**：权重支路按权重向量撮合，没有整手、没有最低佣金、
+# 没有成交额占比，于是「ATR 追踪止损 / regime 降仓 / 波动率目标 / 硬换手上限」这四族
+# 在它里面**一行实现都没有**（引擎侧 `_VECTOR_DEAD_KNOBS`，缺陷 GE 只在 stderr 告警）。
+# 但 `/backtest` 的 `caliber.rules` 是按「有没有把值传进 `run_backtest`」判 `delivered`
+# 的 ⇒ 这四族在权重支路上**会显示 `delivered=True`**，页面读成「本次已启用止损」，
+# 实际跑的是满仓等权。这正是纪律 79（口径必须随读数返回）与纪律 63（参数有值≠生效）
+# 的交点：**同一声明在一条支路上为真、在另一条上为假**，所以支路本身也必须进画像。
+#
+# 名字与理由保持**单一来源**：父旋钮直接读引擎那张表（`_VECTOR_DEAD_KNOBS`），
+# 只有「引擎表里没有、但同样实现不了」的四项在下面补（FZ 的最低佣金/冲击成本、
+# FX 的加权/单票上限、以及现金支路专属的超目标减仓段）。子参数（`chandelier_period`
+# / `regime_scale` / `vol_target_lo` …）只在父旋钮被请求时才有意义，跟父旋钮一起报。
+_VECTOR_LEG_EXTRA_NOTES: dict[str, str] = {
+    "min_commission": "权重向量支路没有整手撮合，最低佣金无法表达（缺陷 FZ）",
+    "impact_coef": "权重向量支路没有成交额占比，冲击成本无法表达（缺陷 FZ）",
+    "weight_mode": "权重向量支路只做等权，weight_mode 在此支路不生效（缺陷 FX）",
+    "max_weight": "权重向量支路只做等权，单票上限 max_weight 在此支路不生效（缺陷 FX）",
+    "weight_band": "「超目标减仓」只在现金支路（整手卖出）里有实现，权重支路每天重算目标",
+    "sell_down_to_target": "同上：减仓段是现金支路的记账动作，权重支路没有这一段",
+}
+_VECTOR_LEG_SUB_KNOBS: dict[str, str] = {
+    "chandelier_period": "chandelier_mult",
+    "regime_scale": "regime_adx",
+    "vol_target_lo": "vol_target_annual",
+    "vol_target_hi": "vol_target_annual",
+    "vol_target_window": "vol_target_annual",
+}
+
+
+def _cash_branch(req, long_short: bool | None = None) -> bool:
+    """本次请求走的是现金支路还是权重向量支路（与 `prepare.py:380` 同一判据）。"""
+    ls = req.long_short if long_short is None else long_short
+    return bool(getattr(req, "cash_mode", True)) and not bool(ls)
+
+
+def _knob_requested(req, name: str) -> bool:
+    """这次请求是不是**真的**要了这个旋钮（值 ≠ 引擎默认），与引擎告警同判据。
+
+    默认值一律取 `_engine_default`（引擎 dataclass，第 58 行那套），不在这里手写
+    `weight_band=0.15` / `sell_down_to_target=False` —— 抄一份就是下一个「改了默认
+    值这里不知道」（纪律 58/66）。
+    """
+    value = getattr(req, name, None)
+    try:
+        default = _engine_default(name)
+    except KeyError:
+        return value is not None
+    if value is None or value == default:
+        return False
+    if isinstance(default, bool):
+        return bool(value) is not default
+    return True
+
+
+def _vector_leg_unsupported(req, long_short: bool | None = None,
+                            *, delivered: set[str] | None = None) -> dict[str, str]:
+    """权重向量支路上「请求有值、结构上做不到」的旋钮 → 理由。
+
+    判据与引擎告警一致：**只有值 ≠ 引擎默认才报**（没人碰的默认值不该刷屏）；`delivered`
+    里没有的字段由 `_backtest_caliber` 记 `delivered=False`，不重复进 `unsupported`。
+    """
+    if _cash_branch(req, long_short):
+        return {}
+    out: dict[str, str] = {}
+    for name, _default, note in VECTOR_DEAD_KNOBS:
+        if not _knob_requested(req, name):
+            continue
+        out[name] = f"权重向量支路（cash_mode=False / long_short=True）没有实现「{note}」（缺陷 GE）"
+    for name, note in _VECTOR_LEG_EXTRA_NOTES.items():
+        if _knob_requested(req, name):
+            out[name] = note
+    for sub, parent in _VECTOR_LEG_SUB_KNOBS.items():
+        if parent in out:
+            out[sub] = f"随 {parent} 一起：父旋钮在本支路没有实现，子参数同样不生效"
+    if delivered is not None:
+        out = {k: v for k, v in out.items() if k in delivered}
+    return out
+
 # 三条腿各自**结构性**改掉的旋钮 → 理由（缺理由时用通用文案；有理由才叫「显式不支持」，
 # 纪律 73/79）。这些不是引擎字段清单，而是「本腿为什么必须改写它」的业务语义，
 # 所以只能手写；字段清单那部分仍由 `BacktestConfig` 派生。
@@ -407,7 +489,8 @@ def _backtest_caliber(req, *, universe: str, leg: str,
                       overrides: dict[str, Any] | None = None,
                       override_reasons: dict[str, str] | None = None,
                       delivered: set[str] | None = None,
-                      unsupported: dict[str, str] | None = None) -> dict:
+                      unsupported: dict[str, str] | None = None,
+                      branch: str | None = None) -> dict:
     """这次回测**实际生效**的交易规则画像（缺陷 JZ / §70.175）。
 
     `overrides`：调用点在本腿上**强制改掉**的请求值（键 = 引擎字段名，值 = 实际喂给引擎的值）。
@@ -417,6 +500,10 @@ def _backtest_caliber(req, *, universe: str, leg: str,
     画像要能自己说出「这个旋钮在这条腿上没有通道」。
     `unsupported`：请求里设了、但本腿结构上做不到的旋钮 → 理由（基金腿由
     `_fund_leg_unsupported` 派生，与 stderr 告警同源，不会出现两套说法）。
+    `branch`：`"cash"`（现金/整手支路）或 `"vector"`（权重向量支路）。**同一个旋钮名在两条
+    支路上真假不同**（缺陷 KB）：权重支路没有整手、最低佣金、成交额占比 ⇒ ATR 止损 / regime
+    降仓 / 波动率目标 / 硬换手上限在里面一行实现都没有，却仍会 `delivered=True`。
+    支路本身必须进画像，否则「已启用止损」是句假话。
 
     返回结构：
     * `rules`：请求能表达的规则旋钮 → `{value, explicit, delivered}`。`value` 是**引擎实际
@@ -427,6 +514,7 @@ def _backtest_caliber(req, *, universe: str, leg: str,
     * `engine_only`：引擎有、请求模型表达不了的字段（值 = dataclass 默认）——正常应为空，
       `ENGINE_ROUTE_EXCLUDED` 负责列它们，留这一格只为「多了个没人管的字段」能被看见。
     * `route`：不是页面旋钮的字段由谁提供（`ENGINE_ROUTE_EXCLUDED` 原样带出）。
+    * `branch`：本次读数由哪条执行支路产生（`None` = 该腿只有一条路，如场外基金）。
     """
     overrides = dict(overrides or {})
     reasons = dict(override_reasons or {})
@@ -461,6 +549,7 @@ def _backtest_caliber(req, *, universe: str, leg: str,
         "universe": universe,
         "leg": leg,
         "leg_label": _CALIBER_LEG_LABELS.get(leg, leg),
+        "branch": branch,
         "rules": rules,
         "forced": forced,
         "unsupported": {k: v for k, v in (unsupported or {}).items()},
@@ -1189,7 +1278,10 @@ def backtest(req: BacktestRequest):
         overrides=_leg_overrides,
         override_reasons=_leg_reasons,
         delivered=_leg_delivered,
-        unsupported=_leg_unsupported,
+        # 支路做不到的旋钮与腿做不到的旋钮合并（缺陷 KB）：基金腿只有一条路，不再叠支路判断。
+        unsupported={**_leg_unsupported,
+                     **({} if is_fund else _vector_leg_unsupported(req, long_short))},
+        branch=None if is_fund else ("cash" if _cash_branch(req, long_short) else "vector"),
     )
     nav_points = services.series_to_points(res["nav"])
     bench_points = services.series_to_points(res["bench"])
@@ -1505,7 +1597,17 @@ def backtest_compare(req: CompareRequest):
             "caliber": _backtest_caliber(
                 req, universe=req.universe, leg=_cmp_leg,
                 overrides=_cmp_overrides, override_reasons=_cmp_reasons,
-                delivered=_cmp_delivered, unsupported=_cmp_unsupported),
+                delivered=_cmp_delivered,
+                unsupported={
+                    **_cmp_unsupported,
+                    # 支路做不到的旋钮（缺陷 KB）：对比页同样可能被切到权重向量支路。
+                    **({} if _cmp_leg == "fund"
+                       else _vector_leg_unsupported(
+                           req, bool(strat.get("long_short", False)))),
+                },
+                branch=(None if _cmp_leg == "fund"
+                        else ("cash" if _cash_branch(
+                            req, bool(strat.get("long_short", False))) else "vector"))),
         })
     run_id = backtest_archive.save_run(
         kind="compare",
