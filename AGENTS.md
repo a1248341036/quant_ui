@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **261 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **262 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.5k 行，§1–§70.217）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.7k 行，§1–§70.218）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -345,6 +345,34 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `max(…, 1e-12)`）；**纪律 245**：没有证据的维度不许打分——需要跨库/跨机制证据的量（如
   `novelty`），规则层只能给 `None` + 证据标记，读侧有 `none` 桶承接（§70.214 同族）。
   回归 `tests/test_metric_precheck_evidence.py`（18 项）。
+- **注册了的指标读不到：读侧用手写块清单、写侧没人生产（§70.218，缺陷 MH）**：把
+  `bench.compare.METRIC_SPECS` 的 27 个键逐个撞 306 份真实 `scorecard.json`，撞出两处
+  结构性失读——①`_extract_metric` 的指标块是**手写白名单**（`funnel/summary/exploration/
+  dynamics/quality/cost/process/integrity`），漏了 `cognition` ⇒ `dup_dead_end_rate`
+  **306/306 份有值、306/306 读不到**（它是 `det: True`，本来要参与变好/变坏计数），
+  而 `benchmark_agent_run.py` / `finalize_run.py` 等五处直接 `sc["cognition"]` 读得出来
+  ⇒「CLI 有人话读数、指标表整列不存在」；同一份清单在 `trend.py` 的兜底分支里还有**第二份**
+  （纪律 241）；②`tool_error_rate` 也是可判定栏但**306/306 ABSENT**——值早在
+  `run_metrics.compute_run_metrics` 的 `bm` 里，`extended_metrics.process_block` 从来没透传
+  （写侧无生产者，§70.200 缺陷 LC 同族）。**处置**：`compare.py` 新增 `_GROUP_PRIORITY`
+  （只定先看谁）/ `_group_names(sc)`（凡 dict 值顶层块都是指标块，「优先序 + 其余字母序」）/
+  `_NON_METRIC_BLOCKS`（只排 `time_meta` 与两个失败原因直方图，**不承担完整性责任**），
+  `_extract_metric` 改成「headline → 全部指标块」；`trend.immediate_scorecard()` 顶层块全收；
+  `process_block` 透传 `tool_error_rate` + 母体 `tool_error_result_n`；`run_metrics` 的
+  `duplicate_known_dead_end / max(1, n_eval+n_submit)` 与 `m.get(...) or 0.0` 改成 `None`
+  （0 次尝试 ≠ 撞死路率 0%，纪律 218）。**读数变化**：`dup_dead_end_rate` 306/306 变可读
+  （对比/趋势表**新出一栏**，历史表以本段为界）；`tool_error_rate` 只对新 run 生效
+  （存量要补跑 `scripts/backfill_run_metrics.py --limit N`，先 `--dry-run`）。
+  **不是缺陷的空栏**（纪律 221）：`cost_per_candidate_k_tokens`（分母 0，262/262）、
+  `cost_of_first_pass_k_tokens`（需 `passed=True` 的评估，全语料仅 1 份）、
+  `temporal_stability`（旧 schema 无 `temporal_stability_n`，304/306）。只动报表层，
+  引擎/净值链/阈值未碰 ⇒ §70.62 四窗基线不用重跑。**纪律 246**：**「注册了」不等于
+  「交付了」**——`METRIC_SPECS`/登记表每加一格必须同时答「谁写 / 什么条件下写 / 读侧哪一格读」，
+  清点是**每个键跑一次写侧 grep 计数 + 一次真实语料可读性普查**（`tool_error_rate` 三处都有
+  字面量，仍然 0/306）；**纪律 247**：读侧的分组集合**不许手写**，指标块属 schema，
+  跟着数据走，否则 schema 一加块整块静默消失且全绿；**纪律 248**：缺值口径有 N 个出口，
+  写侧的 `max(1, 分母)` 与 `or 0.0` 与读侧的 `or 0` 同族，只修读侧等于把假零挪个位置。
+  回归 `tests/test_bench_metric_readability.py`（**69 项**）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

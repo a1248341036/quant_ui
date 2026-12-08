@@ -30547,3 +30547,118 @@ val_ic   = abs(float(val_summary.get("ic") or 0))
 `_apply_novelty_gate` 五种无表态输入 + 两种表态 + policy 缺省 `medium`、规则层 revise 过闸不追加
 新颖性理由、`cross_sectional_core` 回落两种形状、`pre_submit` 不受影响）；连同
 `tests/test_reviewer_*.py` 与 `tests/test_bench*.py` 共 **159 项**全绿。
+
+## §70.218 注册了的指标读不到：读侧用手写块清单、写侧没人生产（缺陷 MH，2026-12-10 已修）
+
+§70.217 修的是「规则层拿缺值当零判因子」。这一轮顺着同一句话往下问一层：**bench 里那些
+「注册了的指标」，读侧到底读不读得到？** 清点方式是把 `compare.METRIC_SPECS` 的 27 个键
+（20 个可判定 + 7 个参考）逐个拿去撞真实语料——306 份 `scorecard.json`，每一份都问
+「这个键在哪个块里、`_extract_metric` 读不读得到」。撞出两类**结构性失读**。
+
+### 一、读侧的分组是一份手写白名单，漏了 `cognition`（306/306 全瞎）
+
+`_extract_metric` 先看 `headline`，再按写死的元组找块：
+
+```python
+for grp in ("funnel", "summary", "exploration", "dynamics",
+            "quality", "cost", "process", "integrity"):
+```
+
+而 `scorecard.json` 的顶层指标块有 **11 个**——少掉的那个叫 `cognition`（由
+`run_metrics.generate_scorecard` 写，`dup_dead_end_rate` 从 §70.213 起就在里面）。普查结果：
+
+| 键 | 语料里在哪 | `_extract_metric` 修前 | 修后 |
+|---|---|---|---|
+| `dup_dead_end_rate` | `cognition.dup_dead_end_rate`，**306/306 份有值** | **None，306/306** | 读得到，306/306 |
+
+这不是「少一列好看的数」：`METRIC_SPECS["dup_dead_end_rate"]` 的 `det` 是 **True**，
+它本来要参与 `compare_scorecards` 的变好/变坏计数——读不到就等于这一栏从未被评判过。
+更刺眼的是**同一个量在别处读得好好的**：`benchmark_agent_run.py`、
+`finalize_run.py`、`run_ablation_study.py`、`run_memory_ablation.py` 全都是直接
+`sc["cognition"]` 取值，于是形成「CLI 报表有人话读数、指标表里整列不存在」。
+
+同一份白名单还有**第二个副本**：`trend.py` 在「scorecard 没落盘」的兜底分支里手抄了七个块
+拼一份临时 scorecard（纪律 241 同族）——它漏的也是 `cognition`。
+
+### 二、`tool_error_rate`：读侧有消费者，写侧从来没生产（306/306 全空）
+
+`METRIC_SPECS` 里它也是可判定栏（「工具执行错误率」，`higher_is_better=False`），
+但 306 份 scorecard 里**一次都没出现过这个键**（`ABSENT: 306`）。值其实早就有了：
+`run_metrics.compute_run_metrics` 的 `m["tool_error_rate"] = 错误数 / n_tool_results`
+——就在 `extended_metrics` 拿到的那个 `bm` 里（`bm.get("stored_candidate")` 已经在用同一份）。
+差的是 `process_block` 里那一行透传，于是这个指标只在
+`scripts/alphaagent_metrics.py` 的文本表里存在，在 bench 的报告/对比/趋势里整列缺席。
+
+处理同族缺陷（§70.200 缺陷 LC）定的判据是「对每个键做一次**写侧** grep 计数，0 即恒空」；
+这次修完把母体也一起落盘：`process.tool_error_result_n`（纪律 222），`n_tool_results == 0`
+时值必须是 `None`——「没调用过工具」不是「错误率 0%」。
+
+### 三、同一个量的第三个出口：`max(1, …)` 与 `or 0.0`（纪律 218 的又一次命中）
+
+`dup_dead_end_rate` 写侧自己也在造假：
+
+```python
+m["dup_dead_end_rate"] = round(n_dup / max(1, n_eval + n_submit), 3)   # 0 次尝试 ⇒ 0.0
+...
+"dup_dead_end_rate": m.get("dup_dead_end_rate") or 0.0,                 # 缺值 ⇒ 0.0
+```
+
+第一行把「一次评估都没有」印成「撞死路率 0.0%」，第二行再把 `None` 兜回 0.0；
+两处都让「没测过」变成「测出来是零」。现在两处都按纪律 218 改成 `None`，读侧渲染 `—`。
+
+### 四、处置（全在读侧 + 一行写侧透传）
+
+1. `compare.py`：新增 `_GROUP_PRIORITY`（**只决定先看谁**）与 `_group_names(sc)`
+   ——凡 dict 值的顶层块都是指标块，优先块在前、其余按字母序补；
+   `_NON_METRIC_BLOCKS` 只排掉 `time_meta` / 两个失败原因直方图（**不承担完整性责任**：
+   漏一个只会多扫一块，不会让指标消失）。`_extract_metric` 改为「headline → 全部指标块」，
+   并在 docstring 里写明「`0.0` 是读数」（纪律 243）。
+2. `trend.py`：把那段手抄七块的拼接抽成 `immediate_scorecard(run_id, bm, ext)`
+   ——顶层块全收，以后加块不再需要改第二处。
+3. `extended_metrics.process_block`：透传 `tool_error_rate` + 母体 `tool_error_result_n`。
+4. `run_metrics`：`dup_dead_end_rate` 两处改成 `None`（分母 0 / 缺值）。
+
+**没动的**：任何门槛、任何权重、引擎与净值链、`METRIC_SPECS` 的键表本身
+（`dup_dead_end_rate` 的 `det: True` 保持不变——它现在真的能被评判了）。
+⇒ §70.62 四窗基线不用重跑。
+
+### 五、读数变化与限缩
+
+1. **`dup_dead_end_rate` 从「从来读不到」变成 306/306 可读**：`compare` / `trend` /
+   报告里会**新出现**这一栏（历史对比表以本段为界，旧表就是没有它）。
+2. **`tool_error_rate` 只对新 run 生效**：存量 306 份分数卡里没有这个键，
+   本次不批量改写数据产物。要补历史值需重算事件流
+   （`scripts/backfill_run_metrics.py --limit N`，先 `--dry-run` 看一遍再写）。
+3. **`dup_dead_end_rate` 的历史值会从 `0.0` 变 `None`**:凡「一次评估都没有」的旧 run，
+   以前印 0.0%，重算后是 `—`（旧分数卡里已落盘的 0.0 不回填——它已经和真零混在一起）。
+4. **本次不是缺陷、只是没数据的空栏**（纪律 221 的三态区分）：`cost_per_candidate_k_tokens`
+   （分母 `candidate_stored == 0`，262/262 为 None）、`cost_of_first_pass_k_tokens`
+   （要求存在 `passed=True` 的评估，全语料仅 1 份有）、`temporal_stability`
+   （`temporal_stability_n` 304/306 是旧 schema 没有这个键，剩下 2 份 n=0/21）
+   —— 这些 `None` 是「没东西可算」，与上面两处「读不到/没人写」不是同一件事。
+
+**纪律 246**：**「注册了」不等于「交付了」**——`METRIC_SPECS` / 登记表里每加一格，
+必须同时答出三件事：谁写这个键、什么条件下写、读侧哪一格读；三者缺一就是死格子，
+而它长得和「这轮跑得不好」一模一样（全空）。清点方式是**每个键跑一次写侧 grep 计数 +
+一次真实语料可读性普查**，不要只看代码里有没有字面量（`tool_error_rate` 三处都有字面量，
+仍然 0/306）。
+**纪律 247**：**读侧的分组集合不许手写**——指标块属于 schema，不属于调用方；
+凡是「我列了几个块名遍历」的地方，都必须改成「跟数据自己走」（`isinstance(v, dict)`），
+否则 schema 一加块，整块指标静默消失且**全绿**。同一份清单被抄成多份时（`compare` 一份、
+`trend` 一份）每份都会独立地漏。
+**纪律 248**：「缺值口径」有 N 个出口，写侧也是其中之一——`max(1, 分母)` 与
+`m.get(k) or 0.0` 与读侧的 `or 0` 是同族的三个写法，修读侧不修写侧等于把假零挪了个位置。
+
+**复现**：`testtmp/mx_where.py`（27 键 × 306 份的位置普查）、
+`testtmp/mx_unreadable.py`（READABLE / ABSENT / NULL@path / UNREADABLE@path 四桶，
+修前 `dup_dead_end_rate` 306/306 UNREADABLE@cognition，修后 306/306 READABLE）、
+`testtmp/mx_cog.py`（`cognition` 键表、`temporal_stability_n` 与延迟母体分布）、
+`testtmp/mx_literal.py`（27 键的源码字面量覆盖——全命中，正好证明字面量计数抓不到死格子）。
+**回归**：`tests/test_bench_metric_readability.py`（**69 项**：27 键 × 任意块（含
+`cognition` 与未来新块）可读、`headline` 优先、`None` 回落、`0.0` 是读数、
+非数值不抛、元数据块不参与、`_group_names` 的优先序与字母序、`cognition` 指标参与
+变好/变坏计数、`tool_error_rate` 透传与母体、无工具结果时 `None`、无评估时
+`dup_dead_end_rate is None`、`generate_scorecard` 的 `cognition` 不再兜成 0.0、
+`immediate_scorecard` 块全收）；连同 `tests/test_bench*.py` /
+`test_funnel_headline_source.py` / `test_alphaagent_metrics.py` /
+`test_median_helper_hygiene.py` / `test_metric_precheck_evidence.py` 等共 **212 项**全绿。
