@@ -357,6 +357,121 @@ def _request_field_names(req) -> tuple[str, ...]:
     return tuple(fields)
 
 
+# ── 口径画像随读数返回（缺陷 JZ / §70.175）──
+#
+# 修前 `/backtest` 的响应里只有读数（年化/夏普/回撤/成本），**没有「这套读数由哪套规则产生」**：
+# 页面/API 现在能吃 60+ 个旋钮（FB/FC/GG/HS/FY 陆续补的），但用户看不出这次跑的是
+# 「剔 ST + 价格上界 10 元 + 免调带 0.25 + 缓冲 0.50」，也看不出三条腿各自改了什么：
+#   * ETF 腿把 `limit_flags` / `exclude_st` / `price_ceiling` **结构性强制关掉**
+#     （ETF 无涨跌停价、无 ST、close 是份额净值）；
+#   * 场外基金腿结构上吃不到二十个股票专用旋钮（`_fund_leg_unsupported` 只打 stderr）。
+# 参数「有值」和「生效」是两件事（纪律 63），而「读数不带这条信息」正是 DZ/GF 反复踩的病根
+# （纪律 79）。这里不写字清单，按 `BacktestConfig` 字段集机械派生（纪律 66）：
+# 引擎/请求模型新增一个旋钮，它会自己出现在画像里，不需要有人记得来加第二份清单。
+_CALIBER_LEG_LABELS: dict[str, str] = {
+    "stock": "股票腿",
+    "etf": "ETF 腿",
+    "fund": "场外基金腿",
+}
+
+# 三条腿各自**结构性**改掉的旋钮 → 理由（缺理由时用通用文案；有理由才叫「显式不支持」，
+# 纪律 73/79）。这些不是引擎字段清单，而是「本腿为什么必须改写它」的业务语义，
+# 所以只能手写；字段清单那部分仍由 `BacktestConfig` 派生。
+_ETF_LEG_FORCED_NOTES: dict[str, str] = {
+    "limit_flags": "ETF 按份额撮合，没有涨跌停价可判",
+    "exclude_st": "ETF 无 ST 概念",
+    "price_ceiling": "ETF close 是份额净值，低价股池（close≤10 元）语义不成立",
+    "buy_cost": "ETF 默认按 ETF_BUY_COST 计（与个股佣金口径不同）",
+    "sell_cost": "ETF 默认按 ETF_SELL_COST 计（与个股印花税口径不同）",
+}
+_FUND_LEG_FORCED_NOTES: dict[str, str] = {
+    "limit_flags": "场外基金按净值申赎，没有涨跌停价可判",
+    "lot_size": "场外基金按金额申赎（1 份起），不走 100 股整手",
+    "buy_cost": "场外基金按申购费 FUND_BUY_COST 计（不是券商佣金）",
+    "sell_cost": "场外基金按赎回费 FUND_SELL_COST 计（不含印花税）",
+}
+
+
+def _caliber_value(value):
+    """把旋钮值转成可 JSON 序列化的形态（dict/list 递归，其余非标量转 str）。"""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _caliber_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_caliber_value(v) for v in value]
+    return str(value)
+
+
+def _backtest_caliber(req, *, universe: str, leg: str,
+                      overrides: dict[str, Any] | None = None,
+                      override_reasons: dict[str, str] | None = None,
+                      delivered: set[str] | None = None,
+                      unsupported: dict[str, str] | None = None) -> dict:
+    """这次回测**实际生效**的交易规则画像（缺陷 JZ / §70.175）。
+
+    `overrides`：调用点在本腿上**强制改掉**的请求值（键 = 引擎字段名，值 = 实际喂给引擎的值）。
+    `override_reasons`：改掉的理由（缺理由时用通用文案，绝不静默）。
+    `delivered`：本腿**真的把值传进引擎**的字段集（缺省 = 全部）。不在集合里的字段
+    记 `value=None, delivered=False` —— 把「请求里有值」当「生效值」是纪律 63 那个老坑，
+    画像要能自己说出「这个旋钮在这条腿上没有通道」。
+    `unsupported`：请求里设了、但本腿结构上做不到的旋钮 → 理由（基金腿由
+    `_fund_leg_unsupported` 派生，与 stderr 告警同源，不会出现两套说法）。
+
+    返回结构：
+    * `rules`：请求能表达的规则旋钮 → `{value, explicit, delivered}`。`value` 是**引擎实际
+      收到的值**（被本腿改过的以 `overrides` 为准，`forced` 里给出改前/改后）；`explicit=False`
+      表示请求体里没设、吃的是模型默认（纪律 134：默认必须与「显式设成默认值」可区分）。
+    * `forced` / `unsupported`：本腿的「改掉了」与「做不到」，都带理由。
+    * `not_delivered`：请求有值但本腿没传给引擎的字段名（按字母序）。
+    * `engine_only`：引擎有、请求模型表达不了的字段（值 = dataclass 默认）——正常应为空，
+      `ENGINE_ROUTE_EXCLUDED` 负责列它们，留这一格只为「多了个没人管的字段」能被看见。
+    * `route`：不是页面旋钮的字段由谁提供（`ENGINE_ROUTE_EXCLUDED` 原样带出）。
+    """
+    overrides = dict(overrides or {})
+    reasons = dict(override_reasons or {})
+    explicit = set(getattr(req, "model_fields_set", None) or ())
+    req_fields = set(_request_field_names(req))
+    rules: dict[str, dict] = {}
+    forced: dict[str, dict] = {}
+    engine_only: dict[str, Any] = {}
+    for name, field in _ENGINE_FIELDS.items():
+        if name in ENGINE_ROUTE_EXCLUDED:
+            continue
+        if name not in req_fields:
+            default = field.default
+            engine_only[name] = (None if default is dataclasses.MISSING
+                                 else _caliber_value(default))
+            continue
+        requested = getattr(req, name, None)
+        applied = overrides.get(name, requested)
+        is_delivered = delivered is None or name in delivered
+        rules[name] = {
+            "value": _caliber_value(applied) if is_delivered else None,
+            "explicit": name in explicit,
+            "delivered": is_delivered,
+        }
+        if is_delivered and name in overrides and applied != requested:
+            forced[name] = {
+                "requested": _caliber_value(requested),
+                "applied": _caliber_value(applied),
+                "reason": reasons.get(name, "本腿按资产类别改写了该旋钮"),
+            }
+    return {
+        "universe": universe,
+        "leg": leg,
+        "leg_label": _CALIBER_LEG_LABELS.get(leg, leg),
+        "rules": rules,
+        "forced": forced,
+        "unsupported": {k: v for k, v in (unsupported or {}).items()},
+        "not_delivered": sorted(n for n, v in rules.items() if not v["delivered"]),
+        "engine_only": engine_only,
+        "route": dict(ENGINE_ROUTE_EXCLUDED),
+        "n_rules": len(rules),
+        "n_explicit": sum(1 for v in rules.values() if v["explicit"]),
+    }
+
+
 def _archive_params(req, **derived) -> dict:
     """执行口径快照，供 `save_run(params=...)` 展开（缺陷 FG / FN）。
 
@@ -818,11 +933,17 @@ def backtest(req: BacktestRequest):
     adx_filter = merged["adx_filter"]
     min_score = merged["min_score"]
     is_fund = _is_fund(req.universe)
-    if _is_etf(req.universe) and (
+    is_etf = _is_etf(req.universe)
+    if is_etf and (
         req.industry_cap or req.industry_neutral or req.risk_neutral
     ):
         return {"error": "ETF 当前没有可靠的成分行业映射，暂不支持行业上限/行业中性/风险中性"}
-    need_heavy = _is_etf(req.universe) or is_fund
+    # 本腿「可买集合」三个闸的**生效值**各算一次（缺陷 GG / HS）：引擎实参与口径画像
+    # 必须来自同一份表达式，不能一处算 `req.x and not is_etf`、另一处再照抄一遍（纪律 59）。
+    eff_limit_flags = req.limit_flags and not is_etf
+    eff_exclude_st = req.exclude_st and not is_etf
+    eff_price_ceiling = req.price_ceiling if not is_etf else 0.0
+    need_heavy = is_etf or is_fund
     calc_start = _calc_start(req.start, req.warmup_days)
     codes = services.build_codes(req.universe, req.exclude_kechuang)
     data = services.load_data(start=calc_start, end=req.end, codes=codes,
@@ -834,7 +955,17 @@ def backtest(req: BacktestRequest):
                     if is_fund and len(data["fund_nav"])
                     else str(panel["date"].max().date()))
     fund_cost = is_fund and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
-    etf_cost = _is_etf(req.universe) and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
+    etf_cost = is_etf and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
+    # 成本四项同样「请求值 → 引擎值」有变换（ETF 换 ETF_BUY_COST/ETF_SELL_COST）：
+    # 生效值各算一次，既喂引擎也喂口径画像（缺陷 JZ，纪律 59）。
+    eff_buy_cost = trading_config.ETF_BUY_COST if etf_cost else req.buy_cost
+    eff_sell_cost = trading_config.ETF_SELL_COST if etf_cost else req.sell_cost
+    # 口径画像的四格（缺陷 JZ）：强制改掉的值 / 改掉的理由 / 真的传给引擎的字段 /
+    # 结构上做不到的旋钮。
+    _leg_overrides: dict[str, Any] = {}
+    _leg_reasons: dict[str, str] = {}
+    _leg_unsupported: dict[str, str] = {}
+    _leg_delivered: set[str] | None = None
     
     if is_fund:
         fund_kw = dict(
@@ -892,6 +1023,15 @@ def backtest(req: BacktestRequest):
         # 基金腿结构上吃不到的旋钮必须可见（缺陷 GF / §70.108）：修前它们被
         # pydantic 收下、进存档，净值逐位不变、零告警（纪律 63）。
         _warn_fund_leg_unsupported(req, fund_kw, merged)
+        # 口径画像（缺陷 JZ）：生效值直接取**真正喂给引擎的 fund_kw**，做不到的旋钮取
+        # `_fund_leg_unsupported`（与 stderr 那条告警同源）⇒ 画像不会与告警说法不一。
+        _leg_overrides = {k: v for k, v in fund_kw.items() if k in _ENGINE_FIELDS}
+        # 只把**真的进了 fund_kw** 的字段标成 delivered：请求模型里其余二十来个股票专用
+        # 旋钮基金腿根本没有形参，报它们的「值」等于把没生效的东西写成生效（纪律 63）。
+        _leg_delivered = set(_leg_overrides)
+        _leg_reasons = {**_FUND_KNOB_NOTES, **_FUND_LEG_FORCED_NOTES}
+        _leg_unsupported = {name: reason for name, _value, reason
+                            in _fund_leg_unsupported(req, fund_kw, merged)}
         res = run_fund_backtest(**fund_kw)
     else:
         # AlphaAgent 因子模式：从 DSL 求值注入 external_scores
@@ -917,12 +1057,12 @@ def backtest(req: BacktestRequest):
             amount_q=req.amount_q,
             warmup_days=req.warmup_days,
             cash_mode=req.cash_mode,
-            limit_flags=req.limit_flags and not _is_etf(req.universe),
+            limit_flags=eff_limit_flags,
             # 选股池剔除 ST（缺陷 GG / §70.109）：ETF 无 ST 概念，与 limit_flags 同闸。
-            exclude_st=req.exclude_st and not _is_etf(req.universe),
+            exclude_st=eff_exclude_st,
             # 选股池价格上界（缺陷 HS / §70.143）：ETF 无「低价池」业务语义（价格量级
             # 与个股不可比），与 exclude_st 同闸。
-            price_ceiling=req.price_ceiling if not _is_etf(req.universe) else 0.0,
+            price_ceiling=eff_price_ceiling,
             slippage_bps=req.slippage_bps,
             max_participation=req.max_participation,
             max_weight=req.max_weight,
@@ -931,8 +1071,8 @@ def backtest(req: BacktestRequest):
             impact_coef=req.impact_coef,
             impact_vol=req.impact_vol,
             lot_size=req.lot_size,
-            buy_cost=trading_config.ETF_BUY_COST if etf_cost else req.buy_cost,
-            sell_cost=trading_config.ETF_SELL_COST if etf_cost else req.sell_cost,
+            buy_cost=eff_buy_cost,
+            sell_cost=eff_sell_cost,
             industry_map=services.get_industry_map()
             if (req.industry_cap or industry_neutral or req.risk_neutral) else None,
             industry_cap=req.industry_cap,
@@ -987,6 +1127,17 @@ def backtest(req: BacktestRequest):
         statutory_stamp_duty=req.statutory_stamp_duty,
         statutory_fee_split=req.statutory_fee_split,
     )
+    if is_etf and not is_fund:
+        # ETF 腿结构性改掉的值（缺陷 JZ）：口径画像里必须看得见「我要了 True、
+        # 实际跑的是 False」，否则用户会以为这个旋钮对 ETF 生效（纪律 63/79）。
+        _leg_overrides = {
+            "limit_flags": eff_limit_flags,
+            "exclude_st": eff_exclude_st,
+            "price_ceiling": eff_price_ceiling,
+            "buy_cost": eff_buy_cost,
+            "sell_cost": eff_sell_cost,
+        }
+        _leg_reasons = _ETF_LEG_FORCED_NOTES
     brinson = None
     if (not is_fund and not _is_etf(req.universe)
             and res.get("weight_history")
@@ -1031,6 +1182,15 @@ def backtest(req: BacktestRequest):
     bench_metrics = {k: services._to_float(v)
                      for k, v in res["bench_metrics"].items()}
     cost = _cost_payload(res.get("cost"))
+    caliber = _backtest_caliber(
+        req,
+        universe=req.universe,
+        leg=("fund" if is_fund else ("etf" if is_etf else "stock")),
+        overrides=_leg_overrides,
+        override_reasons=_leg_reasons,
+        delivered=_leg_delivered,
+        unsupported=_leg_unsupported,
+    )
     nav_points = services.series_to_points(res["nav"])
     bench_points = services.series_to_points(res["bench"])
     dd_points = services.series_to_points(res["drawdown"])
@@ -1125,6 +1285,9 @@ def backtest(req: BacktestRequest):
         # 与上一行分两层：pred 说的是「素材有没有」，这里说的是「落点有没有」——
         # 长窗口因子（如 `ma_cross10_500`）在窗口开头必然全空，根本不经过 pred。
         "score_coverage": res.get("score_coverage"),
+        # 缺陷 JZ（§70.175）：这次回测**实际生效**的交易规则画像。修前响应里只有读数，
+        # 页面/存档都看不出「这套数字由哪套规则产生」（纪律 79：口径必须随读数走）。
+        "caliber": caliber,
     }
 def backtest_compare(req: CompareRequest):
     if not req.strategies:

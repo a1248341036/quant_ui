@@ -26256,3 +26256,110 @@ A/B 两臂 `thin_days=0`（宽池撑得住 top_n=10）但 `empty_days=4`（暖�
 **有意不做的边界**：`latest_signals` 之外还有 ETF/基金腿的名单链路，它们的可买集合由
 资产类型决定（`price_ceiling` 恒传 0），名数缺口另有语义，未纳入本次画像；`scripts/selftest.py`
 一类脚手架也不接。
+
+## §70.175 读数不带口径：60 个旋钮里哪几个真生效，回测响应一个字都不说（缺陷 JZ）
+
+`/backtest` 的请求模型有 60 多个引擎旋钮，页面上只暴露了其中十几个；剩下四十来个吃的是
+**请求模型默认**，而请求模型默认与引擎 dataclass 默认是**故意两套**（纪律 58：`exclude_st`
+引擎 `False` / 页面 `True`；`price_ceiling` 引擎 `0.0` / 页面 `10.0`；`no_trade_band` 引擎
+`0.0` / 页面 `0.25`；`buffer_ratio` 引擎 `0.0` / 页面 `0.50`）。再加上三条腿各自的改写
+（ETF 关涨跌停/ST/价格上界、换 ETF 成本；基金腿换申赎费、`lot_size=1`、关涨跌停），
+**用户拿到的净值曲线背后到底是哪套规则，响应里没有任何字段能回答**。
+
+这不是「信息不全」这种软问题：本项目已经因为读不到口径踩过三次同类坑——FB（页面吃引擎默认，
+与交付门禁差 3.8~14.4pp）、FD（`industry_cap` 有值不生效，加不加净值逐位相同）、
+GG（引擎不剔 ST，策略把 ST 买到 5.7 倍）。三次的共同形态是：**参数在、日志在、读数不带它**。
+JZ 就是把这件事从「靠人记」改成「随响应返回」。
+
+**修前形态**（`grep -c caliber backend/routers/backtest.py` 命中 0）：响应 26 个键里
+`cost` 有口径（`fee_basis_note` / `branch`）、`screener_log` 有剔除条数，但**没有任何一处**
+说明「本次 `exclude_st=True` 是页面默认而不是你设的」「ETF 腿把你传的 0.00125 卖出费率换成了
+0.0003」「基金腿那 3 个旋钮根本没通道」。
+
+**修复**：新增 `_backtest_caliber(req, *, universe, leg, overrides, override_reasons,
+delivered, unsupported)`，响应新增 `caliber` 键。四格分工：
+
+| 格 | 含义 | 派生方式 |
+|---|---|---|
+| `rules[name] = {value, explicit, delivered}` | 请求能表达的每个引擎字段 | 按 `_ENGINE_FIELDS ∩ _request_field_names(req) − ENGINE_ROUTE_EXCLUDED` **机械派生**（纪律 66） |
+| `forced[name] = {requested, applied, reason}` | 本腿强制改掉的旋钮 | 只在 `applied != requested` 时出现；理由来自常量表，缺理由给通用文案 |
+| `unsupported[name] = reason` | 请求设了、本腿结构上做不到 | 基金腿直接取 `_fund_leg_unsupported`（与 stderr 告警**同源**，不会两套说法） |
+| `not_delivered[]` | 请求有值、本腿没传给引擎的字段名 | `delivered` 集合的补集（基金腿 = `set(fund_kw)`） |
+
+`explicit` 来自 pydantic `model_fields_set`：**显式把旋钮设成默认值也算 explicit**——
+「回退 `no_trade_band` 0.25→0.0」这种操作靠它才能从读数里认出来（纪律 134）。
+
+**三腿实测**（真实面板，2025-06-02~2025-08-29，`低换手冷门` / 基金腿 `基金高夏普`）：
+
+| 腿 | `n_rules` | `n_explicit` | `forced` | `unsupported` | `not_delivered` |
+|---|---|---|---|---|---|
+| stock（科技TMT 89） | 60 | 5 | 0 | 0 | **0** |
+| ETF（1621 只） | 60 | 5 | **5** | 0 | 0 |
+| fund（场外基金 11822 只） | 60 | 8 | **4** | **3** | **23** |
+
+ETF 五条 `forced` 的具体读数（都是「请求值 → 引擎值」的真实变换，修前全静默）：
+
+| 旋钮 | requested | applied | 理由 |
+|---|---|---|---|
+| `buy_cost` | 0.00025 | 0.0003 | ETF 默认按 `ETF_BUY_COST` 计（与个股佣金口径不同） |
+| `sell_cost` | 0.00125 | 0.0003 | ETF 默认按 `ETF_SELL_COST` 计（与个股印花税口径不同） |
+| `limit_flags` | True | False | ETF 按份额撮合，没有涨跌停价可判 |
+| `exclude_st` | True | False | ETF 无 ST 概念 |
+| `price_ceiling` | 10.0 | 0.0 | ETF close 是份额净值，低价股池语义不成立 |
+
+`sell_cost` 那一行值得单看：请求默认 0.00125（含 0.1% 印花税），ETF 腿实际按 0.0003 计，
+**差 4.2 倍**——一条 ETF 净值曲线与一条股票净值曲线并排比较时，这个差异从来不在读数里。
+
+基金腿 23 个 `not_delivered` 是本轮最值得记的一格（60 个旋钮里只有 **37 个**真的进
+`run_fund_backtest`）：`_fund_leg_unsupported` 只报「用户**显式改过**默认」的那几个
+（本次 3 个：`long_short` / `short_cost_rate` / `industry_neutral`），而
+`exclude_st` / `price_ceiling` / `adjust_corporate_actions` / `statutory_stamp_duty` /
+`statutory_fee_split` / `bench_basis_cash` / `industry_cap` / `use_screener` /
+`screener_*` / `regime_*` / `chandelier_*` 等**二十个连 `run_fund_backtest` 形参都没有**。
+若画像照抄请求值，它们会显示成「生效值 = 你请求的值」——那正是纪律 63 那个坑的读法，
+只是换了个位置犯。所以 `delivered=False` 的格子 `value` 一律写 `None`：**「没通道」与
+「值是 0」必须可区分**（红线 2）。实测那一格长这样：
+
+```
+rule price_ceiling {'value': None, 'explicit': True, 'delivered': False}
+```
+
+`explicit=True` 与 `delivered=False` 同时出现正是这条腿的真相：**你设了，但它没通道**。
+
+**实现上的两处取舍**：
+
+- **只把三个闸 + 两个费率提成局部变量**（`eff_limit_flags` / `eff_exclude_st` /
+  `eff_price_ceiling` / `eff_buy_cost` / `eff_sell_cost`），没有把股票腿那 ~80 个
+  `run_backtest(...)` 实参整体重构成 `bt_kwargs` 字典。理由是后者的 diff 会覆盖整个调用块、
+  极易在共享工作区与他人在途改动冲突；而按构造，`eff_*` 就是原先那些内联表达式本身
+  ⇒ 净值逐位不变（sanity：`/backtest` 股票腿年化 2.2259 vs 修前同参数同值）。
+- **`forced` 只在 `applied != requested` 时出现**：ETF 请求本来就写 `limit_flags=False` 时
+  不制造「被改掉」的噪声（有专门的反向单测）。
+
+**五条纪律**：
+
+- **96** 口径必须以**响应字段**返回，不能只打 stderr —— 告警是给运维看的，读数是给做决策的人
+  看的，两者不在同一个时间尺度上（79 的推广：79 管「结构上做不到」，96 管「全部旋钮的
+  生效值」）。
+- **97** 画像必须**机械派生**（从 `_ENGINE_FIELDS` / `_request_field_names` / `model_fields_set`
+  算），不许维护第二份手写清单；清单与字段集一旦分叉，「画像说生效、引擎没收到」就是静默的。
+- **98** 每个旋钮三态而不是两态：`explicit`（你设了吗）/ `delivered`（传到引擎了吗）/
+  `forced`（引擎改了吗）。三态压成「值是 X」会把三种完全不同的成因写成一件事。
+- **99** 一条腿改掉用户的请求值时，**理由要与值同时返回**；`_ETF_LEG_FORCED_NOTES` /
+  `_FUND_LEG_FORCED_NOTES` 是常量表（纪律 73），缺理由时用通用文案兜底但绝不省略这一格。
+- **100** 画像与告警必须**同源**：基金腿的 `unsupported` 直接由 `_fund_leg_unsupported`
+  派生，另写一份判断必然在下一个旋钮上分叉。
+
+**遗留（本轮未做，已列入 backlog）**：
+
+1. 前端还没渲染 `caliber`：`Backtest.vue` 收到响应后只读 `metrics` / `cost` / `trades`。
+   画像现在在 API 里、在存档里，页面上仍看不到——这是下一个该动的（「一行紧凑口径」即可）。
+2. `/compare` 与 `/backtest/quantstats` 两条链路仍内联 `_is_etf(...)`、没有 `caliber`
+   （同一路由族的三处入口，纪律 61）。
+3. `/signals`（名单链路）的 `caliber` 是另一套形状（`st_dropped` / 名数三段），未与本画像合并。
+
+回归 `tests/test_backtest_caliber.py`（13 项：完整性 / `engine_only` 为空 / 默认可区分 /
+显式即默认值仍 explicit / 双口径披露 / ETF 三条 forced 带理由 / override==request 不算 forced /
+`unsupported` 透传 / `delivered=False` 不报生效值 / 全字段生效时 `not_delivered` 为空 /
+JSON 可序列化 / `route` 不被调用污染）；冒烟 `artifacts/_tmp/smoke_jz.py`（stock）、
+`smoke_jz_etf.py`、`smoke_jz_fund2.py`。
