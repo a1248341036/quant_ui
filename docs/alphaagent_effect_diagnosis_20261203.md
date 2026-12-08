@@ -26363,3 +26363,121 @@ rule price_ceiling {'value': None, 'explicit': True, 'delivered': False}
 `unsupported` 透传 / `delivered=False` 不报生效值 / 全字段生效时 `not_delivered` 为空 /
 JSON 可序列化 / `route` 不被调用污染）；冒烟 `artifacts/_tmp/smoke_jz.py`（stock）、
 `smoke_jz_etf.py`、`smoke_jz_fund2.py`。
+
+## §70.176 对比页整页恒 404：路由装饰器从来没存在过（缺陷 KA，2026-12-08 已修）
+
+### 一、现象与取证
+
+`/api/backtest/compare` 修前恒 404。实测（`artifacts/_tmp/smoke_ka.py`，FastAPI TestClient）：
+
+```
+POST /api/backtest/compare  ->  status 404  (36ms)
+```
+
+根因在 30 行之外：`backend/routers/backtest.py` 里 `backtest_compare(req: CompareRequest)`
+前面**没有装饰器**。证据不是「看起来少了」，而是历史里查不到：
+
+```
+git log -S'@router.post("/compare")' -- backend/routers/backtest.py   # 零命中
+git log -S'@router.post("/backtest/compare")' -- ...                  # 零命中
+```
+
+即这个函数从被写下的那一天起就是死代码。它前面的 `}` 紧贴 `def`，连空行都没有
+（`b604c480` 与 `HEAD` 都是这个形状），所以任何「文件级 review」都容易扫过去。
+
+两侧的约定还各说了一个名字：
+
+| 侧 | 事实 |
+|---|---|
+| 路由器前缀 | `backend/main.py:31` `include_router(backtest.router, prefix="/api")` |
+| 同族入口命名 | `/backtest`、`/backtest/runs`、`/backtest/runs/{id}`、`/backtest/quantstats`、`/backtest/attribution` |
+| 前端调用 | `static/src/views/Dashboard.vue:307` `api('/api/backtest/compare', …)` |
+
+⇒ 即便按「只缺装饰器」补成 `/compare`，实际路径也是 `/api/compare`，前端仍然 404。
+所以修法是**同时**补装饰器 + 按同族命名取 `/backtest/compare`（不改前端一行）。
+
+**顺带做了一次全量对账**（`artifacts/_tmp/audit_api_refs.py`）：把 `static/src/**/*.{vue,js,ts}`
+里 66 处 `/api/...` 字面量与 `app.openapi()["paths"]` 逐条比对，13 处对不上，其中 12 处是
+模板拼接（`/api/backtest/runs/` + `id` 之类，对应 `{run_id}` 占位），真正的缺失只有这一条
+⇒ **这不是「还有别的一堆 404」，而是一条漏挂的入口**。审计脚本留在 `artifacts/_tmp/`，
+以后再动路由表可以一行复跑。
+
+### 二、附带缺陷：这个入口没有口径画像
+
+`/backtest` 在缺陷 JZ（§70.175）之后随读数返回 `caliber`，而 `/compare` 的每个 `item`
+只有 `metrics` / `cost` / `nav` / `holdings` / `trades`。对比页恰恰是「**哪个策略好**」的
+决策面，两腿规则不同时排序本身没有意义（纪律 62），却一条口径都不披露 ⇒ 同一路由族的
+第二个入口漏了同一件事（纪律 61：修页面族，不修页面）。
+
+修法与 JZ 完全同源，不另写判断：
+
+```python
+eff_buy_cost = trading_config.ETF_BUY_COST if etf_cost else req.buy_cost
+eff_sell_cost = trading_config.ETF_SELL_COST if etf_cost else req.sell_cost
+...
+# 基金腿：进引擎的 kwarg 就是 delivered 集合（与 /backtest 同）
+_cmp_overrides   = {k: v for k, v in fund_kw.items() if k in _ENGINE_FIELDS}
+_cmp_reasons     = {**_FUND_KNOB_NOTES, **_FUND_LEG_FORCED_NOTES}
+_cmp_unsupported = {n: r for n, _v, r in _fund_leg_unsupported(req, fund_kw)}
+_cmp_delivered   = set(_cmp_overrides)
+# ETF 腿：五条强制改写，文案取同一份 `_ETF_LEG_FORCED_NOTES`（纪律 100：不手写第二份说法）
+...
+items.append({..., "caliber": _backtest_caliber(req, universe=req.universe, leg=_cmp_leg,
+    overrides=_cmp_overrides, override_reasons=_cmp_reasons,
+    delivered=_cmp_delivered, unsupported=_cmp_unsupported)})
+```
+
+两个费率从内联表达式提成局部变量，**同一个表达式只算一次**（纪律 59）——既喂引擎也喂画像，
+否则「报出去的值」与「引擎吃的值」有第二份来源。
+
+### 三、实测读数（真实面板，`artifacts/_tmp/smoke_ka.py`）
+
+| 股票池 | 状态 | items | `leg` | `n_rules` | `n_explicit` | `forced` | `not_delivered` |
+|---|---|---|---|---|---|---|---|
+| 科技TMT（2025-06-02~08-29，top5，weekly，10 万） | 200 | 1 | `stock` 股票腿 | 54 | 5 | 0 | 0 |
+| ETF（同窗同参） | 200 | 1 | `etf` ETF 腿 | 54 | 5 | **5** | 0 |
+
+ETF 那五条（字段 / 请求值 → 生效值 / 理由）与 `/backtest` 逐条一致：
+
+| 旋钮 | 请求 → 生效 | 理由（原文） |
+|---|---|---|
+| `buy_cost` | 0.00025 → 0.0003 | ETF 默认按 ETF_BUY_COST 计（与个股佣金口径不同） |
+| `sell_cost` | 0.00125 → 0.0003 | ETF 默认按 ETF_SELL_COST 计（与个股印花税口径不同） |
+| `limit_flags` | True → False | ETF 按二级市场撮合，没有涨跌停价可判 |
+| `exclude_st` | True → False | ETF 不做 ST 标记 |
+| `price_ceiling` | 10.0 → 0.0 | ETF 无「低价池」业务语义（价格量级与个股不可比） |
+
+**54 而不是 60**（与 `/backtest` 的差）：`CompareRequest` 比 `BacktestRequest` 少 6 个引擎
+字段——`long_short` / `short_n` / `short_cost_rate` / `industry_neutral` / `industry_cap` /
+`analyze`。前五个在对比页**由策略注册表取值**（`strat.get("long_short", False)` 等），
+不是用户旋钮，所以既不在请求模型里、也不该进 `rules`；`analyze` 是主回测页的附加分析开关，
+对比页没有这条腿。⇒ **口径画像覆盖的是「请求旋钮」，不是「全量引擎形参」**，
+这一点必须写明，否则「`n_rules` 少了 6 个」会被误读成丢失披露。
+
+### 四、四条纪律
+
+- **101 函数写了 ≠ 挂上了**。请求处理函数缺装饰器时，`import` 不报错、`pytest` 不报错、
+  `mypy` 不报错，只有前端调起来 404，而且报错落在「页面没数据」这种模糊症状上。
+  守卫必须落在**路由表**（`app.openapi()["paths"]`）与**前端字面量**两侧，不能靠读代码。
+- **102 前端路径要对 openapi 点名审计**。66 处 `/api` 引用逐条比对，12 处模板拼接要显式
+  白名单掉，剩下的才是真缺失。这一步一次能清掉「还有一堆 404 吗」这类整类疑问。
+- **103 两个请求模型的字段差是结构性的，不是遗漏**。`CompareRequest` 少 6 个引擎字段是
+  「由策略表 / 另一条分析腿取值」，所以披露口径要说清「画像范围 = 请求旋钮」，
+  不要为了凑齐 `n_rules` 去加字段（那会让两个页面共享一套不该共享的旋钮）。
+- **104 「同族入口」= 同一前缀下所有挂同一引擎的入口**。JZ 修了 `/backtest`，本次补
+  `/backtest/compare`；`/backtest/quantstats` 与 `/backtest/attribution` 的 `caliber`
+  仍缺（见下节遗留），同类缺陷要按清单一次清，不要等下一次「又发现一个」。
+
+### 五、遗留
+
+1. `/backtest/quantstats` 没有 `caliber`：它返回的是 HTML，画像要么塞进报告头，要么另开
+   一个 JSON 端点；先把上面两条链路做对，再决定这条。
+2. `/backtest/attribution` 有 `caliber`，但形状是事件腿专用（`EVENT_LEG_UNSUPPORTED_KNOBS`），
+   与回测腿的两套形状尚未合并。
+3. 前端仍未渲染任何 `caliber`（第 JZ 遗留第 1 条未动）：现在三个入口的 API 都有数据，
+   页面上还是看不到。
+
+回归 `tests/test_compare_route.py`（5 项：路由注册 / 方法 / endpoint 指向 /
+「第一个形参叫 `req` 的顶层函数必须带 router 装饰器」形态守卫 / 真打一次小窗请求验
+`items[*].caliber` 四格齐全且 `leg=stock`）；冒烟 `artifacts/_tmp/smoke_ka.py`、
+审计 `artifacts/_tmp/audit_api_refs.py`。

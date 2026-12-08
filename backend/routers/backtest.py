@@ -1289,6 +1289,15 @@ def backtest(req: BacktestRequest):
         # 页面/存档都看不出「这套数字由哪套规则产生」（纪律 79：口径必须随读数走）。
         "caliber": caliber,
     }
+
+
+# 缺陷 KA（§70.176）：这个装饰器**从来没有存在过**（`git log -S'@router.post("/compare")'`
+# 零命中），于是 `backtest_compare` 是一段死代码：前端 `Dashboard.vue:307` 调
+# `/api/backtest/compare`，而路由表里连 `/api/compare` 都没有（路由器前缀是 `/api`），
+# 「策略对比」整页恒 404。路径按同族命名取 `/backtest/compare`
+# （`/backtest/runs`、`/backtest/quantstats`、`/backtest/attribution` 都是这个形状），
+# 既不新造前缀也直接对上既有调用方。
+@router.post("/backtest/compare")
 def backtest_compare(req: CompareRequest):
     if not req.strategies:
         return {"error": "请至少选择一个策略"}
@@ -1321,6 +1330,16 @@ def backtest_compare(req: CompareRequest):
     # `FUND_BUY_COST/FUND_SELL_COST`，用户自定义的 buy_cost/sell_cost 静默不生效，
     # 而同一页的股票腿是认这两个字段的。
     fund_cost = is_fund and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
+    # 生效费率各算一次，既喂引擎也喂口径画像（缺陷 KA，纪律 59）——与 /backtest 同源。
+    eff_buy_cost = trading_config.ETF_BUY_COST if etf_cost else req.buy_cost
+    eff_sell_cost = trading_config.ETF_SELL_COST if etf_cost else req.sell_cost
+    # 口径画像（缺陷 KA / §70.176）：对比页修前每个 item 只有读数，看不出各腿吃的是哪套
+    # 规则。`/backtest` 已带 `caliber`（JZ），同一路由族的这个入口必须同样带（纪律 61）。
+    _cmp_leg = "fund" if is_fund else ("etf" if _is_etf(req.universe) else "stock")
+    _cmp_overrides: dict[str, Any] = {}
+    _cmp_reasons: dict[str, str] = {}
+    _cmp_unsupported: dict[str, str] = {}
+    _cmp_delivered: set[str] | None = None
     nm = services.get_name_map()
     if is_fund:
         nm = {**nm, **services.get_fund_name_map()}
@@ -1372,6 +1391,12 @@ def backtest_compare(req: CompareRequest):
             )
             # 基金腿吃不到的旋钮必须可见（缺陷 GF / §70.108）。
             _warn_fund_leg_unsupported(req, fund_kw)
+            # 口径画像四格（缺陷 KA）：与 /backtest 同一套派生方式，不另写判断。
+            _cmp_overrides = {k: v for k, v in fund_kw.items() if k in _ENGINE_FIELDS}
+            _cmp_reasons = {**_FUND_KNOB_NOTES, **_FUND_LEG_FORCED_NOTES}
+            _cmp_unsupported = {name: reason for name, _value, reason
+                                in _fund_leg_unsupported(req, fund_kw)}
+            _cmp_delivered = set(_cmp_overrides)
             res = run_fund_backtest(**fund_kw)
         else:
             res = run_backtest(
@@ -1393,8 +1418,8 @@ def backtest_compare(req: CompareRequest):
                 spread_bps=req.spread_bps,
                 min_commission=req.min_commission,
                 lot_size=req.lot_size,
-                buy_cost=trading_config.ETF_BUY_COST if etf_cost else req.buy_cost,
-                sell_cost=trading_config.ETF_SELL_COST if etf_cost else req.sell_cost,
+                buy_cost=eff_buy_cost,
+                sell_cost=eff_sell_cost,
                 # 行业约束的映射表判据与主入口同源（缺陷 FO）：`risk_neutral` 也要成分行业，
                 # 修前只看 `industry_cap` ⇒ 打开风险中性化时 ind_map 被丢成 None。
                 industry_map=ind_map
@@ -1448,6 +1473,14 @@ def backtest_compare(req: CompareRequest):
                 statutory_stamp_duty=req.statutory_stamp_duty,
                 statutory_fee_split=req.statutory_fee_split,
             )
+            # ETF 腿那五条强制改写（缺陷 KA）：与 /backtest 的 `_ETF_LEG_FORCED_NOTES`
+            # 同一份文案，不另写一套说法（纪律 100）。
+            if _cmp_leg == "etf":
+                _cmp_overrides = {
+                    "limit_flags": False, "exclude_st": False, "price_ceiling": 0.0,
+                    "buy_cost": eff_buy_cost, "sell_cost": eff_sell_cost,
+                }
+                _cmp_reasons = dict(_ETF_LEG_FORCED_NOTES)
         holdings = res["holdings"].copy()
         holdings["name"] = [nm.get(str(c), "") for c in holdings["code"]]
         if bench_points is None:
@@ -1467,6 +1500,12 @@ def backtest_compare(req: CompareRequest):
             "holdings": holdings.to_dict(orient="records"),
             "trades": res["trades"].to_dict(orient="records"),
             "last_signal_date": str(res["last_signal_date"].date()) if res["last_signal_date"] else None,
+            # 口径画像随每个策略的读数走（缺陷 KA / §70.176）：对比页是「哪个策略好」的
+            # 决策面，两腿口径不同时排序本身没有意义（纪律 62）。
+            "caliber": _backtest_caliber(
+                req, universe=req.universe, leg=_cmp_leg,
+                overrides=_cmp_overrides, override_reasons=_cmp_reasons,
+                delivered=_cmp_delivered, unsupported=_cmp_unsupported),
         })
     run_id = backtest_archive.save_run(
         kind="compare",
