@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **268 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **269 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.3k 行，§1–§70.224）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.5k 行，§1–§70.225）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -516,6 +516,33 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   全绿，是这一条把它揪出来的）。**纪律 260**：**分母不许被兜底替换**——`… else 0.0` 用 0 顶替
   一个未定义的比率＝把「无定义」印成「零变化」（纪律 254 同族）。
   回归 `tests/test_bench_compare_band_symmetry.py`（**17 项**）+ 相关 3 文件共 **123 项**。
+- **容差带的量纲配错了：0~1 的「率」套上 1.5 个百分点的带，两栏永远「无变化」（§70.225，缺陷 MO）**：
+  `METRIC_SPECS` 把 `prediction_coverage`（`preds_count/total_evals`）与 `ablation_coverage`
+  （`covered/required`）标成 `is_pp: True`，而两者的值域是 `[0,1]` ⇒ 绝对百分点带
+  `abs_tol_pp=1.5` **比整条值域（1.0）还宽** ⇒ `|Δ| <= 1.5` 恒真 ⇒ 这两栏**结构上不可能**
+  被判成变化，`det: True` 形同虚设。实测 263 份 scorecard：每键 34,191 个可比格里 `|Δ|>1.5`
+  的 **0 个**；`prediction_coverage` 262 份有值（84 份 `0.0`、88 份 `1.0`），34,191 格里
+  **15,045 对（44.0%）两 run 差一半以上全部判 `[=]`**；`ablation_coverage` 全语料只有 `0/1`
+  两个取值 ⇒ 261 对 `|Δ|=1.0` 全判 `[=]`。口径可比的 1,532 对里 `prediction_coverage`
+  有差异的 **1,037 格 1,037 格全 `[=]`**、`ablation_coverage` 9/9 同样；单点复现
+  `0.0 → 1.0` 判 `[=]` 而同一行 `rel_delta=1.0`（报表印「`0 -> 1` / `+1` / `[=]`」）。
+  **处置**：这两个键 `is_pp: True → False`（走对称相对带 10%），
+  `relative_tolerance` / `abs_tol_pp` / `_REL_BAND_EPS` **一字未改**——这不是调阈值，是把量纲
+  换回该量自己的；`stage_one_yield_pct` / `gate_survival_pct` 是真百分点（0~100），`is_pp`
+  保持 True。修后全对集合里开始计数的格 `prediction_coverage` **15,129** /
+  `ablation_coverage` **261**，1,532 对可比对里逐格改判 **521 格（34.0%）**，但**总评在这批
+  语料上迁移 0 对**——本缺陷修的是逐栏读数，不是总评分布（别过度声明）。
+  **行为边界 2026-12-11**：此前这两栏的判定列、以及计数/总评里由它们贡献的票不可与新读数同表；
+  只动报表层 ⇒ §70.62 四窗基线不用重跑。**纪律 261**：**容差带的量纲必须与量的值域匹配**——
+  带宽不得 ≥ 值域宽，否则该栏结构上不可能被判成变化（1.5 vs 1.0）。**纪律 262**：
+  **`det: True` 的栏必须真能被判定**——给每个可判定栏配一条「满幅变化（`0 ↔ 1`）能被计数吗」
+  的最小用例；普查时「0 格被判成变化」不等于「数据没差异」（本次 15,045 对差一半以上）。
+  **同族待办**（本节未修，写侧假分母）：`extended_metrics` 的
+  `total_evals = max(1, len(eval_attempts))` 与 `struct_variety` 的 `max(1, unique_expr_count)`
+  ⇒ 一次评估都没发生也印 `effective_novelty_rate / prediction_coverage / structure_variety /
+  no_interaction_rate = 0.0`（纪律 248/254）。
+  复现 `testtmp/mo4_probe.py` / `mo5_probe.py` / `mo6_probe.py`；
+  回归 `tests/test_bench_rate_metric_band_domain.py`（**17 项**）+ 相关 2 文件共 **103 项**。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

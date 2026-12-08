@@ -31339,3 +31339,138 @@ in_band = abs(delta) <= abs_tol_pp if is_pp else abs(rel_delta) <= rel_tol
 缩放、缺值仍是缺值（不许变 0 参与对比）、报表行「有 Δ 就必须有判定」）；连同
 `tests/test_benchmark_agent_compare.py` / `test_bench_config_identity.py` /
 `test_bench_metric_readability.py` 共 **123 项**全绿。
+
+## §70.225 容差带的量纲配错了：0~1 的「率」套上 1.5 个百分点的带，两栏永远「无变化」（缺陷 MO，2026-12-11 已修）
+
+**定位**：`alphaagent/factor/mining/bench/compare.py::METRIC_SPECS`（两行 `is_pp` 标注）+
+`compare_scorecards`（`is_pp` 分支）。**影响面**：所有 bench 对比表 / `--compare` CLI /
+趋势表之外的单对判定；两栏 `det: True` 的可判定指标。
+
+### 一、症状
+
+`预测对账覆盖率`（`prediction_coverage`）与 `门控消融覆盖率`（`ablation_coverage`）在对比表里
+**从来没有出现过方向标记**——不管两个 run 差多少，永远印 `[=]`，永远不进口径内的
+「改善/回归」计数。两者的写侧都是**率**：
+
+- `extended_metrics.process_block`：`pred_coverage = round(preds_count / total_evals, 4)`；
+- `ablation_coverage = round(covered / required, 4) if required else None`。
+
+值域 `[0,1]`。而 `METRIC_SPECS` 给它们标的是 `is_pp: True` ⇒ `compare_scorecards` 走
+
+```python
+if is_pp:
+    in_band = abs(delta) <= abs_tol_pp     # abs_tol_pp = 1.5
+```
+
+**带宽 1.5 > 整条值域 1.0** ⇒ `|Δ| <= 1.5` 恒真 ⇒ 这两栏在数学上**不可能**被判成变化。
+这不是阈值偏松，是**量纲错**：`is_pp` 的语义是「这个量以百分点记」（0~100），
+贴给一个 0~1 的率，等于拿米尺量厘米。
+
+### 二、实证（263 份带 `run_meta.json` 的 `scorecard.json`，34,453 对两两组合）
+
+1. **结构性不可能**：每键 34,191 个可比格里，`|Δ| > 1.5` 的格子
+
+   | 键 | 可比格 | `|Δ|>1.5` | 结论 |
+   |---|---|---|---|
+   | `prediction_coverage` | 34,191 | **0** | 恒 `[=]` |
+   | `ablation_coverage` | 34,191 | **0** | 恒 `[=]` |
+
+   不是「恰好没超过」，是「值域宽 1.0 < 带 1.5」，构造上不可能超过。
+
+2. **被吞掉的量级分布**（`prediction_coverage`，262 份有值、78 个不同取值、84 份是 `0.0`、
+   88 份是 `1.0`）：
+
+   | `|Δ|` 区间 | 对数 | 修前判定 |
+   |---|---|---|
+   | `0` | 7,329 | `[=]`（对） |
+   | `(0, 0.05]` | 11,517 | `[=]`（对，相对带内） |
+   | `(0.05, 0.20]` | 300 | `[=]`（**错**） |
+   | `(0.20, 0.50]` | 0 | — |
+   | `(0.50, 1.0]` | **15,045** | `[=]`（**错**，44.0% 的对两 run 差了一半以上） |
+
+   `ablation_coverage` 更极端：全语料只有两个取值（`0.0`×1、`1.0`×261）⇒ 261 对 `|Δ| = 1.0`
+   （「每次都消融」↔「一次都不消融」）全部判 `[=]`。
+
+3. **只看真正会被读的那些对**（`_config_compare` 判 `matched` 的 1,532 对）：
+   `prediction_coverage` 有差异的 **1,037 格，1,037 格全判 `[=]`**；
+   `ablation_coverage` **9/9 同样**。也就是说「同一个口径下前后两个 run 的读数」里，
+   这一栏的每一格差异都被抹平了——**读表的人看到的是一列永远不动、且判定永远正确的指标**。
+
+4. **单点复现（自相矛盾的那一行）**：`prediction_coverage` 从 `0.0` 变成 `1.0`
+   （从没对账过 → 每次都对账，本栏最大可能变化）在旧实现下判 `[=]`，而同一行的
+   `rel_delta` 是 `1.0`（+100%）；报表行于是印成「`0 -> 1` / `+1` / `[=]`」——
+   一个有 Δ 的行配一个「无变化」的判定，与 §70.224 刚立的那条不变量正面对撞。
+
+### 三、根因
+
+`is_pp` 是**量纲声明**，`abs_tol_pp: float = 1.5` 是它的刻度。两者必须成对成立：
+`is_pp: True` 只对「值以 % 记（0~100）」的量有意义。而这两个键自加入 `METRIC_SPECS`
+起就是率，标注写错。同类键里 `effective_novelty_rate` / `repeat_attempt_rate` /
+`advisory_follow_rate` / `tool_error_rate` / `dup_dead_end_rate` / `unsubmitted_passing_rate` /
+`structure_variety` 都标了 `is_pp: False`，**只有这两个漏标**——
+「同一张表里 9 个率 7 个对、2 个错」正是这类错标注最容易长期存活的原因：表格整体看起来在工作。
+
+### 四、处置
+
+`METRIC_SPECS` 两行 `is_pp: True → False`（走对称相对带 `|Δ|/max(|base|,|curr|) <= 0.10`），
+并在注释里固化上面的一、二两条证据。**`relative_tolerance=0.10`、`abs_tol_pp=1.5`、
+`>_REL_BAND_EPS=1e-9` 一字未改**——这不是调阈值，是把量纲换回该量自己的。
+
+修后读数（同一批语料）：
+
+- 全对集合里开始被计数的格：`prediction_coverage` **15,129**、`ablation_coverage` **261**；
+- 1,532 对口径可比的对里逐格改判 **521 格（34.0%）**：`[=]→[-]` 294 + `[=]→[+]` 218
+  （`prediction_coverage`）、`[=]→[-]` 9（`ablation_coverage`）；
+- **总评标签在这批语料上迁移 0 对**（1532 对与 34453 对都是 0）。这不矛盾：`overall`
+  只看「改善数 vs 回归数」的**排序关系**，而这两栏同时往两个方向加票，粗阈值把改变吞掉了。
+  ⇒ 本缺陷修的是**逐栏读数**（你看的那一行终于会动），**不改**存量语料上的总评分布；
+  把它说成「总评变准了」是过度声明。
+
+### 五、为什么不能靠调 `abs_tol_pp` 解决
+
+一个绝对带要同时服务 0~100 的百分点量和 0~1 的率，二者只能取小（率灵敏、百分点死板）或
+取大（率死板）——这正是缺陷本身。率类量必须走相对带或「率自己的绝对带（如 0.05）」，
+而后者会给每个量各自长出一个魔法数。`is_pp` 已经把这个分工声明清楚，错的是标注。
+
+### 六、边界
+
+- `stage_one_yield_pct` / `gate_survival_pct` 是**真百分点**（§70.221 修后的规范口径是
+  10~100），`is_pp: True` 正确，1.4pp 在带内、1.6pp 出带的行为原样保留（回归锁住）。
+  注意存量 306 份里这两栏是 `0.0~0.51` 的**旧口径**——跨 2026-12-10 的漏斗表本来就不可同表，
+  与本节无关（§70.221）。
+- 读侧其余出口（`ledger.py`、`v4_aggregates`、前端）只**取原值**、不做带判定 ⇒ 不受影响；
+  唯一跟着变的是 `format_one_page_report` 的判定列与 `scripts/benchmark_agent_run.py --compare`
+  的方向列（§70.216 已把那处判定全委托给 `compare_scorecards`，所以自动跟着修好）。
+- **行为边界 2026-12-11**：此前的这两栏判定列、以及「改善/回归计数」「总评」两列里由它们贡献的
+  票数不可与新读数同表；历史报告文本不会自动更新。只动报表层 ⇒ §70.62 四窗基线不用重跑。
+
+### 七、纪律
+
+**纪律 261**：**容差带的量纲必须与量的值域匹配**——给一个量配带之前先答「它的值域有多宽」，
+带宽不得 ≥ 值域宽，否则该栏**结构上**不可能被判成变化（本次 1.5 vs 1.0）。带：值域比写进
+注释，比在文档里解释为什么「一直没变化」便宜。
+
+**纪律 262**：**一栏「可判定」(`det: True`) 必须能真的被判定**——给每个 `det` 栏配一条
+「满幅变化能被计数吗」的最小用例（`0 ↔ 1`、`0 ↔ 100%`），它是这类失明的唯一通用探针；
+普查「有多少格被判成变化」时，**0 格不一定是数据没差异**（本次 15,045 对差一半以上）。
+与纪律 246（注册了 ≠ 交付了）同族，但落在**判定侧**：`det: True` 是「已交付判定能力」的声明，
+声明与能力之间要有一条用例。
+
+### 八、同族出口清点（写侧假分母，本节未修，留作下一轮）
+
+`extended_metrics` 的事件循环里还有三处 `max(1, 分母)`，与 §70.221/§70.222 修掉的同族：
+`total_evals = max(1, len(eval_attempts))`（一次评估都没发生 ⇒ `effective_novelty_rate = 0.0`、
+`prediction_coverage = 0.0`、`structure_variety = 0.0`、`no_interaction_rate = 0.0` 全部印成
+「发生了且为零」）、`family_concentration` 的同一个分母、`struct_variety` 的
+`max(1, unique_expr_count)`。按纪律 248/254 应改 `None` + 母体标签；本节只修**读侧的量纲**，
+写侧假分母另行处置（存量不可回填）。
+
+**复现**：`testtmp/mo4_probe.py`（`is_pp` 键值域普查 + `|Δ|>1.5` 计数 + 极端例）、
+`testtmp/mo5_probe.py`（口径可比对内的逐格/总评迁移）、`testtmp/mo6_probe.py`
+（`|Δ|` 分档分布 + 修后计数）。
+**回归**：`tests/test_bench_rate_metric_band_domain.py`（**17 项**：`is_pp` 键集合恰好等于
+百分点量、9 个率类指标的满幅变化必须出带且方向互为镜像、`prediction_coverage` 0→1 进计数并推成
+`IMPROVED`、`ablation_coverage` 1→0 推成 `REGRESSED`、0.99→0.95 仍在带内（率不是一律灵敏）、
+两栏取值网格的反对称穷举、百分点栏 1.4pp/1.6pp 边界原样、一页报告的行与总评端到端跟着变）；
+连同 `tests/test_bench_compare_band_symmetry.py` / `test_bench_metric_readability.py` 共
+**103 项**全绿。
