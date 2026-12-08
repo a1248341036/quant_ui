@@ -25573,3 +25573,124 @@ def _prefer_fresh_signal_panel(df, start, end, codes) -> pd.DataFrame
   面板恢复刷新后这条分支自然不会走到；
 - 同族待清点：还有哪些链条读这份陈面板（`grep panel.parquet`）——本轮只修了名单链路；
 - `data/stock/pred_demo.parquet` 同样需要重生成（§70.161 的落点覆盖 21/89 就是它）。
+
+## §70.167 名单链路漏了可买集合的第三个开关：名单票 86% 在实盘口径之外（缺陷 JL）
+
+§70.162（缺陷 JB）补的是「ST / am20 分位」两个开关，当时的清点是按 `_compute_signals`
+的形参做的。**漏了一个**：`price_ceiling`（价格上界）。它不是可有可无的展示项，而是生产
+推分与回测页/交付门禁**同时在用**的可买集合条件：
+
+| 链路 | 参数名 | 默认值 | 语义 |
+|---|---|---|---|
+| 生产推分/名单 | `predict_ml_composite --low-price-floor` | `10.0` | 只留当日 `close ≤ 上界` 的票 |
+| 回测页 / 交付门禁 | `trading_config.GATE_PRICE_CEILING` | `10.0` | 同上（`SweepRequest` 已有字段，正文 §70.143 / 缺陷 HS） |
+| 引擎实参 | `BacktestConfig.price_ceiling` | `0.0`（双口径故意） | 同上 |
+| **名单/隔夜单** | **修前不存在** | — | **无价格约束** |
+
+`core/engine/result.py::latest_signals` 的形参表（`panel, codes, factor, ascending, top_n,
+factor_weights, factor_directions, long_short, short_n, use_financial, adx_filter,
+asset_type, coverage_out, score_cov_out, exclude_st, amount_q, caliber_out`）里
+**没有 `price_ceiling`**，`SignalsRequest` / `SignalOrderRequest` 也没有这个字段。
+`grep -c price_ceiling core/engine/result.py` 修前 = **0**。
+
+### 一、量级：名单票 86% 落在实盘不推的价带上
+
+探针 `artifacts/_tmp/probe_jl_ceiling.py` / `probe_jl_ceiling2.py`（同一份现算面板、
+名单日 2026-12-07、`lag_trading_days=0`、`st_applied=True` `st_dropped=0`、
+`AMOUNT_Q=0.2`）。两臂只差「上界」一个变量，`top_n` 先放大到池子大小 → 掩分数 → 再
+`head(10)`（**不能对已返回的 top-N 事后过滤**，那样名单只会变短，不会补位）：
+
+| 池 / 因子 | 池内 `close`≤10 元 | A 臂（无上界）top10 越界数 | B 臂越界数 | 两臂名单重合 |
+|---|---|---|---|---|
+| 科技TMT（89 只）`mom20` 降序 | 21（24%） | **9/10** | 0/10 | **1/10** |
+| 科技TMT `mom20` 升序 | 21（24%） | 8/10 | 0/10 | 2/10 |
+| 科技TMT `mom60` 降序 | 21（24%） | 7/10 | 0/10 | 3/10 |
+| 沪深300+中证500+中证1000（1,249 只） | 566（45%） | 8/10 | 0/10 | 2/10 |
+
+合计 **69/80 只名单票（86%）在价格上界之外**。A 臂的具体名单：`002261` 33.00 元、
+`000062` 29.34、`000034` 29.30、`002281` 106.50、`002916` 222.52、`600584` 56.86 ……；
+B 臂换成 `002065` 7.99、`000100` 4.85、`601360` 8.21、`601728` 6.85 ……
+
+⇒ 这不是「名单比回测更宽」的展示差异，而是**两份完全不同的票**：用户在页面上看到的名字，
+和回测读数的主语（同一个策略）是同名不同物（纪律 76「可买集合开关必须同时出现在读数链路
+与下单链路」、纪律 122「开关只在两条链路的一条上，要按链路清点」）。
+
+### 二、为什么不是「让名单更好看」而是缺陷
+
+1. **同一策略、同一页面族、同一份分数**，两处回答「买什么」给出不同的票 —— 纪律 62
+   （同一页面内相邻分页给出不同净值 = 缺陷，不管哪个读数更好）；
+2. **真下单链路**（`POST /api/signals/orders`）把这份名单直接变成「买入 N 股」的隔夜单
+   ⇒ 少了这个开关，用户会收到实盘不推的价带上的委托；
+3. 修前 `caliber` 画像里也没有这个键，用户**无法从响应判断**这份名单是否带价格约束
+   （纪律 190「覆盖/口径画像必须随读数交出去」）。
+
+### 三、修复
+
+**引擎层**（`core/engine/result.py::latest_signals`）：
+
+```python
+def latest_signals(..., amount_q=0.0, price_ceiling=0.0, caliber_out=None):
+    ...
+    if price_ceiling and float(price_ceiling) > 0:
+        _ceil = float(price_ceiling)
+        _too_high = (close_row > _ceil).reindex(row.index).fillna(False).astype(bool)
+        jb_caliber["price_ceiling"] = _ceil
+        jb_caliber["price_ceiling_applied"] = True
+        jb_caliber["price_ceiling_dropped"] = int((_too_high & row.notna()).sum())
+        if not _too_high.any() and row.notna().any():
+            print("警告: 名单链路的价格上界 ... 高于全池最高价 ⇒ 本次未收窄（缺陷 JL）",
+                  file=sys.stderr)
+        row = row.where(~_too_high)
+```
+
+四条口径要点：
+
+- **掩分数再排序**（与引擎 `factor_matrix` 同语义），超界名字由下一名补位——不是事后截断；
+- 用的 `close_row` 就是同一个 `sig_pos` 截面的收盘价，和 `am_row` / `turn_row` 同源
+  （纪律 65「同一次读数里的『当日』必须是同一天」）；
+- `0` / 负值 = 不过滤，与修前读数**逐位相同**（纪律 92「显式 0 必须原样生效」）；
+- 键**恒存在**：`price_ceiling` / `price_ceiling_applied` / `price_ceiling_dropped`
+  三个都写进 `caliber`，`applied=False` 与「缺键」可区分（纪律 134）；上界高于全池最高价
+  时打可见告警（掩码空转必须让人看见，纪律 63）。
+
+**路由层**（`backend/routers/backtest.py`）：
+
+- `_compute_signals(..., price_ceiling=None)`：`None` ⇒ `trading_config.GATE_PRICE_CEILING`
+  （与回测页/门禁同口径，纪律 76）；**ETF/场外基金恒 `0.0`**（基金 close 是净值/场内价，
+  「低价池」语义不成立），与 `core/paper/rebalance.py:507-509` 的
+  `price_ceiling=0.0 if is_etf else caliber["price_ceiling"]` 同一约定；
+- 四个入口全部带上：`GET /signals`（query）、`SignalsRequest`、`POST /signals`、
+  `SignalOrderRequest` + `POST /signals/orders`（纪律 61「路由族入口都要带」）；
+- `POST /signals/orders` 的响应新增 `caliber` / `pool`——隔夜单也必须说明自己是在哪个
+  可买集合上生成的。
+
+**引擎 dataclass 默认仍是 `0.0`**（双口径故意，同 FB/FC/GG/HS）：探针与历史脚本靠它
+复现旧读数，页面/门禁路径由配置中心常量注入。
+
+### 四、守卫
+
+`tests/test_signals_price_ceiling.py`（9 项）：
+
+- **补位语义**：5 只票、收盘 50/40/5/4/3，`top_n=2`。不设上界取到 600001/600002
+  （都 >10 元）；设 10 元后取到 600003/600004，且**名数仍是 2**（不是事后截断留空位）；
+- **零值逐位不变**：`price_ceiling` 缺省 / `0.0` / `-1.0` 三臂的 `code` / `score` /
+  `close` / `signal_date` 全等；
+- **画像**：`price_ceiling=10.0` ⇒ `dropped=2`；不传 ⇒ 三个键存在且 `applied=False`；
+- **空转告警**：`price_ceiling=1000.0` ⇒ `dropped=0` 且 stderr 含「缺陷 JL」「高于全池最高价」；
+- **请求模型**：`SignalsRequest` / `SignalOrderRequest` 都有该字段且默认 == `GATE_PRICE_CEILING`；
+- **默认与显式透传**：`_compute_signals` 不传 ⇒ 配置中心值；传 `7.5` ⇒ `7.5`；
+- **ETF 恒 0**：`_is_etf` 为真时 `price_ceiling` 传下去是 `0.0`；
+- **路由族结构守卫（AST）**：`signals` / `signals_post` / `signal_orders` 三个函数里
+  每一处 `_compute_signals(...)` 调用都必须带 `price_ceiling` kwarg —— 这一条是纪律 59
+  「只改默认值不传参 = 空转」的验收形状，修前正因为没人检查调用点才漏了一族。
+
+### 五、残余
+
+- **池内便宜票不够时不会吵**：科技TMT 只有 24% 的票 ≤10 元，B 臂 top10 仍能填满；更小的
+  池子（或上界更严）会填不满 `top_n`，当前实现是「有多少给多少」+ `price_ceiling_dropped`
+  如实上报，**没有**额外的「池子不够」提示 —— 与 `exclude_st` / `amount_q` 的既有行为一致，
+  是否要升成显式告警（纪律 79）留待与另两条一起定；
+- **前端仍不暴露这个输入**：本轮只让默认值与回测页对齐（同 FB/FC），页面侧
+  `price_ceiling` / `weight_band` / `max_swaps` / 13 个 FY 旋钮的输入框仍未做；
+- **存量名单/隔夜单不可回算**：修前的响应没有 `caliber`，也无法反推当时有没有价格约束，
+  只能重新请求。
