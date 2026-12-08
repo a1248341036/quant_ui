@@ -99,7 +99,21 @@ DEFAULT_REBALANCES = 52.0
 
 
 def _folds(rep: dict[str, Any]) -> int | None:
-    """`report["folds"]` 是**数量**不是列表（docs §50 踩过 len() 报 TypeError）。"""
+    """`report["folds"]` 是**数量**不是列表（docs §50 踩过 len() 报 TypeError）。
+
+    **有效折优先（缺陷 LE，docs §70.202）**：`folds` 数的是**切出来的折**，数据右端
+    切出的退化折（OOS 只 1 个交易日、标签未成熟、不出任何预测）会把它抬高，于是
+    「实际 1 折」的 run 顶着 `min_folds=2` 混进干净池。`folds_effective` 是出过 OOS
+    读数的折数，有就用它（新 run 都有）；旧 run 没有这个键 ⇒ 退回 `folds` 并在
+    行里标 `folds_source="generated"`，让「按旧口径计入」这件事可见而不是默认成立。
+    """
+    v = rep.get("folds_effective")
+    if not isinstance(v, bool) and isinstance(v, (int, float)) and v == int(v):
+        return int(v)
+    return _folds_generated(rep)
+
+
+def _folds_generated(rep: dict[str, Any]) -> int | None:
     v = rep.get("folds")
     if isinstance(v, bool):
         return None
@@ -108,6 +122,11 @@ def _folds(rep: dict[str, Any]) -> int | None:
     if isinstance(v, float) and v == int(v):
         return int(v)
     return None
+
+
+def _folds_source(rep: dict[str, Any]) -> str:
+    """`effective`（新口径）/ `generated`（旧 run 只有切出折数）。"""
+    return "effective" if "folds_effective" in rep else "generated"
 
 
 def _turnover(rep: dict[str, Any]) -> float | None:
@@ -178,6 +197,8 @@ def collect(
                 "window": f"{str(w.get('start'))[:10]}~{str(w.get('end'))[:10]}",
                 "freq": freq,
                 "folds": nf,
+                "folds_generated": _folds_generated(rep),
+                "folds_source": _folds_source(rep),
                 "annual": annual,
                 "excess": excess,
                 "gross": _gross_alpha(excess, to, freq),
@@ -212,7 +233,8 @@ def _fmt(v: Any) -> str:
 def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float) -> None:
     n = len(rows)
     print(f"扫描到 gate.enabled 的 run: {n}")
-    print(f"  准入条件: bench 年化在 [{down:.0%}, {fair:.0%}] 且 folds >= {min_folds}")
+    print(f"  准入条件: bench 年化在 [{down:.0%}, {fair:.0%}] 且 folds >= {min_folds}"
+          f"（新 run 数**有效折**，见缺陷 LE / docs §70.202）")
     print()
 
     order = ["ADMIT", "REJECT:bench", "REJECT:folds", "REJECT:both"]
@@ -267,10 +289,14 @@ def report(rows: list[dict[str, Any]], min_folds: int, fair: float, down: float)
     print("-" * 106)
     for r in sorted(clean, key=lambda x: -(x["excess"] or -9e9)):
         nf = r["folds"]
+        mark = "*" if r.get("folds_source") == "generated" else " "
         print(
             f"{r['run'][:44]:44s} {r['window']:26s} {r['freq']:8s} "
-            f"{(nf if nf is not None else -1):5d} {_fmt(r['excess']):>8s} {_fmt(r['gross']):>8s}"
+            f"{(nf if nf is not None else -1):4d}{mark} {_fmt(r['excess']):>8s} {_fmt(r['gross']):>8s}"
         )
+    if any(r.get("folds_source") == "generated" for r in clean):
+        print("  * 该 run 没有 `folds_effective` 键（修缺陷 LE 之前的产物）⇒ 折数列按**切出折数**计，"
+              "可能含有不出 OOS 读数的退化折；要坐实折数必须重跑。")
 
 
 def main(argv: list[str] | None = None) -> int:

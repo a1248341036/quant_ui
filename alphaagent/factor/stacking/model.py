@@ -177,6 +177,106 @@ def walk_forward_splits(
     return folds
 
 
+FOLD_THIN_OOS_DAYS = 20
+"""「薄折」的 OOS 交易日门限（缺陷 LE，docs §70.202）。
+
+不是有效性判据，只是记录刻度：OOS 不足 20 个交易日的折仍算有效（它确实出了
+OOS 预测），但它的折级 IC 标准误大到不该单独读。调大 ⇒ 更多折被标记为薄折，
+只影响报告里的 `thin` 清单，不改变任何门槛判定。
+"""
+
+
+def count_effective_folds(
+    folds: Sequence["WalkForwardFold"],
+    report_lists: Sequence[Sequence[dict]],
+) -> dict:
+    """数**有效折**：真正产出过 OOS 预测的折，而不是切出来的折数（缺陷 LE）。
+
+    背景（docs §70.202）：`walk_forward_splits` 会在数据右端切出退化折——面板
+    终点正好落在折边界上时，最后一折的 OOS 只有 1 个交易日（例：`oos_start ==
+    oos_end == 2024-12-31`），而那一天的标签尚未成熟 ⇒ `fit_predict_walkforward`
+    记为 `skipped`，不出任何 OOS 预测。但历史口径把 `len(folds)` 当折数：报告的
+    `folds=2`、gate 的 `n_folds=2`、`min_folds>=2` 门槛全部放行，而实际只有 **1 折**
+    在提供读数。docs §50 的污染证据正是按「折数=1」统计的（folds=1 的 8 条折级 IC
+    中位 −0.0310、1/8 为正；folds≥2 的 317 条 +0.0683、84/86 为正）⇒ 退化折让
+    `min_folds` 形同虚设，单折 run 可以顶着「2 折」的名头过关。
+
+    有效 = 至少一个报告条目满足 `not skipped and n_oos > 0`（条目缺席、全 skipped、
+    OOS 行数为 0 都不算）。`report_lists` 里每个列表必须与 `folds` **同序等长**
+    （`fit_predict_walkforward` 与 `train_frequency_model` 都是「每折一条、跳过也
+    记一条」）；分频模式下传各组各模型的多个列表，同一折序位取「任一组任一条有
+    产出即有效」——各组折是同一份 `folds`，行集也一致。
+
+    返回::
+
+        {
+          "generated": 切出来的折数（= len(folds)，历史口径的那个数）,
+          "effective": 有效折数,
+          "thin_threshold": FOLD_THIN_OOS_DAYS,
+          "degenerate": [{index, oos_start, oos_end, oos_days, reason, n_train,
+                          n_oos}, ...],   # 1-based index，无效折明细
+          "thin": [{index, oos_start, oos_end, n_days}, ...],  # 有效但偏薄
+        }
+
+    只算不作判：本函数不改变折生成，也不改任何门槛。它提供的 `effective` 是
+    「折数」这个口径的诚实值，由调用方决定用在哪（gate 的 `n_folds` 就该用这个）。
+    """
+    lists = [list(lst) for lst in report_lists if lst is not None]
+    degenerate: list[dict] = []
+    thin: list[dict] = []
+    effective = 0
+    for i, fold in enumerate(folds):
+        oos_start = str(pd.Timestamp(fold.oos_dates.min()).date()) if len(fold.oos_dates) else None
+        oos_end = str(pd.Timestamp(fold.oos_dates.max()).date()) if len(fold.oos_dates) else None
+        entries = [lst[i] for lst in lists if i < len(lst)]
+        best_days = 0
+        best_n_oos = 0
+        max_n_train = 0
+        any_ok = False
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            max_n_train = max(max_n_train, int(e.get("n_train") or 0))
+            if e.get("skipped"):
+                continue
+            n_oos = int(e.get("n_oos") or 0)
+            if n_oos <= 0:
+                continue
+            any_ok = True
+            best_n_oos = max(best_n_oos, n_oos)
+            best_days = max(best_days, int(e.get("n_days") or 0))
+        if any_ok:
+            effective += 1
+            if best_days < FOLD_THIN_OOS_DAYS:
+                thin.append({
+                    "index": i + 1, "oos_start": oos_start, "oos_end": oos_end,
+                    "n_days": best_days,
+                })
+            continue
+        if not entries:
+            reason = "missing_report"
+        elif max_n_train < 100:
+            reason = "train_too_small"
+        else:
+            reason = "no_mature_label"
+        degenerate.append({
+            "index": i + 1,
+            "oos_start": oos_start,
+            "oos_end": oos_end,
+            "oos_days": int(len(fold.oos_dates)),
+            "reason": reason,
+            "n_train": max_n_train,
+            "n_oos": best_n_oos,
+        })
+    return {
+        "generated": len(folds),
+        "effective": effective,
+        "thin_threshold": FOLD_THIN_OOS_DAYS,
+        "degenerate": degenerate,
+        "thin": thin,
+    }
+
+
 def _fold_metrics(
     pred_oos: np.ndarray,
     label_oos: np.ndarray,

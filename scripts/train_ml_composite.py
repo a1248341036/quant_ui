@@ -1178,6 +1178,54 @@ def main() -> None:
         print("组合分数平滑：关闭（--score-smooth 1）")
     score_smooth_used = smooth_n
 
+    # ⑤b-2 有效折数（缺陷 LE，docs §70.202）：切出来的折不等于出过读数的折。
+    # `walk_forward_splits` 在数据右端会切出退化折——面板终点正落折边界时最后
+    # 一折 OOS 只有 1 个交易日（实例：oos_start == oos_end == 2024-12-31），而那
+    # 一天的标签尚未成熟 ⇒ 该折被 `fit_predict_walkforward` 标 skipped、不出任何
+    # OOS 预测。历史口径把 `len(folds)` 当折数（report.folds / gate n_folds /
+    # `min_folds>=2`），于是「实际 1 折」的 run 顶着「2 折」过关，而 docs §50 的
+    # 污染证据正是按折数=1 统计的（folds=1 折级 IC 中位 −0.0310、1/8 为正；
+    # folds>=2 的 317 条 +0.0683、84/86 为正）。
+    from alphaagent.factor.stacking.model import count_effective_folds
+
+    _fr_lists: list[list] = []
+    if args.split_models:
+        for _gr in ((split_state or {}).get("group_results") or []):
+            _fr_lists.extend(list((getattr(_gr, "fold_metrics", None) or {}).values()))
+    else:
+        _fr_lists.extend(list(fold_reports.values()))
+    if not _fr_lists:
+        # 简单加权方案不拟合模型（fit_scheme_compare_scores 只按折内 train 段估权），
+        # 没有折级报告 ⇒ 用「该折 OOS 日期上有多少有限分数」兜底，不假装有效。
+        _dts_s = pd.Series(date_series)
+        _fin = np.isfinite(stacked)
+        _fr_lists = [[
+            {
+                "n_train": 1,
+                "n_oos": int((_fin & _dts_s.isin(_f.oos_dates).to_numpy()).sum()),
+                "n_days": int(_dts_s[(_fin & _dts_s.isin(_f.oos_dates).to_numpy())].nunique()),
+            }
+            for _f in folds
+        ]]
+    fold_diag = count_effective_folds(folds, _fr_lists)
+    print(
+        f"折数：切出 {fold_diag['generated']} 折，有效 {fold_diag['effective']} 折"
+        + (
+            "（退化折：" + "；".join(
+                f"第{d['index']}折 {d['oos_start']}~{d['oos_end']}"
+                f"（OOS {d['oos_days']} 日，n_train={d['n_train']}，{d['reason']}）"
+                for d in fold_diag["degenerate"]
+            ) + "）"
+            if fold_diag["degenerate"] else ""
+        )
+    )
+    if fold_diag["effective"] < fold_diag["generated"]:
+        print(
+            f"  ⚠ 有效折数 {fold_diag['effective']} < 切出折数 {fold_diag['generated']}："
+            f"gate 的 n_folds 与 min_folds 门槛按**有效折**判（缺陷 LE），"
+            f"退化折不提供任何 OOS 读数，不能计入折数。"
+        )
+
     # ⑤c 不挑全上对照（D 族，仅 ML 模式且非分频）：等权/ICIR/HRP 简单投票 vs 学习加权
     #     权重只由各折 train 段估计（与模型拟合同等信息量）；方案分数同样平滑
     #     后在同一 OOS 行集上与 stacked 对照。分频模式各组独立成集，无统一
@@ -1341,6 +1389,13 @@ def main() -> None:
                 # 否则「缺键」与「显式 main」在 report 里不可区分（纪律 CQ/CR）。
                 "gate_board_arg": args.gate_board,
                 "board": _gate_board,
+                # 折数口径（缺陷 LE，docs §70.202）：`n_folds` 从此是**有效折数**
+                # （出过 OOS 预测的折），切出来的折数单独留档。两者都不缺，
+                # 才能事后看出「2 折里有 1 折是退化折」这种折数造假。
+                "n_folds_generated": fold_diag["generated"],
+                "folds_effective": fold_diag["effective"],
+                "fold_degenerate": fold_diag["degenerate"],
+                "fold_thin": fold_diag["thin"],
             },
             # 净值序列落盘（docs §42.4，缺陷 BE）：历史 88 个 report.json 零个
             # 存 nav，导致换判据必须全量重跑、且无法做「同一批 run 在不同判据下
@@ -1355,7 +1410,13 @@ def main() -> None:
             # blind_* run 全是这样，测出净 alpha −48%，被读成「策略失效」，
             # 实际是单期 29~63 个交易日的 IC 估计标准误（≈0.13）比 IC 本身
             # 大一个量级。默认值已由 18 改为 12（272 天 ⇒ 2 折）。
-            n_folds=len(folds),
+            #
+            # **缺陷 LE（docs §70.202）**：这里原先是 `n_folds=len(folds)`，数的是
+            # **切出来的折**。数据右端切出的退化折（OOS 只有 1 个交易日、标签未成熟、
+            # 不出任何预测）会把它抬高，于是「实际 1 折」的 run 顶着 `min_folds=2`
+            # 过关。现在传**有效折数**（出过 OOS 预测的折），切出折数留在
+            # `ruler.n_folds_generated`，退化折明细在 `ruler.fold_degenerate`。
+            n_folds=fold_diag["effective"],
         )
         gm = gate_result.get("metrics") or {}
         print(f"gate passed={gate_result.get('passed')} fail_reasons={gate_result.get('fail_reasons')}")
@@ -1593,6 +1654,11 @@ def main() -> None:
             "score_smooth": int(score_smooth_used),
             "include_factors": list(args.include_factors) if args.include_factors else None,
             "folds": len(folds),
+            # 有效折数（缺陷 LE，docs §70.202）：`folds` 保持「切出来的折数」以
+            # 兼容历史 run 的比对口径，`folds_effective` 才是给过 OOS 读数的折数
+            # （gate 的 `n_folds` / `min_folds` 用它）。读准入前必须看后者。
+            "folds_effective": fold_diag["effective"],
+            "fold_diag": fold_diag,
             "scheme": args.scheme,
             "scheme_label": SCHEME_LABELS[args.scheme],
             "split_models": True,
@@ -1631,6 +1697,8 @@ def main() -> None:
             "score_smooth": int(score_smooth_used),
             "include_factors": list(args.include_factors) if args.include_factors else None,
             "folds": len(folds),
+            "folds_effective": fold_diag["effective"],
+            "fold_diag": fold_diag,
             "scheme": args.scheme,
             "scheme_label": SCHEME_LABELS[args.scheme],
             "feature_names": dataset.feature_names,

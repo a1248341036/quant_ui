@@ -28812,3 +28812,112 @@ EH 提交是 `d4b9480c`（2026-12-06 13:33:56），这 4 个 run 全部落在它
 带指纹与不带指纹各一项 / 缺 parquet 与缺列两项输入错 / 空语料退出 1 / `--all` 最坏码优先
 + JSON / run 路径三种写法）。
 
+---
+
+## 70.202 「折数」数的是切出来的折，不是出过读数的折：`min_folds>=2` 长期可以被 1 折 run 绕过（缺陷 LE，2026-12-09 已修）
+
+### 一、怎么发现的：AZ/AY 这一族第四次撞在同一根骨头上
+
+CA（§50）定下 `min_folds>=2` 的唯一意图是**杀掉单折读数**：`folds=1` 的 8 条折级 IC
+中位 **−0.0310**（1/8 为正），`folds>=2` 的 317 条 **+0.0683**（84/86 为正）——单期
+29~63 个交易日的 IC 估计标准误（≈0.13）比 IC 本身大一个量级。这条门槛从 `3e4b829`
+起一直是准入链路里唯一的折数守卫，ADMIT 的默认 `min_folds` 也是 2。
+
+但**它数错了对象**。`walk_forward_splits` 允许最后一折的 OOS 只有 1 个交易日
+（`stacking/model.py` 只跳过 `oos.empty` 与 `len(train)<20`），而面板终点正好落在折边界时
+这个退化折必然出现；`fit_predict_walkforward` 对它记 `{"skipped": True}`（
+`valid.sum()<100 or oos_ok.sum()==0`，标签尚未成熟）——**不出任何 OOS 预测**。而
+`train_ml_composite` 传给 gate 的是 `n_folds=len(folds)`（切出来的折数），报告里的
+`"folds"` 也是它 ⇒ 「切 2 折、实际 1 折有读数」的 run 一路全绿。
+
+最干净的一手证据是 `20261206_172139`（分频模式，`--eval-mode tuning`）：
+`report["folds"] = 2`，而 `1d`/`5d`/`20d` × `ridge`/`lgbm` 六份 `fold_metrics` 的
+**第 2 折逐位相同**：
+
+```json
+{"oos_start": "2024-12-31", "oos_end": "2024-12-31", "n_train": 2251869, "skipped": true}
+```
+
+第 1 折是正常的半年折（`n_oos=608079`、`ic_mean=0.0537`、`n_days=123`）。
+⇒ 这个 run 的折数读数**只有 1 折**，却带着 `folds=2` 的名字。
+
+### 二、语料实测：96 个 run 里有 37 个的折数是虚数
+
+按「至少一条报告条目 `not skipped and n_oos>0`」重数全部 96 个带 `report.folds` 的 run
+（`per_frequency.groups.<k>.fold_metrics` 与 `fold_metrics` 两条形状都收）：
+
+| 项 | 数量 |
+|---|---|
+| 有 `report.folds` 的 run | **96** |
+| 声明折数合计 | **269** |
+| 有效折合计 | **220** |
+| 有效 ≠ 声明 的 run | **37** |
+| 其中「声明 ≥2 但有效 <2」（`min_folds=2` 会误放行） | **36** |
+| 其中「声明 3 / 有效 2」（仍 ≥2，判定不变） | 1 |
+| 有效折为 0 的 run | 0 |
+
+36 条全是同一种形状：`declared=2`、第 2 折 `oos_start == oos_end == 2024-12-31`、
+`n_oos=0`。这批 run 覆盖了 2026-10~12 的大部分窗口（`20261009_103747` …
+`20261206_172139`），其中 `ab_freq_A_daily` / `ab_freq_B_weekly` / `ab_name_C_cap1m`
+正是 §70.25 / §70.39 / §70.53 反复引用的 AB 对照臂 ⇒ **「这是 2 折读数」这句话在语料里
+有 37/96 是错的**。
+
+**今天干净池一条都不翻**（诚实记账）：现行 ADMIT（bench ∈ [0%,20%] 且 `folds>=2`）
+干净池 **23** 条，与这 36 条的交集 **0**——它们都先被 bench 筛掉了（2024H2 的池等权
+年化 +57% 远超 20% 的公允上限）。所以本修不是「救回一批判定」，而是
+①**关掉一个未来必然被踩的洞**（任何一次以 2024H2 型窗口收尾的训练都会天然拿到
+「2 折」）；②**收回 37 个 run 的折数标签**。
+
+### 三、为什么只改计数、不改折生成
+
+改折生成（丢掉 OOS 不足 N 天的折、或把面板右端对齐到折边界）会**改变全部历史 run 的
+可比性**：`folds` 的语义一变，`fold_metrics` 的条数、`scores_scope`、
+`oos_ic_blended` 与所有「第 k 折」的引用全部错位。所以本修**只动计数**：
+
+- `folds` 保持原义（**切出来的折数**），继续可与历史 run 逐位比对；
+- 新增 `folds_effective`（**出过 OOS 读数的折数**）＋ `fold_diag`，把差异写成结构化明细；
+- gate 的 `n_folds` 换成有效折数 —— 这是**改判据**，因此在 §三 与提交信息里点名：
+  退化折 run 的 `insufficient_folds` 判定本次**从「通过」变「不通过」**；
+- 切出折数同时落进 `ruler.n_folds_generated`，退化折明细落 `ruler.fold_degenerate`
+  ⇒ 事后能看出「2 折里有 1 折是退化折」这种折数造假。
+
+### 四、处置
+
+1. **`stacking/model.py::count_effective_folds(folds, report_lists)`**（纯函数，零 I/O）：
+   逐折取各报告列表的同序位条目（`fit_predict_walkforward` 与 `train_frequency_model`
+   都是「每折一条、跳过也记一条」⇒ 下标与 `folds` 严格对齐，分频模式传各组各模型的多个
+   列表，任一有产出即该折有效）；有效 = 存在 `not skipped and n_oos>0` 的条目。
+   返回 `{generated, effective, thin_threshold, degenerate[], thin[]}`，退化折带
+   `reason ∈ {missing_report, train_too_small, no_mature_label}`、`oos_days`、`n_train`。
+   `FOLD_THIN_OOS_DAYS=20` 只标记「薄折」（进 `thin` 清单，不改任何判定）。
+2. **`train_ml_composite`（⑤b-2，早于 gate）**：算 `fold_diag` 并打印
+   「切出 N 折，有效 M 折（退化折：…）」；`effective < generated` 时打 ⚠ 说明
+   `min_folds` 按有效折判。简单加权方案不拟合模型（无折级报告）⇒ 用「该折 OOS 日期上
+   有多少有限分数」兜底，**不假装有效**。
+3. **gate 接线**：`n_folds=fold_diag["effective"]`，`ruler_extra` 增
+   `n_folds_generated` / `folds_effective` / `fold_degenerate` / `fold_thin`。
+4. **落盘**：report 两个分支（分频 / 非分频）都写 `folds_effective` + `fold_diag`，
+   `folds` 原义不动。
+5. **读侧**：`admit_ml_runs._folds` 优先 `folds_effective`，旧 run 退回 `folds` 并在
+   行尾打 `*` ＋ 一行说明——「按旧口径计入」这件事必须可见，不能默认成立；
+   `folds_effective=0` 是真实读数（全折退化），**不能被 `or` 式回落吞成 2**（同
+   `position_scale` 那条红线）。
+
+**默认值一字未改**（`DEFAULT_MIN_FOLDS=2` 不动、折生成不动、判据代码不删）
+⇒ §70.62 四窗基线**不需要重跑**（那四条走 `probe_postfix.py`，不经 gate 折数）。
+
+### 五、纪律
+
+- **纪律 211**：**「数出来的数量」必须问清是谁数出来的**——同一个「折数」有两个主语
+  （切出来的 / 出过读数的），一个词套两个主语就会出现「门槛数 A、读数来自 B」。凡守卫
+  判的是「样本够不够」，被数的对象必须是**产出读数的那一层**，不是容器长度。
+- **纪律 212**：**把守卫的输入从一个口径换成另一个口径 = 改判据**，不是修 bug。必须
+  ①同时保留两个数（`folds` / `folds_effective`）、②在文档里点名哪些旧判定会翻
+  （本修：`declared>=2 & effective<2` 的 36 条 run 从「过折数门」变「不过」）、
+  ③不要顺手改被测对象本身（折生成不动，才能与历史 run 逐位比对）。
+
+回归 `tests/test_effective_folds.py`（14 项：退化尾折 / 全 skipped / `n_oos=0` /
+缺报告条目 / 分频多列表任一有产出 / 薄折仍有效 / 空输入 / gate 收有效折数 /
+ruler 两数都落 / report 两分支各一项 / 折数诊断早于 gate / admit 优先取有效折 /
+旧 run 退回并标来源 / `folds_effective=0` 不被回落）。
+
