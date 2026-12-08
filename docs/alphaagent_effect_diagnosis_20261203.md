@@ -30041,3 +30041,111 @@ lift_reason: 'no_approve_sample'}` ⇒ 页面从「0.00 − 0.00 = -」变成「
 原文没有 stage 字段，不可反推）；不碰引擎/净值链，§70.62 四窗基线一字未动。
 回归 `tests/test_reviewer_calibration_sources.py`（10 项：词表归一 ×2 / 正式库携带 ×2 /
 可算 lift ×1 / 三种缺桶原因 ×3 / 存量 `?` 计数 ×1 / 全无样本 ×1）。
+
+
+---
+
+## §70.213 reviewer 的 896 条裁决全都没有「哪一次」的标签（缺陷 MC，2026-12-09 已修）
+
+### 一、现场：同一个 approve 有三套母体
+
+`§70.212` 修好了「lift 恒 None」的表层（词表收口 + 晋升带结论），收工前按纪律 224 重审
+读侧，发现下一个洞在**母体归属**上：
+
+| 口径 | 来源 | 全家桶 | 读数 |
+|---|---|---|---|
+| validation（评估期建议） | `factor_review` 事件 | **896** | revise 820（91.5%）、reject 71、approve 5 |
+| pre_submit（提交期裁决） | `steps.log` 的 `submit.review` | **16** | revise 11、`none` 5、approve 0、reject 0 |
+| registry（全库累计） | 两个 registry 的 `review_status` | **152** | revise 32、pending_review 118、`?` 2 |
+
+三个数字都被叫过「reviewer 的通过率」：`approve 5/896 = 0.56%` 是**评估期**口径（reviewer 给
+研究者的建议，不阻断提交）；提交期是 **0/16**；库内是 **0/152**。写侧此前**没有任何东西**
+能把这三者区分开——实测 `factor_review` 事件里 **`stage` 字段 0/896**，stage 只出现在
+`steps.log` 的**日志文本**里（`review | ... llm verdict=revise stage=validation`），
+而 `reviewer.review()` 返回的 verdict dict 里没有这个键，`set_candidate_review` 也不写它。
+
+### 二、四处根因
+
+1. **stage 不随裁决回流**：`factor_reviewer.review(arguments, *, turn, stage="validation")`
+   把 stage 用在 `_metric_precheck` 的短路上（`stage != "validation"` 直接返回 `None`
+   ⇒ **pre_submit 永远走 LLM**），也写进日志字符串，**但不放进返回值**。于是「这条 revise
+   是评估期建议还是提交期否决」在数据面上不可判。
+2. **registry 侧没有阶段列**：`set_candidate_review` 只写 `review_status` / `review` /
+   `reviewed_at`。存量 152 行 **`review_stage` 0/152**（不是「都是 pre_submit」——不可反推）。
+3. **reject 结构性缺席**：`submit.py` 判 reject 时在 `write_candidate_registry` **之前**
+   就 `return payload`，被 reject 的候选不进任何库 ⇒ registry 的 `reject` 桶**永远为空**。
+   而 `reviewer_calibration` 对它输出 `revise_alive_rate=0.0` 那种「有桶无样本」的形态，
+   读者会把「reject 桶 0」读成「reject 的因子全死了」（纪律 218 的同一形态：没有样本不许
+   读成 0）。真实机制是 **reject 发生在更早的阶段**——71 条 reject 全在 validation 期，
+   提交期一次都没有（`submit.review` 的 reject 计数 0/16）。
+4. **写侧第二套词表还活着**：`§70.212` 只把 registry 侧收口成
+   `normalize_review_status`，`submit.py` 里那句 `{"approve": "approved",
+   "reject": "rejected"}.get(...)` 原样留着 ⇒ 同一个 approve 在 payload 里仍是
+   `approved`，与 registry 的 `approve` 不是一个字面量（纪律 232 的「只改一边」现场）。
+
+### 三、处置（写侧回流 + 读侧分层，默认值一字未改）
+
+- `registry_io.py` 新增阶段词表 `REVIEW_STAGE_VALIDATION="validation"` /
+  `REVIEW_STAGE_PRE_SUBMIT="pre_submit"` / `REVIEW_STAGE_CANONICAL` +
+  `normalize_review_stage()`（未知或缺失返回 **`None`**，不猜）；`set_candidate_review`
+  与 `upsert_mining_registry` 在 review dict 带 stage 时写 `entry["review_stage"]`，
+  没带就**不写键**（留空比错标签便宜，纪律 204）。
+- `submit.py`：`review_status = normalize_review_status(review_verdict)`（删掉
+  `approved`/`rejected` 那套私有字面量）；review dict 补
+  `review.setdefault("stage", "pre_submit")`；回执新增 `payload["review_stage"]`；
+  `log_step("submit.review", ...)` 补 `stage=` 字段（日志与数据面同一份字面量）。
+- `run_metrics._parse_steps`：新增提交期裁决分布 `review_approve` / `review_revise` /
+  `review_reject` / `review_none`（`verdict=none` 单列——「没人审/被缓存短路」与
+  「审了没过」不是一件事）。
+- `run_metrics.reviewer_calibration`：rows 带 `stage`，`crosstab` 每桶新增
+  `stage_pre_submit` / `stage_validation` / `stage_unknown` 三列，顶层新增
+  `stage_counts`，`calibration` 新增 `reject_n` / `reject_reason` /
+  `stage_pre_submit_n` / `stage_validation_n` / `stage_unknown_n`。
+  `reject_n == 0` 时 `reject_reason = "reject_exits_before_store"`——
+  **0 必须带原因**。
+- `extended_metrics.integrity_block` 补 8 个占位键，`run_metrics` 装配段填真值
+  （含本 run 的 `submit_review_*_n` 四格，母体是 `steps.log` 而不是全库）。
+- 前端 `MetricsPanel.vue`「Reviewer 校准」面板新增一行「裁决归属：提交期 / 评估期 / 未标」
+  + reject 桶的悬停说明；缺键印 `-`，不印 `0`。
+
+### 四、实测（真实 registry + 245 run 语料）
+
+```
+n_total 152
+calibration = {approve_alive_rate None, revise_alive_rate 0.0, lift None,
+               approve_n 0, revise_n 32, reject_n 0,
+               reject_reason "reject_exits_before_store", unknown_n 2,
+               lift_reason "no_approve_sample",
+               stage_pre_submit_n 0, stage_validation_n 0, stage_unknown_n 152}
+stage_counts = {pre_submit 0, validation 0, unknown 152}
+crosstab: revise {n 32, gate_failed 6, stage_two_failed 26, stage_unknown 32, alive_rate 0.0}
+          pending_review {n 118, candidate_alive 40, gate_failed 6, stage_two_failed 72, alive_rate 0.339}
+          '?' {n 2, promoted 2, alive_rate 1.0}
+submit.review verdicts over corpus = {approve 0, revise 11, reject 0, none 5}, 13 runs
+factor_review events = 896 {reject 71, revise 820, approve 5}, stage 字段 0/896
+```
+
+⇒ **存量不可回填**：`review` 原文没有 stage，`review_stage` 0/152 是结构性未知，读侧归
+`unknown` 而不是按日期/来源猜。跨 2026-12-09 的「reviewer 通过率」不可同表——修前连母体
+都标不出来。
+
+### 五、纪律
+
+- **纪律 233**：**一个裁决要能回答「哪一次」**——同一个 reviewer 在一次 run 里被调用多次
+  （评估期给建议、提交期做裁决），凡把它的结论落库/计数，必须同时落**阶段归属**；只落
+  `verdict` 的库在跨阶段统计时必然被读成「同一批人」（清点方式：`grep` 该 verdict 的
+  生产点，问「同一次 run 里它会被调用几次」）。
+- **纪律 234**：**「结构性缺席」必须与「样本为零」分开印**——一条在写库前就 `return` 的
+  分支，会让某个桶在库里恒为空；读侧对这种桶只能输出「没有样本 + 原因」，不能输出
+  `0.0` 存活率，也不能把它算进「有样本」的分子分母（本次 `reject` 桶即是）。
+- **纪律 235**：警告语里不要写「另一条分支永远不会发生」这类断言——`reject` 桶在
+  registry 恒空是**当前写侧顺序**的产物，不是 reviewer 从不 reject（实测 71 次）。
+  判据是「这个计数能不能被执行顺序改变」，能，就必须在读数旁标明来源而非写死原因。
+
+**边界**：不动 reviewer 的判据与阈值（`review_on` / `_metric_precheck` / novelty floor
+一字未改）；不改 `submit.py` 的「reject 在写库前返回」这个**顺序**（改它等于改变候选池
+语义，要单独定调——本轮只把它的后果变可读）；存量不回填；不碰引擎/净值链，§70.62 四窗
+基线一字未动。
+回归 `tests/test_review_stage_attribution.py`（9 项：阶段词表 1 / 落库 2 / 晋升携带 1 /
+`submit.review` 计数 1 / 阶段维度 1 / reject 结构缺席 1 / reject 有样本 1 / 阶段未知不猜 1 /
+写侧词表锁 1）。
