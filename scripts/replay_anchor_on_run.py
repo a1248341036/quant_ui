@@ -28,6 +28,7 @@ _REPO_DEFAULT = _HERE.parent.parent          # <repo>/scripts/xxx.py → <repo>
 sys.path.insert(0, str(_REPO_DEFAULT))
 
 from alphaagent.factor.mining.agent.question_queue import check_reproduce_fidelity  # noqa: E402
+from alphaagent.factor.mining.toolresults import resolve_tool_result_rows  # noqa: E402
 
 OPRE = re.compile(r"\b([A-Z][A-Z0-9_]{2,})\(")
 FRE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
@@ -106,7 +107,10 @@ def main() -> int:
             if not isinstance(ev, dict):          # 实测存在非 dict 行（原版用 except 静默吞掉）
                 json_bad += 1
                 continue
-            for item in ev.get("results") or []:
+            # 外置行（>12KB 的 results 被换成 result_ref 存根）连 `arguments_raw` 都不在
+            # 存根里 ⇒ 不读回工件就等于把这些表达式整条丢掉（缺陷 LY / 纪律 227）。
+            rows, _ref_source = resolve_tool_result_rows(ev, D)
+            for item in rows:
                 if not isinstance(item, dict):    # 实测 results 里混有字符串条目
                     json_bad += 1
                     continue

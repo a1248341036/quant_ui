@@ -21,6 +21,7 @@ from alphaagent.factor.facets import FACET_DEFS
 from alphaagent.factor.mining.infra.audit import canonical_hash
 from alphaagent.factor.mining.memory.constants import TRAIN_PASS_VERDICTS
 from alphaagent.factor.mining.memory.expressions import classify_family_ex, expression_ops
+from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
 
 # 8 个标准数据面
 STANDARD_FACETS = [name for name, _ in FACET_DEFS]
@@ -308,6 +309,11 @@ def compute_extended_metrics(
     # 过线判定取自哪一档（缺陷 LM2 / 纪律 221）：顶层 `passed` / screen_rules / verdict /
     # 一个信号都没有。逐档计数，好让「0 条过线」能分清是「确实没过」还是「键没人写」。
     passing_source: Counter[str] = Counter()
+    # tool_results 行来源（缺陷 LY / 纪律 227）：写侧把超过 12KB 的整条 results 外置成
+    # `result_ref` 的 .gz 工件，修前全仓没有消费者 ⇒ 那些行在这里是 `result=None`，
+    # 被 `res = {}` 静默吃掉（提交 payload 32.1%、评估 payload 0.6%）。逐档计数，好让
+    # 「提交数偏少」能分清是「真没提交」还是「结果被外置且读不回来」。
+    tool_result_sources: Counter[str] = Counter()
     claim_consistency_matches = 0
     claim_consistency_total = 0
 
@@ -356,7 +362,11 @@ def compute_extended_metrics(
             tokens_by_turn[current_turn] += (out_tok + in_tok)
 
         elif evt == "tool_results":
-            for r in e.get("results") or []:
+            # 外置结果必须先读回来（缺陷 LY）：修前这里直接吃 `e["results"]`，
+            # 而外置行只有存根、`result` 为 None ⇒ 被当成「工具什么都没返回」。
+            rows, ref_source = resolve_tool_result_rows(e, run_path)
+            tool_result_sources[ref_source] += 1
+            for r in rows:
                 name = r.get("name") or "?"
                 res = r.get("result") if isinstance(r.get("result"), dict) else {}
                 args_raw = r.get("arguments_raw")
@@ -866,6 +876,7 @@ def compute_extended_metrics(
         "unsubmitted_passing_count": unsubmitted_cnt,
         "total_passing_unique_count": len(passing_exprs_all),
         "passing_source": dict(passing_source),
+        "tool_result_source": dict(tool_result_sources.most_common()),
         "reviewer_calibration_lift": None,  # 由 scorecard 顶层装配
         "claim_vs_measured_consistency": None,
     }

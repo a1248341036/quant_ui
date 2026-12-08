@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .calibration import _parent_bucket
+from ..toolresults import resolve_tool_result_rows
 from .constants import (
     BASELINE_HALF_LIFE_DAYS,
     LEGACY_DAILY_TURNOVER_CEILING,
@@ -66,7 +67,10 @@ class BackfillMixin:
                     continue
                 if not isinstance(event, dict) or event.get("event") != "tool_results":
                     continue
-                for row in event.get("results") or []:
+                # 外置结果必须从 .gz 工件读回（缺陷 LY / 纪律 227），否则大 payload
+                # 在这里是 `result=None`，回填会静默漏掉这些行。
+                rows, _ref_source = resolve_tool_result_rows(event, log_path.parent)
+                for row in rows:
                     if isinstance(row, dict) and self.record_tool_result(run_id=log_path.parent.name, row=row):
                         count += 1
         with self._open() as conn:
@@ -165,7 +169,8 @@ class BackfillMixin:
                             continue
                         if not isinstance(event, dict) or event.get("event") != "tool_results":
                             continue
-                        for row in event.get("results") or []:
+                        rows, _ref_source = resolve_tool_result_rows(event, log_path.parent)
+                        for row in rows:
                             if not isinstance(row, dict):
                                 continue
                             name = str(row.get("name") or "")

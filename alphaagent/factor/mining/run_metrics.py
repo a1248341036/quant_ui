@@ -10,11 +10,14 @@ from __future__ import annotations
 import json
 import re
 import statistics
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from core.atomicio import atomic_write_text
+
+from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
 
 LLM_TOKENS_PER_SECOND = 55.0  # 生成速度估计，用于把输出 tokens 折算成墙钟分钟
 MIN_COMBOS_PER_DAY = 30  # 保留给未来逐日指标用；此处仅占位语义对齐
@@ -115,6 +118,7 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
 
     tool_seconds = 0.0
     tool_counts: dict[str, int] = {}
+    tool_result_sources: Counter[str] = Counter()
     n_eval = n_eval_val = n_submit = stored = candidate_stored = 0
 
     pred_verdicts: dict[str, int] = {}
@@ -125,7 +129,11 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     for e in ev:
         if e.get("event") != "tool_results":
             continue
-        for r in e.get("results") or []:
+        # 外置结果（>12KB 的整条 results 被写侧换成 `result_ref` .gz 工件）必须读回来，
+        # 否则提交/评估 payload 在这里全是 `result=None`（缺陷 LY / 纪律 227）。
+        rows, ref_source = resolve_tool_result_rows(e, run_dir)
+        tool_result_sources[ref_source] += 1
+        for r in rows:
             name = r.get("name") or "?"
             tool_counts[name] = tool_counts.get(name, 0) + 1
             tool_seconds += r.get("elapsed_seconds") or 0
@@ -182,6 +190,10 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     m["stored_production"] = stored
     m["stored_candidate"] = candidate_stored
     m["tool_calls_top"] = dict(sorted(tool_counts.items(), key=lambda kv: -kv[1])[:5])
+    # 行来源计数（缺陷 LY / 纪律 227）：「提交数偏少」必须能分清是「真没提交」还是
+    # 「结果被外置成 .gz 且读不回来」。修前外置行在这里是 `result=None`，静默算进
+    # n_submit 却拿不到 stored/skipped_reason。
+    m["tool_result_source"] = dict(tool_result_sources.most_common())
 
     stage, gate_fails, stage_one_fails = _parse_steps(run_dir)
     # 漏斗「率」必须由写侧自己补齐（缺陷 LM / 纪律 221）：修前 `_parse_steps` 只产 8 个
@@ -223,7 +235,8 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     for e in ev:
         if e.get("event") != "tool_results":
             continue
-        for r in e.get("results") or []:
+        rows, _ref_source = resolve_tool_result_rows(e, run_dir)
+        for r in rows:
             n_results += 1
             res = r.get("result") if isinstance(r.get("result"), dict) else {}
             err = _bucket_error(res)

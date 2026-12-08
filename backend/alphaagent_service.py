@@ -29,6 +29,7 @@ from alphaagent.factor.mining.research_spec import build_run_research_spec, defa
 
 from alphaagent.factor.mining.research_memory import ResearchMemoryStore
 from alphaagent.factor.mining.infra.jsonutil import json_safe
+from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
 from backend.logging_decorators import log_function_call
 from backend.logging_config import backtest_logger
 from core import factor_categories, trading_config
@@ -1005,10 +1006,13 @@ def _run_resume_context(run: AgentRun) -> str:
                 f"{event.get('name', '')}\n{event.get('arguments_raw', '')}"
             )
         elif kind == "tool_results":
-            for row in event.get("results") or []:
+            # 大 payload 被外置成 .gz 工件（缺陷 LY / 纪律 227）：不读回来就会把一次
+            # 真提交渲染成「IC=None RankIC=None 状态: ok」喂给续跑的模型。
+            rows, _ref_source = resolve_tool_result_rows(event, run.log_dir)
+            for row in rows:
                 result = row.get("result") if isinstance(row, dict) else None
                 if not isinstance(result, dict):
-                    result = {}  # 键存在但为 null（如 SSE 压缩/裁剪后的历史事件）
+                    result = {}  # 键存在但为 null（工件读不回来时保留旧行为，不编造读数）
                 summary = result.get("summary", {}) if isinstance(result, dict) else {}
                 lines.append(
                     "## 评估结果\n"
