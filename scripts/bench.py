@@ -30,6 +30,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -125,6 +126,27 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cell_num(v: Any) -> float | None:
+    """台账单元格 → 数值，缺值 / 非数值一律 `None`。
+
+    台账是 CSV，`csv.DictReader` 交回来的**每个值都是 `str`**（`"0.0"`、`"0.9577"`、
+    空串代表缺值）。只认 `(int, float)` 的守卫会把**全部**行判成缺值——实测真实台账
+    8/8 行两列都印 `—`（缺陷 MQ / §70.227，纪律 263），读起来像「一次都没测过」，
+    而 CSV 里明明写着 `0.95`。
+    """
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
 def cmd_ls(args: argparse.Namespace) -> int:
     from alphaagent.factor.mining.bench.ledger import load_ledger
     rows = load_ledger()
@@ -153,10 +175,14 @@ def cmd_ls(args: argparse.Namespace) -> int:
         rid = str(r.get("run_id") or "")[:26]
         commit = str(r.get("commit") or "")[:8]
         # 缺值印 `—`（纪律 218）：`or 0.0` 会把「这个 run 一次海选判定都没发生过」
-        # 印成「0.0%」，读起来像「过线率为零」。
-        _s1 = r.get("stage_one_yield_pct")
-        s1 = f"{float(_s1):.1f}%" if isinstance(_s1, (int, float)) and not isinstance(_s1, bool) else "—"
-        nov = f"{float(r.get('effective_novelty_rate') or 0.0):.2f}"
+        # 印成「0.0%」，读起来像「过线率为零」。数值解析走 `_cell_num`（CSV 全是字符串，
+        # 缺陷 MQ / §70.227），非数值 / 空串 / None 才是真缺值。
+        _s1 = _cell_num(r.get("stage_one_yield_pct"))
+        s1 = f"{_s1:.1f}%" if _s1 is not None else "—"
+        # 缺值印 `—`（纪律 218/254）：`effective_novelty_rate` 在「一次评估都没发生」时
+        # 是 `None`（缺陷 MP / §70.226），`or 0.0` 会把它印成「有效新颖率 0.00」。
+        _nov = _cell_num(r.get("effective_novelty_rate"))
+        nov = f"{_nov:.2f}" if _nov is not None else "—"
         verdict = str(r.get("verdict") or "—")
         print(fmt.format(ts, rid, commit, s1, nov, verdict))
     print("=" * 86)

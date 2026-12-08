@@ -670,8 +670,21 @@ def compute_extended_metrics(
                         "gate_failed_after_store": bool(is_cand and _dc_gate is False),
                     })
 
-    total_evals = max(1, len(eval_attempts))
+    # 缺陷 MP / §70.226：这里原来是 `total_evals = max(1, len(eval_attempts))`——用 1 顶替一个
+    # **空母体**，于是「一次 `evaluate_factor` 都没发生」的 run 也能算出「率」：
+    # `effective_novelty_rate = 0/1 = 0.0`（读成「没有一个新颖表达式」）、
+    # `repeat_attempt_rate = 1 - 0 = 1.0`（读成「100% 都在重复」）、`structure_variety = 0/1`、
+    # `no_interaction_rate = 0/1`、`prediction_coverage = 0/1`（读成「一次都没对账」）、
+    # `family_concentration = 0.0`。实测 263 份可用 scorecard：**84 份（31.9%）母体为空**，
+    # 这六栏 84/84 全是被造出来的值，而其中五栏在 `METRIC_SPECS` 里是 `det: True`
+    # ⇒ 假的「100% 重复尝试」还会被计进「变坏」栏（`higher_is_better: False`）。
+    # 兜底不许改变可测性（纪律 254/262）：母体为空 ⇒ `None` + 母体随读数走。
+    total_evals = len(eval_attempts)
     unique_expr_count = len(expr_eval_count)
+
+    def _rate(num: int | float, den: int | float) -> float | None:
+        """分母为空 ⇒ `None`（没测过 ≠ 零）。"""
+        return round(num / den, 4) if den else None
 
     # ─────────────────────────────────────────────────────────────
     # A. 探索质量 (Exploration)
@@ -679,11 +692,11 @@ def compute_extended_metrics(
     facet_cov = len(facet_counts)
     facet_ent = _shannon_entropy(facet_counts, total_categories=len(STANDARD_FACETS))
     fam_cov = len(family_counts)
-    fam_conc = round(max(family_counts.values()) / total_evals, 4) if family_counts else 0.0
+    fam_conc = _rate(max(family_counts.values()), total_evals) if family_counts else None
     op_ent = _shannon_entropy(op_counts)
-    eff_novelty = round(unique_expr_count / total_evals, 4)
-    rep_attempt = round(1.0 - eff_novelty, 4)
-    struct_variety = round(len(unique_fingerprints) / max(1, unique_expr_count), 4)
+    eff_novelty = _rate(unique_expr_count, total_evals)
+    rep_attempt = round(1.0 - eff_novelty, 4) if eff_novelty is not None else None
+    struct_variety = _rate(len(unique_fingerprints), unique_expr_count)
 
     exploration_block = {
         "facet_coverage": facet_cov,
@@ -701,7 +714,13 @@ def compute_extended_metrics(
         "first_touch_turn_facet": first_touch_facet,
         "first_touch_turn_family": first_touch_family,
         "interaction_type_distribution": dict(interaction_counts.most_common()),
-        "no_interaction_rate": round(no_interaction_count / total_evals, 4),
+        "no_interaction_rate": _rate(no_interaction_count, total_evals),
+        # 母体随读数走（纪律 222/251）：上五栏的计数单位是「评估次数 / 表达式数」，
+        # 而 `total_evals` 现在是**真实的** `len(eval_attempts)`（不再 `max(1, ·)`）。
+        # 少了这三格，读侧仍分不清「0.0 因为一次没评估」与「0.0 因为评估了但零新颖」。
+        "eval_attempts_n": total_evals,
+        "unique_expr_n": unique_expr_count,
+        "fingerprint_n": len(unique_fingerprints),
     }
 
     # ─────────────────────────────────────────────────────────────
@@ -918,7 +937,9 @@ def compute_extended_metrics(
     # E. 过程控制 (Process Control)
     # ─────────────────────────────────────────────────────────────
     preds_count = sum(1 for a in eval_attempts if a["has_prediction"])
-    pred_coverage = round(preds_count / total_evals, 4)
+    # 缺陷 MP / §70.226：分母为空 ⇒ `None`（修前 `preds_count / max(1, 0) = 0.0`，
+    # 84 份「一次评估都没发生」的 run 全被印成「预测对账覆盖率 0.0」）。
+    pred_coverage = _rate(preds_count, total_evals)
 
     # 缺陷 MJ / §70.220：这两个「率」此前把**没发生**印成读数——没有任何
     # `prediction_check.verdict == contradicted` 的评估时写 `0.0`（读成「预测对账一条没违约」），
@@ -958,6 +979,9 @@ def compute_extended_metrics(
 
     process_block = {
         "prediction_coverage": pred_coverage,
+        # 母体随读数走（纪律 251）：计数单位是**评估次数**，分子是「这次评估带出了预测」。
+        "prediction_checked_n": preds_count,
+        "prediction_eval_n": total_evals,
         "post_contradiction_violation_rate": post_violation_rate,
         # 母体随读数走（纪律 222）：分子/分母都给，才能分辨「没发生过」与「发生且零违规」。
         # 计数单位是**表达式**（结构指纹去重），不是评估次数——修前两者单位不同，比率会破界。

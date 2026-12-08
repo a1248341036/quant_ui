@@ -100,7 +100,10 @@ def record_eval(
         # 「门一次都没跑」时是 `None`，而 `or 0.0` 会把它落成「实测 0%」。
         "stage_one_yield_pct": hl.get("stage_one_yield_pct"),
         "gate_survival_pct": hl.get("gate_survival_pct"),
-        "effective_novelty_rate": hl.get("effective_novelty_rate", 0.0),
+        # 缺陷 MP / §70.226：`effective_novelty_rate` 的 `, 0.0` 兜底同样在造读数——
+        # 一次评估都没发生的 run 现在是 `None`（「没测过」），落成 0.0 会读成
+        # 「有效新颖率 0%」。CSV 空单元格就是缺值，下游按缺值处理。
+        "effective_novelty_rate": hl.get("effective_novelty_rate"),
         "saturation_turn": hl.get("saturation_turn"),
         "late_gain_share": hl.get("late_gain_share"),
         "cost_per_candidate_k_tokens": hl.get("cost_per_candidate_k_tokens"),
