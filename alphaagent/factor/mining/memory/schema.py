@@ -905,6 +905,9 @@ class SchemaMixin:
             "train_ic", "train_icir", "train_rank_ic",
             "val_ic", "val_icir", "val_rank_ic", "val_ic_retention",
             "test_ic", "test_icir", "test_rank_ic", "test_ic_retention",
+            # 缺陷 KS：十分位口径的「方向是怎么定的」（in-sample RankIC 自适应 / 显式覆盖）
+            "excess_annual_quantile_direction_ric",
+            "excess_annual_quantile_direction_days",
         ) + tuple(COLD_TRACK_METRIC_KEYS)
         out: dict[str, Any] = {key: value for key in keys if (value := _safe_float(metrics.get(key))) is not None}
         # 缺陷 DH：来源标签/可疑标记是字符串，`_safe_float` 会把它们全过滤掉 ⇒ 单独透传，
@@ -914,6 +917,15 @@ class SchemaMixin:
                 text = metrics.get(f"{canonical}{suffix}")
                 if isinstance(text, str) and text:
                     out[f"{canonical}{suffix}"] = text
+        # 缺陷 KS：方向来源也是字符串，且必须与读数同行——否则「+4.5% 的十分位超额」
+        # 到底是 Q10 多头还是 Q1 反向，落库后无从分辨（存量 1,755 条记录 0 条带方向）。
+        for key in (
+            "excess_annual_quantile_direction_source",
+            "annualized_excess_return_direction_source",
+        ):
+            text = metrics.get(key)
+            if isinstance(text, str) and text:
+                out[key] = text
         return out
 
     @staticmethod
@@ -993,6 +1005,34 @@ class SchemaMixin:
         ):
             if not _is_missing(value) and _is_missing(flat.get(key)):
                 flat[key] = value
+
+        # ⑤ 方向来源跟着读数走（缺陷 KS，docs §70.190）。quantile 的 top_group 方向
+        #    默认是**本次评估窗口自己的**全样本 RankIC 符号（in-sample 选择：抽两边更好
+        #    的那一边），而 engine gate 那条腿（KR）用的是 train 段符号 ⇒ 同一列里两个
+        #    「年化超额」不仅量不同，**符号约定也可能相反**。方向不落库 = 读者无法判断
+        #    「+4.5%」是 Q10 多头还是 Q1 反向，也无法复核。存量 1,755 条带 rank_ic 的记录
+        #    里 0 条带方向字段，其中 467 条（26.6%）的 top_group 实为最低组。
+        qp_dir_source = qp.get("direction_source")
+        qp_dir_keys = {
+            "excess_annual_quantile_direction_source": qp_dir_source,
+            "excess_annual_quantile_direction_ric": qp.get("direction_ric"),
+            "excess_annual_quantile_direction_days": qp.get("direction_ric_days"),
+        }
+        for key, value in qp_dir_keys.items():
+            if not _is_missing(value) and _is_missing(flat.get(key)):
+                flat[key] = value
+        quantile_label = next(
+            (label for key, label, _note in EXCESS_CALIBERS
+             if key == "excess_annual_quantile_top_group"),
+            None,
+        )
+        # 规范键这一格若正是十分位口径，方向来源也一并挂到规范键上（与 `_source` 同行）
+        if (
+            isinstance(qp_dir_source, str)
+            and qp_dir_source
+            and flat.get("annualized_excess_return_source") == quantile_label
+        ):
+            flat.setdefault("annualized_excess_return_direction_source", qp_dir_source)
 
         # ④ 换手：日频事实与年化口径分开落（缺陷 GQ，docs §70.118）。
         #    修前这里写的是 `("annual_turnover", qp.get("avg_daily_side_turnover"))`

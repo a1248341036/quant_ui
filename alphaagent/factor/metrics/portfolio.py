@@ -105,6 +105,14 @@ def quantile_portfolio_metrics(
 
     参数 ``direction``：+1 买最高组，-1 买最低组；None 表示自动按 Rank IC 判定。
 
+    方向来源（缺陷 KS，§70.190）：``direction=None`` 用的是**本次评估窗口自己的**全样本
+    RankIC 符号 ⇒ 属 in-sample 选择（抽两边更好的那边），与 KR 修掉的 engine gate 旧行为
+    同型。读数不变，但**来源随读数返回**：``direction_source`` ∈
+    {``in_sample_ic``, ``override``}、``direction_ric``（定方向的那个 RankIC 均值，
+    ``override`` 时为 None）、``direction_ric_days``（参与定方向的截面天数）。
+    这三个键在**所有返回分支**（可用/塌缩/无数据/depth_only）上都带；需要诚实样本外方向
+    的调用方应显式传 ``direction``（例如用 train 段的 RankIC 符号）。
+
     L1 深度曲线（2026-09 新增，均为追加键，不影响任何既有键的数值）：
     - ``depth_ks``：每期等权持仓只数序列（如 (5, 10, 20, 50, 100)）。传 None
       （默认）不产出深度键，行为与历史完全一致。
@@ -144,12 +152,32 @@ def quantile_portfolio_metrics(
     if time_level not in factor.index.names:
         raise ValueError(f"索引缺少 level={time_level!r}")
 
+    # ── 方向与「方向的来源」（缺陷 KS，§70.190）──
+    # 未显式传 direction 时，用**本次评估窗口自己的**全样本截面 RankIC 符号挑多头侧：
+    # 这是 in-sample 方向选择（抽「两边里更好的那一边」），与 KR 修掉的 engine gate
+    # 旧行为同型。这里不改读数（改了会让存量读数全部失效），只做两件事：
+    #   ① 允许显式覆盖（调用方有 train 窗口/有先验方向时必须传）；
+    #   ② 把**来源**随读数返回，别让「Q10 多头」与「Q1 空头」在落库后长得一模一样。
+    # 键必须在**所有返回分支**上都带（同 DF 的教训：只在成功分支给 ⇒ 门槛侧永远读 None）。
     if direction is None:
         from .ic import cross_sectional_rank_ic
         daily_ric = cross_sectional_rank_ic(factor, label, time_level=time_level, _day_slices=_day_slices)
         ric_vals = daily_ric[np.isfinite(daily_ric.to_numpy(dtype=float, copy=False))]
         direction = 1 if len(ric_vals) == 0 or float(ric_vals.mean()) >= 0 else -1
+        _direction_source = "in_sample_ic"
+        # 用于定方向的读数值本身也要出去（否则「为什么翻向」无从复核）；无样本时给 None
+        _direction_ric = float(ric_vals.mean()) if len(ric_vals) else None
+        _direction_ric_days = int(len(ric_vals))
+    else:
+        _direction_source = "override"
+        _direction_ric = None
+        _direction_ric_days = 0
     direction = 1 if int(direction) >= 0 else -1
+    _direction_keys = {
+        "direction_source": _direction_source,
+        "direction_ric": _direction_ric,
+        "direction_ric_days": _direction_ric_days,
+    }
 
     # ── L1 深度曲线 / 可成交域参数 ──
     _depth_ks: tuple[int, ...] = ()
@@ -484,6 +512,7 @@ def quantile_portfolio_metrics(
                 "error": "insufficient_data",
                 "direction": direction,
                 "depth_only": True,
+                **_direction_keys,
             }
         return {
             "n_groups": int(n_groups),
@@ -496,6 +525,7 @@ def quantile_portfolio_metrics(
             "n_periods": int(nav_n_days),
             "depth_only": True,
             "depth_curve": curve,
+            **_direction_keys,
         }
 
     if n_days == 0:
@@ -513,12 +543,14 @@ def quantile_portfolio_metrics(
                     f"（每天唯一值少于 {n_groups} 组，等频十分位退化），分位组合指标不可信。"
                     "请改用 IC/ICIR 口径评估，或先对因子做连续化变换（如截面 rank 后再平滑）。"
                 ),
+                **_direction_keys,
             }
         return {
             "n_groups": int(n_groups),
             "available": False,
             "error": "insufficient_data",
             "direction": direction,
+            **_direction_keys,
         }
 
     # 分箱塌缩天数占比过高 → 整体不可用（多数天十分位已失真，top_group_* 会自相矛盾）
@@ -536,6 +568,7 @@ def quantile_portfolio_metrics(
                 f"（每天唯一值少于 {n_groups} 组），等频十分位组合指标不可信。"
                 "请改用 IC/ICIR 口径评估，或先对因子做连续化变换。"
             ),
+            **_direction_keys,
         }
 
     grp_keys = sorted(grp_sum)
@@ -550,6 +583,7 @@ def quantile_portfolio_metrics(
         "available": True,
         "direction": direction,
         "long_side": f"Q{n_groups}" if direction >= 0 else "Q1",
+        **_direction_keys,
         "cost_model": "per_rebalance_turnover",
         "cost_bps_per_side": float(cost_bps),
         "holding_days": hold,
