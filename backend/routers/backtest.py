@@ -1882,6 +1882,112 @@ class SignalsRequest(BaseModel):
     price_ceiling: float = trading_config.GATE_PRICE_CEILING
 
 
+# ── 事件类扫描腿真正生效的请求字段（缺陷 KN / §70.184）──
+#
+# `/backtest/sweep` 有四个模式，前两个走**事件引擎**（`core/walkforward.golden_cross_sweep`
+# / `rolling_train_test_event`），后两个走因子 walk-forward。事件网格的形参只有
+# `short_list` / `long_list` / `n_folds` / `top_n` / `max_weight` / `warmup_days` /
+# `limit_flags` / `amount_q`，路由层只传了前四 + `capital` ⇒ `SweepRequest` 里
+# **16 个字段有值、`save_run(params=...)` 原样记下、一次都没进过引擎**：
+# `exclude_st` / `price_ceiling`（可买集合）、`buffer_ratio` / `no_trade_band`（调仓规则）、
+# `engine_overrides`（透传通道，只做了键校验就被丢掉）、7 个策略表旋钮、
+# `top_n_list` / `freq_list` / `strategy`、以及 `warmup_days`（只用于面板回看起点，
+# 事件引擎恒用 400 天）。
+#
+# 这与 GH（`/attribution` 事件腿）是同一个病根，但后果更重：GH 的响应至少还带
+# `caliber`，这里连画像都没有，归档却写着「剔 ST + 价格上界 10 元 + 免调带 0.25」
+# ⇒ 「按 params 复现」复现的是另一套东西（纪律 59/63/79）。
+#
+# 名字不手写第二份（纪律 66）：生效集是本常量，其余字段由
+# `_request_field_names(req)` **机械派生**为 unsupported，请求模型新增字段会自动出现。
+SWEEP_EVENT_LEG_APPLIED: tuple[str, ...] = (
+    "mode", "start", "end", "universe", "exclude_kechuang",
+    "capital", "folds", "short_list", "long_list", "top_n",
+)
+
+# 逐项理由（纪律 73）：不写「不支持」三个字了事，要让读的人知道下一步该怎么做。
+_SWEEP_EVENT_UNSUPPORTED_REASONS: dict[str, str] = {
+    "exclude_st": (
+        "不生效：事件腿的候选域 = 传入的 codes，引擎没有「逐日可买集合」裁剪层。"
+        "静态按 codes 剔 ST 会把 ST 状态当成时不变常量（窗口内会摘帽/戴帽），"
+        "所以只报不猜——要剔 ST 请先在股票池层面缩 universe。"
+    ),
+    "price_ceiling": (
+        "不生效：同上，事件腿没有逐日价格上界裁剪，网格会买到任意价带"
+        "（生产推分只留当日 close ≤ GATE_PRICE_CEILING 的票）。"
+    ),
+    "buffer_ratio": (
+        "不生效：事件腿的调仓时机由策略 on_bar 决定，「缓冲位」只在主引擎的日频"
+        "重排里实现（`core/engine/simulate.py`）。"
+    ),
+    "no_trade_band": (
+        "不生效：免调带只在主引擎的日频重排里有实现，事件腿没有「今天要不要调」这一层。"
+    ),
+    "engine_overrides": (
+        "不生效：`engine_passthrough` 只做键合法性校验，事件网格没有接收方——"
+        "本分支只把 short_list/long_list/folds/top_n/capital 传下去。"
+    ),
+    "strategy": (
+        "不生效：事件模式恒用双均线金叉（short×long 网格），不读 "
+        "`strategies.registry` 策略表；`strategy` 只在 factor/rolling 模式生效。"
+    ),
+    "top_n_list": "不生效：只在 rolling（因子）模式使用。",
+    "freq_list": "不生效：只在 rolling（因子）模式使用。",
+    "warmup_days": (
+        "部分生效：只用于面板回看起点（`_calc_start`），事件引擎的预热恒为 400 天，"
+        "与本字段的值无关。"
+    ),
+}
+
+_SWEEP_EVENT_UNSUPPORTED_FALLBACK = (
+    "不生效：事件腿只认 short_list/long_list/folds/top_n/capital，"
+    "该字段在事件网格里没有落点。"
+)
+
+# 策略表旋钮的统一理由（`strategies.registry` 只在 factor/rolling 模式被读）。
+for _knob in ("industry_cap", "industry_neutral", "long_short", "short_n",
+              "short_cost_rate", "adx_filter", "min_score"):
+    _SWEEP_EVENT_UNSUPPORTED_REASONS.setdefault(
+        _knob, "不生效：策略表旋钮，事件网格固定走 make_golden_cross(short, long)，"
+               "不读 `strategies.registry`。")
+del _knob
+
+
+def _sweep_event_caliber(req) -> dict:
+    """事件类扫描腿的口径画像（缺陷 KN / §70.184）。
+
+    与 GH 的 `_event_leg_caliber` 同一个渲染契约（`_backtest_caliber` 是唯一构造点，
+    纪律 104/KC），差别只在「做不到的清单」由请求字段**机械派生**：
+    `SWEEP_EVENT_LEG_APPLIED` 之外的每个字段都进 `unsupported` 与 `not_delivered`。
+
+    顺带打一条可见告警（纪律 79）：用户**显式**设了某个事件腿做不到的旋钮时，
+    静默忽略会让他得出「这个旋钮没用」并据此改研究路线。
+    """
+    applied = set(SWEEP_EVENT_LEG_APPLIED)
+    explicit = set(getattr(req, "model_fields_set", None) or ())
+    dropped = [name for name in _request_field_names(req) if name not in applied]
+    unsupported = {
+        name: _SWEEP_EVENT_UNSUPPORTED_REASONS.get(
+            name, _SWEEP_EVENT_UNSUPPORTED_FALLBACK)
+        for name in dropped
+    }
+    requested = sorted(n for n in dropped if n in explicit)
+    if requested:
+        print(f"[sweep] mode={getattr(req, 'mode', '?')} 事件腿做不到这些旋钮，"
+              f"本次读数**不含**它们：{', '.join(requested)}（缺陷 KN，docs §70.184）",
+              file=sys.stderr)
+    caliber = _backtest_caliber(
+        req, universe=req.universe, leg="event",
+        delivered=applied, unsupported=unsupported,
+        include_engine_only=False, branch="cash",
+    )
+    # `_backtest_caliber` 的 `not_delivered` 只看引擎字段；事件腿丢掉的多数是
+    # 非引擎字段（策略表旋钮/透传通道/池开关），必须在这里补全，否则画像自己
+    # 也说不出「这次读数缺了什么」。
+    caliber["not_delivered"] = sorted(dropped)
+    return caliber
+
+
 class SweepRequest(BaseModel):
     mode: str = "event"  # event=双均线金叉参数扫描, factor=因子策略 walk-forward
     start: str
@@ -1908,12 +2014,13 @@ class SweepRequest(BaseModel):
     buffer_ratio: float = trading_config.BACKTEST_BUFFER_RATIO
     no_trade_band: float = trading_config.BACKTEST_NO_TRADE_BAND
     # 选股池剔除 ST（缺陷 GG / §70.109）：与主回测/对比/quantstats 同一默认
-    # （生产名单口径）。本分页走 `core/walkforward.py`，旋钮经 `engine_overrides`
-    # 透传（白名单从 `BacktestConfig` 派生，不在这里手写）——所以只在调用处合并。
+    # （生产名单口径）。本分页的 **factor / rolling 两个模式**走 `core/walkforward.py`，
+    # 旋钮经 `engine_overrides` 透传（白名单从 `BacktestConfig` 派生，不在这里手写）。
+    # **event / rolling_event 两个模式不生效**（缺陷 KN / §70.184）：事件网格没有候选域
+    # 裁剪层，`_sweep_event_caliber` 会把它列进 `unsupported` 并随读数返回。
     exclude_st: bool = trading_config.BACKTEST_EXCLUDE_ST
     # 选股池价格上界（缺陷 HS / §70.143）：与主回测/对比/quantstats 同一默认
-    # （生产推分口径 close ≤ 10 元）。本分页走 `core/walkforward.py`，同样经
-    # `engine_overrides` 透传（白名单从 `BacktestConfig` 派生）。
+    # （生产推分口径 close ≤ 10 元）。同样只在 factor / rolling 模式生效（缺陷 KN）。
     price_ceiling: float = trading_config.GATE_PRICE_CEILING
     # 策略表旋钮（缺陷 KL / §70.182）：「参数稳健性」分页与主回测页跑的是**同一条策略**，
     # 而策略表里 `多空动量 20 日` / `多空低换手` 定义了 `long_short/short_n/short_cost_rate`、
@@ -2585,6 +2692,8 @@ def sweep(req: SweepRequest):
     panel = data["etf_panel"] if _is_etf(req.universe) else data["panel"]
     if req.mode == "event":
         from core.walkforward import golden_cross_sweep
+        # 缺陷 KN / §70.184：事件腿真正吃什么、丢掉什么，必须随读数返回（纪律 79）。
+        caliber = _sweep_event_caliber(req)
         summary, heatmap, windows = golden_cross_sweep(
             panel, codes, req.start, req.end, req.capital,
             short_list=req.short_list, long_list=req.long_list,
@@ -2601,7 +2710,7 @@ def sweep(req: SweepRequest):
                 # 池与预热天数（缺陷 FF 新增字段）+ 执行口径（缺陷 FG）
                 "universe": req.universe, "warmup_days": req.warmup_days,
                 "exclude_kechuang": req.exclude_kechuang,
-                **_archive_params(req),
+                **_archive_params(req, caliber=caliber),
             },
             summary={
                 "mode": "event", "n_combos": len(summary),
@@ -2620,9 +2729,11 @@ def sweep(req: SweepRequest):
             "heatmap": services.clean_records(heatmap_rows.to_dict(orient="records")),
             "heatmap_cols": [str(c) for c in heatmap.columns],
             "windows": services.clean_records(windows.to_dict(orient="records")),
+            "caliber": caliber,
         }
     if req.mode == "rolling_event":
         from core.walkforward import rolling_train_test_event
+        caliber = _sweep_event_caliber(req)
         windows, summary, param_history = rolling_train_test_event(
             panel, codes, req.start, req.end, req.capital,
             short_list=req.short_list, long_list=req.long_list,
@@ -2637,7 +2748,7 @@ def sweep(req: SweepRequest):
                 "top_n": req.top_n,
                 "universe": req.universe, "warmup_days": req.warmup_days,
                 "exclude_kechuang": req.exclude_kechuang,
-                **_archive_params(req),
+                **_archive_params(req, caliber=caliber),
             },
             summary={
                 "mode": "rolling_event", "n_windows": len(windows),
@@ -2653,6 +2764,7 @@ def sweep(req: SweepRequest):
             "summary": services.clean_records(summary.to_dict(orient="records")),
             "param_history": services.clean_records(
                 param_history.to_dict(orient="records")),
+            "caliber": caliber,
         }
     if req.mode == "rolling":
         from core.walkforward import rolling_train_test_factor

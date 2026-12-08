@@ -27086,3 +27086,108 @@ price_ceiling, n_raw, n_kept, dropped{st,board,halted,price}, not_delivered}`，
 `is_st` 缺格按非 ST 且披露 / 未知板块抛错 / `alpha_signals` 内掩码行号 < 切片行号 /
 三只形参默认 `None` 且回落配置中心）；取证 `artifacts/_tmp/probe_km_signal_mask.py`
 （真实截面 2026-11-25，5,216 名，`n_kept 3050`、`dropped.board=2027`、重合 2/10）。
+
+## §70.184 「参数稳健性」的事件两个模式：16 个旋钮有值、进了归档、没进引擎（缺陷 KN，2026-12-09 已修）
+
+`/api/backtest/sweep` 有四个模式，前两个（`event` 双均线金叉网格、`rolling_event` 滚动训练-测试）
+走**事件引擎**，后两个（`factor` / `rolling`）走因子 walk-forward。§70.182（KL）刚把后两个的旋钮
+对齐了主回测页，前两个却一直是另一回事：`SweepRequest` 有 **26 个字段**，事件分支只把
+
+```python
+golden_cross_sweep(panel, codes, req.start, req.end, req.capital,
+                   short_list=req.short_list, long_list=req.long_list,
+                   n_folds=req.folds, top_n=req.top_n)
+```
+
+传给事件网格 —— 其余 **16 个字段有值、被 `save_run(params=...)` 原样写进归档、一次都没进过引擎**：
+`exclude_st` / `price_ceiling`（可买集合）、`buffer_ratio` / `no_trade_band`（调仓规则）、
+`engine_overrides`（透传通道）、`strategy` / `top_n_list` / `freq_list`、7 个策略表旋钮
+（`industry_cap` / `industry_neutral` / `long_short` / `short_n` / `short_cost_rate` /
+`adx_filter` / `min_score`），以及 `warmup_days`（只用于面板回看起点，事件引擎预热**恒为 400 天**）。
+修前响应里**连 `caliber` 都没有**。
+
+### 一、结构性取证：不是「参数没调对」，是接收方不存在
+
+`core/walkforward.golden_cross_sweep`（L426）与 `rolling_train_test_event`（L334）的签名是
+`(panel, codes, start, end, capital, short_list, long_list, n_folds, top_n, max_weight,
+warmup_days, limit_flags, amount_q)` —— **没有 `exclude_st` / `price_ceiling` / `buffer_ratio` /
+`no_trade_band` 这些形参**，也没有接收 `engine_overrides` 的口子。路由层没有任何「传了但被
+忽略」的地方，是**根本没有可传的位置**。
+
+修后实测（`_sweep_event_caliber(req)` 的输出）：
+
+```
+not_delivered = ['adx_filter', 'buffer_ratio', 'engine_overrides', 'exclude_st', 'freq_list',
+                 'industry_cap', 'industry_neutral', 'long_short', 'min_score', 'no_trade_band',
+                 'price_ceiling', 'short_cost_rate', 'short_n', 'strategy', 'top_n_list',
+                 'warmup_days']          # 16 项
+rules: capital {value 50000.0, delivered True} / top_n {3, True} / exclude_st {None, False}
+       price_ceiling {None, False} / …           # 没进引擎的旋钮不报「生效值」
+```
+
+卫生检查：`applied ∪ dropped = 全部 26 个字段`、`applied ∩ dropped = ∅` —— 这个等式由
+`_request_field_names(req)` **机械派生**，请求模型以后新增字段会自动出现在 `unsupported` 里，
+不会出现「第 17 个被丢掉但没人知道」（§70.111/缺陷 DH 的教训：手写第二份清单必漏第 N+1 个）。
+
+### 二、为什么这比 §70.110（GH）更重
+
+GH 是 `/attribution` 的事件腿丢 4 个旋钮，但它**至少随读数返回 `caliber`**。这里两条都坏：
+
+1. **归档在说谎**。`_archive_params(req)` 把**全部请求字段**写进 `save_run(params=...)`，
+   所以归档记录上写着 `exclude_st=True, price_ceiling=10.0, buffer_ratio=0.5,
+   no_trade_band=0.25, engine_overrides={position_scale: 0.6}`，而读数来自**未掩码、每次重排、
+   满仓**的事件网格 ⇒「按 params 复现」复现的是另一套东西（纪律 59/63/79）。
+2. **`engine_overrides` 是最坏的一格**：它有**键合法性校验**（非法键直接报错），于是「没报错」
+   被读成「生效了」；实际校验完就被丢掉。实测 `{"position_scale": 0.6}` 在事件腿上对净值影响为零。
+3. **`warmup_days` 是「半对」的一项**：它确实被用了（`_calc_start` 决定面板回看起点），
+   但事件引擎自己恒用 400 天预热 ⇒ 传 250 与传 400 的**回测起点不同、预热相同**。
+   这类「部分生效」比全不生效更容易误判，所以它在 `unsupported` 里单独写了理由而不是归兜底文案。
+
+### 三、修法：口径画像复用唯一构造点，丢掉的清单机械派生
+
+- `SWEEP_EVENT_LEG_APPLIED`（10 项：`mode/start/end/universe/exclude_kechuang/capital/folds/
+  short_list/long_list/top_n`）是**唯一的生效集**；`dropped = 全部字段 − applied`。
+- `_sweep_event_caliber(req)` 调 `_backtest_caliber(..., leg="event", branch="cash",
+  include_engine_only=False, delivered=applied, unsupported=...)` —— **不手写第二份画像**
+  （纪律 104/KC），只把 `not_delivered` 从「引擎字段」补全成「全部丢弃字段」，否则画像自己
+  也说不出这次读数缺了什么。
+- 每个关键旋钮**逐项理由**（纪律 73），并给出下一步：「要剔 ST 请先在池层面缩 universe」。
+- 用户**显式**设了某个做不到的旋钮 ⇒ 打一行 stderr 告警（`缺陷 KN`），静默忽略会让他得出
+  「这个旋钮没用」并据此改研究路线。
+- `save_run(params={..., **_archive_params(req, caliber=caliber)})`：归档从此带口径画像。
+
+### 四、为什么不「顺手把 `exclude_st` 在事件腿上实现了」
+
+静态按 `codes` 过滤会把 **ST 状态当成时不变常量**（ST 在窗口内会摘帽/戴帽），而事件引擎又
+没有「逐日可买集合」裁剪层（`run_event_backtest` 的候选域由策略决定）。做成「进池时剔一次」，
+读数会变成「用一个不存在的固定 ST 名单」——比不生效更难查。按 GH 先例办：**显式不支持 +
+随读数返回**，把「要这个口径」的选择交回给用户（缩池）。
+
+同一逻辑适用于 `board`：事件腿生效的是 `exclude_kechuang`（确实参与了 `build_codes`），
+`GATE_BOARD="main"` 那套板块口径不在事件腿，也不假装在。
+
+### 五、影响面
+
+**零净值影响**：本节只加披露与告警，不改任何一次回测的持仓/净值 ⇒ **§70.62 四窗基线不用重跑**。
+存量 sweep 归档没有 `caliber` 字段，**不可回填**（请求侧值虽在 `params` 里，但「当时到底生效
+没有」不可反推），要口径就重跑。
+
+### 六、三条新纪律
+
+**191 「有值、进了归档、没进引擎」比「没实现」更危险——归档是复现的合同。**
+判别：拿请求模型字段数去减「下游函数签名真正接收的字段数」，差集非空就是缺陷；差集里每项要么
+有落点，要么进 `unsupported` 并随读数返回。凡见 `save_run(params=**_archive_params(req))` 而
+响应里没有口径画像，先做这道减法。
+
+**192 校验通过 ≠ 生效。** 一个「只做键校验、没有接收方」的透传通道比没有它更坏：报错缺席会被
+读成成功（本节 `engine_overrides`）。透传通道必须与「接收端签名里真有这个形参」成对交付，
+单测要能指出一个**逐位相同**的守卫量（㊱）。
+
+**193 「部分生效」必须单列，不许混进「不生效」。** `warmup_days` 决定面板回看起点但不决定
+引擎预热（恒 400 天）——这一项若与「完全不生效」同组，用户会以为起止区间的预热也跟着变了。
+
+回归 `tests/test_sweep_event_leg_knobs.py`（24 项：字段派生的完整性等式 / 10 项生效集锁定 /
+8 个关键旋钮逐项理由 / 未进引擎的旋钮不报 `value` / `engine_only=={}` / JSON 可序列化 /
+显式设置打告警、未显式设置不打 / 两个事件分支都返回 `caliber` 且归档带 `caliber` /
+**AST 守「事件网格调用点没有偷传这些旋钮」**（画像说做不到的前提是调用点真没传）/
+画像构造点只有一处）。
