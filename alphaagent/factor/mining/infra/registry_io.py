@@ -50,6 +50,30 @@ def normalize_review_status(value: Any) -> str:
     return raw if raw in REVIEW_STATUS_CANONICAL else REVIEW_STATUS_PENDING
 
 
+# ── review_stage 归属（2026-12-09，缺陷 MC）──────────────────────────────
+# reviewer 在一次 run 里会被调用多次，**不同阶段问的不是同一件事**：
+#   - `validation`（eval_on_val_set 之后）：给研究者建议，不阻断提交，只写 candidate_state；
+#   - `pre_submit`（submit_factor 里）：这一条裁决才随 submit 回执进 registry。
+# 此前 verdict dict 里**没有 stage 字段**，stage 只出现在 steps.log 的日志文本里
+# （`... verdict=revise stage=validation`）⇒ registry 侧的 `review_status` 归属不可判，
+# 读侧把「run 轨迹里 820 条 revise」与「registry 里 32 条 revise」当成同一批数。
+REVIEW_STAGE_VALIDATION = "validation"
+REVIEW_STAGE_PRE_SUBMIT = "pre_submit"
+REVIEW_STAGE_CANONICAL = (REVIEW_STAGE_VALIDATION, REVIEW_STAGE_PRE_SUBMIT)
+
+
+def normalize_review_stage(value: Any) -> str | None:
+    """把 review 阶段收敛到 `REVIEW_STAGE_CANONICAL`；未知/缺失返回 None（不猜）。"""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return None
+    if raw in REVIEW_STAGE_CANONICAL:
+        return raw
+    # 旧轨迹/旧 payload 的常见别名（写侧此前只有 stage 参数名，没有落库词表）
+    return {"val": REVIEW_STAGE_VALIDATION, "submit": REVIEW_STAGE_PRE_SUBMIT,
+            "pre-submit": REVIEW_STAGE_PRE_SUBMIT}.get(raw)
+
+
 def _index_upsert(**kwargs: Any) -> None:
     """双写因子中台索引（派生物，失败不阻断入库主流程；rebuild 可自愈）。"""
     try:
@@ -221,6 +245,11 @@ def upsert_mining_registry(
         entry["review"] = review
     elif prev.get("review"):
         entry["review"] = prev["review"]
+    # 阶段归属（缺陷 MC）：`review_status` 说「结论是什么」，`review_stage` 说
+    # 「哪一次审查的结论」——validation 与 pre_submit 的裁决不可混读。
+    _review_stage = normalize_review_stage((review or {}).get("stage")) or prev.get("review_stage")
+    if _review_stage:
+        entry["review_stage"] = _review_stage
     for key in ("source_runs", "mining_metrics"):
         if key in prev:
             entry[key] = prev[key]
@@ -343,6 +372,9 @@ def set_candidate_review(
     verdict = str(review.get("verdict") or "pending").lower()
     entry["review"] = review
     entry["review_status"] = normalize_review_status(verdict)
+    _stage = normalize_review_stage(review.get("stage"))
+    if _stage:
+        entry["review_stage"] = _stage
     entry["reviewed_at"] = datetime.now(timezone.utc).isoformat()
     entry["promotion_status"] = promotion_status
     save_mining_registry(registry_path, registry)

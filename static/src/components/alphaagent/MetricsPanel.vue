@@ -228,6 +228,15 @@
               {{ calLiftReasonText(data.reviewer_calibration.calibration) }}
             </span>
           </p>
+          <p class="metrics-cal-line" title="reviewer 在一次 run 里被调用多次：validation 阶段给建议（不阻断提交，只写 candidate_state），pre_submit 那一次的裁决才随 submit 回执进 registry。两者不是一个量。">
+            裁决归属：提交期 {{ calStageN('stage_pre_submit_n') }} · 评估期 {{ calStageN('stage_validation_n') }} · 未标 {{ calStageN('stage_unknown_n') }}
+            <span v-if="data.reviewer_calibration.calibration.reject_n > 0" style="margin-left:8px">
+              reject n={{ data.reviewer_calibration.calibration.reject_n }}
+            </span>
+            <span v-else class="summary-facet-hint" style="margin-left:8px">
+              {{ calRejectReasonText(data.reviewer_calibration.calibration) }}
+            </span>
+          </p>
         </div>
 
         <!-- ── 每 run 明细（图表固定紧凑高度 + 表格内部滚动，避免按 run 数线性撑高页面） ── -->
@@ -652,6 +661,20 @@ export default {
       if (reason === 'no_revise_sample') return '无 revise 样本 ⇒ lift 不可算'
       if (reason === 'no_reviewed_sample') return '两档都没有样本 ⇒ lift 不可算'
       return 'lift 不可算'
+    },
+    // 裁决归属计数（缺陷 MC）：缺键印 '-'，不印 0——「没人标阶段」≠「0 个」。
+    calStageN(key) {
+      const cal = (this.data && this.data.reviewer_calibration && this.data.reviewer_calibration.calibration) || {}
+      const v = cal[key]
+      return v == null ? '-' : v
+    },
+    calRejectReasonText(cal) {
+      const reason = (cal || {}).reject_reason
+      if (reason === 'reject_exits_before_store') {
+        return 'reject 桶结构性为空：submit 在写库之前就返回，被 reject 的候选不进任何库（0 = 没有样本，不是全死）'
+      }
+      if (reason == null && (cal || {}).reject_n == null) return 'reject 桶：库内无记录'
+      return 'reject 桶为空'
     },
     renderCharts() {
       if (!window.echarts || !this.data) return

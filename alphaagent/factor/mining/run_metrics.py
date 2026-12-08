@@ -19,7 +19,9 @@ from core.atomicio import atomic_write_text
 
 from alphaagent.factor.mining.infra.registry_io import (
     REVIEW_STATUS_APPROVE,
+    REVIEW_STATUS_REJECT,
     REVIEW_STATUS_REVISE,
+    normalize_review_stage,
     normalize_review_status,
 )
 from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
@@ -71,6 +73,13 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
         # 计数口径：同一次提交里最近一条 `submit.engine_gate` 判 False 且随后出现
         # `submit.candidate_stored` ⇒ 计一次「存了但没过门」。
         "gate_fail_after_store": 0,
+        # 缺陷 MC（§70.213）：reviewer 的裁决分两个阶段，只有 pre_submit 那次进 registry。
+        # `submit.review` 这一行是**提交期裁决**的唯一轨迹（`factor_review` 事件里
+        # 896 条裁决绝大多数是 validation 阶段的建议，不阻断提交）⇒ 这两组数字不可混读。
+        "review_approve": 0,
+        "review_revise": 0,
+        "review_reject": 0,
+        "review_none": 0,
     }
     gate_fails: dict[str, int] = {}
     stage_one_fails: dict[str, int] = {}
@@ -110,6 +119,15 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
                         r = reason.strip().strip("'\"")
                         if r:
                             gate_fails[r] = gate_fails.get(r, 0) + 1
+        elif "submit.review |" in line:
+            # 缺陷 MC：提交期裁决分布。`verdict=none`（reviewer 缺席或被缓存短路）
+            # 与 `verdict=revise` 必须分开计——把 none 混进 revise 会把「没人审」
+            # 读成「审了没过」（纪律 226 的同一形态）。
+            vm = re.search(r"verdict=([A-Za-z_]+)", line)
+            _v = vm.group(1).lower() if vm else "none"
+            key = {"approve": "review_approve", "revise": "review_revise",
+                   "reject": "review_reject"}.get(_v, "review_none")
+            stage[key] += 1
         elif "submit.start |" in line:
             # 新一次提交开始 ⇒ 上一次的裁决不能顺延（否则「这次根本没跑到门」会被
             # 上一次的 False 污染，把「没跑」写成「判不过」——纪律 226）。
@@ -519,6 +537,16 @@ def generate_scorecard(
                 ext["integrity"]["reviewer_calibration_approve_n"] = _cal.get("approve_n")
                 ext["integrity"]["reviewer_calibration_revise_n"] = _cal.get("revise_n")
                 ext["integrity"]["reviewer_calibration_unknown_n"] = _cal.get("unknown_n")
+                # 缺陷 MC（§70.213）：裁决归属
+                ext["integrity"]["reviewer_calibration_reject_n"] = _cal.get("reject_n")
+                ext["integrity"]["reviewer_calibration_reject_reason"] = _cal.get("reject_reason")
+                ext["integrity"]["reviewer_review_pre_submit_n"] = _cal.get("stage_pre_submit_n")
+                ext["integrity"]["reviewer_review_validation_n"] = _cal.get("stage_validation_n")
+                ext["integrity"]["reviewer_review_stage_unknown_n"] = _cal.get("stage_unknown_n")
+                # 本 run 的**提交期**裁决分布（`submit.review` 轨迹，与上者不同母体：
+                # registry 是全库累计，这里是这一个 run 走到底的那几次提交）
+                for _k in ("review_approve", "review_revise", "review_reject", "review_none"):
+                    ext["integrity"][f"submit_{_k}_n"] = int((stage or {}).get(_k) or 0)
     except Exception:
         pass
 
@@ -614,24 +642,33 @@ def reviewer_calibration(candidate_registry: Path, production_registry: Path) ->
             return "?"
         return normalize_review_status(raw)
 
+    def _stage(entry: dict) -> str:
+        """裁决归属阶段（缺陷 MC）。缺键不猜：`review_stage` 是 2026-12-09 起才写的。"""
+        return normalize_review_stage(entry.get("review_stage")) or "?"
+
     rows: list[dict] = []
     production = _load(production_registry)
     for name, e in production.items():
-        rows.append({"name": name, "review": _label(e), "outcome": "promoted"})
+        rows.append({"name": name, "review": _label(e), "stage": _stage(e), "outcome": "promoted"})
     for name, e in _load(candidate_registry).items():
         if name in production:
             continue  # 已晋升条目以 production 侧为准
         ps = str(e.get("promotion_status") or "candidate")
         outcome = {"engine_gate_failed": "gate_failed", "stage_two_failed": "stage_two_failed"}.get(ps, "candidate_alive")
-        rows.append({"name": name, "review": _label(e), "outcome": outcome})
+        rows.append({"name": name, "review": _label(e), "stage": _stage(e), "outcome": outcome})
 
     crosstab: dict[str, dict[str, Any]] = {}
     for r in rows:
         bucket = crosstab.setdefault(r["review"], {"n": 0, "promoted": 0, "candidate_alive": 0,
-                                                   "gate_failed": 0, "stage_two_failed": 0})
+                                                   "gate_failed": 0, "stage_two_failed": 0,
+                                                   "stage_pre_submit": 0, "stage_validation": 0,
+                                                   "stage_unknown": 0})
         bucket["n"] += 1
         if r["outcome"] in bucket:
             bucket[r["outcome"]] += 1
+        _sk = {"pre_submit": "stage_pre_submit", "validation": "stage_validation"}.get(
+            r["stage"], "stage_unknown")
+        bucket[_sk] += 1
     for b in crosstab.values():
         b["alive_rate"] = round((b["promoted"] + b["candidate_alive"]) / b["n"], 3) if b["n"] else None
 
@@ -642,7 +679,13 @@ def reviewer_calibration(candidate_registry: Path, production_registry: Path) ->
     approve_rate, revise_rate = _rate(REVIEW_STATUS_APPROVE), _rate(REVIEW_STATUS_REVISE)
     approve_n = int((crosstab.get(REVIEW_STATUS_APPROVE) or {}).get("n") or 0)
     revise_n = int((crosstab.get(REVIEW_STATUS_REVISE) or {}).get("n") or 0)
+    reject_n = int((crosstab.get(REVIEW_STATUS_REJECT) or {}).get("n") or 0)
     unknown_n = int((crosstab.get("?") or {}).get("n") or 0)
+    stage_counts = {
+        "pre_submit": sum(int(b.get("stage_pre_submit") or 0) for b in crosstab.values()),
+        "validation": sum(int(b.get("stage_validation") or 0) for b in crosstab.values()),
+        "unknown": sum(int(b.get("stage_unknown") or 0) for b in crosstab.values()),
+    }
     if approve_rate is None and revise_rate is None:
         lift_reason = "no_reviewed_sample"
     elif approve_rate is None:
@@ -651,16 +694,29 @@ def reviewer_calibration(candidate_registry: Path, production_registry: Path) ->
         lift_reason = "no_revise_sample"
     else:
         lift_reason = None
+    # 缺陷 MC：`reject` 桶结构性为 0 —— `submit.py` 在 `write_candidate_registry`
+    # **之前**就 `return payload`，被 reject 的候选不进任何库 ⇒ 「reject 一个都没
+    # 存活」永远是恒真式（纪律 218 的形态：没有样本不许读成 0%）。这里显式说明，
+    # 免得把 0 当成「reject 的因子全死了」。
+    reject_reason = None
+    if reject_n == 0:
+        reject_reason = "reject_exits_before_store"
     return {
         "crosstab": crosstab,
         "n_total": len(rows),
+        "stage_counts": stage_counts,
         "calibration": {
             "approve_alive_rate": approve_rate,
             "revise_alive_rate": revise_rate,
             "lift": round(approve_rate - revise_rate, 3) if approve_rate is not None and revise_rate is not None else None,
             "approve_n": approve_n,
             "revise_n": revise_n,
+            "reject_n": reject_n,
+            "reject_reason": reject_reason,
             "unknown_n": unknown_n,
             "lift_reason": lift_reason,
+            "stage_pre_submit_n": stage_counts["pre_submit"],
+            "stage_validation_n": stage_counts["validation"],
+            "stage_unknown_n": stage_counts["unknown"],
         },
     }

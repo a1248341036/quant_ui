@@ -33,7 +33,9 @@ from alphaagent.factor.zoo.similarity import (
     cross_sectional_pearson_mean,
 )
 from alphaagent.factor.mining.registry_io import (
+    REVIEW_STAGE_PRE_SUBMIT,
     load_mining_registry,
+    normalize_review_status,
     set_candidate_review,
     set_candidate_promotion,
     upsert_mining_registry,
@@ -1263,20 +1265,30 @@ class FactorSubmitService:
                 "metrics": metrics,
             })
         review_verdict = str((review or {}).get("verdict") or "").lower()
-        review_status = (
-            {"approve": "approved", "revise": "revise", "reject": "rejected"}.get(review_verdict, "pending_review")
-        )
+        # 词表收口（缺陷 MC，承接 MA）：此前这里把 approve/reject 再翻译成
+        # approved/rejected 一套私有词表 —— registry 侧 `set_candidate_review` 却写
+        # verdict 原值，同一条链路的两个读者数出两个不同的 approve 桶。
+        # 现在两边同一个归一函数，`approved`/`rejected` 这两个字面量不再出现在写侧。
+        review_status = normalize_review_status(review_verdict)
+        review_stage = REVIEW_STAGE_PRE_SUBMIT
+        if isinstance(review, dict):
+            # stage 归属随裁决一起回流：verdict dict 此前没有 stage 字段，
+            # 于是 registry 侧的 `review_status=revise` 到底是「评估期建议」还是
+            # 「提交期裁决」不可判（run 轨迹里 820 条 revision 全是 validation 阶段）。
+            review.setdefault("stage", review_stage)
         log_step(
             "submit.review",
             name,
             verdict=review_verdict or "none",
             source=(review or {}).get("source"),
+            stage=review_stage,
             canonical=str((review or {}).get("canonical_form") or "")[:80] or None,
             novelty=(review or {}).get("novelty"),
             ms=_stage_ms(),
         )
         payload.update(
             review_status=review_status,
+            review_stage=review_stage,
         )
 
         if review_verdict == "reject":

@@ -953,6 +953,19 @@ def compute_extended_metrics(
         "reviewer_calibration_approve_n": None,
         "reviewer_calibration_revise_n": None,
         "reviewer_calibration_unknown_n": None,
+        # 缺陷 MC / §70.213：裁决归属（validation 阶段的 revise 与提交期裁决不是一个量），
+        # 以及「reject 桶为什么恒为 0」——`submit.py` 在写库前就 return，被 reject 的候选
+        # 不进任何库 ⇒ 该桶结构性缺席，不能读成「reject 的因子全死了」。
+        "reviewer_calibration_reject_n": None,
+        "reviewer_calibration_reject_reason": None,
+        "reviewer_review_pre_submit_n": None,
+        "reviewer_review_validation_n": None,
+        "reviewer_review_stage_unknown_n": None,
+        # 本 run 的提交期裁决分布（母体 = `submit.review` 轨迹，与上面全库累计不同源）
+        "submit_review_approve_n": None,
+        "submit_review_revise_n": None,
+        "submit_review_reject_n": None,
+        "submit_review_none_n": None,
         # 缺陷 MA / §70.212：`claim_vs_measured_consistency` 与本块上方
         # `quality.claim_implementation_consistency`（真算出来的机制算子一致率）是同一个量，
         # 而这个键长期写死 `None` 且零消费者 ⇒ 删键，避免「两处同名量、一个有一个永远空」。
