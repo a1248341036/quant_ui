@@ -767,19 +767,34 @@ if ($UseGui) {
     $pwshBin = (Get-Command pwsh.exe -ErrorAction SilentlyContinue).Source
     if (-not $pwshBin) { $pwshBin = "pwsh.exe" }
 
-    $workerJob = Start-ThreadJob -ScriptBlock {
-        param($bin, $script, $td, $sf, $nsr, $nb, $q, $sc, $sef)
-        $argsList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $script, "-NoGui", "-StatusFile", $sf)
-        if ($td)  { $argsList += @("-TradeDate", $td) }
-        if ($nsr) { $argsList += "-NoStaleRetry" }
-        if ($nb)  { $argsList += "-NoBackup" }
-        if ($q)   { $argsList += "-Quiet" }
-        if ($sc)  { $argsList += "-SkipClean" }
-        if ($sef) { $argsList += "-SkipEtfFund" }
+    # 子进程命令行在**父进程**里拼好，整体作为一个字符串数组传进去。
+    #
+    # 2026-12-08 事故（面板停更 43 天）：原来把开关按 `[bool]$NoStaleRetry` 这种
+    # 表达式传给 `Start-ThreadJob -ArgumentList`，本机 ThreadJob 会把参数当**命令
+    # 文本**再解析一遍，于是子进程收到的不是布尔 False，而是字面字符串
+    # `"[bool]False"`（实测 `GetType()` = String、取值就是这段源码文本）。
+    # 非空字符串在 `if ($x)` 里恒为真 ⇒ `-NoGui` 子进程**每晚都带着全部 5 个开关**
+    # 在跑：`-NoStaleRetry`（stale 补抓整段跳过）、`-SkipEtfFund`（ETF/基金面板刷新
+    # 跳过，data/etf/etf_panel.parquet 因此停在 2026-10-26）、`-Quiet`（日志只剩
+    # 警告，逐步骤进度全无）、`-SkipClean`、`-NoBackup`。
+    # 两个静默后果叠在一起才让它长期没人发现：阶段被跳过 + 跳过时不写对账行。
+    $childArgs = @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", $PSCommandPath, "-NoGui", "-StatusFile", $activeStatusFile
+    )
+    if ($TradeDate)     { $childArgs += @("-TradeDate", $TradeDate) }
+    if ($NoStaleRetry)  { $childArgs += "-NoStaleRetry" }
+    if ($NoBackup)      { $childArgs += "-NoBackup" }
+    if ($Quiet)         { $childArgs += "-Quiet" }
+    if ($SkipClean)     { $childArgs += "-SkipClean" }
+    if ($SkipEtfFund)   { $childArgs += "-SkipEtfFund" }
+    if ($SkipHealth)    { $childArgs += "-SkipHealth" }
 
-        & $bin @argsList
+    $workerJob = Start-ThreadJob -ScriptBlock {
+        param($bin, $argv)
+        & $bin @argv
         return $LASTEXITCODE
-    } -ArgumentList $pwshBin, $PSCommandPath, $TradeDate, $activeStatusFile, [bool]$NoStaleRetry, [bool]$NoBackup, [bool]$Quiet, [bool]$SkipClean, [bool]$SkipEtfFund
+    } -ArgumentList $pwshBin, $childArgs
 
     # 前台 Dispatcher 轮询定时器
     $summaryShown = $false
