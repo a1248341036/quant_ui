@@ -498,10 +498,38 @@ def generate_scorecard(
     # 与 eval_on_train_set 两类工具）；summary 的 candidate_funnel 仅在离线为 0 时兜底
     # ——历史 bug（2026-09-15）summary 只数 eval_on_train_set，LLM 全走
     # evaluate_factor 时该值退化为 1，导致 stage_one_yield 分母严重失真。
-    offline_unique = m.get("unique_train_exprs_count") or 0
-    unique_train = offline_unique or cf.get("unique_train_evaluated") or max(1, n_eval)
-    stage_one_yield = round((cand_stored / unique_train) * 100.0, 2) if unique_train else 0.0
-    gate_survival = round((prod_stored / cand_stored) * 100.0, 2) if cand_stored else 0.0
+    #
+    # 缺陷 MK（§70.221）：这一段还有两个「把没测过印成读数」的坑，与上一段 264-266 行
+    # （缺陷 LM/LX）修的是**同一对字段名**，但这里一直没跟着改：
+    #   ① 分母兜底 `max(1, n_eval)` **在结构上保证分母 ≥1** ⇒ 一次都没评过也能印出一个
+    #      率。306 份 `scorecard.json` 实测 **84 份** `unique_train_evaluated == 1`（离线与
+    #      summary 都没有样本，n_eval 也退化到 0），于是「0 / 1 = 0.00%」被读成
+    #      「评过 1 条、没有一条过线」。
+    #   ② 分子是**入库候选数**、分母是**评过的表达式数**，而字段名是「海选过线率」
+    #      ——母体错位（纪律㉞/251）。同一个字段名在 `m["funnel"]`（264-266 行，阶段
+    #      pass÷(pass+fail)）里是另一把尺子，写盘却用这把 ⇒ 落盘的 `funnel.stage_one_yield_pct`
+    #      与 `headline.stage_one_yield_pct` 是两个不同的量，而 `scripts/finalize_run.py`
+    #      与 `scripts/bench.py` 读的正是落盘那把。实测三份活例（现算 `m["funnel"]`）：
+    #      `2601a1d04e3e` 落盘 **0.3**（1/335）、headline 0.0（旧键名缺失的假零）、
+    #      真值 **11.11**（1 过线 / 9 次过线判定）——同一个名字三个数，落盘那个低报 37 倍。
+    offline_unique = int(m.get("unique_train_exprs_count") or 0)
+    _cf_unique = cf.get("unique_train_evaluated")
+    if offline_unique:
+        unique_train, unique_train_source = offline_unique, "offline"
+    elif isinstance(_cf_unique, (int, float)) and not isinstance(_cf_unique, bool) and _cf_unique:
+        unique_train, unique_train_source = int(_cf_unique), "summary"
+    else:
+        # 没有母体就留空（纪律 218/221），不许拿 `max(1, n_eval)` 造一个。
+        unique_train, unique_train_source = None, "absent"
+    # 旧口径改名保留：分子 = 入库候选数、分母 = 评过的表达式数，是一个**真实的**量
+    # （候选产出率），只是不能挂「海选过线率」这个名字。
+    candidate_store_rate = (
+        round((cand_stored / unique_train) * 100.0, 2)
+        if isinstance(unique_train, int) and unique_train > 0
+        else None
+    )
+    candidate_to_production = round((prod_stored / cand_stored) * 100.0, 2) if cand_stored else None
+    _stage_block = m.get("funnel") or {}
 
     pv = m.get("prediction_verdicts") or {}
     p_conf = pv.get("confirmed", 0)
@@ -576,10 +604,25 @@ def generate_scorecard(
         },
         "funnel": {
             "unique_train_evaluated": unique_train,
+            # 分母来源随读数走（纪律 251）：`offline` 轨迹去重 / `summary` 兜底 / `absent`
+            "unique_train_source": unique_train_source,
             "candidate_stored": cand_stored,
             "production_stored": prod_stored,
-            "stage_one_yield_pct": stage_one_yield,
-            "gate_survival_pct": gate_survival,
+            # 两个规范率与 `m["funnel"]`（264-266 行）**同源同义**：该阶段
+            # pass ÷ (pass + fail)。缺陷 MK 之前这里写的是「入库候选 ÷ 评过表达式」，
+            # 同一个字段名两把尺子，而这一把才是落盘给 finalize/bench 读的。
+            "stage_one_yield_pct": _stage_block.get("stage_one_yield_pct"),
+            "gate_survival_pct": _stage_block.get("gate_survival_pct"),
+            "stage_two_invocation_pct": _stage_block.get("stage_two_invocation_pct"),
+            # 母体计数一并落盘（纪律 251）：只给率不给分子分母，读表的人分不清
+            # 「没发生」「发生且为零」「分子分母数的不是同一批东西」。
+            "stage_one_pass": _stage_block.get("stage_one_pass"),
+            "stage_one_fail": _stage_block.get("stage_one_fail"),
+            "gate_pass": _stage_block.get("gate_pass"),
+            "gate_fail": _stage_block.get("gate_fail"),
+            # 旧口径换名保留（不是同一个母体，不能挂「海选过线率」这个名字）
+            "candidate_store_rate_pct": candidate_store_rate,
+            "candidate_to_production_pct": candidate_to_production,
             "unsubmitted_promising": len(s.get("unsubmitted_promising") or []),
             "near_miss_count": m.get("near_miss_count") or 0,
             "overfit_suspected": bool(oa.get("overfit_suspected", False)),

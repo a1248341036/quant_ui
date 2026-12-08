@@ -152,7 +152,10 @@ def cmd_ls(args: argparse.Namespace) -> int:
         ts = str(r.get("created_at") or "")[:16].replace("T", " ")
         rid = str(r.get("run_id") or "")[:26]
         commit = str(r.get("commit") or "")[:8]
-        s1 = f"{float(r.get('stage_one_yield_pct') or 0.0):.1f}%"
+        # 缺值印 `—`（纪律 218）：`or 0.0` 会把「这个 run 一次海选判定都没发生过」
+        # 印成「0.0%」，读起来像「过线率为零」。
+        _s1 = r.get("stage_one_yield_pct")
+        s1 = f"{float(_s1):.1f}%" if isinstance(_s1, (int, float)) and not isinstance(_s1, bool) else "—"
         nov = f"{float(r.get('effective_novelty_rate') or 0.0):.2f}"
         verdict = str(r.get("verdict") or "—")
         print(fmt.format(ts, rid, commit, s1, nov, verdict))

@@ -108,7 +108,13 @@ def test_generate_scorecard_file(tmp_path: Path):
     assert "headline" in sc
     assert sc["funnel"]["candidate_stored"] == 1
     assert sc["funnel"]["production_stored"] == 1
-    assert sc["funnel"]["gate_survival_pct"] == 100.0
+    # 缺陷 MK（§70.221）：「候选 → 正式」是另一条母体（分子/分母都是入库计数），
+    # 不再挂在 `gate_survival_pct` 上；后者与 `m["funnel"]` 同义，只由阶段计数折算。
+    assert sc["funnel"]["candidate_to_production_pct"] == 100.0
+    assert sc["funnel"]["stage_one_pass"] == 0  # 本夹具没有阶段事件 ⇒ 计数为零
+    assert sc["funnel"]["gate_survival_pct"] is None  # 分母为 0 ⇒ 缺值，不是 0.0
+    assert sc["funnel"]["unique_train_evaluated"] == 1
+    assert sc["funnel"]["unique_train_source"] == "offline"  # 轨迹去重优先于 summary
     assert sc["cognition"]["prediction_confirmed"] == 1
 
     # 验证 scorecard.json 物理存在且能正常读取
