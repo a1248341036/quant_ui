@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **260 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **261 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.5k 行，§1–§70.216）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.5k 行，§1–§70.217）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -319,6 +319,32 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 242**：**跨口径相减之前先判口径**，且**差值单位必须跟量走**（百分比读数的差是 `pp`
   不是 `%`；`{fmt}.format(delta)` 复用值的格式串是这类错误的标准成因）；「能不能比」与
   「差值怎么印」是**两个**判断。回归 `tests/test_benchmark_agent_compare.py`（10 项）。
+- **规则层把「没测过」读成「零」（§70.217，缺陷 MG）**：MD 把三个裁决者分开后，规则层那 546 条
+  `revise` 的**依据**还没人看过——`_metric_precheck` 用 `float(x.get(k) or 0)` 读证据，
+  于是「这条评估没算出 IC」与「IC 恰好等于 0」在每个比较里完全等价，而五个比较
+  （`abs(IC)` / `abs(ICIR)` / `Coverage` / 保留比 / 符号一致性）都以「偏小 / 乘积非正」为不通过
+  ⇒ **缺值一律落到不通过那一侧**，一次 val 评估最多伪造 5 条理由 + 一个 revise；同一个缺值还在
+  保留比处取**相反**默认（`abs(val)/max(abs(train),1e-12)` ⇒ 分母贴 0 ⇒ **恒通过**）；
+  规则层另外硬写 `novelty="medium"`（它手里没有任何新颖性证据），那个值随后又被 `review()`
+  拿去和 `minimum_novelty` 比。**实测**（263 run / 33,734 条 `evaluate_factor(ok)`）：
+  `train.ic` 缺 **640**、`train.icir` 711、`train.factor_coverage` 78、`val.ic` **0**、
+  `summary` 为空 **421**（指标落在 `metrics.cross_sectional_core`）；自连接（读 `evaluate_factor`
+  行内嵌的 `result["factor_review"]`，240 条）里 78 条 precheck **证据全完整**（`none` 78/78）
+  ⇒ 伪造的**上限**是那 640 条训练侧评估，而不是被引用的 546 条（跨行对不上的 450 条不引用）。
+  **处置**：`_num()` 三态读证据（数值 / 缺失 / 非数值都 **不抛**），先判「有没有」再判「达没达」；
+  `checked`/`missing` 随 payload 与 `log_step` 落盘（`evidence_used` / `evidence_missing`）；
+  保留比只在两侧都有值且 `abs(train_ic) >= 1e-9` 时算，符号一致性只在两侧都有值时判；
+  `_precheck_summary()` 与 `_extract_eval_metrics` 同一把尺（`summary → metrics →
+  cross_sectional_core`）；payload 改 `novelty: None` + `novelty_evidence`；晚闸抽成
+  `_apply_novelty_gate()`——**两侧都给出合法档位才比较**，`None`/缺键/自由文本 ⇒ 不判。
+  **行为变化**（跨 2026-12-10 不可同表）：证据不足的因子改由 LLM 审查（precheck 条数降、LLM 条数升）、
+  「新颖性不足」的 revise 减少、真未达标照旧被拦。只动规则层 payload，引擎/净值链/阈值未碰
+  ⇒ §70.62 四窗基线不用重跑。**纪律 243**：**「没测过」不是「零」也不是「最低档」**——
+  `abs()/比较` 之前先答「这个量有没有值」，`or 0` 等于给每个未测项投一张「不通过」的票；
+  **纪律 244**：同一个缺值不许在同一函数里取两个相反默认值（清点 `.get(k) or …` 与
+  `max(…, 1e-12)`）；**纪律 245**：没有证据的维度不许打分——需要跨库/跨机制证据的量（如
+  `novelty`），规则层只能给 `None` + 证据标记，读侧有 `none` 桶承接（§70.214 同族）。
+  回归 `tests/test_metric_precheck_evidence.py`（18 项）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

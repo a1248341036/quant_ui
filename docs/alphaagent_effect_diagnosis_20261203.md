@@ -30391,7 +30391,7 @@ spec hash（缺 spec 才退 mode / 裸哈希）⇒ **跨哈希格式的同口径
 
 ---
 
-## §70.216 缺陷 MF：`benchmark_agent_run.py --compare` 是「能不能同表比」的第五个出口，还顺手把缺值印成零、把百分点印成百分比
+## §70.216 `benchmark_agent_run.py --compare` 是「能不能同表比」的第五个出口，还顺手把缺值印成零、把百分点印成百分比（缺陷 MF，2026-12-10 已修）
 
 ME（§70.215）把 bench 内部的三份判据收敛成一份，并清点了读侧出口（纪律 239）。**但清点范围
 只到 `alphaagent/` 之内**——同一句「这两个 run 的提升/下降」在 `scripts/benchmark_agent_run.py`
@@ -30450,4 +30450,100 @@ CLI / 一次性报表函数与 `alphaagent/` 内的库函数**同等计入**；M
 两侧无证据 ⇒ `口径未知`、部分轴未知 ⇒ 照给差值并挂 `[~]`、口径状态与调用方向**消费**
 `bench.compare` 的返回值）；连同 `tests/test_bench*.py` / `tests/test_reviewer_decider_attribution.py`
 共 **63 项**全绿。
+## §70.217 规则层把「没测过」读成「零」，一次估值最多伪造 5 条 revise 理由与一个假的新颖性（缺陷 MG，2026-12-10 已修）
 
+§70.214 把三个裁决者分开了，读侧从此能算对分母。但分开之后有一件事更刺眼：**规则层那 546 条
+`revise` 本身是按什么证据判的？** 顺着 `research_spec_metric_precheck` 这个 `source` 回读
+`_metric_precheck`，看到的是这一行：
+
+```python
+train_ic = abs(float(train_summary.get("ic") or 0))
+val_ic   = abs(float(val_summary.get("ic") or 0))
+```
+
+`or 0` 在这里做了一件比印刷错误贵得多的事：它让**「这条评估没算出 IC」与「IC 恰好等于 0」
+在下面每一个比较里完全等价**。而 ICE / ICIR / Coverage / 保留比 / 符号一致性这五个比较，
+全都以「小于门槛 / 乘积非正」为不通过 ⇒ **缺值一律落到不通过那一侧**。
+
+### 一、三个失效模式（同一个 `or 0` 的三个出口）
+
+1. **凭空未达标**：`train.ic` 缺失 ⇒ `abs(0) < 0.020` ⇒ 「训练集 abs(IC) 未达到 ResearchSpec
+   门槛」；`icir` 同；`factor_coverage` 同。三条理由全由「没有这个数」生产。
+2. **同一个缺值在两处取相反的默认值**：保留比写成 `abs(val)/max(abs(train), 1e-12)` ⇒
+   train 缺失时分母贴 0，比值爆表 ⇒ **恒通过**；而同一份 `abs(IC)` 检查**恒不通过**。
+   「缺值默认成什么」在同一个函数里没有唯一答案，是这条缺陷的第二半（纪律 218 同族：
+   零是实测值、缺值是缺值，不许互相顶包）。
+3. **规则层给自己的新颖性打分**：payload 硬写 `novelty: "medium"`，而**规则层手里一条新颖性
+   证据也没有**（新颖性要跨库比、要 LLM 读表达式的经济机制）。这个被造出来的 `medium` 接着被
+   `review()` 的晚闸拿去和 `minimum_novelty` 比 —— 用**没测过的值**给因子压分，而同一条闸对
+   模型的 `None` 又会 `str(None)` 落到最低档。
+
+### 二、真实语料里的规模（263 个 run）
+
+用 `toolresults.resolve_tool_result_rows` 读全部 `evaluate_factor` 行（外置分片一起读，§70.210），
+`ok=True` 共 **33,734** 条：`train` 33,469 / `val` 265。
+
+| 证据 | 缺失条数 | 含义 |
+|---|---|---|
+| `train.ic` | **640** | 缺 IC 的训练评估（1.9%），修前每条都可能被读成「未达标」 |
+| `train.icir` | 711 | 同上 |
+| `train.rank_ic` | 640 | 与 `ic` 同源缺失，说明是**整段指标没算**而不是单键漏写 |
+| `train.factor_coverage` | 78 | 少数 |
+| `val.ic` | **0** | val 侧从来不缺 ⇒ 伪造主要发生在 **train 侧**与**符号/保留比**上 |
+| `summary` 为空 | **421** | 指标落在 `metrics.cross_sectional_core`（343 条的来源标签就是这个） |
+
+读侧对 421 条的正确取法早已存在（`_extract_eval_metrics` 的 `summary → metrics` 回落，
+`_profile_result_for_reviewer` 的 2026-09-24 修就是为它），而 `_metric_precheck` 当时只认
+`entry["summary"]` —— 同一个「指标在哪」的问题在同一个文件里有两把尺子。
+
+**规模判定要给两条边界**，否则会被读大：①val 侧 `ic` 缺失为 **0**，所以「一次 val 评估伪造
+5 条」是**上限**不是期望；②用**自连接**（读 `evaluate_factor` 行内嵌的 `result["factor_review"]`，
+零跨行歧义）实测 240 条带审查的评估里 78 条 precheck、**缺失组合全是 `none`（78/78 证据完整）、
+由缺失派生的理由 0 条** ⇒ 在当前语料上，`or 0` 主要作用于**缺席证据的训练侧**，而不是被
+引用的那 546 条。跨行对不上的那 450 条（多次评估同一表达式、取哪一条不唯一）**不作为证据引用**。
+
+### 三、处置（只动规则层 payload，不动引擎）
+
+- `_num(summary, key)`：三态读证据——数值 ⇒ 值；`None` / 布尔 / 非数值 / NaN ⇒ **None**，
+  且**永不抛异常**（实测语料里 `"-"` / `"unknown"` 存在）。每个量先判「有没有」，再判「达没达」。
+- `checked` / `missing` 两个清单随 payload 走（`evidence_used` / `evidence_missing`），
+  同时进 `log_step("review", …)` ⇒ 事后能分清「真未达标」与「当时没有这个数」。
+- 保留比只在**两侧 IC 都有值且 `abs(train_ic) >= 1e-9`** 时计算；符号一致性只在两侧都有值
+  时判定。缺任一侧 ⇒ 记进 `missing`，**不产出理由**（跳过不是通过，也不是不通过）。
+- `_precheck_summary(entry)`：与 `_extract_eval_metrics` 同一把尺（`summary` → `metrics` →
+  `cross_sectional_core` 展平），421 条不再被读成「全无指标」。
+- `novelty: None` + `novelty_evidence: "rule_layer_no_novelty"`。`run_metrics.novelty_by_decider`
+  的 `"none"` 桶从此承接规则层（§70.214 记的 546 条 `medium` 是被造的，不再产生新的）。
+- 新颖性晚闸抽成 `_apply_novelty_gate(verdict, review_policy)`：**只有两侧都给出合法档位**
+  （`low|medium|high`）才比较；`None` / 缺键 / 自由文本 ⇒ **不判**（缺值不是最低档）。
+
+### 四、行为变化（要预期到）
+
+1. 证据不足的 factor 不会再被规则层拦下，而是**落到 LLM 审查**（那才是能读机制的裁决者）。
+2. `research_spec_metric_precheck` 的条数会**下降**，`agentscope_factor_reviewer` 的条数会上升
+   ⇒ 跨 2026-12-10 的 `reviewer_activity` 分母不可同表（按本段切）。
+3. 模型对新颖性**不表态**时不再被压一条 revise ⇒ `revise` 里「新颖性不足」的占比会下降。
+4. 真未达标的因子**照旧**被拦（回归面锁在测试里，不是靠「改宽了」换来的安静）。
+
+**限缩**：①规则层仍只跑 `stage="validation"`（`pre_submit` 的口径差是另一件事，原注释保留）；
+②`missing` 清单只记录**本次判定用到/缺到**的量，不含 `rank_ic` 等未参与门槛的量；
+③存量 546 条 `novelty=medium` 不可回填（当时没有 `evidence_*` 字段，无法反推是否缺值）；
+④不动引擎 / 净值链 / 任何阈值 ⇒ §70.62 四窗基线不用重跑。
+
+**纪律 243**：**「没测过」不是「零」也不是「最低档」**——缺值与低值必须分开表态，
+`sorted()/abs()/比较` 之前先答「这个量有没有值」，兜底写成 `or 0` 等于给每个未测项投了一张
+「不通过」的票。
+**纪律 244**：**同一个缺值不许在同一个函数里取两个相反的默认值**——保留比分母贴 0（恒通过）
+与 `abs(IC)` 比 0（恒不通过）并存，说明「缺值语义」没有被统一声明过一次；
+清点方式是 grep 同一个 `summary.get(` 的每个 `.get(k) or …` 与 `max(…, 1e-12)`。
+**纪律 245**：**没有证据的维度不许打分**——`novelty` 这类需要跨库/跨机制证据的量，
+规则层（纯数值门槛）不得给出取值；给 `None` 并挂证据标记，读侧有 `none` 桶承接（§70.214）。
+
+**复现**：`testtmp/mi_join2.py`（自连接 240 条：78 precheck / 161 LLM / 1 guard，78/78 证据完整）、
+`testtmp/mi_probe2.py`（33,734 条评估的缺失计数表）。
+**回归**：`tests/test_metric_precheck_evidence.py`（**18 项**：train 缺 IC 不产 IC/符号理由、
+两侧全缺 ⇒ 不表态、`"-"`/`None`/NaN 归缺失且不抛、真未达标照旧五条理由、符号一致/不一致两侧、
+保留比三种态（train 缺 / train 贴 0 / 可比且不足）、payload 无伪造 `novelty` 与证据清单、
+`_apply_novelty_gate` 五种无表态输入 + 两种表态 + policy 缺省 `medium`、规则层 revise 过闸不追加
+新颖性理由、`cross_sectional_core` 回落两种形状、`pre_submit` 不受影响）；连同
+`tests/test_reviewer_*.py` 与 `tests/test_bench*.py` 共 **159 项**全绿。
