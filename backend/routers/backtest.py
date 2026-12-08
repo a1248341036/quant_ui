@@ -1478,10 +1478,16 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
         composite_weights, universe)
     if composite_error:
         return None, {"error": composite_error}
+    # 缺陷 JE（§70.164）：组合分支里 `strat` 恒为 None，修前这里无条件
+    # `strat.get(...)` ⇒ POST /api/signals 带 `composite_weights` 必抛
+    # AttributeError（HTTP 500）——「组合因子 → 出名单」这条路整条不可用，
+    # 而前端 Composite.vue 的「按当前组合刷新」正好走它。
+    # 组合口径没有策略字典，多空腿只能由请求显式给（默认纯多头）。
+    _strat = strat or {}
     if long_short is None:
-        long_short = strat.get("long_short", False)
+        long_short = bool(_strat.get("long_short", False))
     if short_n is None:
-        short_n = strat.get("short_n")
+        short_n = _strat.get("short_n")
     # 缺陷 JC（§70.163）：股票池板块开关此前是**字面量实参** `True`——
     # 回测页取消勾选后（`BacktestRequest.exclude_kechuang=False`）名单仍只出主板，
     # 同一个策略在两处隔着一千多只票，而页面从不告诉用户（纪律 79）。
