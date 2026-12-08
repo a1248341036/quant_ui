@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from alphaagent.core.stats import percentile
 from alphaagent.dsl.core.ast import structure_fingerprint
 from alphaagent.factor.facets import FACET_DEFS
 from alphaagent.factor.mining.infra.audit import canonical_hash
@@ -617,8 +618,11 @@ def compute_extended_metrics(
     # 新颖度相关性分布
     # 中位必须真的是 median（缺陷 LI / 纪律 216）：修前三处都是 `sorted(x)[len(x)//2]`
     # ＝**上中位**，而字段名分别叫 `max_corr_median` / `eval_latency_p50_s` / `*_median`。
+    # 分位必须与中位同一把尺子（缺陷 LJ / 纪律 219）：修前 P90/P95/P10 是
+    # `sorted(x)[int(len(x)*q)]`，n=5 时「P90」返回最大值、n=10 时「P95」返回最大值、
+    # 「P10」返回最小值 ⇒ 与同表里的 `statistics.median` 不是同一个估计量。
     max_corr_med = round(float(statistics.median(novelty_max_corrs)), 4) if novelty_max_corrs else None
-    max_corr_p90 = round(float(sorted(novelty_max_corrs)[int(len(novelty_max_corrs) * 0.9)]), 4) if novelty_max_corrs else None
+    max_corr_p90 = round(float(percentile(novelty_max_corrs, 90)), 4) if novelty_max_corrs else None
     pct_above_40 = round(sum(1 for c in novelty_max_corrs if c >= 0.40) / len(novelty_max_corrs), 4) if novelty_max_corrs else None
 
     claim_consistency_rate = round(claim_consistency_matches / claim_consistency_total, 4) if claim_consistency_total else None
@@ -659,9 +663,9 @@ def compute_extended_metrics(
         c_tok = sum(tok for t, tok in tokens_by_turn.items() if t <= first_pass_turn)
         cost_of_first_pass_k = round(c_tok / 1000.0, 1)
 
-    # 延迟分布
+    # 延迟分布（P50 = statistics.median，P95 = 线性插值分位，同一把尺子；见缺陷 LJ）
     p50_lat = round(float(statistics.median(eval_wall_times)), 2) if eval_wall_times else None
-    p95_lat = round(float(sorted(eval_wall_times)[int(len(eval_wall_times) * 0.95)]), 2) if eval_wall_times else None
+    p95_lat = round(float(percentile(eval_wall_times, 95)), 2) if eval_wall_times else None
 
     timing_breakdown = {}
     for tk, vals in timing_ms_totals.items():
@@ -691,7 +695,7 @@ def compute_extended_metrics(
     advisory_follow = round(1.0 - (repeated_after_dead_end / max(1, dead_end_advisory_count)), 4) if dead_end_advisory_count else 1.0
 
     gap_med = round(float(statistics.median(attempt_gaps)), 4) if attempt_gaps else None
-    gap_p10 = round(float(sorted(attempt_gaps)[int(len(attempt_gaps) * 0.1)]), 4) if attempt_gaps else None
+    gap_p10 = round(float(percentile(attempt_gaps, 10)), 4) if attempt_gaps else None
     gap_min = round(float(min(attempt_gaps)), 4) if attempt_gaps else None
 
     tot_stages = sum(screen_stages.values()) or 1

@@ -28,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from alphaagent.core.stats import percentile  # noqa: E402
 from alphaagent.data.adapters.cnequity import CNE_SOURCE  # noqa: E402
 from alphaagent.factor.mining.eval.schemas import (  # noqa: E402
     EvalTrainRequest,
@@ -111,7 +112,9 @@ def main() -> int:
         ir = sorted(abs(float(r["icir"])) for r in rs if r.get("icir") is not None)
 
         def q(v, p):
-            return v[min(len(v) - 1, int(round(p * (len(v) - 1))))] if v else float("nan")
+            # 分位与中位同一把尺子（缺陷 LJ / 纪律 219）：修前是
+            # `v[min(n-1, round(p*(n-1)))]`（单个元素 + 四舍五入取整），与 P50=median 不同源。
+            return percentile(v, p * 100.0) if v else float("nan")
 
         print(f"  {lab:24s} n={len(rs):3d} |IC| p50={q(ic, .5):.4f} p90={q(ic, .9):.4f} | "
               f"|ICIR| p50={q(ir, .5):.4f} p90={q(ir, .9):.4f}")

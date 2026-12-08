@@ -24,9 +24,15 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from alphaagent.core.stats import percentile  # noqa: E402
+
 REGISTRY = ROOT / "artifacts/alphaagent/factorzoo/candidate_main/mining_candidate_registry.json"
 
 
@@ -292,8 +298,10 @@ def main() -> int:
               f"- Spearman(|train_ic|, oos_excess) = **{rho_i:+.4f}**，p = **{p_i:.4e}**，n = {len(ic_ok)}",
               f"- AUC(|train_ic| 预测 oos 超额符号) = **{auc_score(pos, neg):.4f}**",
               f"  （对比 §14.2 的 in-sample AUC 0.542）", ""]
+        # Q75 切点用统一分位（缺陷 LJ / 纪律 219）：修前是 `q[int(0.75 * (len(q) - 1))]`，
+        # 与同段里 `median(...)` 不是同一个估计量（n 小时单个元素顶一个分位）。
         q = sorted(abs(r["train_ic"]) for r in ic_ok)
-        q75 = q[int(0.75 * (len(q) - 1))]
+        q75 = percentile(q, 75)
         hi = [r["oos_excess"] for r in ic_ok if abs(r["train_ic"]) >= q75]
         lo = [r["oos_excess"] for r in ic_ok if abs(r["train_ic"]) < q75]
         L += [f"- |train_ic| >= Q75({q75:.4f}) 的 {len(hi)} 个：OOS 超额中位 **{median(hi):+.2%}**，"

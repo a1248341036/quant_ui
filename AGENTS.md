@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **249 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **250 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.2k 行，§1–§70.205）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.4k 行，§1–§70.206）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -490,6 +490,24 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   （零吞掉同族：`0.0` 是实测值，缺值是缺值）。回归 `tests/test_median_helper_hygiene.py`
   （**14 项**：AST 扫 `alphaagent/backend/core/scripts` 零上中位 + 扫描器阴阳对照 + 数值/空值
   断言 + 状态表偶数行 + 四个字段源码锁 + 200 组随机样本与 stdlib 逐点一致）。
+- **分位数有四套约定，同一张表里混着两套（§70.206，缺陷 LJ）**：LI 把 P50 换成真 median 后，
+  **同一张表里的 P90/P95/P10 仍是另一把尺子**——`sorted(x)[int(len(x)*q)]`（截断近邻秩）在
+  n 小时**退化成极值**：`extended_metrics` 的 `p95_lat`/`gap_p10`/`max_corr_p90`、
+  `backfill_run_metrics` 的 `p25/median/p75`（**三个键同一行输出、各按各的尺子**）、
+  `calibrate_slow_tier_thresholds.py` 的 `def q`（`v[min(n-1, round(q*(n-1)))]`，一次取单个元素）、
+  `oos_validate_gate.py` 的 Q75 切点。n=5 时「P90」＝max、n=10 时「P95」＝max、「P10」＝min。
+  **定调：全仓统一线性插值**（`np.percentile` 默认，已是多数派），新增
+  `alphaagent/core/stats.py`（`percentile` / `median`，空样本 → `None`，与
+  `statistics.median` 在 q=50 完全同值）。**实测指纹**（同一份最近 40 个 run）：
+  `eval_latency_p95_s` 27/29 格变动、中位 0.82%、最大 **20.97%**（`ec32e8bab399` 40.63→32.11 s）；
+  `p10_gap` 25/29 格变动、最大 **1923.7%**（`f9ac97b4b94a` n=7：0.018→**0.3549**）⇒
+  **这两个字段的旧读数作废**（改前是「拿最小值当 P10」）；`max_corr_p90` 40/40 run
+  `n_samples=0`（`novelty_max_corrs` 恒空）⇒ 本轮零变化，另案 §70.207。
+  **默认口径只在报表现层**，§70.62 四窗引擎基线一字未动；**跨 2026-12-09 的
+  `ext_metrics` / `backfill_report.json` 不可同表**。**纪律 219**：同一张表里的分位必须同一把
+  尺子——清点是 grep `int(len(x)*q)` / `round(q*(n-1))` / `np.percentile` 三种形状**再回读侧**看
+  它们有没有并排出现在同一 dict/同一表；**纪律 220**：小样本的分位必须是分位——n<1/q 时近邻秩
+  就是 min/max，要么换插值、要么在输出里标 `n`。回归 `tests/test_percentile_convention.py`（25 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

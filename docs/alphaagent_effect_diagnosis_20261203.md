@@ -29216,3 +29216,97 @@ grep，注释/文档字符串里的示例不算）扫遍 `alphaagent/` `backend/
 两个脚本的 `_median` 在奇数/偶数/单点/空上的取值；空 → `None`；`_fmt_med` 渲染 `—`；
 admit 状态表在 n=2 的偶数行上给 +15.00% 而不是 +20.00%、`REJECT:bench` 行给 −5.00%；
 三个 `median_*` 字段与三个 bench 字段的源码级锁定；200 组随机小样本与 `statistics.median` 逐点一致）。
+
+## 70.206 分位数有四套约定，同一张表里混着两套（缺陷 LJ，2026-12-09 已修）
+
+§70.205 把 P50 改成 `statistics.median` 之后留下一个更隐蔽的问题：**同一张报表里的 P50 与
+P90/P95/P10 不是同一个估计量**。这不是舍入差，n 小的时候是**量级差**。
+
+### 一、清点：仓里「报一个分位」有四种写法
+
+| 写法 | 含义 | 落在哪 |
+|---|---|---|
+| `sorted(x)[len(x)//2]` | 上中位（n 偶数取偏大那个） | 7 处，LI 已修 |
+| `sorted(x)[int(len(x)*q)]` | 截断近邻秩（第 ⌊nq⌋+1 小） | `extended_metrics` 的 p90/p95/p10、`backfill_run_metrics` 的 p25/p75、`oos_validate_gate` 的 Q75 |
+| `x[min(n-1, round(q*(n-1)))]` | 单个元素 + 四舍五入取整 | `calibrate_slow_tier_thresholds.py` 的 `def q` |
+| `np.percentile(x, q)` | **线性插值**（numpy 默认） | `ingest` / `plugins` / `screening` / `engine_gate`（多数派） |
+
+小样本上第 2、3 种**退化成极值**，而标签仍写「P90」「P95」「P10」：
+
+- n=5 时 `int(5*0.9)=4` ⇒ 「P90」＝**最大值**；
+- n=10 时 `int(10*0.95)=9` ⇒ 「P95」＝最大值、`int(10*0.1)=0` ⇒ 「P10」＝**最小值**；
+- `backfill_run_metrics` 更直接：`p25` = `vals[int(n*0.25)]`、`median` = `vals[n//2]`，
+  **三个键同一行输出**（`p25/median/p75`），却各按各的尺子取——`summary` 读起来像分布，
+  实际 P25 在 n<8 时就是 min。
+
+### 二、定调：一律线性插值，收口到一个函数
+
+新增 `alphaagent/core/stats.py`（**唯一真源**）：
+
+- `percentile(values, pct)`：type-7 线性插值，与 `np.percentile(..., method="linear")` 同值；
+- `median(values)` = `percentile(values, 50)`，与 `statistics.median` 同值；
+- 空样本 / 全 NaN → **`None`**（纪律 218）；`pct` 越界 → `ValueError`（静默夹取会掩盖写错的参数）。
+
+选线性插值的三条理由：①它是仓库多数派（数据层/评估层/引擎口径都已用），改少数派代价小；
+②q=50 时与 `statistics.median` **完全相等** ⇒ LI 修好的 P50 与这里的 P90/P95 变成同一把尺子；
+③n≥2 且取值不全相同时内部百分位严格落在 `(min, max)` 内，不会退化成极值。
+
+**近邻秩本身不是错的**（延迟/SLO 的 p95 报告常用它），错的是「与同表 P50 不同源」。
+以后要再用近邻秩，输出里必须写 `nearest_rank`，不能只写 P95。
+
+### 三、实测指纹（同一份 `logs/factor_mining/ui`，最近 40 个 run）
+
+用 `testtmp/lj_probe.py` 对同一批轨迹算两遍（旧 `sorted(x)[int(n*q)]` vs 新线性插值）：
+
+| 字段 | 格数 | 变化格数 | \|相对变化\| 中位 | 最大 \|相对变化\| | 最大绝对差 |
+|---|---|---|---|---|---|
+| `eval_latency_p95_s` | 29 | 27 | 0.82% | **20.97%** | 8.52 s |
+| `p10_gap` | 29 | 25 | 2.42% | **1923.7%** | 0.3369 |
+| `max_corr_p90` | 0 | — | — | — | — |
+
+- 延迟侧：`ec32e8bab399` n=12.03 是 **40.63 s → 32.11 s**；`f5c058f10d09` −7.97 s、
+  `f9ac97b4b94a` −3.55 s、`fad2964dbf5f` −3.30 s ⇒ 前端「单次耗时 P95」此前**系统性偏高**。
+- near-miss 侧：`f9ac97b4b94a` n=7 是 **0.018 → 0.3549**（19.7 倍）、`ec32e8bab399` n=8 是
+  **0.0118 → 0.2388**（19.2 倍）——此前 `p10` 在 n<10 时就是最小值，把「离门槛最远的那一次」
+  印成了「P10 差距」。**这两个 run 的 `p10_gap` 旧读数必须作废。**
+- `max_corr_p90` 在 **40/40 个 run 上 `n_samples=0`**（`novelty_max_corrs` 恒空）⇒ 本轮没有
+  读数变化，但这也暴露了另一个问题（见 §70.207）。
+
+### 四、处置（5 个文件 + 1 个新模块）
+
+1. 新增 `alphaagent/core/stats.py`（`percentile` / `median`）。
+2. `extended_metrics.py`：`max_corr_p90` / `p95_lat` / `gap_p10` 改 `percentile(...)`；
+   `max_corr_med` / `p50_lat` / `gap_med` 保持 `statistics.median`（= `percentile(x, 50)`，同源）。
+3. `backfill_run_metrics.py`：`median` / `p25` / `p75` 三个键全部走 `percentile`。
+4. `calibrate_slow_tier_thresholds.py`：删掉本地 `def q`，改调 `percentile(v, p*100)`。
+5. `oos_validate_gate.py`：`q75 = q[int(0.75*(len(q)-1))]` 改 `percentile(q, 75)`（报表里印的就是
+   「Q75(...)」，必须与同段 `median(...)` 同源），并补 `sys.path` 注入以便从任意 cwd 运行。
+
+**默认读数变化范围**见表三：只动 bench 台账 / 回填分布 / 标定测量脚本的**分布列**，
+§70.62 四窗引擎基线（z +1.68/+1.90/+2.46/+2.27）一字未变——那是净值口径，不经过任何分位函数。
+**跨 2026-12-09 的 `ext_metrics` / `backfill_report.json` 不可同表**（同一字段两套估计量）。
+
+### 五、记录但不改
+
+- `extended_metrics.py` 的 `late_threshold = turns_seen[int(total_turns_cnt * 0.75)]`：这是把轮次
+  **切成前后两段**取后 25% 的**分区边界**，不是对外报的分位数 ⇒ 不换。
+- `audit_bench_fairness.py` 的 `_trimmed_median(v, p=0.10)`：`k = int(len(s)*p)` 是**剔除个数**，
+  中位本身走 `statistics.median` ⇒ 不是分位约定问题。
+- 新增 `tests/test_percentile_convention.py`，其中 `test_small_n_percentiles_are_not_extremes`
+  把「n=5 的 P90 不许等于 max」「n=10 的 P95 不许等于 max、P10 不许等于 min」写成硬断言，
+  并用 `test_old_formula_would_have_collapsed` 把旧公式的退化行为**正面写进测试**——
+  它能通过就说明公式没换。
+
+### 六、两条纪律
+
+**纪律 219**：**同一张表里的分位必须同一把尺子**——报 P50 与 P90/P95/P10 时，清点方式是
+`grep` 三种形状（`int(len(x)*q)` / `round(q*(n-1))` / `np.percentile`）**再回读侧**看它们有没有
+并排出现在同一个 dict / 同一张表里；不同源就至少要把估计量写进输出。**纪律 220**：
+**小样本的分位必须是分位**——n<1/q 时任何近邻秩都退化成 min/max，此时「P95」这个名字
+说的其实是一个观测值；要么换插值，要么在输出里标注 `n`，别让读者以为看到了分布。
+
+回归 `tests/test_percentile_convention.py`（**25 项**：8 个分位点 × 7 个样本量与
+`np.percentile` 逐点一致；P50 与 `statistics.median` 在 8 个 n 上一致；空/全 NaN → `None`；
+单点与 0/100 边界、越界 `ValueError`；n=5/n=10 的极值退化硬断言；旧公式对照；AST 扫描器
+阳性/阴性对照 + 全树零下标式分位；四个调用点的源码锁；`compare.py` 的 P50/P95 两列成对存在）。
+

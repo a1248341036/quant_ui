@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from alphaagent.core.stats import percentile
 from alphaagent.core.timeutil import utc_now_iso
 from core.atomicio import atomic_write_text
 from alphaagent.factor.mining.run_metrics import generate_scorecard
@@ -137,9 +138,12 @@ def run_backfill(limit: int = 0, dry_run: bool = False) -> dict[str, Any]:
 
         min_v = vals[0]
         max_v = vals[-1]
-        med_v = vals[n_vals // 2]
-        p25_v = vals[int(n_vals * 0.25)]
-        p75_v = vals[int(n_vals * 0.75)]
+        # 「median / p25 / p75」三个键必须同一把尺子（缺陷 LJ / 纪律 219）：修前分别是
+        # `vals[n//2]`（上中位）与 `vals[int(n*0.25)]` / `vals[int(n*0.75)]`（截断近邻秩），
+        # n 小时 p25 会退化成最小值、p75 退化成最大值。
+        med_v = percentile(vals, 50)
+        p25_v = percentile(vals, 25)
+        p75_v = percentile(vals, 75)
         is_const = (min_v == max_v)
 
         status = "OK"
