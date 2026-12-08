@@ -100,6 +100,10 @@
         <p class="muted" v-if="btResult.cost.fee_basis_note">{{btResult.cost.fee_basis_note}}</p>
       </div>
 
+      <!-- 口径画像（缺陷 KD / §70.179）：净值、成本、换手都在这页上，但它们由哪套规则产生
+           修前一个字都没显示 —— 用户只能看到数字，看不到「本腿改写了什么」「哪些旋钮本腿
+           做不到」。后端 §70.175–§70.178 已让四个入口随读数返回同一形状，这里渲染它。 -->
+      <caliber-card v-if="btResult.caliber" :caliber="btResult.caliber" />
       <div class="card"><h3>月度收益热力图</h3><div id="btMonthly" class="chart heatmap"></div><p class="muted">按回测净值计算；首月和末月按实际区间统计，年度列为月度收益复合值。</p></div>
       <div class="card"><h3>回撤</h3><div id="btDraw" class="chart small"></div></div>
       <div class="card" v-if="btResult.factor_quality">
@@ -158,7 +162,12 @@
   <div v-if="reportHtml" class="modal" @click.self="reportHtml=''">
     <div class="modal-box">
       <div class="row"><h3>QuantStats 绩效报告</h3><button class="ghost" @click="reportHtml=''">关闭</button></div>
-      <iframe :srcdoc="reportHtml" style="width:100%; height:calc(100vh - 140px); border:0; background:#fff; border-radius:10px"></iframe>
+      <!-- 报告也是读数，它同样要能自报口径（缺陷 KD）：修前这条链路一个字段都不带，
+           导出的 HTML 只能看出「哪个股票池/哪段时间」，看不出「哪套交易规则」。 -->
+      <div v-if="reportCaliber" style="max-height:240px; overflow:auto">
+        <caliber-card :caliber="reportCaliber" />
+      </div>
+      <iframe :srcdoc="reportHtml" style="width:100%; height:calc(100vh - 220px); border:0; background:#fff; border-radius:10px"></iframe>
     </div>
   </div>
 
@@ -302,6 +311,8 @@ export default {
       btRunning: false,
       btError: '',
       reportHtml: '',
+      // QuantStats 报告的口径画像（缺陷 KD）：报告与回测页同一形状，同一渲染器。
+      reportCaliber: null,
       reportLoading: false,
       alphaFactors: [],
       alphaFactorExpr: '',
@@ -466,6 +477,7 @@ export default {
         const payload = this.buildBacktestPayload();
         const r = await api('/api/backtest/quantstats', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
         if (r.error) { alert(r.error); return; }
+        this.reportCaliber = r.caliber || null;
         this.reportHtml = r.html;
       } catch (e) { alert('生成报告失败: ' + e.message); }
       finally { this.reportLoading = false; }

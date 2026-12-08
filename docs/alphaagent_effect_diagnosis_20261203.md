@@ -26684,3 +26684,88 @@ unsupported = {"amount_q": "不生效（候选域=传入的 codes，不做 am20 
 基金腿四格从 kwargs 机械派生 / 源码守卫「只有一个函数产出 `schema`」/
 事件腿必须委托共享构造器）；`tests/test_event_leg_knobs.py` 的三条口径断言按新形状重写
 （11 项）。取证脚本 `artifacts/_tmp/probe_kc.py`。
+## §70.179 后端四个入口都随读数返回口径，前端一个字都不显示（缺陷 KD，2026-12-08 已修）
+
+§70.175–§70.178（JZ/KA/KB/KC）四轮把 `/api/backtest` 路由族的**四个读入口**统一成
+`caliber/v1`。本轮开始前 `grep -ri caliber static/src/views/Backtest.vue` 命中 **0** ——
+口径全部躺在响应体里，屏幕上没有一个字。
+
+三个后果，都不是"少个卡片"这种程度：
+
+1. **净值与指标不带主语**。ETF 腿把 ST 剔除关掉、基金腿做不到 `max_swaps`、事件腿把
+   `max_weight` 沿用策略类属性默认值 0.40 —— 这些事实后端已经如实报出，用户读完页面
+   一个都发现不了。看到同一份请求在两个页面/两个入口给出不同净值时，也无从判断差在哪个旋钮。
+2. **报告弹窗更糟**：QuantStats 是 iframe，口径只漏进文件名里的 `tag` 与标题里那几个数，
+   机器侧（前端/脚本/归档对账）读不到（纪律 79 对"报告也是读数"同样成立）。
+3. **默认值不可见 ⇒「没改」被读成「没开」**。`rules` 里 `explicit=False` 的项照样生效，
+   页面不列出来，用户就会以为那个旋钮是关的（AGENTS 红线 2「0 不是缺值」的近亲）。
+
+### 一、修法：一个渲染器覆盖四个入口
+
+新增 `static/src/components/CaliberCard.vue`，在 `static/src/main.js` 全局注册
+（与 `strategy-select` / `code-editor` 并列），挂两处：`Backtest.vue` 交易成本卡下方的
+结果区（`btResult.caliber`）、QuantStats 弹窗 iframe 上方（新增 `reportCaliber` 状态，
+`genReport()` 里从 `r.caliber` 取）。分区固定五段：
+
+| 区块 | 数据 | 回答的问题 |
+|---|---|---|
+| 头部 | `leg_label` / `leg` / `branch` / `universe` / `n_rules` / `n_explicit` | 这份读数是谁跑的、哪条支路、能表达多少规则 |
+| 本腿改写 | `forced[*]`（requested → applied + reason） | 我请求的和我得到的差在哪 |
+| 本腿做不到 | `unsupported[*]`（字符串理由） | 哪些旋钮给了也不会生效 |
+| 逐项生效值 | `rules[*]`（value / explicit / delivered，`<details>` 折叠） | 每个旋钮实际拿到什么、是不是我设的 |
+| 页脚 | `not_delivered` / `engine_only` 计数 | 还有多少项没随这条腿走 |
+
+三条关键取舍：
+
+- **未知 schema 只渲染腿与支路 + 显式告警**（`.warn`：本页只认 `caliber/v1`，不要按本页
+  猜键名）。形状升级到 `caliber/v2` 时页面会诚实地降级，而不是把新字段读成 `undefined`
+  后印一片空白（纪律 176）。
+- **`delivered=False` 的行不说"吃模型默认"**。同一个 `—` 在两种语义下必须两种文案：
+  「没设 + 已交付」= 吃模型默认；「没交付」= 本腿做不到（纪律 113 的渲染侧）。
+- **默认值也列出生效值**，来源列分「请求显式设置 / 吃模型默认」。
+
+### 二、取证
+
+1. **键契约**（`artifacts/_tmp/probe_kd_caliber.py`）：把组件真正读的键（12 个根键 +
+   `rules` 三件套 + `forced` 三件套）打到四个入口的真实返回上，逐项校验类型与
+   「`delivered=False ⇒ value is None`」「`forced.applied` 不得为空」——
+   结论 `OK`：四个入口都给得起卡片读的每一个键。同批印出文本预览（四入口各一段），
+   人眼核对三类信息不会被读混。
+2. **渲染**（SSR，`vue/server-renderer`，用三个真实形状喂组件：股票腿 / 事件腿 /
+   未知 schema）。事件腿那条渲染出 `max_weight — → 0.4` 与整句原因、三条
+   `unsupported` 逐项理由；未知 schema 那条只出"腿 + 支路 + 告警"。
+   证据 `artifacts/_tmp/kd_ssr_render.txt`。
+3. **构建**：独立 worktree 内 `vite build`，产物拷回共享 checkout 的 `static/dist`
+   （AGENTS 前端纪律）。构建期坑：esbuild 在 `%TEMP%` 里删临时文件报
+   `Access is denied`（`[vite:esbuild-transpile]`）⇒ 把 `TEMP`/`TMP` 指到 worktree 内
+   目录即过；worktree 无 `static/node_modules`，用 `mklink /J` 指向共享 checkout。
+
+### 三、四条纪律
+
+- **116 后端返回了但页面不渲染 = 缺陷，与"后端没返回"同等级**。口径、分母、基准这类
+  元信息尤其如此：它们不改数字，改的是"这个数字该怎么读"。验收要能回答
+  「哪个组件、哪一行把它显示出来」，不是「接口里有这个字段」。
+- **117 一个形状只能有一个渲染器**。JZ/KA/KB/KC 四轮把四个入口收成同一形状的全部意义
+  就在于这一步：写第二个组件就一定漏键（纪律 100/104 的第三次复现）。
+- **118 `—` 必须带语义**。空值在不同来源下含义不同（没设 / 没交付 / 缺 schema），
+  同一段文案覆盖多种语义，用户读到的是最乐观的那种。
+- **119 渲染器要能被"喂假数据"验证**。本轮用 SSR 直接构造三种形状渲染成 HTML，
+  比开浏览器点一遍更快、可留证、可回归——前端的形状耦合就该这样测，
+  而不是等用户报"这里空白"。
+
+### 四、遗留
+
+1. **对比页整块下架**：`Dashboard.vue` 的对比块是 `v-if="false"`（`/api/backtest/compare`
+   调用是死码），所以 `/backtest/compare` 的 `caliber` 目前没有页面消费。
+   恢复那块时**复用同一个 `caliber-card`**，不要再写第二个组件。
+2. `/signals*` 的 `caliber` 是 `{"used": bool}`（掩码口径），**故意不并入 `caliber/v1`**，
+   因此也没有卡片——它回答的是"这只票在不在池里"，与旋钮口径不同源，需要另一张卡。
+3. 前端仍缺 `weight_band` / `max_swaps` / `price_ceiling` / 13 个 FY 旋钮的**输入框**：
+   本轮只让"后端返回什么"看得见，没让"能改什么"变多。
+4. 逐项生效值区 60 项平铺在折叠里，没有按影响排序，也没有搜索框；等有真实使用反馈再动。
+
+回归 `tests/test_caliber_card_contract.py`（5 项：组件根键在四入口都存在 /
+`rules`·`forced` 子键与渲染假设一致 / `KNOWN_SCHEMA` 与 `CALIBER_SCHEMA` 同号 /
+模板真的引用了契约键（防契约常量与模板脱节）/ 组件真被 `main.js` 注册且
+`Backtest.vue` 两处挂载）。取证脚本 `artifacts/_tmp/probe_kd_caliber.py`、
+渲染证据 `artifacts/_tmp/kd_ssr_render.txt`。
