@@ -31213,3 +31213,129 @@ diagnostics.py::_failure_code   if verdict == "eval_error": return "eval_failed"
 `tests/test_submit_payload.py` / `test_memory_engine_leg_caliber.py` /
 `test_funnel_rate_single_definition.py` / `test_process_rate_mother_population.py` /
 `test_summary_rate_mother_population.py` 共 **102 项**全绿，全仓 `pytest tests` **exit 0**。
+
+## §70.224 bench 对比的「相对容差」不是对称的：零基线把「变了」读成「没变」，交换基线还会翻面（缺陷 MN，2026-12-11 已修）
+
+`bench/compare.py::compare_scorecards` 是「两个 run 谁变好了」的唯一判定器，它给每个指标算
+`verdict ∈ {[+], [-], [=]}` 并把 det 栏的改善/回归**计数**汇总成总评。旧实现在
+`compare.py` L290 写的是：
+
+```python
+rel_delta = delta / abs(base_v) if abs(base_v) > 1e-6 else 0.0
+...
+in_band = abs(rel_delta) <= rel_tol     # rel_tol 默认 0.10（bench/config.py: relative_tolerance）
+```
+
+这一行同时坏了两件事，而且两件都不报错：
+
+1. **`|base| <= 1e-6` 时把比率「强制成 0.0」** ⇒ `abs(0.0) <= 0.10` 恒真 ⇒ 判定恒为「无变化」。
+   于是「基线是 0、本次是 0.6」这种**最大幅度的变化**被判成「没变」，`improved_count` /
+   `regressed_count` 一次都不加。这是纪律 254 那个家族里最贵的一档：兜底值不是 `None`，
+   而是一个**看起来正常的数字**（`0.0` 就是「变化 0%」的意思）。
+2. **分母只取 `|base|`** ⇒ 判定不满足对称性。同一个指标、同一对值，把基准与本次调换，
+   判定**不互为镜像**；`base=0.174 → curr=0.0` 判「改善」，而 `base=0.0 → curr=0.174`
+   判「无变化」。也就是说「变好了还是没变」取决于**谁被叫作基线**。
+
+### 一、存量读数（306 份 `scorecard.json`，`METRIC_SPECS` 20 个 det 指标）
+
+母体：`artifacts/**/scorecard.json`（38）+ `logs/**/scorecard.json`（268），要求同目录有
+`run_meta.json`，取到 **306** 份；两两组合 **46,665** 对，双方都有值的可比格 **547,341** 格。
+
+| 读数 | 旧实现 | 修复后 |
+|---|---|---|
+| 零基线且对方非零（「从 0 涨上来」被印成无变化） | **64,729 格 = 11.83%** | 0（按数值判） |
+| 反对称违例（`f(a,b)` ≠ mirror(`f(b,a)`）） | **117,330 格 = 21.44%** | **0** |
+| 逐格判定与旧实现不同 | — | 58,670 格 = 10.72% |
+
+被零基线吞掉最多的指标：`dup_dead_end_rate` 8,372、`effective_novelty_rate` /
+`facet_coverage` / `family_coverage` / `operator_entropy` / `structure_variety` /
+`prediction_coverage` 各 7,879、`facet_entropy` 7,849、`repeat_attempt_rate` 852、
+`ablation_coverage` 192、`advisory_follow_rate` 121、`unsubmitted_passing_rate` 69。
+前七项全是「探索广度」类计数（0 = 一个数据面都没覆盖），它们**恰好最容易从 0 起步**
+——这正是这类缺陷爱待在的地方：一个从 0 到 4 的探索面扩张，被读成「和基线一样」。
+
+**最小复现**（合成探针，`cognition.dup_dead_end_rate` 0.0 → 0.6）：
+
+```
+旧：delta=+0.6  rel_delta=0.0  verdict=[=]   改进/退步计数 0/0   总评 NO_CLEAR_CHANGE
+新：delta=+0.6  rel_delta=1.0  verdict=[-]   改进/退步计数 0/1   总评 REGRESSED
+```
+
+报表层在同一行里印着 `+0.6` 的变化幅度，判定却是「无变化」——**同一行自相矛盾**，
+而没有任何一层会对此报错。
+
+### 二、处置：容差带的分母换成对称量
+
+```python
+_REL_BAND_EPS = 1e-9                     # 只有「两侧都在这个尺度内」才算真的没有量级
+band_denom = max(abs(base_v), abs(curr_v))
+rel_delta = delta / band_denom if band_denom > _REL_BAND_EPS else 0.0
+in_band = abs(delta) <= abs_tol_pp if is_pp else abs(rel_delta) <= rel_tol
+```
+
+- **为什么必须是 `max()` 而不是「零基线改走绝对带」**：混合规则仍然不对称。取
+  `base=0, curr=0.05` 的 10% 相对带：若「零基线走绝对带」则 `|0.05| <= 0.10` 判「无变化」，
+  反向 `base=0.05, curr=0` 的相对比率是 −100% ⇒ 判「变化」。而 `Δ/max(|a|,|b|)` 两侧都等于
+  ±1.0 ⇒ 两侧都判「变化」。**只有分母是 (a,b) 的对称函数，判定才可能反对称。**
+- **代价要写明**：零基线附近的相对带必然灵敏（`0 → 0.001` 也是「相对变化 100%」）。
+  要压这种噪声只能换量纲（`is_pp` 栏的绝对百分点带）或换指标，**不能靠给分母塞一个 0**。
+- **`is_pp` 栏一个字未改**（本来就是绝对带，天然对称）；`bench/config.py` 的
+  `relative_tolerance: 0.10` / `runner.py` 透传的两个容差**一字未改** ⇒ 这不是「调阈值」。
+- `item["rel_delta"]` 从此跟对称分母走，值域落在 `[-1, 1]`（旧值域是 `(-∞, +∞)`，且零基线时
+  恒 `0.0`）。它是 API 字段，全仓无第二个消费者（`rel_delta` 只在本文件出现，报表只印 `delta`）。
+
+### 三、读数变化不是「一律变好」也不是「一律变差」
+
+46,665 对里总评迁移 **11,421 对 = 24.47%**，方向分布如下（`REGRESSED -> MOSTLY_IMPROVED`
+最多，说明旧实现**同时**在伪造「变好」和伪造「没变」）：
+
+| 旧总评 → 新总评 | 对数 |
+|---|---|
+| REGRESSED → MOSTLY_IMPROVED | 5,307 |
+| NO_CLEAR_CHANGE → REGRESSED | 4,054 |
+| IMPROVED → MOSTLY_IMPROVED | 1,469 |
+| MOSTLY_IMPROVED → REGRESSED | 555 |
+| MOSTLY_IMPROVED → IMPROVED | 19 |
+| REGRESSED → NO_CLEAR_CHANGE | 16 |
+| REGRESSED → IMPROVED | 1 |
+
+真实 run 的例子（`base` → `curr`，旧 imp/reg → 新 imp/reg）：
+
+- `A1_no_memory` → `P1a_core_identity_rep1`：0/0 `NO_CLEAR_CHANGE` → **0/1 `REGRESSED`**
+  ——这条 run 把「撞已知死路率」从 0 抬起来了，旧实现完全没看见。
+- `0234c633277d` → `01a8013ff978`：1/1 `REGRESSED` → **7/2 `MOSTLY_IMPROVED`**。
+- `65eedb4b8777` → `0615b49844b8`：1/1 `REGRESSED` → **1/0 `IMPROVED`**。
+- `c4525539f071` → `20260925_185306_bench_4d4b0be`：3/1 `MOSTLY_IMPROVED` → **3/0 `IMPROVED`**。
+
+⇒ **行为边界 2026-12-11**：此前的「改进/退步计数」「总评」两列**不可与新读数同表**；
+历史确实被改判的那些对（24.47%）只能重算——`compare_scorecards` 是纯函数，读侧重跑零成本，
+**但落盘的历史报告文本不会自动更新**。
+
+### 四、同族出口清点（纪律 241：`scripts/` 也算）
+
+- `bench/trend.py` 主判据是**绝对**阈值 `abs(delta) < 1e-4`（L120）⇒ 天然对称，**不动**；
+  它与 `compare` 的口径不同是设计（逐 run 步长 vs 与基线比），不是重复实现。
+- `scripts/benchmark_agent_run.py --compare` 只印 `delta` 与四态口径标记（缺陷 MF 已改），
+  方向判定**全部委托** `compare_scorecards` ⇒ 零改动、自动跟着修好。
+- `METRIC_SPECS[key]["higher_is_better"]` 的两个消费者（`compare.py:305`、`trend.py:105`）
+  未变；`trend.py` 对未登记的键回落 `higher_is_better=True` 属**记录栏**（参考栏不参与计数），
+  留作下一轮独立复核，不在本次改动面内。
+- 只动**报表层**，引擎 / 净值链 / 任何阈值未触碰 ⇒ §70.62 四窗基线不用重跑。
+
+**纪律 259**：**容差带必须几何对称**——判定函数 `f(a, b)` 与 `f(b, a)` 必须互为镜像
+（带内 ⇔ 带内，带外 ⇔ 反向的带外），任何「某一侧为零就换一条规则」的混合带**必然**破坏它。
+写成回归不变量（值网格上穷举 a/b 两向）比写一堆单点阈值用例更有分辨力：本次单点用例全绿，
+是**反对称性**这一条把它揪出来的。
+**纪律 260**：**分母不许被兜底替换**——`delta / (abs(base) if … else 0.0)` 用 `0` 顶替一个
+未定义的比率，等于把「无定义」印成「零变化」（纪律 254 同族）。比率的分母要么对称、要么
+明确给 `None` 并让调用侧改走另一把尺，**不许给一个看起来正常的数字**。
+
+**复现**：`testtmp/mn_probe.py`（零基线普查 + 合成探针）、`testtmp/mn_asym.py`（反对称违例
+计数，修前 21.44%）、`testtmp/mn_oldnew.py`（旧/新判定对撞 + 总评迁移）、
+`testtmp/mn_flips.py`（总评迁移分布与真实 run 例子）。
+**回归**：`tests/test_bench_compare_band_symmetry.py`（**17 项**：零基线改变必被计数且方向正确、
+零基线回归把总评推成 `REGRESSED`、两侧都零才算无变化、`rel_delta` 分母对称（±1.0）、
+12 个取值 × 4 个指标的反对称穷举、总评计数镜像、`is_pp` 绝对带不受影响、非 pp 带随较大一侧
+缩放、缺值仍是缺值（不许变 0 参与对比）、报表行「有 Δ 就必须有判定」）；连同
+`tests/test_benchmark_agent_compare.py` / `test_bench_config_identity.py` /
+`test_bench_metric_readability.py` 共 **123 项**全绿。

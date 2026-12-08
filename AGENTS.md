@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **267 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **268 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.2k 行，§1–§70.223）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.3k 行，§1–§70.224）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -494,6 +494,28 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   全错。**纪律 258**：**重复实现要删掉、不要对齐**——逐行相同时「保持一致」的成本随每次改规则翻倍，
   删除后写成一行委托并在回归里锁「两者恒等」。
   回归 `tests/test_submit_verdict.py`（**50 项**）+ 相关 3 文件共 **102 项**，全仓 `pytest tests` exit 0。
+- **bench 对比的「相对容差」不是对称的：零基线把「变了」读成「没变」（§70.224，缺陷 MN）**：
+  `compare.py::compare_scorecards` 旧写法 `rel_delta = delta/abs(base) if abs(base)>1e-6 else 0.0`
+  同时坏两件事——①**零基线强制成 0.0** ⇒ `abs(0)<=0.10` 恒真 ⇒ 判定恒「无变化」，
+  「从 0 涨到 0.6」这种最大变化被印成没变且计数一次不加；②**分母只取 `|base|`** ⇒ 判定不满足
+  反对称，同一对值换个顺序结论就翻（`0.174→0.0` 判改善、`0.0→0.174` 判无变化）。
+  306 份 `scorecard.json` / 46,665 对 / 547,341 可比格实测：零基线被吞 **64,729 格 = 11.83%**、
+  反对称违例 **117,330 格 = 21.44%**，总评迁移 **11,421 对 = 24.47%**（`REGRESSED→MOSTLY_IMPROVED`
+  5,307 最多 ⇒ 旧实现**同时**伪造「变好」和「没变」）。被吞最多的是探索广度类
+  （`dup_dead_end_rate` 8,372、六个覆盖率/熵各 7,879）——它们恰好最容易从 0 起步。
+  **处置**：分母改 **`max(|base|,|curr|)`**（`_REL_BAND_EPS=1e-9` 只挡「两侧同在零尺度」），
+  `rel_delta` 值域变 `[-1,1]`；`is_pp` 栏的绝对百分点带、`relative_tolerance=0.10`、
+  `abs_tol_pp=1.5` **一字未改**（这不是调阈值）。**「零基线改走绝对带」的混合规则照样不对称**
+  （`0→0.05` 判无变化、反向 −100% 判变化），必须用 (a,b) 的对称函数。代价写明：零基线附近
+  相对带必然灵敏（`0→0.001` 也算 100%），压噪声只能换量纲、不能给分母塞 0。
+  `trend.py` 的 Δ 用绝对阈值 `1e-4`（天然对称，不动）；`scripts/benchmark_agent_run.py --compare`
+  方向判定全委托 `compare_scorecards` ⇒ 自动跟着修好。**行为边界 2026-12-11**：此前的
+  「改进/退步计数」「总评」两列不可与新读数同表、历史报告文本不会自动更新；只动报表层
+  ⇒ §70.62 四窗基线不用重跑。**纪律 259**：**容差带必须几何对称**——`f(a,b)` 与 `f(b,a)` 必须
+  互为镜像，把反对称性写成值网格上的回归不变量比写一堆单点阈值用例更有分辨力（本次单点用例
+  全绿，是这一条把它揪出来的）。**纪律 260**：**分母不许被兜底替换**——`… else 0.0` 用 0 顶替
+  一个未定义的比率＝把「无定义」印成「零变化」（纪律 254 同族）。
+  回归 `tests/test_bench_compare_band_symmetry.py`（**17 项**）+ 相关 3 文件共 **123 项**。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。
