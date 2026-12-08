@@ -19,6 +19,7 @@ import pytest
 
 from alphaagent.factor.mining.bench.compare import (
     _config_compare,
+    _config_identity,
     compare_scorecards,
     format_one_page_report,
 )
@@ -324,4 +325,53 @@ def test_trend_filter_by_config_hash_works_across_formats(tmp_path, monkeypatch)
     monkeypatch.setattr(trend, "UI_ROOT", ui_root)
     filtered = trend.get_metric_trend("stage_one_yield_pct", last=0, config_hash=f"spec:{SPEC_A}|mode:report")
     assert [i["run_id"] for i in filtered] == ["r1", "r2"]
+
+
+# ── 5. 身份轴上的占位哨兵 = 「不知道」，不是「取值」 ─────────────────────
+
+
+def test_identity_sentinels_are_unknown_not_values():
+    """`spec:-|mode:unknown` 里的哨兵字面量必须归 `None`（纪律 240：未知 ≠ 取值）。
+
+    `extended_metrics._time_meta_from_run` 在缺字段时把 config_hash 合成成
+    `spec:<hash>|mode:<mode>`，缺项写 `-` / `unknown`。审计期实测 261 份 scorecard 里
+    6 份是 `spec:-|mode:<真模式>`（spec 轴未知、mode 轴已知），0 份 `mode:unknown`。
+    若不识别哨兵，`mode:unknown` 会被读成一个**可比值**——两份都不知道 mode 的记录
+    会被判「mode 相同」，一份 `unknown` 对一份 `report` 会被判「不同」，两个方向都错。
+    """
+    assert _config_identity({"config_hash": "spec:-|mode:unknown"}) == (None, None)
+    assert _config_identity({"config_hash": "spec:-|mode:technical_monthly"}) == (
+        None,
+        "technical_monthly",
+    )
+    assert _config_identity({"config_hash": f"spec:{SPEC_A}|mode:unknown"}) == (SPEC_A, None)
+    # 显式字段带哨兵同样按未知处理
+    assert _config_identity({"research_mode": "unknown"}) == (None, None)
+    assert _config_identity({"research_spec_hash": "-"}) == (None, None)
+    # 真实取值不受影响
+    assert _config_identity({"research_spec_hash": SPEC_A, "research_mode": "report"}) == (
+        SPEC_A,
+        "report",
+    )
+
+
+def test_sentinel_mode_axis_does_not_produce_mismatch():
+    """`mode:unknown` 对真 mode：mode 轴未知、spec 轴可比且相等 ⇒ 部分一致，不是不一致。"""
+    base = _sc("base", {"config_hash": f"spec:{SPEC_A}|mode:unknown"}, 10.0)
+    curr = _sc(
+        "curr",
+        {"config_hash": SHORT_HASH, "research_spec_hash": SPEC_A, "research_mode": "report"},
+        20.0,
+    )
+    diff = compare_scorecards(curr, base)
+    ident = diff["config_identity"]
+    assert ident["unknown_axes"] == ["research_mode"]
+    assert ident["comparable_axes"] == ["research_spec_hash"]
+    assert ident["matched"] is True
+    assert ident["known"] is False
+    assert ident["reason"] == "identity_match_partial"
+    assert diff["overall"] != "INVALID_CONFIG_MISMATCH"
+    rep = format_one_page_report(curr, base, diff)
+    assert "[一致]（部分轴未知）" in rep
+    assert "[不一致]" not in rep
 

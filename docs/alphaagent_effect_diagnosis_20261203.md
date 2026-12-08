@@ -30352,6 +30352,23 @@ spec hash（缺 spec 才退 mode / 裸哈希）⇒ **跨哈希格式的同口径
    这也是唯一会让存量报表数字变化的地方，读旧趋势表时以本段为界；
 5. 实时链路、引擎调用点、净值链**一字未动** ⇒ §70.62 四窗基线不用重跑。
 
+**处置之二：身份解析里的哨兵字面量也是「未知」，不是「取值」（同一判据的第四个出口）。**
+
+`extended_metrics._time_meta_from_run`（L233-238）在 run 没有 `bench_meta.json` 时把
+`config_hash` **合成**成 `spec:<spec_hash>|mode:<research_mode>`，缺项写成 `-` / `unknown`。
+`_config_identity` 读它时原先只挡 `body_spec == "-"`，而 `body_mode` 是**无条件采纳**的
+⇒ 只要写侧产出一次 `mode:unknown`（spec 有值、mode 缺失时就会），这一轴就被读成一个**可比值**：
+两份都不知道 mode 的记录判「mode 相同」、`unknown` 对 `report` 判「mode 不同」——**两个方向都错**，
+正是纪律 240 说的「未知被渲染成取值」。审计期实测 261 份 scorecard：**6 份**是
+`spec:-|mode:<真模式>`（这条已被旧代码挡住，spec 轴本来就落 `None`）、**0 份** `mode:unknown`
+⇒ 今天影响 0 条，但它是同一个判据链上最后一个能把「不知道」写成「知道」的字面量。
+
+处置：新增 `_IDENTITY_SENTINELS`（`-` / `--` / `unknown` / `n/a` / `na` / `none` / `null`，
+大小写无关）+ `_identity_value()`，显式字段（`research_spec_hash` / `research_mode`）与
+`config_hash` 解析**两条来源走同一个归一化**；写侧字面量不动（读侧解释，最小改动）。
+复算三块证据：身份分布 **233 / 65 / 189**、旧 238 INVALID / 23 可比 → **215 / 46**、
+翻转 23 条全为 `identity_absent`、报告头与总评矛盾 **0 条**——与上面逐位一致（无记录受影响）。
+
 **限缩**：`research_mode` 在 196/261 份记录里缺失，且**不可回填**（mode 不在任何落盘文件里，
 只有 spec hash 能间接覆盖）⇒ 模式轴长期是 `unknown`；`trend` 的过滤参数若给的是**短哈希**，
 无法反推身份，仍按字符串判（不猜，纪律 214）。
@@ -30367,6 +30384,7 @@ spec hash（缺 spec 才退 mode / 裸哈希）⇒ **跨哈希格式的同口径
 
 **复现**：`testtmp/me_probe.py`（基线 vs 8 份评测记录，修前修后结论逐条一致）、
 `testtmp/me_scan.py`（261 份身份字段分布）、`testtmp/me_contra.py`（18 对矛盾取证）、
-`testtmp/me_vsbase.py`（238/23 → 215/46 与 23 条翻转）、`testtmp/me_pairs.py`（33,930 对翻转统计）。
-**回归**：`tests/test_bench_config_identity.py`（24 项）＋ 既有 `tests/test_bench.py` /
-`tests/test_bench_trend_inflight.py` 全绿。
+`testtmp/me_vsbase.py`（238/23 → 215/46 与 23 条翻转）、`testtmp/me_pairs.py`（33,930 对翻转统计）、
+`testtmp/me_recount.py`（哨兵归一化后复算上面三块证据，逐位不变）。
+**回归**：`tests/test_bench_config_identity.py`（**26 项**，含哨兵 2 项）＋ 既有 `tests/test_bench.py` /
+`tests/test_bench_trend_inflight.py` / `tests/test_bench_mode_identity.py` 全绿（53 项）。

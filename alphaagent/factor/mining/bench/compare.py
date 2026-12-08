@@ -81,16 +81,34 @@ def _config_identity(meta: dict[str, Any]) -> tuple[str | None, str | None]:
     两者都存在 ``research_spec_hash`` 与 ``research_mode``，语义统一，故以此判定。
     老格式缺这两个字段时从 ``config_hash`` 里解析补齐。
     """
-    spec = meta.get("research_spec_hash")
-    mode = meta.get("research_mode")
+    spec = _identity_value(meta.get("research_spec_hash"))
+    mode = _identity_value(meta.get("research_mode"))
     ch = str(meta.get("config_hash") or "")
     if ch.startswith("spec:"):
         body_spec, _, body_mode = ch[5:].partition("|mode:")
-        if not spec and body_spec and body_spec != "-":
-            spec = body_spec
-        if not mode and body_mode:
-            mode = body_mode
-    return (spec or None, mode or None)
+        if not spec:
+            spec = _identity_value(body_spec)
+        if not mode:
+            mode = _identity_value(body_mode)
+    return (spec, mode)
+
+
+# 身份轴上的**占位哨兵**：`extended_metrics._time_meta_from_run` 在缺字段时会合成
+# `spec:<hash>|mode:<mode>` 形式的 config_hash，缺项写成 `-` / `unknown`。
+# 这些字面量是「这一轴不知道」，不是「这一轴等于 '-'」（纪律 240：未知 ≠ 取值）。
+# 实测 261 份 scorecard 里 6 份是 `spec:-|mode:<真模式>`、0 份 `mode:unknown`；
+# 不识别哨兵时 `mode:unknown` 会被当成一个可比值，把「不知道」渲染成「不同」。
+_IDENTITY_SENTINELS = frozenset({"-", "--", "unknown", "n/a", "na", "none", "null"})
+
+
+def _identity_value(raw: Any) -> str | None:
+    """把一个身份轴的字面量归一成「有值」或 `None`（哨兵/空串/非字符串 ⇒ `None`）。"""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.lower() in _IDENTITY_SENTINELS:
+        return None
+    return text
 
 
 _CONFIG_AXIS_SPEC = "research_spec_hash"

@@ -292,8 +292,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   清点（grep 那份判定符号的每个出现处，一处一套 = N 份），收敛后报告头必须消费返回值；
   **纪律 240**：多值身份比较里**「未知」不是「不同」**——`matched`（证据说什么）与 `known`
   （有没有证据）必须分开，兜底字面量 `or "unknown"` 会把「不知道」渲染成「相同」（纪律 218 同族）。
-  回归 `tests/test_bench_config_identity.py`（**24 项**：报告头与总评在 11 组元数据组合下永不矛盾、
-  逐轴未知语义、无证据形状、跨格式 Δ 与过滤）。
+  回归 `tests/test_bench_config_identity.py`（**26 项**：报告头与总评在 11 组元数据组合下永不矛盾、
+  逐轴未知语义、无证据形状、跨格式 Δ 与过滤、身份哨兵 `-`/`unknown` 归未知）。
+  **同一个判据链上第四个出口是身份哨兵**：`extended_metrics._time_meta_from_run` 在缺字段时把
+  `config_hash` 合成成 `spec:<hash>|mode:<mode>`、缺项写 `-`/`unknown`，旧解析只挡 `spec=="-"`、
+  `mode` 无条件采纳 ⇒ 一旦写出 `mode:unknown`，「不知道」会被当成可比值（两份 `unknown` 判相同、
+  `unknown` 对 `report` 判不同，两向都错）。实测 261 份里 6 份 `spec:-|mode:<真模式>`、0 份
+  `mode:unknown`（今天影响 0 条），现统一走 `_identity_value()` + `_IDENTITY_SENTINELS` 归一化。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。
