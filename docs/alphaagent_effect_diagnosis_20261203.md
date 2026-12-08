@@ -30253,3 +30253,120 @@ registry 侧是 `revise 32 / pending_review 118`。三个数字互不相干，�
 兜底独立成桶不计入模型否决、`unknown` 单独计数且总和等于 total、
 空事件全 `None`、强制 `medium` 按档可见、非 `factor_review` 事件被忽略、
 `extended_metrics` 的 integrity 装配与空目录回落）。
+
+## §70.215 「能不能同表比」有三份判据，任取两条都会得到相反答案（缺陷 ME，2026-12-10 已修）
+
+**现象**：bench 的每一份对比报告都要先回答一个问题——**这条读数能不能和基线同表比**。
+这个问题的答案在 `alphaagent/factor/mining/bench/` 里有三份实现，互不一致：
+
+| # | 位置 | 判据 | 缺身份时 |
+|---|---|---|---|
+| a | `compare.format_one_page_report` 报告头（旧 L218） | `cfg_icon = "[一致]" if b_cfg == cfg_hash else "[不一致] (不可直接比)"`，两侧 `or "unknown"` | **两侧都没有 `config_hash` ⇒ 恒印「一致」** |
+| b | `compare.compare_scorecards`（旧 L103-112） | `(spec, mode)` **元组相等**，但要求**两侧都有身份**才用身份，否则回落裸字符串 | 元组里的 `None` 被当成「一个取值」⇒ 同 spec、一侧缺 mode = **不同** |
+| c | `trend.get_metric_trend`（旧 L78 / L108） | 按配置过滤、按配置分段算 Δ，**各按裸 `config_hash` 字符串** | 两套哈希格式的同类 run **各成一段**，每段第一条恒无 Δ |
+
+三者都不算错到离谱，但**任取两条并列摆在同一页上就会打架**：总评说 `INVALID_CONFIG_MISMATCH`、
+报告头说「配置一致」；或者总评说 `IMPROVED`、报告头说「不可直接比」。
+更实际的一层是：`unknown` 这个兜底字面量让**「不知道」被渲染成「相同」**（纪律 218 的同族）。
+
+**取证一：真实语料的三份指纹**（`logs/factor_mining/ui/*/scorecard.json`，261 份，
+脚本 `testtmp/me_scan.py`）：
+
+| 字段 | 有值 | 缺 |
+|---|---|---|
+| `research_spec_hash` | **233**（89.3%） | 28 |
+| `research_mode` | **65**（24.9%） | **196（75.1%）** |
+| `config_hash` | 65 条老格式 `spec:<64hex>\|mode:<mode>` + 7 条 12-hex | **189（72.4%）空** |
+
+⇒ 判据 b 的「元组里的 `None`」不是边角料：**四分之三的记录没有 mode**，把 `None` 当「一个取值」
+等于让这 196 份记录只要遇到 mode 已知的对端就必然判「配置不同」。
+判据 a 的 `or "unknown"` 也不是边角料：**72.4% 的记录没有 `config_hash`**，任意两条彼此之间恒印「一致」。
+
+**取证二：报告头与总评真的会互相矛盾（18 对，同一份语料）**。
+判据 a 说「一致」、判据 b 说「INVALID」的实例全部长成同一个形状——**短哈希相同、spec 正文不同**：
+
+```
+20260925_185306_bench_4d4b0be  vs  20260925_192327_bench_3e24df8
+  config_hash  两侧都是 d4da7818f564          ← 判据 a: 字符串相等 ⇒ [一致]
+  identity     (9ee80b9dffd42d…, None) vs (3629f2837f8e2e…, None)   ← 判据 b: 不同 ⇒ INVALID
+```
+
+全语料 **33,930 对**里，旧代码「图标与总评矛盾」**18 对**（`testtmp/me_contra.py`）。
+而这 18 对恰好是**最危险的方向**：短哈希是 `bench_meta.json` 里写死的静态文件，它只覆盖
+`HASH_FIELDS` 的 12 位摘要，**spec 改了它不变** ⇒ 报告头会对着「口径已经变了」的一对读数说
+「配置一致，放心看」。（这与 §70.28「两把尺子量同一个数」不同：那是有意的两档阈值，这里是
+同一个问题的两份答案。）
+
+**取证三：旧闸门把「没证据」写成了两个极端**（261 份 vs 当前基线，`testtmp/me_vsbase.py`）。
+
+| | 旧口径 | 新口径 |
+|---|---|---|
+| 判 INVALID（不可比） | **238** | **215** |
+| 判可比 | 23 | **46** |
+| 翻转 | — | **23 条，全部 `old_invalid → new_ok`**，`reason=identity_absent` |
+
+翻转的 23 条全是**两侧都没有任何口径身份**（`research_spec_hash`/`research_mode`/`config_hash`
+全空）的记录：旧闸门是 `if (not matched) and (curr_cfg or base_cfg)`，而**基线自带老格式哈希**
+⇒ 这 23 条永远被硬判 INVALID（「这条 run 一生都不能被评测」）。新判据把它改成 `known=False`：
+不判死、也不冒充可比，报告头印 **`[未知] (两侧都缺口径身份，仅按指标读数对比)`** 并把
+`identity_absent` 打进证据行。反向翻转（旧可比 → 新不可比）在「与基线比」这条实践面上 **0 条**。
+成对比较面上则相反且量级巨大：旧代码对那 189 份无哈希记录**两两都放行**（`bool(None and None…)`
+=False ⇒ 不进 INVALID），而它们的 spec 两两不同 ⇒ 33,930 对里 **12,852 对**旧「可比」、新「不可比」；
+另有 **2,708 对**旧「不可比」、新「可比」（同 spec、一侧缺 mode）。**四分之三的跨 run 配对结论在
+旧口径下是随机的**——这不是精度问题。
+
+**处置：把这个问题收敛成一份判据，两个读侧都只许读它。**
+
+`compare.py` 新增 `_config_compare(curr_meta, base_meta)`，**逐轴**比较
+`_CONFIG_AXIS_SPEC="research_spec_hash"` / `_CONFIG_AXIS_MODE="research_mode"`：
+
+- `None` / 空串 = **未知**，进 `unknown_axes`，**不进** `mismatched_axes`；
+- `matched` = 所有**可比轴**都相等且至少有一轴可比；
+- `known` = 判据是否拿到了证据（可比轴非空，或两侧都有 `config_hash`）；
+- `decided_by` ∈ `identity` / `config_hash`（无任何身份轴时回落裸字符串，保持历史行为）；
+- `reason` ∈ `identity_match` / `identity_match_partial` / `identity_mismatch` / `hash_match` /
+  `hash_mismatch` / `identity_absent`，随 diff 返回到 `config_identity`。
+
+`compare_scorecards` 的 INVALID 闸门改成 `if not config_matched and bool(config_cmp["known"])`
+——**「判它不同」必须建立在证据上**；`format_one_page_report` 报告头**直接复用**返回的
+`config_identity`（没有就自己调同一个函数），印三种状态 `[一致]` / `[一致]（部分轴未知）` /
+`[不一致] (不可直接比)` / `[未知]`，并新增第二行证据：
+
+```
+配置判据: identity_match_partial | 可比轴=research_spec_hash 不一致轴=- 未知轴=research_mode
+```
+
+`trend.py` 的按配置过滤（`same_config`）与「同配置段内 Δ」（`config_group_key`）改用同一判据：
+`research_mode` 本来就在 `research_spec` 里、也被 `research_spec_hash` 覆盖，所以分组键优先用
+spec hash（缺 spec 才退 mode / 裸哈希）⇒ **跨哈希格式的同口径 run 不再各成一段**，
+用老格式 `config_hash` 过滤也不会把新格式 run 全漏成空表。
+
+**行为变化清单（只有读侧）**：
+
+1. 报告头与总评**结构上不可能再矛盾**（同一个函数、同一个返回值；回归测试用 11 组元数据组合
+   遍历断言两者同向，且三种状态互斥只出现一个）；
+2. 两侧身份已知且不同、但**都没有 `config_hash`** 时，旧代码给 `IMPROVED`，现在给
+   `INVALID_CONFIG_MISMATCH`（旧闸门的 `curr_cfg or base_cfg` 把这个洞留了一年）；
+3. 两侧都无任何证据 ⇒ 不判死但印 `[未知]`（23 条存量记录从「永远 INVALID」变成可读+带告示）；
+4. 趋势表的「Δ 上一 run」在**跨哈希格式相邻**处会新出现 Δ（旧表那两处是两段的段首）；
+   这也是唯一会让存量报表数字变化的地方，读旧趋势表时以本段为界；
+5. 实时链路、引擎调用点、净值链**一字未动** ⇒ §70.62 四窗基线不用重跑。
+
+**限缩**：`research_mode` 在 196/261 份记录里缺失，且**不可回填**（mode 不在任何落盘文件里，
+只有 spec hash 能间接覆盖）⇒ 模式轴长期是 `unknown`；`trend` 的过滤参数若给的是**短哈希**，
+无法反推身份，仍按字符串判（不猜，纪律 214）。
+
+**纪律 239**：「同一个问题有几份判据」要按**读侧出口**清点，不是按函数清点——判据的指纹是
+「谁在决定这条读数能不能比」，所以 `grep` 的对象是那份判定符号本身
+（`config_matched` / `INVALID_CONFIG_MISMATCH` / `config_hash ==`）的**每一个出现处**，
+一处一套就是 N 份；把它们收敛成一份后，**报告头必须消费返回值**，不许「再算一遍」。
+**纪律 240**：多值身份比较里**「未知」不是「不同」**——逐轴比较，`None` 进 `unknown_axes`；
+`matched`（证据说了什么）与 `known`（有没有证据）必须是两个字段，否则「没证据」只能被写成
+「判它不同」（纪律 226 的同族：错标签比空标签贵），而兜底字面量 `or "unknown"` 会把
+「不知道」渲染成「相同」（纪律 218 的同族）。
+
+**复现**：`testtmp/me_probe.py`（基线 vs 8 份评测记录，修前修后结论逐条一致）、
+`testtmp/me_scan.py`（261 份身份字段分布）、`testtmp/me_contra.py`（18 对矛盾取证）、
+`testtmp/me_vsbase.py`（238/23 → 215/46 与 23 条翻转）、`testtmp/me_pairs.py`（33,930 对翻转统计）。
+**回归**：`tests/test_bench_config_identity.py`（24 项）＋ 既有 `tests/test_bench.py` /
+`tests/test_bench_trend_inflight.py` 全绿。

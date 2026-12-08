@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **258 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **259 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.3k 行，§1–§70.214）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.4k 行，§1–§70.215）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -271,6 +271,29 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 236/237/238**：输出词表 ≠ 主体身份，统计前先 grep 该字段**所有生产者**；
   规则与模型的联合否决率不是任何一个的否决率；短路（60.9% 的调用缺失）必须留下短路痕迹。
   回归 `tests/test_reviewer_decider_attribution.py`（12 项）。
+- **「这条读数能不能和基线同表比」有三份判据（§70.215，缺陷 ME）**：同一个问题在 bench 里有三份
+  实现——报告头用**裸 `config_hash` 字符串**比（两侧缺失时 `or "unknown"` ⇒ 恒印「一致」）、
+  `compare_scorecards` 用 `(spec, mode)` **元组相等**（`None` 被当成一个取值 ⇒ 一侧缺 mode 就是
+  「不同」，而 196/261 份记录没有 mode）、`trend` 的过滤与 Δ 分段各按裸字符串（跨哈希格式各成一段）。
+  **实测**（261 份 `scorecard.json`）：`research_spec_hash` 有值 233、`research_mode` 有值仅 **65**、
+  `config_hash` **189 份为空**；旧代码「报告头说一致、总评比说 INVALID」的实例 **18 对**（33,930 对里），
+  形状都是**短哈希相同、spec 正文不同**（`d4da7818f564` 是 `bench_meta.json` 里写死的静态值）；
+  与当前基线比则是 238 INVALID / 23 可比 → **215 / 46**，翻转 23 条全是「两侧零身份」的记录
+  （旧闸门 `not matched and (curr_cfg or base_cfg)` 让它们永远 INVALID）；成对面上旧口径对那 189 份
+  无哈希记录**两两都放行**（12,852/33,930 对旧「可比」新「不可比」，另有 2,708 对反向）。
+  **处置**：`compare.py::_config_compare` 成为唯一判据——**逐轴**比较、`None`=未知进 `unknown_axes`、
+  `matched` 只看可比轴、`known` 单独表示「有没有证据」、`reason` 六档
+  （`identity_match`/`identity_match_partial`/`identity_mismatch`/`hash_match`/`hash_mismatch`/
+  `identity_absent`）；INVALID 闸门改判 `known`；报告头**消费** `diff_res["config_identity"]`
+  （印 `[一致]`/`[一致]（部分轴未知）`/`[不一致] (不可直接比)`/`[未知]` + `配置判据:` 证据行）；
+  `trend` 改用 `same_config` / `config_group_key`（分组优先 spec hash——mode 本就在 spec 里）。
+  **只动读侧**，引擎与净值链未碰 ⇒ §70.62 四窗基线不用重跑；**趋势表跨格式相邻处的 Δ 会新出现**
+  （旧表那两处是段首）⇒ 读旧趋势表以本段为界。**纪律 239**：「同一个问题有几份判据」按**读侧出口**
+  清点（grep 那份判定符号的每个出现处，一处一套 = N 份），收敛后报告头必须消费返回值；
+  **纪律 240**：多值身份比较里**「未知」不是「不同」**——`matched`（证据说什么）与 `known`
+  （有没有证据）必须分开，兜底字面量 `or "unknown"` 会把「不知道」渲染成「相同」（纪律 218 同族）。
+  回归 `tests/test_bench_config_identity.py`（**24 项**：报告头与总评在 11 组元数据组合下永不矛盾、
+  逐轴未知语义、无证据形状、跨格式 Δ 与过滤）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。
