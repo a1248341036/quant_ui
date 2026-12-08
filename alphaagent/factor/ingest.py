@@ -148,8 +148,21 @@ def compute_ingest_metrics(
     stored_values: np.ndarray,
     panel: pd.DataFrame,
     policy: IngestPolicy,
+    *,
+    direction: int | None = None,
+    direction_source: str | None = None,
 ) -> dict[str, Any]:
-    """按 policy 在 eval 区间计算入库指标；coverage 为 eval 区间口径。"""
+    """按 policy 在 eval 区间计算入库指标；coverage 为 eval 区间口径。
+
+    ``direction`` / ``direction_source``（缺陷 KT，docs §70.191）：毛值十分组多头
+    超额 ``long_group_annual_excess_return`` 需要「建仓方向」，而本函数的 eval 区间
+    就是 ``train_start ~ val_end``（见 `IngestPolicy.eval_start/eval_end`）——用这个
+    区间自己的 IC 挑方向等于**用被报告的窗口挑自己的方向**（与缺陷 KR/KS 同族）。
+    默认行为**不变**（``direction=None`` ⇒ 窗口自身 IC 定号，来源标
+    ``in_sample_ic``；IC 不可用时沿用历史的 -1 并标 ``ic_unavailable``），只把
+    「这个方向是怎么定的」与定号用的 IC 一起返回，并允许调用方显式传入（有训练段
+    的链路应当传，例如 ``sign(metrics_train["ic"])``，来源标 ``override``）。
+    """
     panel_sorted = ensure_sorted(panel)
     eval_values, eval_panel = _slice_values_with_panel(
         stored_values,
@@ -181,11 +194,37 @@ def compute_ingest_metrics(
         else float("nan")
     )
     factor_series = pd.Series(eval_values, index=eval_panel.index, dtype=np.float32)
+    # ── 建仓方向的来源（缺陷 KT，docs §70.191）───────────────────────────────
+    # 默认行为不变：用被评估窗口自己的 IC 定号（来源 in_sample_ic）。新增两件事：
+    # ①调用方可显式传 direction（有训练段的链路应当传 train 符号，来源 override）；
+    # ②方向本身、定号用的 IC、以及来源三件随读数返回，落库后能分辨「这个毛值十分组
+    #   超额是不是事后选过方向的」——此前 861 条记录里这个方向一律不可识别。
+    _eval_ic = float(metrics["ic"]) if np.isfinite(float(metrics["ic"])) else float("nan")
+    if direction is None:
+        if np.isfinite(_eval_ic):
+            _dir = 1 if _eval_ic >= 0.0 else -1
+            _dir_src = "in_sample_ic"
+            _dir_ic: float | None = _eval_ic
+        else:
+            # IC 不可用时的历史行为是 -1（`nan >= 0.0` 为假）；**保持不变**，
+            # 只把这种情况标出来——否则「方向 -1」会被读成「窗口 IC 为负」。
+            _dir, _dir_src, _dir_ic = -1, "ic_unavailable", None
+    else:
+        _dir = 1 if int(direction) >= 0 else -1
+        _dir_src = (direction_source or "override").strip() or "override"
+        # 显式覆盖时「挑方向用的统计量」在调用方那一侧（例如 train 段 IC），本函数
+        # 看不到 ⇒ 不拿窗口自己的 IC 冒充（纪律 89：同名量必须同源）。
+        _dir_ic = None
     metrics["long_group_annual_excess_return"] = annualized_long_group_excess_return(
         factor_series,
         eval_panel[policy.label_col],
-        direction=1 if float(metrics["ic"]) >= 0.0 else -1,
+        direction=_dir,
         holding_days=holding_days,
+    )
+    metrics["long_group_annual_excess_direction"] = int(_dir)
+    metrics["long_group_annual_excess_direction_source"] = _dir_src
+    metrics["long_group_annual_excess_direction_ic"] = (
+        float(_dir_ic) if _dir_ic is not None else float("nan")
     )
     skew, kurt = factor_skew_kurtosis(eval_values)
     metrics["skew"] = skew

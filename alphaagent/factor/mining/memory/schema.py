@@ -908,6 +908,9 @@ class SchemaMixin:
             # 缺陷 KS：十分位口径的「方向是怎么定的」（in-sample RankIC 自适应 / 显式覆盖）
             "excess_annual_quantile_direction_ric",
             "excess_annual_quantile_direction_days",
+            # 缺陷 KT：毛值十分组多头超额的「方向 + 定号用的 IC」（来源是字符串，见下）
+            "long_group_annual_excess_direction",
+            "long_group_annual_excess_direction_ic",
         ) + tuple(COLD_TRACK_METRIC_KEYS)
         out: dict[str, Any] = {key: value for key in keys if (value := _safe_float(metrics.get(key))) is not None}
         # 缺陷 DH：来源标签/可疑标记是字符串，`_safe_float` 会把它们全过滤掉 ⇒ 单独透传，
@@ -922,6 +925,7 @@ class SchemaMixin:
         for key in (
             "excess_annual_quantile_direction_source",
             "annualized_excess_return_direction_source",
+            "long_group_annual_excess_direction_source",
         ):
             text = metrics.get(key)
             if isinstance(text, str) and text:
@@ -1033,6 +1037,25 @@ class SchemaMixin:
             and flat.get("annualized_excess_return_source") == quantile_label
         ):
             flat.setdefault("annualized_excess_return_direction_source", qp_dir_source)
+
+        # ⑥ 毛值十分组多头超额的建仓方向也随读数走（缺陷 KT，docs §70.191）。
+        #    `compute_ingest_metrics` 定方向的默认来源是**被评估窗口自己的 IC**
+        #    （`IngestPolicy.eval_start/eval_end` = train_start~val_end，即 in-sample），
+        #    与十分位口径（KS）同族；engine gate 那条腿用 train 段符号（KR）⇒ 同一列里
+        #    三档「年化超额」的方向约定可能互不相同。这个键此前完全不落库：存量 861 条
+        #    带 `long_group_annual_excess_return` 的记录里，带方向标记的是 0 条。
+        lg_dir_source = flat.get("long_group_annual_excess_direction_source")
+        long_group_label = next(
+            (label for key, label, _note in EXCESS_CALIBERS
+             if key == "long_group_annual_excess_return"),
+            None,
+        )
+        if (
+            isinstance(lg_dir_source, str)
+            and lg_dir_source
+            and flat.get("annualized_excess_return_source") == long_group_label
+        ):
+            flat.setdefault("annualized_excess_return_direction_source", lg_dir_source)
 
         # ④ 换手：日频事实与年化口径分开落（缺陷 GQ，docs §70.118）。
         #    修前这里写的是 `("annual_turnover", qp.get("avg_daily_side_turnover"))`
