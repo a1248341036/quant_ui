@@ -27424,3 +27424,104 @@ INFO  CNE panel 缓存 panel_v11_2de64c4b259a930d_all.parquet 实际覆盖 [2026
 **结构守卫**（`_cache_actual_range` 调用行 < `read_panel_matrix` 行；`if len(df) == 0:` 在
 `return df` 之前且分支里是 `continue`）/ 三天容忍路径仍在 / 用 `2de64c4b` 的真实读数复算
 2026-11-25、11-26 两档。
+
+---
+
+## §70.187 复核：27 个旋钮 × 6 条引擎调用点，链路是闭合的（不是缺陷，2026-12-09 审计）
+
+本节**不新增缺陷编号**。它是「同类缺陷已命中 4 次之后，顺手把整条链路一次查完」的结论：
+当前口径链路**没有漏传**。之所以要写下来，是因为「我查过、它是通的」这句话如果不落文档，
+下一个 agent 会在同样的位置再跑一遍同样的 AST，然后仍然不知道结论（复核问 ⑯）。
+
+### 一、为什么值得查
+
+同一个病已经踩过四次，每次都是「请求模型收了字段、某条入口没往下传」：
+
+| 命中 | 缺陷 | 漏传的入口 | 后果 |
+|---|---|---|---|
+| §70.79 | FB | 回测页/对比页请求模型**根本没有** 7 个字段 | 页面恒吃引擎 dataclass 默认 0.0/0.0，与门禁 0.50/0.25 不是一套规则 |
+| §70.80 | FC | `/api/backtest/sweep` 的 `walkforward` 两个函数**连参数都没有** | 扫描页恒 0.0/0.0 |
+| §70.109 | GG | 引擎侧**没有** `exclude_st` 旋钮 | 回测在买不到的名字上建仓 |
+| §70.184 | KN | 事件腿两个模式 16 个旋钮「有值、进了归档、没进引擎」 | 参数稳健性分页读数是另一套规则 |
+
+四次修完，守卫只覆盖**当时那一批旋钮**：`tests/test_backtest_router_knobs.py` 守 2 个、
+`tests/test_walkforward_knobs.py` 守 2 个、`tests/test_engine_exclude_st.py` 守 1 个。
+⇒ **下一次加旋钮时，6 条调用点里漏一条，没有任何测试会拦。** 这就是本节要消掉的风险。
+
+### 二、方法：AST，不是 grep（复核问 ⑯）
+
+grep 在四条调用点上会给出假安全——它们长这样：
+
+```python
+engine_kw = dict(capital=..., buffer_ratio=req.buffer_ratio, ...)
+res = run_backtest(**engine_kw)          # 源码里一个 keyword 都看不到
+```
+
+所以探针必须做三件事：①找 `Call` 节点，`func.id/attr` 命中 `run_backtest` / `run_fund_backtest`；
+②遇到 `**Name` 就顺着**该行之前最近一次**赋值找回字面量，同时支持 `X = dict(...)` 与 `X = {...}`；
+③把这一份「有效 kwarg 集合」与旋钮矩阵求差。
+
+### 三、读数
+
+**第一面·字段有没有人读**（`ast` 抽 `BaseModel` 子类的 `AnnAssign` 字段，与全文件的 `req.<field>` /
+`request.<field>` / `body.<field>` 属性访问求差）：
+
+| 模型 | 字段数 | 从未被读 |
+|---|---|---|
+| `BacktestRequest` | 69 | **0** |
+| `CompareRequest` | 63 | **0** |
+| `SweepRequest` | 26 | **0** |
+| `AttributionRequest` | 18 | **0** |
+
+⇒ 不存在「声明了却没人读」的字段（纪律 59 的那一半是干净的）。
+
+**第二面·调用点有没有全传**。矩阵 27 个旋钮（调仓规则 7 + 可买集合与记账 5 + 选股/权重/波动率 9 +
+池与筛选 6），三条股票腿调用点（`/backtest` L1319、`/compare` L1684、quantstats L2983）
+**27/27 全在**，缺 0。
+
+**第三面·基金腿那 11 项缺的是不是「本来就收不下」**。三条基金腿调用点缺的集合**逐项相同**：
+
+```
+exclude_st, adjust_corporate_actions, bench_basis_cash, statutory_stamp_duty,
+statutory_fee_split, industry_cap, price_ceiling,
+use_screener, screener_lookback, screener_min_ic, screener_max_corr
+```
+
+这与 `inspect.signature(run_fund_backtest)` 里**没有**的那些名字**恰好相等**（现算，不是对照印象）。
+其中 5 项已在 `FUND_STOCK_ONLY_CALIBERS`（口径画像里「股票腿专属」的登记表），其余 6 项
+（`industry_cap` / `price_ceiling` / screener 四件）由 `_fund_leg_unsupported` 在请求**真的设了**
+它们时随读数上报 ⇒ 结构性不支持是**可见的**，不是静默丢弃（纪律 79）。
+
+**第四面·扫描页的自动透传**：`engine_passthrough` 由 `BacktestConfig` 的 `fields()` 派生，
+矩阵除 `buffer_ratio` / `no_trade_band`（walkforward 的显式形参）外**全部原样通过**；
+`BacktestConfig` 与 `run_backtest` 都不缺任何一个矩阵名 ⇒ 「引擎加了形参、透传没跟上」会当场炸。
+
+### 四、结论
+
+**当前不是缺陷，只是缺守卫。** 本次只加一件事：`tests/test_caliber_knob_matrix.py`（7 项），
+把上面两面变成永久回归——旋钮矩阵单点定义（`KNOBS`），
+①每个名字必须是 `run_backtest` 真形参（防矩阵过期）；
+②回测页/对比页必须给每个旋钮一个入口字段；
+③每条股票腿调用点必须整份传下去；
+④基金腿只允许漏「签名收不下」的（**白名单现算**），且已登记的股票腿专属项**不许**被传给基金腿；
+⑤`engine_passthrough` 必须把非显式形参全透传；
+⑥`core/walkforward.py` 三处引擎调用必须带两个显式带宽旋钮。
+
+### 五、三条纪律
+
+**82 加口径旋钮的验收单元是「矩阵 × 全部调用点」，不是「那个旋钮」。**
+新增开关时在 `KNOBS` 加一行即可——测试会自动扫 6 条调用点，漏传立刻红。
+「这一次把它传对了」不算完成，要问「下一次加旋钮时谁会拦住我」。
+
+**83 「结构性做不到」的判据必须从签名现算，不手维护白名单。**
+手维护的第二份表必然过期（这正是纪律 66 的反面：`engine_passthrough` 靠 `fields()` 派生所以
+自动正确，靠人抄的 `FUND_STOCK_ONLY_CALIBERS` 就需要上面的「不许被传给基金腿」反向断言兜着）。
+
+**84 审计出 0 缺陷也要落文档。** 「链路是闭合的」与「这里有缺陷」一样是可复用结论：
+前者省下一个人一天的重复排查，后者省下一天的错读数。只记录后者等于让前者永远被重跑。
+
+### 六、回归
+
+`tests/test_caliber_knob_matrix.py`（7 项）；与本族既有守卫
+`test_backtest_router_knobs.py`（6 项）/ `test_walkforward_knobs.py`（6 项）/
+`test_engine_exclude_st.py`（12 项）合并跑 **44 项通过**（含面板缓存那 13 项）。
