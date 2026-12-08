@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **259 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **260 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.4k 行，§1–§70.215）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.5k 行，§1–§70.216）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -299,6 +299,26 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `mode` 无条件采纳 ⇒ 一旦写出 `mode:unknown`，「不知道」会被当成可比值（两份 `unknown` 判相同、
   `unknown` 对 `report` 判不同，两向都错）。实测 261 份里 6 份 `spec:-|mode:<真模式>`、0 份
   `mode:unknown`（今天影响 0 条），现统一走 `_identity_value()` + `_IDENTITY_SENTINELS` 归一化。
+- **`scripts/benchmark_agent_run.py --compare` 是「能不能同表比」的第五个出口（§70.216，缺陷 MF）**：
+  ME 的 grep 只扫了 `alphaagent/` 内的判定符号，而**命令行入口里还有一份实现**，且这份更糟——
+  旧 `compare_scorecards` **完全不判口径**就把两个 run 的读数相减并印 `[+]`/`[-]`，同时
+  `.get(k, 0)` / `or 0` 把缺值印成零（`cognition.confirmed_ratio_pct` 当前 88/263 份是 `None`
+  ⇒ 一直印 `0.0%`，读起来像「一次都没证实」），并把**百分点**套上百分比格式串
+  （`语法自愈率 60.8%→68.3%` 印成 `+7.5%`，真实 `+7.5pp` / 相对 `+12.3%`）。实测 263 份
+  `scorecard.json` 的 **34,453 对**两两组合按 ME 判据分档：身份全等 **374（1.09%）** /
+  部分可比 **1,158（3.36%）** / 口径不同 **26,219（76.1%）** / 两侧无证据 **6,702（19.5%）**
+  ⇒ 旧 CLI 给**全部 34,453 对**都印了方向，其中 **96.6% 是跨口径或未知口径的相减**。
+  **处置**：`_metric_num` / `_cell` / `_pct_of` 三件套过缺值守卫（`None * 100` 会直接抛）、
+  `_delta_text` 让单位跟量走（`pct` ⇒ `pp`）、`_comparability_line` **消费**
+  `bench.compare.compare_scorecards` 的 `config_identity` 并把结果分**四态**
+  （`match` / `partial`（可比轴相等但有轴无证据，照给差值 + `[~]`）/ `mismatch` / `unknown`），
+  口径不可比时变动列印 `不可比`、无证据印 `口径未知`、**一行方向标记都不出现**；`--run` 与
+  `--list` 的每一格同改。只动报表层，引擎/净值链未碰 ⇒ §70.62 基线不用重跑。
+  **纪律 241**：清点「同一个判定有几份实现」时 **`scripts/` 下的 CLI / 报表函数与包内库函数
+  同等计入**——漏掉脚本级复制，恰恰会漏掉在人话汇报里被引用的那一个。
+  **纪律 242**：**跨口径相减之前先判口径**，且**差值单位必须跟量走**（百分比读数的差是 `pp`
+  不是 `%`；`{fmt}.format(delta)` 复用值的格式串是这类错误的标准成因）；「能不能比」与
+  「差值怎么印」是**两个**判断。回归 `tests/test_benchmark_agent_compare.py`（10 项）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。
