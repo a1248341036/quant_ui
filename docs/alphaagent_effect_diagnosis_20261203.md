@@ -26563,3 +26563,124 @@ KA（§70.176）把执行口径画像接到了 `/backtest` 与 `/backtest/compar
 子参数随父 / 默认值不报 / 名字必须是真引擎字段 / 现金支路不误报 /
 路由里不许手抄父旋钮名单的源码守卫 / `branch` 字段 / 真打 `/backtest` 与
 `/backtest/compare` 并做净值语义守卫与阳性对照）；冒烟 `artifacts/_tmp/probe_kb.py`。
+
+---
+
+## §70.178 口径画像在同一个路由族里长了两套（缺陷 KC，2026-12-08 已修）
+
+§70.175（JZ）给 `/backtest` 装了 `caliber`，§70.176（KA）把它复制到 `/backtest/compare`，
+§70.177（KB）补了 `branch` 与支路不支持项。修完这三轮，同一个路由族（`/api/backtest*`）
+的**四个读入口**里仍然只有两个会说口径：
+
+| 入口 | 修前 `caliber` | 说明 |
+|---|---|---|
+| `/backtest` | `rules` / `forced` / `unsupported`(字符串) / `branch` | JZ + KB 建的，本文的形状基准 |
+| `/backtest/compare` | 同上（`items[*]` 各一份） | KA 照抄，形状一致 |
+| `/backtest/quantstats` | **无** | 同一份请求模型、同一份 `engine_kw`，一个字段都不带 |
+| `/backtest/attribution` | **另一套形状**：`applied` + `unsupported` 的值是 `{engine, reason}` dict | 事件腿私有 |
+
+两个后果，都不是"少个字段"这种程度：
+
+1. **报告页的口径只在文件名里**。`/backtest/quantstats` 把 `_report_tag(engine_kw, ...)`
+   拼进文件名、把 `band` 与年成本拼进标题，机器侧（前端/脚本/归档对账）读到的 `path`
+   与 `html` 里没有一处结构化口径 ⇒ 「这份报告是不是 ETF 腿（ST 剔除已被关掉）」只能靠
+   人看标题。而报告是**读数**，纪律 79「口径必须随读数返回」对它一样成立。
+2. **同一个页面族两套形状 = 两套渲染器**。`applied` 是「请求里写了什么」，
+   `unsupported` 的值是 dict；`/backtest` 是「引擎拿到什么」（`rules[*].delivered`）+
+   字符串理由。前端要渲染归因页就得再写一份映射，而**第二份映射一定会漏键**
+   （纪律 100/104 已经在 JZ 那条里踩过一次）。
+
+### 一、取证（`artifacts/_tmp/probe_kc.py`，科技TMT / 2025-06-02~06-20 / top3 周频）
+
+| 入口 | 修前 `caliber` | 修后 `leg` / `branch` | `n_rules` / `forced` / `unsupported` | 与 `/backtest` 同名列 |
+|---|---|---|---|---|
+| `/backtest` | 有 | `stock` / `cash` | 60 / 0 / 0 | — |
+| `/backtest/compare` | 有 | `stock` / `cash` | 54 / 0 / 0（`engine_only` 6） | 共有名逐项相同 |
+| `/backtest/quantstats` | **无** | `stock` / `cash` | 60 / 0 / 0 | **逐项相同**（含 `forced` 键集合） |
+| `/backtest/attribution` | 私有形状 | `event` / `cash` | 14 / 1 / 3（`not_delivered` 5） | 事件腿自己的规则（不吃主引擎旋钮） |
+
+`/backtest/compare` 的 54 vs 60 是 KA 已记录的请求模型差（对比页缺 `analyze` /
+`industry_cap` / `industry_neutral` / `long_short` / `short_cost_rate` / `short_n`
+六个字段）⇒ 那 6 项如实落进 `engine_only`，而共有名**逐项相同**。
+事件腿 `n_rules=14` 同理：`rules` 只列**请求模型里有、引擎也真有**的项，
+另外 5 项（`amount_q` / `affordable` / `cash_mode` / `max_weight` / …）落 `not_delivered`
+或 `unsupported`。
+
+ETF 腿同样对得上（`universe=ETF`，2025-06-02~06-13）：`leg=etf`、`branch=cash`、
+`forced` 五项 `buy_cost 0.00025→0.0003` / `sell_cost 0.00125→0.0003` /
+`limit_flags True→False` / `exclude_st True→False` / `price_ceiling 10.0→0.0`，
+与 `/backtest` 的 KA 读数**逐项相同**（`n_rules=60`）。
+
+事件腿最实质的一处差异：修前 `max_weight` 未设置时 `applied["max_weight"]` 被塞进一句中文
+`"未设置（沿用策略类默认）"` —— **`value` 有时是数字、有时是字符串**，消费方无法统一处理
+（纪律 113）。修后它进 `forced`，`value` 恒为数字：
+
+```
+forced["max_weight"] = {"requested": None, "applied": 0.4,
+                        "reason": "请求未设置 max_weight，事件腿沿用策略类的类属性默认值（BuyTwo.max_weight）"}
+unsupported = {"amount_q": "不生效（候选域=传入的 codes，不做 am20 分位剔除）｜…",
+               "affordable": "不生效（事件腿不做「一手买得起」候选域过滤）｜…",
+               "cash_mode": "恒为现金账本撮合（无法切到权重向量支路）｜…"}
+```
+
+三个不支持的旋钮各有一段**逐项原因**（纪律 114），与 stderr 那条告警同源。
+
+### 二、修法：形状一处，四格机械派生
+
+1. **形状只留一个构造点**：`_backtest_caliber` 仍是唯一的 `schema` 产出者
+   （`CALIBER_SCHEMA = "caliber/v1"`，模块常量），新增 `include_engine_only: bool = True`
+   ——事件腿不吃 `run_backtest` 那套旋钮，把五十来个 dataclass 默认值列成 `engine_only`
+   会被读成「那些默认值在这条腿上生效了」。
+2. **基金/ETF 腿的四格从 kwargs 反推**：新增 `_leg_caliber_kwargs(req, engine_kw, *, leg, effective=None)`
+   返回 `{overrides, override_reasons, delivered, unsupported}`：
+   - `fund`：`delivered` = **真进了 `engine_kw` 的引擎字段**，`unsupported` 取
+     `_fund_leg_unsupported(...)`（与 stderr 那条告警**同源**，两处不会说法不一）；
+   - `etf`：只有 `_ETF_LEG_FORCED_NOTES` 那五项记成 `forced`；
+   - `stock`：不改写任何旋钮（`delivered=None`）。
+   这样「画像说 0.25、引擎跑 0.50」在结构上不可能发生——画像就是 kwargs 的投影。
+3. **quantstats 装上同一个画像**：在 `run_backtest` / `run_fund_backtest` 之后、
+   拼文件名之前构造，`leg` 由 universe 判定、`branch` 由 `_cash_branch(req, long_short)`
+   判定（`long_short` 在股票/ETF 分支里从 `merged` 抄出来，基金腿保持 `None`），
+   `unsupported` = 腿不支持 ∪ 支路不支持。返回体新增 `"caliber"`。
+4. **事件腿改成委托**：`_event_leg_caliber` 自己不再拼 dict，只算四格后调
+   `_backtest_caliber(..., leg="event", branch="cash", include_engine_only=False)`；
+   `_CALIBER_LEG_LABELS` 补 `"event": "事件策略腿"`（纪律 104：文案进同一个表）。
+   策略类没有 `max_weight` 属性时仍按策略逐个判并进 `unsupported`（GH 的语义保留）。
+
+### 三、五条纪律
+
+- **111 「路由族」不只是路由**：修完 `/backtest` 的口径字段，要把**同一前缀下所有
+  返回读数的入口**列出来，逐个回答「它跑的是哪份 kwargs、带不带口径」。漏掉的入口
+  不会报错，它只是让用户以为那个入口的口径和主页面一样。
+- **112 口径画像必须从 kwargs 派生，不能从请求模型派生**。请求模型是「用户说了什么」，
+  `engine_kw` 是「引擎要跑什么」；两者之间的差（腿改写、默认值回落、结构性丢弃）
+  正是画像要报的东西。从请求模型反推等于把差抹掉。
+- **113 同一个字段在同一族里只能有**一个类型**。`value` 一半数字一半中文解释
+  比缺字段更难发现：JSON 校验会过，渲染器会静默印成字符串，前端条件分支会走错。
+   "没设" 只能出现在 `explicit=False` / `forced.requested=None` 里。
+- **114 结构性不支持要给**逐项**原因，不是一条总告警**。事件腿那 3 个旋钮各自
+   有各自的理由（候选域由策略决定 / 只有现金账本 / 没有参与率概念），
+   拼成一句「事件腿不支持这些参数」等于没说（纪律 73 的跨入口版）。
+- **115 「同一份请求两个入口报不同口径」是缺陷，不管哪个读数更好**。KC 的回归测试
+   直接对撞 `/backtest` 与 `/backtest/quantstats` 的同名规则值——这条对撞比任何
+   单入口断言都强，因为它同时挡住了「新入口忘了传参」和「画像自己又抄了一份」。
+   与纪律 61/62（页面族/同页分页）同族，落到**读数元信息**上。
+
+### 四、遗留
+
+1. 前端仍未渲染 `caliber`（JZ/KA/KB 的同一笔遗留，是本轮之后的**下一件事**）：
+   四个入口现在都是同一形状，一个渲染器就够——这正是本轮要先做的原因。
+2. `/signals` 系列的 `caliber` 是 `{"used": bool}`，语义是**掩码口径**（这只票在不在
+   池里），不是旋钮口径，**故意不并入 `caliber/v1`**（纪律 113 的反向用法：
+   同名不同义时要么改名要么分版本，不许硬塞）。
+3. 事件腿 `n_rules=60` 里有 20 余项落在 `not_delivered`（股票专用旋钮在事件引擎里
+   没有形参）。这是事实披露，不是待办：`delivered=False` 已经把它说清楚了。
+4. `/backtest/quantstats` 生成一次 HTML 会拉起 matplotlib（默认后端可能落到 TkAgg），
+   CI 里退出码会被 `Tcl_AsyncDelete` 打成 1；回归测试里固定 `Agg`，不改生产代码。
+
+回归 `tests/test_caliber_family.py`（8 项：四入口信封键齐 + `schema` 同号 /
+`unsupported` 值必须是字符串 / `rules` 三件套且 `delivered=False ⇒ value is None` /
+事件腿无 `applied` 私有键 + `engine_only={}` / quantstats 与 `/backtest` 同名规则逐项对撞 /
+基金腿四格从 kwargs 机械派生 / 源码守卫「只有一个函数产出 `schema`」/
+事件腿必须委托共享构造器）；`tests/test_event_leg_knobs.py` 的三条口径断言按新形状重写
+（11 项）。取证脚本 `artifacts/_tmp/probe_kc.py`。

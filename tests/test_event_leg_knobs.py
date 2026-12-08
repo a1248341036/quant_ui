@@ -136,25 +136,37 @@ def test_override_with_class_default_is_bit_identical():
 
 
 # ── 3. 口径清单随读数走 ────────────────────────────────────────
+# 形状与主回测页统一（缺陷 KC / §70.178）：`rules` / `forced` / `unsupported`(字符串)
+# 三个入口共用一套，不再有事件腿私有的 `applied` 字典。
 def test_caliber_reports_applied_and_unsupported():
     cal = bt._event_leg_caliber(_req(max_weight=0.15), _FixedWeight)
-    assert cal["applied"]["max_weight"] == pytest.approx(0.15)
-    assert cal["applied"]["capital"] == pytest.approx(bt.trading_config.COMPARE_CAPITAL)
+    assert cal["schema"] == bt.CALIBER_SCHEMA
+    assert cal["leg"] == "event" and cal["leg_label"] == "事件策略腿"
+    # 事件引擎只有现金账本一条撮合路（GH 已定位），画像必须自己说出来
+    assert cal["branch"] == "cash"
+    assert cal["rules"]["max_weight"]["value"] == pytest.approx(0.15)
+    assert cal["rules"]["max_weight"]["delivered"] is True
+    assert cal["rules"]["capital"]["value"] == pytest.approx(bt.trading_config.COMPARE_CAPITAL)
     assert set(cal["unsupported"]) == {"amount_q", "affordable", "cash_mode"}
-    assert all(v["engine"] and v["reason"] for v in cal["unsupported"].values())
+    # 理由一律是字符串（与 `/backtest` 同类型），且带引擎侧口径
+    assert all(isinstance(v, str) and "｜" in v for v in cal["unsupported"].values())
 
 
 def test_caliber_reports_unwired_max_weight_per_strategy():
     """策略类没有该属性时，max_weight 进 unsupported 而不是静默忽略。"""
     cal = bt._event_leg_caliber(_req(max_weight=0.15), _NoWeightKnob)
     assert "max_weight" in cal["unsupported"]
-    assert "max_weight" not in cal["applied"]
+    assert cal["rules"]["max_weight"]["delivered"] is False
+    assert "max_weight" in cal["not_delivered"]
 
 
 def test_caliber_marks_engine_default_when_not_set():
+    """请求没给 max_weight 时必须能区分「没设，吃类默认」与「显式设成默认值」。"""
     cal = bt._event_leg_caliber(_req(), _FixedWeight)
-    assert isinstance(cal["applied"]["max_weight"], str)
-    assert "策略类默认" in cal["applied"]["max_weight"]
+    assert cal["rules"]["max_weight"]["value"] == pytest.approx(_FixedWeight.max_weight)
+    assert cal["rules"]["max_weight"]["explicit"] is False
+    assert cal["forced"]["max_weight"]["requested"] is None
+    assert "类属性默认值" in cal["forced"]["max_weight"]["reason"]
 
 
 # ── 4. 调用点结构守卫（纪律 59：只改默认值不传参 = 空转）────────────

@@ -373,7 +373,14 @@ _CALIBER_LEG_LABELS: dict[str, str] = {
     "stock": "股票腿",
     "etf": "ETF 腿",
     "fund": "场外基金腿",
+    # 事件腿（`/backtest/attribution`）也进同一张表（缺陷 KC / §70.178）：腿标签是
+    # 渲染器要显示的字段，第四个入口自己写一个中文名 = 第二份文案（纪律 104）。
+    "event": "事件策略腿",
 }
+
+# 口径画像的形状版本（缺陷 KC / §70.178）。同一路由族四个入口共用**一个**形状，
+# 形状再变时必须能识别（页面拿到不认识的 `schema` 应当只渲染通用部分，不要猜键名）。
+CALIBER_SCHEMA = "caliber/v1"
 
 # ── 支路（不是腿）：同一只股票，`cash_mode=False` 或 `long_short=True` 走的是
 # 「权重向量支路」（缺陷 KB / §70.177）──
@@ -490,8 +497,14 @@ def _backtest_caliber(req, *, universe: str, leg: str,
                       override_reasons: dict[str, str] | None = None,
                       delivered: set[str] | None = None,
                       unsupported: dict[str, str] | None = None,
-                      branch: str | None = None) -> dict:
+                      branch: str | None = None,
+                      include_engine_only: bool = True) -> dict:
     """这次回测**实际生效**的交易规则画像（缺陷 JZ / §70.175）。
+
+    这是**唯一**的画像构造点（缺陷 KC / §70.178）：`/backtest`、`/backtest/compare`、
+    `/backtest/quantstats`、`/backtest/attribution` 四个入口都从这里拿 dict，差异只在
+    传进来的四格内容。修前 attribution 自己长了一套（`applied` + `{engine, reason}` 值），
+    与这里的 `rules`/`unsupported`(字符串) 无法共用一个渲染器（纪律 104）。
 
     `overrides`：调用点在本腿上**强制改掉**的请求值（键 = 引擎字段名，值 = 实际喂给引擎的值）。
     `override_reasons`：改掉的理由（缺理由时用通用文案，绝不静默）。
@@ -504,8 +517,12 @@ def _backtest_caliber(req, *, universe: str, leg: str,
     支路上真假不同**（缺陷 KB）：权重支路没有整手、最低佣金、成交额占比 ⇒ ATR 止损 / regime
     降仓 / 波动率目标 / 硬换手上限在里面一行实现都没有，却仍会 `delivered=True`。
     支路本身必须进画像，否则「已启用止损」是句假话。
+    `include_engine_only`：是否列出「引擎有、本请求模型表达不了」的字段。事件腿传 `False`
+    —— 它根本不吃 `run_backtest` 那套旋钮，把五十来个 dataclass 默认值列出来会被读成
+    「那些默认值在这条腿上生效了」（`leg`/`branch` 已经说清它走的是另一个引擎）。
 
     返回结构：
+    * `schema`：形状版本（`CALIBER_SCHEMA`）。
     * `rules`：请求能表达的规则旋钮 → `{value, explicit, delivered}`。`value` 是**引擎实际
       收到的值**（被本腿改过的以 `overrides` 为准，`forced` 里给出改前/改后）；`explicit=False`
       表示请求体里没设、吃的是模型默认（纪律 134：默认必须与「显式设成默认值」可区分）。
@@ -527,9 +544,10 @@ def _backtest_caliber(req, *, universe: str, leg: str,
         if name in ENGINE_ROUTE_EXCLUDED:
             continue
         if name not in req_fields:
-            default = field.default
-            engine_only[name] = (None if default is dataclasses.MISSING
-                                 else _caliber_value(default))
+            if include_engine_only:
+                default = field.default
+                engine_only[name] = (None if default is dataclasses.MISSING
+                                     else _caliber_value(default))
             continue
         requested = getattr(req, name, None)
         applied = overrides.get(name, requested)
@@ -546,6 +564,7 @@ def _backtest_caliber(req, *, universe: str, leg: str,
                 "reason": reasons.get(name, "本腿按资产类别改写了该旋钮"),
             }
     return {
+        "schema": CALIBER_SCHEMA,
         "universe": universe,
         "leg": leg,
         "leg_label": _CALIBER_LEG_LABELS.get(leg, leg),
@@ -558,6 +577,39 @@ def _backtest_caliber(req, *, universe: str, leg: str,
         "route": dict(ENGINE_ROUTE_EXCLUDED),
         "n_rules": len(rules),
         "n_explicit": sum(1 for v in rules.values() if v["explicit"]),
+    }
+
+
+def _leg_caliber_kwargs(req, engine_kw: dict, *, leg: str,
+                        effective: dict | None = None) -> dict:
+    """从**真正喂给引擎的 kwargs** 反推腿口径四格（缺陷 KC / §70.178）。
+
+    `_backtest_caliber` 只管形状，四格（`overrides` / `override_reasons` / `delivered` /
+    `unsupported`）由调用点提供。`/backtest`（JZ）是手写这四格的地方；报告页若再手写一遍
+    就是第二份清单（纪律 66/100），所以这里改成**从 kwargs 反推**：引擎拿到什么，画像就报
+    什么，不存在「画像说 0.25、引擎跑 0.50」的可能。
+
+    * `fund`：生效值 = 真进了 kwargs 的引擎字段；做不到的旋钮取 `_fund_leg_unsupported`
+      （与 stderr 那条告警**同源**，两处不会说法不一）。`delivered` 只含真进了 kwargs 的
+      字段 —— 请求模型里其余股票专用旋钮基金腿根本没有形参（纪律 63）。
+    * `etf`：只把 `_ETF_LEG_FORCED_NOTES` 那五项记成 forced（其余字段腿不改写）。
+    * `stock`：本腿不改写任何旋钮（`delivered=None` = 全部生效）。
+    """
+    if leg == "fund":
+        overrides = {k: v for k, v in engine_kw.items() if k in _ENGINE_FIELDS}
+        return {
+            "overrides": overrides,
+            "override_reasons": {**_FUND_KNOB_NOTES, **_FUND_LEG_FORCED_NOTES},
+            "delivered": set(overrides),
+            "unsupported": {name: reason for name, _value, reason
+                            in _fund_leg_unsupported(req, engine_kw, effective)},
+        }
+    forced = {k: engine_kw[k] for k in _ETF_LEG_FORCED_NOTES if k in engine_kw}
+    return {
+        "overrides": forced if leg == "etf" else {},
+        "override_reasons": dict(_ETF_LEG_FORCED_NOTES) if leg == "etf" else {},
+        "delivered": None,
+        "unsupported": {},
     }
 
 
@@ -1802,24 +1854,51 @@ def _event_strategy_with_knobs(strategy_class, max_weight: float | None = None):
 
 
 def _event_leg_caliber(req: "AttributionRequest", strategy_class) -> dict:
-    """事件腿口径清单：哪些旋钮真到了引擎、哪些被结构性丢弃（纪律 54/73）。"""
-    applied = {k: getattr(req, k) for k in EVENT_LEG_APPLIED_KNOBS}
-    applied["amount_q"] = req.amount_q  # 传了但引擎不消费，见 unsupported
+    """事件腿口径画像（缺陷 GH 建立；KC 起与主回测页**同一形状**）。
+
+    修前这里是另一套形状：`applied` + `unsupported` 的值是 `{engine, reason}` dict，而
+    `/backtest` 是 `rules`/`forced` + 字符串理由 ⇒ 同一路由族的两个入口无法共用渲染器
+    （纪律 104），页面要为每个入口各写一套文案（纪律 100）。现在统一由 `_backtest_caliber`
+    产出，事件腿的差异只体现在四格内容上：
+
+    * `delivered` = `EVENT_LEG_APPLIED_KNOBS`（事件引擎签名里真有的）+ 策略类上真能落地的
+      `max_weight`；
+    * `unsupported` = 3 个结构性旋钮（`EVENT_LEG_UNSUPPORTED_KNOBS`）+ 策略类没有
+      `max_weight` 时的那一项，值一律是 `引擎实际口径｜原因` 字符串（与 stderr 告警同一段
+      文字，两处不会说法不一）；
+    * `max_weight` 未设置时报 `forced`（请求没给 → 实际吃类属性默认值），而不是往 `value`
+      里塞一句中文 —— 那会让 `value` 有时数字有时字符串，消费方无法统一处理（纪律 61）；
+    * `engine_only` 传 `False`：事件腿根本不吃 `run_backtest` 那套旋钮，把五十来个 dataclass
+      默认值列出来会被读成「那些默认值在这条腿上生效了」（`leg`/`branch` 已说清是另一个引擎）。
+    * `branch="cash"`：事件引擎只有现金账本一条撮合路（GH 已定位），这句必须显式说。
+    """
+    delivered = set(EVENT_LEG_APPLIED_KNOBS)
     unsupported = {
-        key: {"engine": engine_side, "reason": reason}
+        key: f"{engine_side}｜{reason}"
         for key, (engine_side, reason) in EVENT_LEG_UNSUPPORTED_KNOBS.items()
     }
-    if req.max_weight is None:
-        applied["max_weight"] = "未设置（沿用策略类默认）"
-    elif hasattr(strategy_class, "max_weight"):
-        applied["max_weight"] = req.max_weight
+    overrides: dict[str, Any] = {}
+    reasons: dict[str, str] = {}
+    has_knob = hasattr(strategy_class, "max_weight")
+    if has_knob:
+        delivered.add("max_weight")
+        if req.max_weight is None:
+            overrides["max_weight"] = strategy_class.max_weight
+            reasons["max_weight"] = (
+                "请求未设置 max_weight，事件腿沿用策略类的类属性默认值"
+                f"（{strategy_class.__name__}.max_weight）")
     else:
-        unsupported["max_weight"] = {
-            "engine": f"不生效（{strategy_class.__name__} 没有 max_weight 类属性）",
-            "reason": "策略类没有该属性时引擎没有可覆盖的落点；权重完全由 on_bar "
-                      "里的 order_target_pct/optimize_* 决定，请在策略代码里限权。",
-        }
-    return {"applied": applied, "unsupported": unsupported}
+        unsupported["max_weight"] = (
+            f"不生效（{strategy_class.__name__} 没有 max_weight 类属性）｜"
+            "策略类没有该属性时引擎没有可覆盖的落点；权重完全由 on_bar 里的 "
+            "order_target_pct/optimize_* 决定，请在策略代码里限权。"
+        )
+    return _backtest_caliber(
+        req, universe=req.universe, leg="event",
+        overrides=overrides, override_reasons=reasons,
+        delivered=delivered, unsupported=unsupported,
+        branch="cash", include_engine_only=False,
+    )
 
 
 def _compute_signals(universe, strategy, top_n, composite_weights=None,
@@ -2400,6 +2479,10 @@ def backtest_quantstats(req: BacktestRequest):
     if strat is None and not (is_composite or is_alpha):
         return {"error": f"未知策略: {req.strategy}"}
     is_fund = _is_fund(req.universe)
+    is_etf = _is_etf(req.universe) and not is_fund
+    # 口径画像要用到「这条支路是不是权重向量支路」（缺陷 KB/KC）：只在股票分支里赋值，
+    # 基金腿没有 `long_short` 这一层（`_cash_branch` 也不该被基金腿调用）。
+    long_short: bool | None = None
     if _is_etf(req.universe) and (
         req.industry_cap or req.industry_neutral or req.risk_neutral
     ):
@@ -2474,6 +2557,7 @@ def backtest_quantstats(req: BacktestRequest):
             except Exception as exc:
                 return {"error": f"AlphaAgent 因子求值失败：{exc}"}
         merged = _merge_strategy_params(req, strat)
+        long_short = merged["long_short"]
         etf_cost = _is_etf(req.universe) and req.buy_cost == trading_config.BUY_COST and req.sell_cost == trading_config.SELL_COST
         engine_kw = dict(
             panel=panel, codes=codes,
@@ -2554,6 +2638,25 @@ def backtest_quantstats(req: BacktestRequest):
             statutory_fee_split=req.statutory_fee_split,
         )
         res = run_backtest(**engine_kw)
+    # 口径画像随读数走（缺陷 KC / §70.178）：导出的 HTML 报告是**读数**，它同样必须能
+    # 自报「这套数字由哪套规则产生」。修前这里一个字段都不带 —— 口径只漏进了文件名里的
+    # `tag` 与标题里那几个数，机器侧（前端/脚本）读不到「ETF 腿把 ST 剔除关掉了」这类事实。
+    # 四格从**真正喂给引擎的 kwargs** 反推（`_leg_caliber_kwargs`），与 `/backtest` 同一
+    # 个构造器 `_backtest_caliber` ⇒ 两个入口的画像不会漂移（纪律 61/100）。
+    _leg = "fund" if is_fund else ("etf" if is_etf else "stock")
+    _cal_kwargs = _leg_caliber_kwargs(req, engine_kw, leg=_leg)
+    caliber = _backtest_caliber(
+        req,
+        universe=req.universe,
+        leg=_leg,
+        overrides=_cal_kwargs["overrides"],
+        override_reasons=_cal_kwargs["override_reasons"],
+        delivered=_cal_kwargs["delivered"],
+        # 支路做不到的旋钮与腿做不到的旋钮合并（缺陷 KB）：基金腿只有一条路，不叠支路判断。
+        unsupported={**_cal_kwargs["unsupported"],
+                     **({} if is_fund else _vector_leg_unsupported(req, long_short))},
+        branch=None if is_fund else ("cash" if _cash_branch(req, long_short) else "vector"),
+    )
     # 文件名/标题必须带信号来源与口径（缺陷 FL / §70.90）：修前只有
     # `strategy_start_end`，复合模式与单策略模式、top_n/资本/带宽任意组合都写同一个
     # 文件，后一次静默覆盖前一次，打开的报告看不出是哪套口径。
@@ -2586,7 +2689,10 @@ def backtest_quantstats(req: BacktestRequest):
                                 out_path=out_path)
     if html_path is None or not html_path.exists():
         return {"error": "QuantStats 未安装或报告生成失败（不影响回测本身）"}
-    return {"path": str(html_path), "html": html_path.read_text(encoding="utf-8")}
+    return {"path": str(html_path), "html": html_path.read_text(encoding="utf-8"),
+            # 口径随读数走（缺陷 KC）：与 `/backtest` 同一形状，前端一个渲染器就够
+            # （纪律 104）。`schema` 变号时消费方只渲染通用部分，别猜键名。
+            "caliber": caliber}
 
 
 @router.post("/backtest/attribution")
