@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **262 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **263 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.7k 行，§1–§70.218）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（30.8k 行，§1–§70.219）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -373,6 +373,32 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   跟着数据走，否则 schema 一加块整块静默消失且全绿；**纪律 248**：缺值口径有 N 个出口，
   写侧的 `max(1, 分母)` 与 `or 0.0` 与读侧的 `or 0` 同族，只修读侧等于把假零挪个位置。
   回归 `tests/test_bench_metric_readability.py`（**69 项**）。
+- **门控消融「一次都没跑过」，读侧再把它印成 0 与 100%（§70.219，缺陷 MI）**：
+  `_attach_ablation` 是唯一消融生产者，它要 `arguments["interaction"]["base_expr"]`，而这个键
+  **永远拿不到**——`agentscope_tools` 四个调用面把 `args["interaction"]` 换成
+  `lint_expression_interaction` 的规范化结果，`validate_interaction` 又把契约重建成**固定键集**，
+  `base_expr` / `condition_expr` 不在集里 ⇒ 直接被丢（`_schema` 早声明了、提示词一直教模型填，
+  两侧都不报错）。实测：306 份 `scorecard.json` 的 `cognition.ablation_*` 五格
+  **306/306 恒 (0,0,0,0,0)**；轨迹里 `"ablation_check"` 作为键 **0 行 / 0 run**、`ablation_hint`
+  **18,757 行 / 217 run**；门控+`ok`+模型给了 `base_expr` 的评估 **6,452 次全部只落 hint**；
+  `ablation_check_enabled` 255/255 是 True（开关不是元凶）。**取证关键**：模型确实填了——
+  `arguments_raw`（模型原始调用）16,584 行有非空 `base_expr`（同批还有被二次编码的键名，
+  规范化层产不出这种东西 ⇒ 证明日志侧存的是原始调用）。读侧第二处：
+  `ablation_coverage = … if required else 1.0` 让「一次门控评估都没发生」印成**覆盖率 100%**
+  （存量 261 份 `1.0`、44 份 `null`，活算抽样 8 份全是 `0.0`）。**处置**：写侧
+  `validate_interaction` 保留 `base_expr`/`condition_expr`（`_CONTRACT_EXPR_MAX_CHARS=4000`，
+  信号描述的 200/300 档会切出语法不完整的 DSL 片段）；读侧三处出口——`run_metrics` 两个快照
+  在 `ablation_verdicts` 为空时给 `None` 并新增 `cognition.ablation_source`
+  （`observed`/`not_instrumented`）、`extended_metrics.ablation_coverage` 无门控评估时给 `None`
+  并补 `ablation_required_n`/`ablation_covered_n`/`ablation_hinted_n`、`benchmark_agent_run.py`
+  缺值印 `未测量（source=…）`。**存量 306 份不回填**（轨迹里没有 `ablation_check`，
+  增量值不可反推）；行为边界 2026-12-10，跨界不可同表。只动报表层，引擎/净值链未碰
+  ⇒ §70.62 基线不用重跑。**纪律 249**：**规范化层只许校验与裁剪、不许丢键**——重建成固定键集前
+  必须点名该 dict 的**全部下游读者**，掉一个键等于凭空造一个假读数且不报错；
+  **纪律 250**：**「参数里有」不等于「下游收到了」**——查契约字段是否生效要看**结果键**普查
+  （`ablation_check` 有没有），不是看 `arguments_raw` 里有没有这个字段（本次正好相反：
+  参数 16,584 有、结果 0 有，只看参数会得出「一切正常」）。
+  回归 `tests/test_ablation_contract_passthrough.py`（**13 项**）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

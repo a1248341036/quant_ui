@@ -30662,3 +30662,99 @@ m["dup_dead_end_rate"] = round(n_dup / max(1, n_eval + n_submit), 3)   # 0 次�
 `immediate_scorecard` 块全收）；连同 `tests/test_bench*.py` /
 `test_funnel_headline_source.py` / `test_alphaagent_metrics.py` /
 `test_median_helper_hygiene.py` / `test_metric_precheck_evidence.py` 等共 **212 项**全绿。
+
+## §70.219 门控消融「一次都没跑过」：契约规范化把 `base_expr` 丢了，读侧再把它印成 0 与 100%（缺陷 MI，2026-12-10 已修）
+
+**症状**：`scorecard.json` 的 `cognition.ablation_*` 五格（增益 / 损毁 / 翻转 / 中性 /
+不可判）在 **306/306 份真实 scorecard** 里恒为 `(0, 0, 0, 0, 0)`；`process.ablation_coverage`
+（前端「门控消融覆盖率」）**261 份是 `1.0`**、44 份 `null`、1 份 `0.0`。合起来读到的
+故事是「这轮的门控因子全做了消融，但一次增量都没有」——而真相反过来：**一次消融都没跑过**。
+
+### 一、生产者：模型给了 `base_expr`，规范化把它扔了
+
+`_dispatch._attach_ablation` 是唯一的消融生产者，它要三样东西：评估结果 `ok`、表达式命中
+门控算子、以及 **`arguments["interaction"]["base_expr"]`**。第三样永远是空串，于是它每次都走
+降级分支——只写一句 `ablation_hint`（「门控/条件结构未传 interaction.base_expr」）就返回，
+`ablation_check` 这个键**从来没被创建过**。
+
+断链点在契约规范化：
+
+1. `agentscope_tools` 四个调用面（`eval_on_train_set` / `evaluate_factor` / `submit_factor` /
+   `eval_on_test_set`，L733 / L852 / L1055 / L1129）都先 `_gate_interaction(expr, interaction)`
+   → `_interaction_contract` → `interactions.lint_expression_interaction` → `validate_interaction`；
+2. 规范化后 `args = {..., "interaction": contract}`，**分发器收到的是规范化结果**，
+   模型原始契约在这一步被替换；
+3. `validate_interaction` 把契约重建成一个**固定键集**（`interaction_type` / `base_signal` /
+   `condition_signal` / `economic_mechanism` / `ablation_required`，加可选的
+   `expected_subgroup_pattern` / `parent_hypothesis_id` / `notes`）⇒ `base_expr` 与
+   `condition_expr` **不在键集里，直接被丢掉**；
+4. `_schema` 早就声明了这两个参数（`_INTERACTION_PARAMETER` 里有 `base_expr`），
+   提示词也一直在教模型填，**没有任何一侧报错**。
+
+### 二、取证：模型确实填了，而且下游确实没收到
+
+- **参数侧**（模型原始调用，`arguments_raw`）：120 个 run 目录里 22,589 行带 dict 契约的评估，
+  **16,584 行有非空 `base_expr`**（`condition_expr` 5,297）。同一批行还出现**被二次编码的键名**
+  （`"economic_mechanism"` 97 行）——那是模型把契约当 JSON 字符串传的痕迹，规范化层不会产出这种东西
+  ⇒ 证明 `arguments_raw` 是「模型原始调用」而不是「规范化后的 args」。
+- **结果侧**：门控 + `ok` + 模型给了 `base_expr` 的评估 **6,452 次**，其中 **6,452 次都带
+  `ablation_hint`**，**0 次**带 `ablation_check`。全语料轨迹里 `"ablation_check"` 作为 JSON 键
+  **0 行 / 0 run**；`ablation_hint` **18,757 行 / 217 run**。
+- **开关不是元凶**：`cognition_policy.ablation_check_enabled` 在 255/255 个记录它的 run 里都是 `True`。
+- **`ablation_coverage` 的 1.0 是陈旧工件**：活算路径确实在数门控评估（抽样 8 个目录活算都是
+  `0.0`，而它们的存档是 `null`/`1.0`），但读侧兜底写成
+  `round(covered / max(1, required), 4) if required else 1.0` ⇒ 「本轮一次门控评估都没发生」被印成
+  **覆盖率 100%**（纪律 218/243/248 同族）。存量那 261 个 `1.0` 全部出自这条兜底。
+
+### 三、处置（写侧 + 读侧两处）
+
+**写侧**（`interactions.py`）：`validate_interaction` 继续校验与裁剪，但**不再丢键**——
+新增 `_CONTRACT_EXPR_MAX_CHARS = 4000`，对 `base_expr` / `condition_expr` 走
+`_text(..., max_chars=4000)`，非空才写入 `normalized`。上限定 4000 而不是信号描述的 200/300：
+DSL 子表达式是多行文本（实测中位几百字符、长尾过千），按描述档裁会切出**语法不完整的片段**
+让 base-only 评估直接失败；4000 又远低于 12,000 字节的外置阈值，不会把结果推去外置文件。
+
+**读侧**（三处出口，纪律 246 要求逐个清点）：
+
+1. `run_metrics.build_metrics_snapshot` / `generate_scorecard`：`av`（`ablation_verdicts`）为空时
+   五个计数一律 `None`（原来 `.get(k, 0)` 印 0），并新增 **`cognition.ablation_source`**
+   ∈ `observed` / `not_instrumented`；`av` 非空时照旧给真实计数（含真实的 0）。
+2. `bench/extended_metrics.py`：`ablation_coverage` 在 `ablation_required_count == 0` 时改成
+   `None`（不再 1.0），并把三态母体一起给出——`ablation_required_n` / `ablation_covered_n` /
+   `ablation_hinted_n`（修前只数前两个，`hinted` 无处安放，于是「要求了但没测」永远看起来像
+   「要求了」）。
+3. `scripts/benchmark_agent_run.py`：`+{cg.get(k, 0)} 增益 / -{...} 损毁` 改成缺值印
+   **`未测量（source=…）`**，不再印 `+0 / -0`。
+
+### 四、读数变化与对账边界
+
+- **存量 306 份 scorecard 不回填**：`ablation_check` 没落进轨迹（只有 `ablation_hint`），
+  消融的增量值不可反推。存量记录继续是 `0/0/0/0/0` 与 `1.0`，**不要与修后新 run 同表**。
+- **新 run**：只要模型给了 `base_expr`，`cognition.ablation_*` 就有真实分布、
+  `process.ablation_coverage` 是真实比率；一次门控评估都没有时是 `None`（前端渲染 `—`）。
+- **行为变化的时间边界是 2026-12-10**：`bench` 的对比表/趋势表里 `cognition` 那五栏会从
+  `0` 变成 `—` 或真实值；`门控消融覆盖率` 那一栏同理。
+- 引擎、净值链、任何阈值都**未触碰** ⇒ §70.62 的四窗基线不用重跑。
+
+**纪律 249**：**规范化层只许校验与裁剪，不许丢键**——凡「把外部输入重建成固定键集」的函数，
+重建前必须列出该 dict 的**所有下游读者**（本次是 `_attach_ablation` 读
+`arguments["interaction"]["base_expr"]`），读者要的键一个都不许掉；掉一个键等于给下游
+凭空造一个假读数，而且不报错。
+**纪律 250**：**「参数里有」不等于「下游收到了」**——排查契约字段是否生效要看**结果键**普查
+（`ablation_check` 存在与否），不是看 `arguments_raw` 里有没有这个字段；本次两者正好相反
+（参数 16,584 有、结果 0 有），只看参数会得出「一切正常」的结论。
+
+**复现**：`testtmp/mi_base_expr.py`（306 份 scorecard 的 `ablation_coverage` 分布 + 门控评估里
+`base_expr` 供给率）、`testtmp/mi_abl_live.py`（活算 vs 存档覆盖率）、`testtmp/mi_abl_keys.py`
+（6,452 行的结果键普查：`ablation_hint` 6452 / `ablation_check` 0）、
+`testtmp/mi_raw_shape.py`（`arguments_raw` 是模型原始调用的判别：非规范化键与二次编码键名）。
+**回归**：`tests/test_ablation_contract_passthrough.py`（**13 项**：`validate_interaction` 保留
+`base_expr` 且长表达式不被截断、缺失时不写空键、必填字段仍会拦、`lint_expression_interaction`
+端到端带着 `base_expr` 走、`_attach_ablation` 有 `base_expr` 时落 `ablation_check`
+（`conditioning_added_value`）、无 `base_expr` 时只落 hint、模型契约 → 规范化 → 消融落地的
+整链、`cognition` 五格三态与 `ablation_source`、`ablation_coverage` 的 `None` / `0.0` / `1.0`
+三态与三个母体计数）；连同 `tests/test_run_scorecard.py` / `test_ablation_switches.py` /
+`test_prediction_reconciliation.py` / `test_agent_interactions.py` /
+`test_interaction_type_inference.py` / `test_memory_component_ablation_switches.py` /
+`test_reviewer_ablation_packet.py` / `test_bench_metric_readability.py` /
+`test_benchmark_agent_compare.py` / `test_bench_config_identity.py` 共 **225 项**全绿。
