@@ -1890,6 +1890,57 @@ def _portfolio_caliber_directions(metrics: dict[str, Any]) -> dict[str, dict[str
     return out
 
 
+def _turnover_readout(
+    metrics: dict[str, Any],
+) -> tuple[float | None, str | None, str | None, float | None, str | None]:
+    """换手两个量的「值 + 口径标签 + 标记」（缺陷 LB，§70.199）。
+
+    为什么与 `_derived("turnover", ...)` 分开：那个函数取的是**口径块**里的换手
+    （`topn_portfolio.avg_daily_side_turnover` / `engine_gate_diagnostics`），
+    语义是「该来源的组合日频/每次调仓换手」；库里 1,817 条记录的换手是**扁平键**
+    `annual_turnover` + KZ 补的 `_source=legacy_daily` + `_flag=daily_caliber`，
+    既不在任何口径块里，也没有显式年化键 ⇒ `caliber` 里换手那一格对存量是**全空**的
+    （`avg_daily_side_turnover` 块腿 0 命中）。这里按两张登记表点名取值：
+
+    ① `TURNOVER_CALIBERS`（年化，顺序即优先级）→ `annual_turnover` + 标签；
+    ② 扁平 `annual_turnover`（存量/摊平形状）→ 值照样回传，标签读 `_source`，
+       标记读 `_flag`（**不猜来源**：缺标签就回 None，纪律 204）；
+    ③ `DAILY_TURNOVER_CALIBERS` → `daily_side_turnover` + 标签；登记表第 2 行是存量键
+       `annual_turnover`，**只有带 `daily_caliber` 标记时才认**（否则单位错 244/holding_days 倍）。
+
+    默认读数一字不改：只多回传两个已经落库的量与其标签，不动任何优先级。
+    """
+    from alphaagent.factor.mining.memory.constants import (
+        DAILY_TURNOVER_CALIBERS,
+        TURNOVER_CALIBERS,
+        TURNOVER_LEGACY_DAILY_FLAG,
+    )
+
+    flag = _flat_text(metrics, "annual_turnover_flag")
+    annual: float | None = None
+    annual_src: str | None = None
+    for key, label, _note in TURNOVER_CALIBERS:
+        value = _safe_float(metrics.get(key))
+        if value is not None:
+            annual, annual_src = value, label
+            break
+    if annual is None:
+        annual = _safe_float(metrics.get("annual_turnover"))
+        if annual is not None:
+            annual_src = _flat_text(metrics, "annual_turnover_source")
+
+    daily = _safe_float(metrics.get("daily_side_turnover"))
+    daily_src = _flat_text(metrics, "daily_side_turnover_source") if daily is not None else None
+    if daily is None and annual is not None and flag == TURNOVER_LEGACY_DAILY_FLAG:
+        # 存量形状：被标成日频的 `annual_turnover` 就是日频事实（GQ 的键语义）。
+        legacy_label = next(
+            (label for key, label, _note in DAILY_TURNOVER_CALIBERS if key == "annual_turnover"),
+            None,
+        )
+        daily, daily_src = annual, annual_src or legacy_label
+    return annual, annual_src, flag, daily, daily_src
+
+
 def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
     """组合层指标单一事实源：口径登记表优先级 + 三段组合 + 换手。
 
@@ -1977,6 +2028,13 @@ def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
     drawdown, drawdown_src = _derived_labelled("drawdown", "max_drawdown", "quantile_top_group")
     overlap, overlap_src = _derived_labelled("overlap", "daily_overlap", "quantile_top_group")
     turnover, turnover_src = _derived("turnover", "quantile_top_group")
+    # 缺陷 LB（§70.199）：换手在四个消费面上此前是 0/4——DB 扁平键有（KZ 补了标签）、
+    # 排序有（`advisory` 按登记表 COALESCE）、研究总结有（读 `annual_turnover` + `_source`），
+    # **API `caliber` 面一个都没有**（只有口径块的 `avg_daily_side_turnover`，存量 0 命中）
+    # ⇒ 因子库/候选视图拿不到「组合年换手」这个量与它的「日频旧」标记。
+    annual_turnover, annual_turnover_src, annual_turnover_flag, daily_side_turnover, daily_side_src = (
+        _turnover_readout(metrics)
+    )
 
     qp = metrics.get("quantile_portfolio") if isinstance(metrics.get("quantile_portfolio"), dict) else {}
     portfolio_by_segment = metrics.get("portfolio_by_segment") if isinstance(metrics.get("portfolio_by_segment"), dict) else None
@@ -2011,6 +2069,15 @@ def _portfolio_view(metrics: dict[str, Any]) -> dict[str, Any]:
         "daily_overlap_source": overlap_src,
         "avg_daily_side_turnover": turnover,
         "avg_daily_side_turnover_source": turnover_src,
+        # 缺陷 LB（§70.199）：换手两个规范量 + 标签 + 「日频旧」标记。`avg_daily_side_turnover`
+        # 保留原义（**该口径块**的换手），这两个是库里摊平的那一对（存量 1,817 条全是
+        # `legacy_daily` + `daily_caliber`）。前端 `metricCaliber(metrics,'annual_turnover')`
+        # 因此对存量记录第一次能读出「值 + 标签 + suspect」三件套。
+        "annual_turnover": annual_turnover,
+        "annual_turnover_source": annual_turnover_src,
+        "annual_turnover_flag": annual_turnover_flag,
+        "daily_side_turnover": daily_side_turnover,
+        "daily_side_turnover_source": daily_side_src,
         # 全部口径的原始读数：页面上要「两个数一起看」时有据可查，不必再回 registry 翻
         "portfolio_calibers": {
             label: dict(block) for label, block in blocks.items()

@@ -30,6 +30,7 @@ from .constants import (
     RETURN_DIRECTION_SOURCE_KEY,
     TRADING_DAYS_PER_YEAR,
     TURNOVER_CALIBERS,
+    TURNOVER_LEGACY_DAILY_FLAG,
 )
 from .diagnostics import _failure_code, _now, _safe_float
 from .expressions import (
@@ -168,7 +169,7 @@ def _annual_turnover_from_rebalance(rebalance_side: Any, holding_days: Any) -> f
 
 
 def annotate_metric_calibers(metrics: dict[str, Any] | None) -> dict[str, Any]:
-    """读侧补齐「年化超额 / 年化收益」的规范键与来源标签（缺陷 GO，docs §70.116）。
+    """读侧补齐「年化超额 / 年化收益 / 两个换手」的规范键与来源标签（缺陷 GO/LB，§70.116/§70.199）。
 
     写侧从缺陷 DH 起就给规范键补 `*_source`，但**存量记录没有**：实测
     `artifacts/alphaagent/research_memory.db` 68,584 行里规范键 1,817 条、
@@ -207,6 +208,31 @@ def annotate_metric_calibers(metrics: dict[str, Any] | None) -> dict[str, Any]:
         value = out.get(canonical)
         if value is not None and abs(float(value)) > METRIC_SANITY_ABS_MAX:
             out.setdefault(f"{canonical}_flag", "outlier")
+    # 缺陷 LB（§70.199）：换手两张登记表此前**一张都没接**。服务的排序表达式
+    # （`advisory._RECENT_SORT_EXPRS`）按 `TURNOVER_CALIBERS` / `DAILY_TURNOVER_CALIBERS`
+    # 逐键 COALESCE，而研究总结的单元格只读规范键 `annual_turnover` / `daily_side_turnover`
+    # ⇒ 只要某条记录带显式键而规范键为空（`_flatten` 之外的写入路径、或将来新增的腿），
+    # 就会出现「按这一列排序把它排上去了，格子里却是空的」。这里按登记表补齐，
+    # 与排序同一张表、同一行序。
+    # 日频那一列**必须带标记守卫**：`DAILY_TURNOVER_CALIBERS` 的第 2 行是存量键
+    # `annual_turnover`（名字叫年、值是日），只有写了 `daily_caliber` 标记才说明它真是日频值；
+    # 无标记的年化值回落到日频列 = 单位错 244/holding_days 倍（约 49 倍），这是 GQ 的反面。
+    turnover_legacy = out.get("annual_turnover_flag") == TURNOVER_LEGACY_DAILY_FLAG
+    for canonical, table in (
+        ("annual_turnover", TURNOVER_CALIBERS),
+        ("daily_side_turnover", DAILY_TURNOVER_CALIBERS),
+    ):
+        if out.get(canonical) is not None:
+            continue
+        for key, label, _note in table:
+            if canonical == "daily_side_turnover" and key == "annual_turnover" and not turnover_legacy:
+                continue
+            value = out.get(key)
+            if value is None:
+                continue
+            out[canonical] = value
+            out[f"{canonical}_source"] = label
+            break
     return out
 
 
@@ -1232,7 +1258,7 @@ class SchemaMixin:
                 source = legacy_label
                 flat["annual_turnover_source"] = source
             if source == legacy_label:
-                flat["annual_turnover_flag"] = "daily_caliber"
+                flat["annual_turnover_flag"] = TURNOVER_LEGACY_DAILY_FLAG
                 if _is_missing(flat.get("daily_side_turnover")):
                     flat["daily_side_turnover"] = flat["annual_turnover"]
                 if "annual_turnover" not in _LOGGED_TURNOVER_LEGACY:

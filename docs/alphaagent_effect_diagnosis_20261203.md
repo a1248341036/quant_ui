@@ -28567,3 +28567,64 @@ DB 扁平键 / API 视图字段（`caliber`）/ 前端表格渲染 / 导出列�
 
 回归 `tests/test_derived_caliber_read_faces.py`（9 项：结构锁 ／ 优先级 ／ 组内无日重叠 ／
 0.0 是有效读数 ／ 扁平形状取值取值+标签 ／ 扁平无标签不猜 ／ 表格角标 ／ CSV 四列）。
+
+## 70.199 换手两个量：四张登记表有两张「一张都没接」（缺陷 LB，2026-12-09 已修）
+
+### 一、现象：换手是**半交付**，而且半在最危险的那一半
+
+GQ（§70.119）把换手拆成「年化规范键 + 日频旧键」两套登记表（`TURNOVER_CALIBERS` /
+`DAILY_TURNOVER_CALIBERS`），KZ（§70.197）给存量 1,817 条补了
+`annual_turnover_source=legacy_daily` + `annual_turnover_flag=daily_caliber`，
+LA（§70.198）补了四个派生列。**换手自己仍然是四缺三**（68,584 行库实测）：
+
+| 消费面 | 状态 |
+|---|---|
+| DB 扁平键 | ✅ `annual_turnover` + `_source` + `_flag` 各 1,817 条、`daily_side_turnover` 1,817 |
+| 服务端排序 | ✅ `advisory._RECENT_SORT_EXPRS` 按两张登记表 COALESCE |
+| 研究总结列 | ✅ 读 `annual_turnover` + `_source` + `_flag`（KZ 之后能标「日频旧」） |
+| **API `caliber`** | ❌ 只有口径块的 `avg_daily_side_turnover` —— 库内**嵌套 `quantile_portfolio` 换手 0 条**、`annual_turnover_quantile_top_group` **0 条** ⇒ 这一格对 1,817 条存量**全空** |
+| **记忆层读侧标注** | ❌ `annotate_metric_calibers` 只循环超额 / 年化两张表，**换手两张表一张没接** |
+| **因子库展示 / 导出** | ❌ 「日单边换手」只读 `portfolio_by_segment.avg_daily_side_turnover`，该键在库内**0 条**有值 ⇒ 这一行对全部存量永久空白 |
+
+这不是洁癖：**排序按登记表 COALESCE、显示只读规范键**。只要某条记录带显式键
+（如 `annual_turnover_quantile_top_group`）而规范键为空，就会出现「按这一列排序把它排上去了、
+格子里却是空的」——排序与显示两套口径（纪律 91/198/205 的同一族病）。
+
+### 二、处置：把两张表接进两个读侧，并把「日频旧」标记带上
+
+- `constants.py` 新增 `TURNOVER_LEGACY_DAILY_FLAG = "daily_caliber"`：写侧（`_flatten`）、
+  回填（`backfill_turnover_caliber`）、读侧（`annotate_metric_calibers` / 后端 `caliber`）
+  三处必须同一个字面量，否则前端按标记判定的「日频旧」角标会漏。
+- `annotate_metric_calibers`（记忆层读侧）新增换手块：按 `TURNOVER_CALIBERS` 取年化规范键、
+  按 `DAILY_TURNOVER_CALIBERS` 取日频规范键，**已存在的不覆盖**（`continue`），
+  标签跟着**值的真实来源**走；日频表第 2 行是存量键 `annual_turnover`，
+  **只有带 `daily_caliber` 标记时才认**（否则单位错 `244/holding_days` ≈ 49 倍）。
+- `_portfolio_view`（API 读侧）新增 `_turnover_readout`：①登记表点名取显式年化键 →
+  ②扁平 `annual_turnover` + `_source`（缺标签留 None，不猜）→ ③扁平 `daily_side_turnover`，
+  否则若带 `daily_caliber` 标记则复用年化那一对（GQ 的键语义：被标成日频的
+  `annual_turnover` **就是**日频事实）。`caliber` 新增五个键
+  （`annual_turnover` / `_source` / `_flag`、`daily_side_turnover` / `_source`），
+  **`avg_daily_side_turnover` 保留原义**（该口径块的换手），不被扁平那一对顶掉。
+- 前端两个读面：因子库说明行补「组合年换手 + 标签」，存量值明确写
+  「日频旧值：键名说年、值是日，不可按年读」；CSV 补「组合年换手」「换手口径」两列
+  （`daily_caliber` 时导出的不是 `legacy_daily` 角标而是「日频旧(不可按年读)」整句
+  ——CSV 里没有悬停可看）。
+
+**默认读数一字未改**（只把已在库里的两个量与其标签暴露出来，挑选顺序与阈值零改动）
+⇒ §70.62 四窗基线不用重跑；存量标签不可回填（同 KZ 边界）。**唯一新增风险是「日频值被当年值读」**
+——所以单位守卫写成两处（读侧 `_turnover_readout` 与标注侧 `annotate_metric_calibers`），
+并用单测把「无 `daily_caliber` 标记 ⇒ 日频列留空」钉死。
+
+### 三、纪律
+
+**纪律 206**：同一个量有两张（或更多）登记表时，**「写侧接了一张」等于接了一张**——
+GQ 把换手拆表、KZ 补标签、LA 补派生列，三轮都在换手身边作业，`caliber` 与
+`annotate_metric_calibers` 里却始终只有超额 / 年化那两张表在循环。
+**清点方式**：`constants.py` 里 `grep '^[A-Z_]*CALIBERS'` 数出登记表总数，
+然后逐张问「这张表在 `caliber` 里有没有循环」——按缺陷记忆清点必漏（纪律 196 的同一坑）。
+
+回归 `tests/test_turnover_read_faces.py`（15 项：caliber 结构锁 / `avg_daily_side_turnover`
+不被顶掉 / 存量值+标签+标记 / 存量补日频列 / **显式年化值不许落到日频列** /
+**无标记不许落到日频列** / 显式登记表键优先 / 0.0 是有效读数 / 标注面补规范键 /
+标注面保留 `legacy_daily` 标签 / 标注面同一条单位守卫 / 标注面不覆盖已有日频值 /
+缺失就留缺失 / 因子库说明 / 因子库 CSV 两列）。

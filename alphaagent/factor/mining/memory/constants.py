@@ -241,6 +241,10 @@ LEGACY_TURNOVER_BACKFILL_KEY = "turnover_caliber_backfill_v1"
 # 安全阀：日频单边换手 20 倍/年已是极端（存量实测最大 1.796），超过它更像年化值 ⇒
 # 这种记录跳过不猜（宁可留空标签，也不要给错标签——纪律⑨/纪律 89）。
 LEGACY_DAILY_TURNOVER_CEILING = 20.0
+# 「这个 annual_turnover 其实是日频值」的标记键值，写侧（`_flatten`）、回填
+# （`backfill_turnover_caliber`）、读侧（`annotate_metric_calibers` / 后端 `caliber`）
+# 三处必须同一个字面量，否则前端按标记判定的「日频旧」角标会漏（缺陷 LB，§70.199）。
+TURNOVER_LEGACY_DAILY_FLAG = "daily_caliber"
 
 # 交易日/年：与 `core/metrics.py::periods_per_year` 默认值同源（不是日历天 365）。
 # 用来把「每次调仓单边换手」折算成年换手：× 244 / holding_days。

@@ -322,7 +322,19 @@ export default {
         hold = (String(d.label_col || '').match(/\d+/) || ['1'])[0]
       }
       const base = `多头组合：Q10 分组、无成本、持有 ${hold} 天；引擎净值为含成本调仓回测`
-      return pbs ? base : base + '（该因子早于三段组合指标入库，组合收益行不可用，IC 行完整）'
+      // 缺陷 LB（§70.199）：换手这一格在因子库此前只读 `portfolio_by_segment.avg_daily_side_turnover`，
+      // 而该键在库内 **0 条**记录里有值 ⇒ 「日单边换手」永远空着。后端 `caliber` 现在回传
+      // 摊平的 `annual_turnover` + 标签 + `daily_caliber` 标记，这里把「组合年换手」补一行文字，
+      // 存量值明确写「日频旧值，不可按年读」（GQ/KZ 的语义，差 ≈244/持有天数 倍）。
+      const turn = metricCaliber(d.metrics, 'annual_turnover')
+      const legacy = d.metrics && d.metrics.annual_turnover_flag === 'daily_caliber'
+      const turnClause = turn
+        ? `；组合年换手 ${turn.value.toFixed(4)} 单边/年` +
+          (legacy ? '（存量日频旧值：键名说年、值是日，不可按年读）'
+                  : (turn.short ? `（口径 ${turn.short}）` : '（来源未登记）'))
+        : ''
+      const note = pbs ? base : base + '（该因子早于三段组合指标入库，组合收益行不可用，IC 行完整）'
+      return note + turnClause
     },
     libTitle() {
       return this.lib.library === 'production' ? '正式库' : this.lib.library === 'removed' ? '已删除库' : '候选库'
@@ -482,7 +494,7 @@ export default {
       }
       const cols = ['加入时间', 'factor_id', '中台ID', '名称', '数据面', '融合', '调仓频率', '研究档位', '准入状态', '审查判定',
                     'Train IC', 'Val IC', '盲测 IC', '盲测保留', '全区间 IC', 'ICIR', 'RankIC', 'Coverage',
-                    '组合年化', '组合年化口径', '组合年化方向', '超额年化', '超额年化口径', '超额方向', '夏普', 'val保留比', 'val多头超额',
+                    '组合年化', '组合年化口径', '组合年化方向', '超额年化', '超额年化口径', '超额方向', '夏普', '组合年换手', '换手口径', 'val保留比', 'val多头超额',
                     'Label', 'Expr']
       const num = v => (v === null || v === undefined || Number.isNaN(Number(v))) ? '' : Number(v)
       const data = rows.map(f => [
@@ -502,6 +514,12 @@ export default {
         // 「+12% 是 Q10 多头还是 Q1 反向」在 CSV 里同样不可分辨。
         f.metrics?.annualized_excess_return_direction_source || '',
         num(f.sharpe),
+        // 缺陷 LB（§70.199）：换手值与口径一起导出。「日频旧」必须写成可见文字，
+        // 否则 CSV 里那个 0.33 会被当成「年换手 0.33 倍」（真实 46 倍/年，差 ≈244/持有天数）。
+        num(f.metrics?.annual_turnover),
+        f.metrics?.annual_turnover_flag === 'daily_caliber'
+          ? '日频旧(不可按年读)'
+          : caliberShort(f.metrics?.annual_turnover_source),
         num(f.val_ic_retention), num(f.val_long_excess),
         f.label_col || '', f.expr || '',
       ])
