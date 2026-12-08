@@ -330,6 +330,7 @@ def compute_extended_metrics(
 
     ablation_required_count = 0
     ablation_covered_count = 0
+    ablation_hinted_count = 0
 
     attempt_gaps: list[float] = []
     eval_wall_times: list[float] = []
@@ -557,12 +558,19 @@ def compute_extended_metrics(
                     if has_dead_end:
                         dead_end_fingerprints.add(fp)
 
-                    # 消融检查覆盖
+                    # 消融检查覆盖（缺陷 MI / §70.219）
+                    # 三档必须分开记（纪律 221/246）：①门控评估**被要求**消融；
+                    # ②真的拿到了 `verdict`；③只拿到 `ablation_hint`（契约没给
+                    # base_expr，降级分支）。修前只数①②，而①在全语料里从未转成②
+                    # ⇒ `ablation_coverage` 活算恒 0.0，存量 scorecard 印的是
+                    # `if req else 1.0` 那条兜底的 1.0（「覆盖 100%」）。
                     has_gated_op = any(op.upper() in ("GATED_SIGNAL", "IF_THEN_ELSE", "PIECEWISE_STATE", "CS_GROUP_RANK") for op in ops)
                     if has_gated_op:
                         ablation_required_count += 1
                         if isinstance(res.get("ablation_check"), dict) and res.get("ablation_check", {}).get("verdict"):
                             ablation_covered_count += 1
+                        elif res.get("ablation_hint"):
+                            ablation_hinted_count += 1
 
                     # 过程状态
                     s_stage = res.get("screen_stage")
@@ -905,7 +913,13 @@ def compute_extended_metrics(
     pred_coverage = round(preds_count / total_evals, 4)
 
     post_violation_rate = round(post_contradiction_violations / max(1, contradicted_eval_count), 4) if contradicted_eval_count else 0.0
-    ablation_cov = round(ablation_covered_count / max(1, ablation_required_count), 4) if ablation_required_count else 1.0
+    # 缺陷 MI / §70.219：`if ablation_required_count else 1.0` 会把「一次门控评估都没
+    # 发生」印成「消融覆盖 100%」（纪律 218/243/248 同族）。没发生就 `None`，
+    # 母体与来源一起给出去，让「没要求」「要求了但没测」「要求了且测了」三态可分辨。
+    ablation_cov = (
+        round(ablation_covered_count / ablation_required_count, 4)
+        if ablation_required_count else None
+    )
 
     advisory_follow = round(1.0 - (repeated_after_dead_end / max(1, dead_end_advisory_count)), 4) if dead_end_advisory_count else 1.0
 
@@ -920,6 +934,11 @@ def compute_extended_metrics(
         "prediction_coverage": pred_coverage,
         "post_contradiction_violation_rate": post_violation_rate,
         "ablation_coverage": ablation_cov,
+        # 母体与来源随读数走（纪律 221/222）：单看一个比率无法分辨
+        # 「没发生门控评估」与「发生了但一次没测」。
+        "ablation_required_n": ablation_required_count,
+        "ablation_covered_n": ablation_covered_count,
+        "ablation_hinted_n": ablation_hinted_count,
         "advisory_follow_rate": advisory_follow,
         # 缺陷 MH / §70.218：`tool_error_rate` 在 `METRIC_SPECS` 里是**可判定**栏
         # （`det: True`，参与变好/变坏计数），而 scorecard 里从来没人写过这个键——

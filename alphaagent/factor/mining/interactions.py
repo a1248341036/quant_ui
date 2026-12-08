@@ -6,6 +6,11 @@ import json
 import re
 from typing import Any
 
+# 契约里 DSL 子表达式的长度上限（缺陷 MI / §70.219）：`base_expr` / `condition_expr`
+# 是完整的多行 DSL 片段，200/300 那档（信号描述用）会把长表达式截断成不可解析的残片，
+# 但也不能无上限（外置化阈值 12,000 字节以内，单条表达式远小于此）。
+_CONTRACT_EXPR_MAX_CHARS = 4000
+
 
 INTERACTION_TYPES = {
     "soft_gate": {"SOFT_GATE"},
@@ -162,6 +167,18 @@ def validate_interaction(
     for key in ("parent_hypothesis_id", "notes"):
         if value.get(key):
             normalized[key] = _text(value[key], max_chars=300)
+    # 缺陷 MI / §70.219：契约里与「消融」相关的两个 DSL 字段曾被规范化**丢掉**。
+    # 调用链：agentscope_tools 用本函数的返回值覆盖 `args["interaction"]`
+    # （`args["interaction"] = contract`），`_dispatch._attach_ablation` 再从
+    # `arguments["interaction"]["base_expr"]` 取基信号 ⇒ 校验器一丢弃，自动消融
+    # 就永远走「未传 base_expr」的降级分支：全语料 9,291 次门控评估里 6,452 次
+    # 确实带了 `interaction.base_expr`，而带 `ablation_check` 的结果 0 条。
+    # 契约字段的规范化只许「校验 + 截断」，不许「丢弃」——白名单收口必须包含
+    # 每一个已有下游消费者的键。
+    for key in ("base_expr", "condition_expr"):
+        text = _text(value.get(key), max_chars=_CONTRACT_EXPR_MAX_CHARS)
+        if text:
+            normalized[key] = text
     return normalized, None
 
 

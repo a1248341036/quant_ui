@@ -100,7 +100,17 @@ def print_scorecard(sc: dict[str, Any]) -> None:
     p_ratio = cg.get("confirmed_ratio_pct")
     ratio_str = f"{p_ratio:.1f}%" if p_ratio is not None else "N/A"
     print(f"  - 预测对账证实率:    {ratio_str} ({p_conf} 证实 / {p_contra} 证伪 / {cg.get('prediction_partial', 0)} 部分吻合)")
-    print(f"  - 消融复合算子增益:  +{cg.get('ablation_added_value', 0)} 增益 / -{cg.get('ablation_destroyed_value', 0)} 损毁 / {cg.get('ablation_flipped_signal', 0)} 信号反转")
+    # 缺陷 MI / §70.219：`cg.get(..., 0)` 会把「消融一次都没跑过」印成「+0 增益 / 0 损毁」。
+    # 缺值印 `未测量`，与「测过且为 0」分开（纪律 221/243）。
+    _abl_src = cg.get("ablation_source")
+    if cg.get("ablation_added_value") is None:
+        print(f"  - 消融复合算子增益:  未测量（source={_abl_src or 'unknown'}）")
+    else:
+        print(
+            f"  - 消融复合算子增益:  +{cg.get('ablation_added_value')} 增益 / "
+            f"-{cg.get('ablation_destroyed_value')} 损毁 / {cg.get('ablation_flipped_signal')} 信号反转"
+        )
+
     print(f"  - 撞已知死路率:      {_pct_of(cg, 'dup_dead_end_rate')}")
 
     if gf:

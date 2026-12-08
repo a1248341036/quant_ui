@@ -452,11 +452,12 @@ def build_metrics_snapshot(state: dict[str, Any]) -> dict[str, Any]:
         "prediction_contradicted": contra,
         "prediction_partial": pv.get("partial", 0),
         "prediction_confirmed_ratio": conf_ratio,
-        "ablation_added_value": av.get("conditioning_added_value", 0),
-        "ablation_destroyed_value": av.get("conditioning_destroyed_value", 0),
-        "ablation_flipped_signal": av.get("conditioning_flipped_signal", 0),
-        "ablation_neutral": av.get("neutral", 0),
-        "ablation_unverifiable": av.get("unverifiable", 0),
+        "ablation_added_value": av.get("conditioning_added_value", 0) if av else None,
+        "ablation_destroyed_value": av.get("conditioning_destroyed_value", 0) if av else None,
+        "ablation_flipped_signal": av.get("conditioning_flipped_signal", 0) if av else None,
+        "ablation_neutral": av.get("neutral", 0) if av else None,
+        "ablation_unverifiable": av.get("unverifiable", 0) if av else None,
+        "ablation_source": "observed" if av else "not_instrumented",
         "near_miss_count": state.get("near_miss_count", 0),
     }
 
@@ -589,11 +590,17 @@ def generate_scorecard(
             "prediction_partial": pv.get("partial", 0),
             "prediction_unverifiable": pv.get("unverifiable", 0),
             "confirmed_ratio_pct": conf_ratio_pct,
-            "ablation_added_value": av.get("conditioning_added_value", 0),
-            "ablation_destroyed_value": av.get("conditioning_destroyed_value", 0),
-            "ablation_flipped_signal": av.get("conditioning_flipped_signal", 0),
-            "ablation_neutral": av.get("neutral", 0),
-            "ablation_unverifiable": av.get("unverifiable", 0),
+            "ablation_added_value": av.get("conditioning_added_value", 0) if av else None,
+            "ablation_destroyed_value": av.get("conditioning_destroyed_value", 0) if av else None,
+            "ablation_flipped_signal": av.get("conditioning_flipped_signal", 0) if av else None,
+            "ablation_neutral": av.get("neutral", 0) if av else None,
+            "ablation_unverifiable": av.get("unverifiable", 0) if av else None,
+            # 缺陷 MI / §70.219：`av` 为空曾是「一次消融都没跑过」，却被写成**五个 0.0**
+            # ⇒ 报表读成「消融了 0 次、没有一次有增量」，而真相是「这个维度从未被测量」。
+            # 全语料 306 份 scorecard 五个计数全 0，而 `ablation_check` 键在全语料里
+            # **0 条**（生产者根本没落地，见 `interactions.validate_interaction` 的修复）。
+            # 缺值必须与「测过且为 0」分开（纪律 221/243/246/248）。
+            "ablation_source": "observed" if av else "not_instrumented",
             # 缺陷 MH / §70.218：这里原来是 `m.get(...) or 0.0` ⇒ 「没算过」被印成
             # 「撞死路率 0.0」（纪律 218）。缺值原样透传，前端/报表按 None 渲染 `—`。
             "dup_dead_end_rate": m.get("dup_dead_end_rate"),
