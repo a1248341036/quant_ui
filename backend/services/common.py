@@ -25,9 +25,10 @@ from core.data import (data_status, load_etf, load_etf_panel, load_fund,
 from core.run_log import finish_run, start_run
 from core.updater import refresh_all
 from core.store import (ALL_A_UNIVERSE, DATA_DIR, ETF_FILE, ETF_PANEL_FILE,
-                        FUND_FILE, FUND_NAV_FILE, FUND_PANEL_FILE, INDEX_FILE,
-                        MAINBOARD_UNIVERSE, PANEL_FILE, TECH_FILE, UNIVERSE_FILE,
-                        WIDE_UNIVERSE, normalize_universe)
+                        ETF_UNIVERSE, FUND_FILE, FUND_NAV_FILE, FUND_PANEL_FILE,
+                        FUND_UNIVERSE, INDEX_FILE, MAINBOARD_UNIVERSE,
+                        PANEL_FILE, TECH_FILE, TECH_UNIVERSE, UNIVERSE_FILE,
+                        WIDE_UNIVERSE, is_known_universe, normalize_universe)
 
 
 DATA_CACHE: dict[tuple, dict] = {}
@@ -258,9 +259,9 @@ def build_codes(universe: str, exclude_kechuang: bool,
     """
     universe = normalize_universe(universe)
     all_a = False
-    if universe == "科技TMT":
+    if universe == TECH_UNIVERSE:
         codes = set(load_tech()["code"])
-    elif universe == "ETF":
+    elif universe == ETF_UNIVERSE:
         etf = load_etf()
         from core.data import load_etf_panel_codes
         etf_panel_codes = load_etf_panel_codes()
@@ -268,7 +269,7 @@ def build_codes(universe: str, exclude_kechuang: bool,
             return []
         codes = set(etf["code"]) & etf_panel_codes
         return sorted(codes)  # ETF 无科创/主板之分，跳过剔除
-    elif universe == "场外基金":
+    elif universe == FUND_UNIVERSE:
         fund = load_fund()
         from core.data import load_fund_nav_codes
         fund_nav_codes = load_fund_nav_codes()
@@ -281,9 +282,11 @@ def build_codes(universe: str, exclude_kechuang: bool,
         codes = set()
         all_a = True
     else:
-        if universe != WIDE_UNIVERSE:
+        # 走到这里只可能是宽基或**未知池名**。`is_known_universe` 与实现分支同源
+        # （缺陷 JN/§70.169）：新增池名忘了加分支时，这里会立刻告警而不是静默回退。
+        if not is_known_universe(universe):
             print(f"警告: 未知股票池 {universe!r} ⇒ 回退宽基池 {WIDE_UNIVERSE}"
-                  "（1800 只指数成分，缺陷 JM）", file=sys.stderr)
+                  f"（{WIDE_UNIVERSE} 的指数成分，缺陷 JM）", file=sys.stderr)
         codes = set(load_universe()["code"])
     if panel is not None:
         panel_codes = set(panel["code"].unique())

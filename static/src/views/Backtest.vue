@@ -11,7 +11,7 @@
       <div class="form-section">
         <div class="form-section-title">标的与策略</div>
         <div class="form-grid">
-          <label class="field"><span>股票池</span><select v-model="bt.universe"><option>科技TMT</option><option>沪深300+中证500+中证1000</option><option>ETF</option><option>场外基金</option></select></label>
+          <label class="field"><span>股票池</span><select v-model="bt.universe"><option>科技TMT</option><option>全A主板</option><option>全部A股</option><option>沪深300+中证500+中证1000</option><option>ETF</option><option>场外基金</option></select></label>
           <label class="field wide" v-if="!bt.useAlphaFactor"><span>策略</span><strategy-select v-model="bt.strategy" :strategies="store.strategies" placeholder="选择策略"></strategy-select></label>
           <label class="field wide" v-if="bt.useAlphaFactor"><span>AlphaAgent 因子</span>
             <select v-model="bt.alphaFactorId" @change="onAlphaFactorChange">

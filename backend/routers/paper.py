@@ -13,7 +13,7 @@ from backend import services
 from core.data import load_etf_panel
 from core import paper as paper_core
 from core.strategy_pool import resolve_strategy as resolve_pool_strategy
-from core.store import MAINBOARD_UNIVERSE
+from core.store import MAINBOARD_UNIVERSE, TECH_UNIVERSE
 from core import trading_config
 
 
@@ -21,7 +21,7 @@ router = APIRouter()
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 LABS_DIR = PROJECT_ROOT / "labs"
 EVENT_MODULES_DIR = PROJECT_ROOT / "strategies" / "event"
-JQ_UNIVERSE = "全A主板"
+JQ_UNIVERSE = MAINBOARD_UNIVERSE  # 值即「全A主板」，单一真源在 core.store（缺陷 JM/JN）
 _jq_codes_cache: list[str] | None = None
 
 
@@ -61,7 +61,7 @@ class AccountRequest(BaseModel):
     strategy_type: str = "factor"
     module: str | None = None
     event_strategy: str | None = None
-    universe: str = "科技TMT"
+    universe: str = TECH_UNIVERSE
     capital: float = trading_config.CAPITAL
     top_n: int = 3
     freq: str = "monthly"
@@ -100,7 +100,7 @@ class RunRequest(BaseModel):
 
 def _stock_codes_by_universe() -> dict[str, list[str]]:
     out = {
-        "科技TMT": services.build_codes("科技TMT", True),
+        TECH_UNIVERSE: services.build_codes(TECH_UNIVERSE, True),
         "沪深300+中证500+中证1000": services.build_codes("沪深300+中证500+中证1000", True),
     }
     try:
@@ -127,7 +127,7 @@ def _panel_for_account(account_id: int) -> pd.DataFrame:
         return load_etf_panel(start=start, end=end_ts.date().isoformat())
     if acc and acc.get("universe") == JQ_UNIVERSE:
         return _jq_panel()
-    universe = (acc or {}).get("universe", "科技TMT")
+    universe = (acc or {}).get("universe", TECH_UNIVERSE)
     codes = services.build_codes(universe, True)
     return _stock_panel(codes)
 

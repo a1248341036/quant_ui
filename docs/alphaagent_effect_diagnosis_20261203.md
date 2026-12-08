@@ -25797,3 +25797,115 @@ A/B 两臂**逐位相同**。取证方式相应地换成「身份 + 覆盖 + 名
   被多个名字共用时，读数主语会被静默换掉，而所有下游都以为自己在看另一个池；
   **81** 同一份池定义只能有一个真源——两份实现当前逐位相同不是「没问题」，而是
   「下次只改一份」的定时炸弹（本次 `paper` 那份已删）。
+
+## §70.169 池名的真源在后端，下拉框各自手写：页面根本选不到全A口径（缺陷 JN）
+
+§70.168 把后端的「名字 → 代码集合」修成了显式分支，但**名字是谁送进来的**那一半没动。
+本节把那一半收口：前端每个页面的股票池下拉都是手写字面量，与 `build_codes` 的实现分支
+从来没有对账机制。
+
+### 一、盘面：五份手写清单，三种口径
+
+修前实测（`static/src/` grep `universe` 命中的 `<option>`）：
+
+| 页面 | 下拉里的池名 | 能选全A吗 |
+|---|---|---|
+| `views/Backtest.vue`（主回测页） | 科技TMT / 宽基 / ETF / 场外基金 | **不能** |
+| `views/Dashboard.vue`（信号 + 对比，两处） | 同上 | **不能** |
+| `views/Composite.vue` | 同上 | **不能** |
+| `views/Paper.vue`（模拟盘建户） | 科技TMT / 宽基 / **全A主板** / ETF / 场外基金 | 只有主板 |
+| `components/alphaagent/FactorBacktestDialog.vue` | **全部股票**（旧名） / 科技TMT / 宽基 | 靠旧名 |
+
+也就是说：**生产推分与交付门禁跑的是全A主板（名单链路）和全A（门禁），而主回测页只能
+选 1800 只宽基**。页面上看到的净值、名单与「页面 = 生产」这个断言之间，主语从一开始就
+不是一个池——这是 §70.19（口径分叉）在 UI 层的同族形态，只是分叉点落在了一个
+`<option>` 字面量上，代码评审永远看不到它。
+
+### 二、为什么是缺陷
+
+1. **UI 是「名字 → 口径」的第二份真源**，而它没有任何测试覆盖。后端加了新分支，
+   下拉框不会自动出现；下拉框写了后端没有的名字，`build_codes` 的 `else` 静默回退
+   （§70.168 的 1800 只）。两侧都能单独漂移，且漂移后**读数看起来完全正常**。
+2. **能力缺口被记成研究结论**：用户想在页面上复现「全A + close ≤ 10 元」的名单，
+   下拉框没有这个选项，只能选宽基，于是「页面复现不出来」被读成「模型有问题」。
+3. **同池选项仍然存在**：修完 §70.168 后 `exclude_kechuang=True`（页面/门禁默认）时
+   「全部A股」与「全A主板」解析到**完全相同**的 3212 只（全A剔掉科创/创业就只剩主板）。
+   这不是又一个 bug，而是「同一套代码在两个开关下有同一个像」——但它必须**被说出来**，
+   否则用户以为换了个池（和 §70.168 的形态一模一样）。
+
+### 三、修复：后端出真源，前端只消费
+
+`core/store.py` 成为池名的单一真源（就在原常量旁边）：
+
+```python
+STOCK_UNIVERSE_CHOICES = (TECH_UNIVERSE, MAINBOARD_UNIVERSE,
+                          ALL_A_UNIVERSE, WIDE_UNIVERSE)
+FUND_UNIVERSE_CHOICES  = (ETF_UNIVERSE, FUND_UNIVERSE)
+UNIVERSE_CHOICES       = STOCK_UNIVERSE_CHOICES + FUND_UNIVERSE_CHOICES
+KNOWN_UNIVERSES        = frozenset(UNIVERSE_CHOICES)
+DEFAULT_UNIVERSE       = TECH_UNIVERSE      # 页面默认池（89 只，快）
+def is_known_universe(name) -> bool: ...    # 归一化后判在不在真源里
+```
+
+四条配套：
+
+1. **`build_codes` 的分支改用常量**，`else` 的告警条件从「不等于宽基名」改成
+   `not is_known_universe(universe)`——**告警条件与实现分支同源**（纪律 80 的第二次命中：
+   上一版把「已知宽基名」当特例白名单，真源一加名字就会开始对合法池名报警）。
+2. **新增 `GET /api/backtest/universes`**，返回 `{name, asset_type, known, n_codes, same_as}`
+   ＋ `exclude_kechuang` / `default`。`n_codes` 是**算出来的**不是写死的（池规模随板块开关
+   与数据更新变化），`same_as` 把「两个名字一个池」显式标出（纪律 83）。
+   实测（当前环境）：
+
+   | 池名 | `exclude_kechuang=True` | `=False` |
+   |---|---|---|
+   | 科技TMT | 89 | 89 |
+   | 全A主板 | 3212 | 3212 |
+   | 全部A股 | 3212（`same_as: 全A主板`） | 5249 |
+   | 沪深300+中证500+中证1000 | 1249 | 1800 |
+   | ETF | 1621 | 1621 |
+   | 场外基金 | 11822 | 11822 |
+
+3. **五个页面补齐并统一**：主回测页/仪表盘（两处）/组合页/持仓页都补 `全A主板` 与
+   `全部A股`；因子实验室的 `全部股票` 改 `全部A股`（默认值同改，语义不变，只改名）。
+4. **遗留字面量收口**：`paper.JQ_UNIVERSE`（原裸 `"全A主板"`）、`paper` 的账户默认池、
+   `core/paper/account.create_account` 默认池、`BacktestRequest` / `CompareRequest` /
+   `SweepRequest` / 信号接口 / `paper` 建户请求 / 因子实验室请求模型的 `universe` 默认值
+   全部改取 `core.store` 常量。
+
+### 四、守卫
+
+`tests/test_universe_choices_ui.py`（14 项）：
+
+- **真源闭合**：`STOCK_UNIVERSE_CHOICES` 里每个名字跑 `build_codes` 都不许打出
+  `未知股票池`（谁加了名字却忘了加分支，这里立刻红）；
+- **反向**：`乱写的池名XYZ` 必须告警（否则上一条可能是空转）；
+- **UI ⊆ 后端**：扫所有 `.vue` 里含 `universe` 的 `<option>`，主名必须
+  `is_known_universe`（这条就是「第二份真源」的对账钉子）；
+- **能力**：四个主页面都必须同时提供 `全部A股` 与 `全A主板`；
+- **旧名退役**：因子实验室不许再出现 `value="全部股票"`，默认值必须是 `全部A股`；
+- **`same_as` 语义**：桩掉 `build_codes` 让四个池返回同一集合 ⇒ 第一个无 `same_as`、
+  其余三个指向第一个；四个池不同集合 ⇒ 全无 `same_as`；
+- **降级**：`build_codes` 抛错时 `n_codes=None` + `error`，不让整张下拉框挂掉；
+- **同源**：`paper.JQ_UNIVERSE == MAINBOARD_UNIVERSE`；请求模型默认值 == `store` 常量。
+
+相邻套件回归：`test_build_codes_universe` / `test_backtest_router_knobs` /
+`test_compare_router_knobs` / `test_walkforward_knobs` / `test_selection_industry_cap` /
+`test_engine_exclude_st` / `test_panel_st_backfill` + 11 个 `test_paper_*` /
+`test_eval_universe`，共 **189 项全绿**。
+
+### 五、残余与代价
+
+- **3449 只新票没有中文名**：`get_name_map()` 仍只覆盖 `universe.csv` 的 1800 只，
+  全A新纳入的代码在名单/持仓里显示为代码本身。这是数据活（补名称快照），不是本节的范围。
+- **因子实验室默认池变重**：默认仍 `全部A股`（= 5249 只，`exclude_kechuang` 未勾），
+  单次回测比宽基慢约 3 倍——与 §70.168 同一笔代价，要便宜的就在下拉框里显式选宽基。
+- **前端仍不暴露其余旋钮**：`weight_band` / `max_swaps` / `price_ceiling` /
+  `buffer_ratio` / `no_trade_band` / `exclude_st` 已进请求模型（§70.79/§70.109），
+  但页面上没有输入框。本轮只把「池」这一维对齐，其余留待一次性的「参数面板」改动。
+- **`same_as` 不是错误**：「全部A股 == 全A主板（剔科创/创业）」在当前数据下是正确语义，
+  标出来是为了让人知道「选项变了、池没变」，**不要**据此把其中一个选项删掉——开关一翻转
+  它们就分开了（5249 vs 3212）。
+- **两条新纪律**：**82** 凡「名字 → 行为」的映射，**UI 侧的每一份副本都要有对账测试**
+  （把前端当第二真源来审，否则它永远在评审盲区）；**83** 结构性重叠必须**随读数返回**
+  （`same_as` / `known` / `n_codes` 都在响应里），让页面自己说出「这个选项和那个是一个池」。

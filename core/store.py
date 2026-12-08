@@ -125,6 +125,31 @@ FUND_UNIVERSE_LEGACY = "场外科技基金"
 ALL_A_UNIVERSE = "全部A股"
 ALL_A_UNIVERSE_LEGACY = "全部股票"
 MAINBOARD_UNIVERSE = "全A主板"
+ETF_UNIVERSE = "ETF"
+
+# 下拉框可选项的**单一真源**（缺陷 JN，docs §70.169）。修前四个页面各写一份手写字面量：
+# 主回测页 / 仪表盘 / 组合页只有「科技TMT / 宽基 / ETF / 场外基金」（连全A都选不到 ⇒
+# 页面无法复现生产推分与交付门禁的全A口径读数），因子实验室写的是旧名「全部股票」，
+# 持仓页又单独写「全A主板」。**UI 能送出的名字与后端真的实现分支持有的名字从来没有对账**
+# ⇒ 任一侧多写一个字面量都会静默落进 `build_codes` 的 else（回退 1800 只宽基）。
+# 顺序 = 展示顺序，小池在前（越大越慢）。
+STOCK_UNIVERSE_CHOICES = (TECH_UNIVERSE, MAINBOARD_UNIVERSE, ALL_A_UNIVERSE, WIDE_UNIVERSE)
+FUND_UNIVERSE_CHOICES = (ETF_UNIVERSE, FUND_UNIVERSE)
+UNIVERSE_CHOICES = STOCK_UNIVERSE_CHOICES + FUND_UNIVERSE_CHOICES
+KNOWN_UNIVERSES = frozenset(UNIVERSE_CHOICES)
+
+# 页面默认池：沿用「科技TMT」（89 只，快），**不是**全A——全A一次回测重约 3 倍。
+# 与 `BacktestRequest.universe` 同源，避免模型默认值与下拉框真源各写一份。
+DEFAULT_UNIVERSE = TECH_UNIVERSE
+
+
+def is_known_universe(name: str) -> bool:
+    """名字是否是后端**真的实现了分支**的股票池（旧名先归一）。
+
+    `build_codes` 的 else 分支是「未知池名回退宽基 + 告警」，判定必须与这里同源，
+    否则「告警条件」和「实现分支」会各自漂移（纪律 80/81）。
+    """
+    return normalize_universe(name) in KNOWN_UNIVERSES
 
 
 def normalize_universe(name: str) -> str:

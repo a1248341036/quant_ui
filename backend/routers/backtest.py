@@ -28,6 +28,7 @@ from core import trading_config
 from core.event_engine import run_event_backtest
 from core.fund_engine import FUND_STOCK_ONLY_CALIBERS, run_fund_backtest
 from core.performance import quantstats_html
+from core.store import DEFAULT_UNIVERSE as _DEFAULT_UNIVERSE
 from core.store import normalize_universe
 from core.strategy_pool import resolve_strategy as resolve_pool_strategy
 from strategies.registry import STRATEGIES, list_strategies_by_type
@@ -242,7 +243,7 @@ def _merge_strategy_params(req, strat: dict | None) -> dict:
 
 
 class BacktestRequest(BaseModel):
-    universe: str = "科技TMT"
+    universe: str = _DEFAULT_UNIVERSE
     strategy: str = "低换手冷门"
     top_n: int = 3
     capital: float = trading_config.COMPARE_CAPITAL
@@ -545,7 +546,7 @@ def _report_tag(engine_kw: dict, *, label: str, universe: str,
 
 
 class CompareRequest(BaseModel):
-    universe: str = "科技TMT"
+    universe: str = _DEFAULT_UNIVERSE
     strategies: list[str] = ["低换手冷门", "反转 20 日", "低波动"]
     top_n: int = trading_config.COMPARE_TOP_N
     capital: float = trading_config.COMPARE_CAPITAL
@@ -649,6 +650,58 @@ def _cost_payload(cost) -> dict:
             out[key] = services._to_float(value)
     out["available"] = True
     return out
+
+
+@router.get("/universes")
+def universes(exclude_kechuang: bool | None = None,
+              with_counts: bool = True):
+    """股票池下拉选项的**运行时真源**（缺陷 JN，docs §70.169）。
+
+    存在的理由：四个页面的下拉框此前各写一份手写字面量，主回测页/仪表盘/组合页
+    连「全部A股」「全A主板」都没有（页面无法复现全A口径读数），因子实验室写的是
+    旧名「全部股票」，没有任何地方把「UI 能送出的名字」与「`build_codes` 真的
+    实现了分支的名字」对账 ⇒ 任一侧多写一个字面量都会静默回退到 1800 只宽基。
+
+    `n_codes` 是**按当前环境算出来**的（不是写死的 1800/5249）：池规模随板块过滤
+    开关与数据更新变化，前端把它显示出来，用户才能在上百秒的回测前知道池有多大。
+
+    `same_as` 是**同池告警**：两个名字解析到完全相同的代码集合时，第二个会标上
+    第一个的名字。当前环境实测 `exclude_kechuang=True` 下「全部A股」== 「全A主板」
+    （3212 == 3212，剔掉科创/创业后全A就只剩主板）——这正是缺陷 JM 的形态：
+    下拉框里两个选项、一个池子。此处显式返回，UI 才能在选项上标注，而不是让用户
+    以为换了个池。
+    """
+    from core.store import (DEFAULT_UNIVERSE, FUND_UNIVERSE_CHOICES,
+                            STOCK_UNIVERSE_CHOICES, is_known_universe)
+    kc = (trading_config.BACKTEST_EXCLUDE_KECHUANG
+          if exclude_kechuang is None else bool(exclude_kechuang))
+    seen: list[tuple[str, frozenset[str]]] = []
+
+    def _item(name: str) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "name": name,
+            "asset_type": _universe_to_asset_type(name),
+            "known": is_known_universe(name),
+        }
+        if with_counts:
+            try:
+                codes = frozenset(services.build_codes(name, kc))
+                item["n_codes"] = len(codes)
+                same = next((n for n, s in seen if s == codes), None)
+                if same is not None:
+                    item["same_as"] = same
+                seen.append((name, codes))
+            except Exception as exc:  # 数据缺失不该让整张下拉框挂掉
+                item["n_codes"] = None
+                item["error"] = str(exc)
+        return item
+
+    return {
+        "exclude_kechuang": kc,
+        "stocks": [_item(n) for n in STOCK_UNIVERSE_CHOICES],
+        "funds": [_item(n) for n in FUND_UNIVERSE_CHOICES],
+        "default": DEFAULT_UNIVERSE,
+    }
 
 
 @router.get("/strategies")
@@ -1288,7 +1341,7 @@ def backtest_compare(req: CompareRequest):
 
 
 class SignalsRequest(BaseModel):
-    universe: str = "科技TMT"
+    universe: str = _DEFAULT_UNIVERSE
     strategy: str = "低换手冷门"
     top_n: int = 10
     composite_weights: dict[str, float] | None = None
@@ -1320,7 +1373,7 @@ class SweepRequest(BaseModel):
     # （「参数稳健性」四个模式全部不可用，而界面只把它显示成一行错误文案）。
     # 同时 `codes` 曾硬编码成 `services.build_codes("科技TMT", True)`：即便字段补齐，
     # `universe` 也只决定面板口径、不决定股票池 ⇒ 换池必然池/面板错配。
-    universe: str = "科技TMT"
+    universe: str = _DEFAULT_UNIVERSE
     exclude_kechuang: bool = trading_config.BACKTEST_EXCLUDE_KECHUANG
     warmup_days: int | None = trading_config.WARMUP_DAYS
     capital: float = 50000.0
@@ -1375,7 +1428,7 @@ class AttributionRequest(BaseModel):
 
     code: str
     strategy: str
-    universe: str = "科技TMT"
+    universe: str = _DEFAULT_UNIVERSE
     capital: float = trading_config.COMPARE_CAPITAL
     start: str
     end: str
@@ -1615,7 +1668,7 @@ class SignalOrderRequest(BaseModel):
     持仓来源二选一：account_id（模拟盘账户，含 avg_cost → 止损触发价）
     或 holdings（手动输入 [{code, shares, avg_cost}]）；都缺省视为空仓。
     """
-    universe: str = "科技TMT"
+    universe: str = _DEFAULT_UNIVERSE
     strategy: str = "低换手冷门"
     top_n: int = 10
     composite_weights: dict[str, float] | None = None

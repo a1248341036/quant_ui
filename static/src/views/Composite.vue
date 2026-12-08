@@ -6,7 +6,7 @@
       <div class="form-section">
         <div class="form-section-title">参数</div>
         <div class="form-grid">
-          <label class="field"><span>股票池</span><select v-model="comp.universe"><option>科技TMT</option><option>沪深300+中证500+中证1000</option><option>ETF</option><option>场外基金</option></select></label>
+          <label class="field"><span>股票池</span><select v-model="comp.universe"><option>科技TMT</option><option>全A主板</option><option>全部A股</option><option>沪深300+中证500+中证1000</option><option>ETF</option><option>场外基金</option></select></label>
           <label class="field"><span>TopN</span><select v-model.number="comp.top_n"><option v-for="n in [1, 2, 3, 5, 8, 10]" :value="n">{{ n }}</option></select></label>
           <label class="field"><span>初始资金</span><input type="number" v-model.number="comp.capital" step="1000"></label>
           <label class="field"><span>频率</span><select v-model="comp.freq"><option value="monthly">月频</option><option value="weekly">周频</option></select></label>

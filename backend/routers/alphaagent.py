@@ -8,6 +8,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from backend import alphaagent_service as service
+from core.store import ALL_A_UNIVERSE
 from alphaagent.factor.mining.research_memory import ResearchMemoryStore
 from alphaagent.factor.mining.research_memory import (
     APV_TAU_C_DEFAULT,
@@ -1097,7 +1098,7 @@ class BacktestFactorRequest(BaseModel):
     freq: str = "monthly"
     capital: float = Field(default=100000.0, ge=1000.0)
     ascending: bool = False
-    universe: str = "全部股票"
+    universe: str = ALL_A_UNIVERSE
     exclude_kechuang: bool = False
     warmup_days: int = Field(default=400, ge=0, le=9999)
 

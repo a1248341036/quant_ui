@@ -10,7 +10,7 @@ from .storage import (
     _q, _ex, _ex_id, _json_state, _json_save, _acc_row,
     _ensure_columns, DEFAULT_RISK, NEW_ACCOUNT_RISK_CALIBER, PAPER_DIR,
 )
-from ..store import normalize_universe
+from ..store import TECH_UNIVERSE, normalize_universe
 from .. import sqldb as pg
 
 
@@ -19,7 +19,7 @@ def create_account(
     strategy_name: str,
     factor: str,
     ascending: bool,
-    universe: str = "科技TMT",
+    universe: str = TECH_UNIVERSE,
     capital: float = 100000.0,
     top_n: int = 3,
     freq: str = "monthly",

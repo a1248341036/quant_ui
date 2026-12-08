@@ -34,8 +34,9 @@
             <div class="factor-modal-section">
               <label>股票池</label>
               <select v-model="bt.universe" class="lab-input">
-                <option value="全部股票">全部股票</option>
                 <option value="科技TMT">科技TMT</option>
+                <option value="全A主板">全A主板</option>
+                <option value="全部A股">全部A股（旧名「全部股票」）</option>
                 <option value="沪深300+中证500+中证1000">沪深300+中证500+中证1000</option>
               </select>
             </div>
@@ -165,7 +166,7 @@ export default {
       bt: {
         start: this.defaults?.start || w.bt_start || w.val_start || '2023-01-01',
         end: this.defaults?.end || w.bt_end || w.val_end || '2024-12-31',
-        universe: '全部股票',
+        universe: '全部A股',  // 与后端 `build_codes` 实现分支同名（缺陷 JN，docs §70.169）
         excludeKeChuang: false,
         topN: 5,
         freq: ['daily', 'weekly', 'monthly'].includes(this.freq) ? this.freq : 'monthly',

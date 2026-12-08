@@ -16,7 +16,7 @@
     <div class="card">
       <h3>信号</h3>
       <div class="form-grid">
-        <label class="field"><span>股票池</span><select v-model="sig.universe"><option>科技TMT</option><option>沪深300+中证500+中证1000</option><option>ETF</option><option>场外基金</option></select></label>
+        <label class="field"><span>股票池</span><select v-model="sig.universe"><option>科技TMT</option><option>全A主板</option><option>全部A股</option><option>沪深300+中证500+中证1000</option><option>ETF</option><option>场外基金</option></select></label>
         <label class="field wide"><span>策略</span><strategy-select v-model="sig.strategy" :strategies="store.strategies" placeholder="选择策略"></strategy-select></label>
         <label class="field"><span>条数</span><select v-model.number="sig.top_n"><option v-for="n in [5,10,15,20,30]" :value="n">{{n}}</option></select></label>
         <label class="field-check"><input type="checkbox" v-model="sig.long_short"> 多空对冲</label>
@@ -79,7 +79,7 @@
       <div class="form-section">
         <div class="form-section-title">参数</div>
         <div class="form-grid">
-          <label class="field"><span>股票池</span><select v-model="cmp.universe"><option>科技TMT</option><option>沪深300+中证500+中证1000</option><option>ETF</option><option>场外基金</option></select></label>
+          <label class="field"><span>股票池</span><select v-model="cmp.universe"><option>科技TMT</option><option>全A主板</option><option>全部A股</option><option>沪深300+中证500+中证1000</option><option>ETF</option><option>场外基金</option></select></label>
           <label class="field wide"><span>策略（可多选）</span><strategy-select v-model="cmp.strategies" :strategies="store.strategies" multiple :max="6" placeholder="点选策略"></strategy-select></label>
           <label class="field"><span>TopN</span><select v-model.number="cmp.top_n"><option v-for="n in [3, 5, 8, 10]" :value="n">{{ n }}</option></select></label>
           <label class="field"><span>初始资金</span><input type="number" v-model.number="cmp.capital" step="1000"></label>

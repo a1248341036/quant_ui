@@ -32,6 +32,7 @@ from alphaagent.factor.mining.infra.jsonutil import json_safe
 from backend.logging_decorators import log_function_call
 from backend.logging_config import backtest_logger
 from core import factor_categories, trading_config
+from core.store import ALL_A_UNIVERSE
 from backend.services import (
     SessionManager,
     FactorEvaluator,
@@ -2671,7 +2672,7 @@ def backtest_factor(
     freq: str = "monthly",
     capital: float = 100000.0,
     ascending: bool = False,
-    universe: str = "全部股票",
+    universe: str = ALL_A_UNIVERSE,
     exclude_kechuang: bool = False,
     warmup_days: int = 400,
 ) -> dict[str, Any]:
