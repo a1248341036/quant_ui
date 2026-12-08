@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **253 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **254 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.7k 行，§1–§70.209）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（29.8k 行，§1–§70.210）。
   **读之前先看索引**，别从第一行读。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
@@ -567,6 +567,38 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   「没跑」不许写成「判它不过」——跳过必须在**自己的字段**上留痕，不许借下一阶段的
   `fail_reasons` 当垃圾桶（错标签比空标签贵）。存量 `ortho_den` 结构性为 0（当时没写日志、
   不可回填）⇒ **跨 2026-12-09 的漏斗率不可同表**；不碰引擎/净值链，§70.62 四窗基线一字未动。
+- **32% 的提交结果根本不在 JSONL 里：写侧搬去另一个文件，读侧没人接（§70.210，缺陷 LY）**：
+  `agentscope_run._emit` 在整条 `results` 序列化后超 **12,000 字节**时把 payload 外置成
+  `artifacts_<stamp>/tool_results_<turn>_<sha1>.json.gz`、每行只留存根
+  `{tool_call_id,name,elapsed_seconds,result_ref,result_sha256}` 并置
+  `results_externalized=True`。而 `result_ref` **一个生产者、零消费者** ⇒ 所有离线读 JSONL
+  的模块只看到 `result: None`（看起来像「工具没返回」，排查会被引到工具实现上去）。实测
+  284 run / 59,160 行里外置 **461 行（0.8%）**、其中 `submit_factor` **193/602 = 32.1%**
+  （`evaluate_factor` 263、训练/验证集评估各 4/1），工件 461/461 可读且 sha256 全吻合。
+  **丢的不只 `result`**：存根是白名单重建的，`arguments_raw` 一起没了 ⇒ 461 行里表达式只存在
+  于 `.gz`，按 `arguments_raw` 取 `factor_name`/表达式的读侧是「整条行消失」（连 `None` 都没有）。
+  **处置**：新增 `alphaagent/factor/mining/toolresults.py::resolve_tool_result_rows`
+  （相对 run 目录/绝对路径都吃、校验 sha256、**永不抛异常**，六档来源 `inline` /
+  `external_ref` / `external_missing` / `external_hash_mismatch` / `external_unparsable` /
+  `external_no_run_dir`），接上六个离线消费点：`extended_metrics`、`run_metrics`（工具普查 +
+  错误/建议两处）、`memory/backfill`（两处）、`backend/alphaagent_service.py::_run_resume_context`
+  （修「IC=None 状态: ok」）、`scripts/replay_anchor_on_run.py`（修 461 条表达式丢失）；
+  来源计数进 `integrity.tool_result_source` / `m["tool_result_source"]`。**实时链路不碰**
+  （`observe_event` 拿到的是外置前 payload）。**实测修复后**：95 run 的
+  `library_novelty.n_samples` **96 → 333**、`stored_candidate` **0 → 15**、
+  `dup_dead_end` +17、`tool_error_rate` +0.505、全语料 eval `ok` **+267**、submit
+  `skipped_reason` **+193**，而 `n_eval`/`n_submit`/`n_tool_results` 逐位不变（丢的是内容不是行）。
+  ⇒ **订正三条历史结论**：LL「submit 结果里带 `similarity` 的 0 条」（真实 64 条）、
+  LL「只有 1 个 run 有库内相关样本」（真实 95 run 里 333 个样本）、LX「payload 里
+  `orthogonality` 只 1 条 vs `submit_failures` 43 条」（外置行更易超线造成的来源不对齐；
+  外置 payload 里 `max_abs_corr=0.9422/compared_factors=36` 证明正交门是真在拦，不是自我比较）。
+  **跨 2026-12-09 的 `library_novelty` / `stored_candidate` / `tool_error_rate` 不可同表**；
+  不动写侧阈值、不碰引擎/净值链，§70.62 四窗基线一字未动。**纪律 227**：`*_ref` / `*_path` /
+  `*_file` 型键必须和普通字段一样做写侧/读侧双 grep（纪律 207 的迁移）——写侧 1 处、读侧 0 处
+  即等于这份数据不存在，且比「键没人写」更毒（键在，`None` 看起来像工具没返回）；
+  **纪律 228**：外置/裁剪的存根要**按字段逐个清点**，不能只数 payload——判据是「这一行换成
+  存根后，下游还有哪些字段的消费面会静默变空/变少」，存根要么保留全部元数据、要么读侧提供
+  统一读回器（本轮取后者）。回归 `tests/test_tool_result_externalized.py`（9 项）。
 - **工具挂死 / 挖不动，先分清「慢」和「死循环」（§70.48–§70.51，缺陷 EE/EF/EG）**：
   DSL 结构分析的 `_resolve_var` 曾把环保护集合建在函数内部 ⇒ 遇到自引用赋值
   （`rot = EMA(rot, 15)`，全库 193/68,584 = 0.281%）**永久死循环**，`memory_search` /

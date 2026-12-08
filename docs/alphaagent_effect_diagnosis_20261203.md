@@ -29690,3 +29690,142 @@ if orthogonality_hook is not None:
 比空着更贵（纪律 204 的「错标签比空标签贵」同族）。
 
 回归 `tests/test_funnel_headline_source.py`（写侧顺序断言 + `delivery_check.orthogonality` 存在性）。
+
+## §70.210 32% 的提交结果根本不在 JSONL 里：写侧搬去另一个文件，读侧从来没人接（缺陷 LY，2026-12-09 已修）
+
+### 一、现场：`submit_factor` 的 `result` 有一批是 `None`
+
+普查 284 个 run 目录的 `run_*.jsonl`（59,160 条结果行），发现 `submit_factor` 里有相当一部分
+`result` 是 `None`。第一反应是「工具没返回」，但同一批 run 的 `steps.log` 明明白白写着
+`submit.stage_two` / `submit.candidate_stored` 都跑过。两条来源对不上，说明有一边在丢数据。
+
+翻 `agentscope_run._emit`（L644-663）就看见了：
+
+```python
+raw = json.dumps(json_safe(record), ensure_ascii=False)
+if len(raw) > 12_000:                     # 整条 results 序列化后超过 12,000 字节
+    ... 写 gz 工件 artifacts_<stamp>/tool_results_<turn>_<sha1[:10]>.json.gz
+    record["results"] = [{                # 每行只剩存根
+        "tool_call_id", "name", "elapsed_seconds",
+        "result_ref": <相对 run 目录的路径>, "result_sha256": <工件的 sha256>,
+    }]
+    record["results_externalized"] = True
+```
+
+`submit_factor` 的 payload 是全场最大的（`metrics` + `test_holdout` + `similarity` +
+`offline_orthogonality` + `engine_backtest`），必然超线 ⇒ **32% 的提交结果被搬进了 `.gz`**。
+而 `result_ref` 这个键：**全仓一个生产者（这段代码），零消费者**——`grep result_ref` 只命中它
+自己和文档。凡是离线读 JSONL 的模块都只看到 `result: None`。
+
+实测规模（284 run / 95 个含外置事件的 run）：
+
+| 项 | 实测 |
+|---|---|
+| 结果行总数 | 59,160（事件级来源 `inline` 58,699 / `external_ref` 461） |
+| 外置行 | **461（0.8%）**，全在 95 个 run 里 |
+| 其中 `submit_factor` | **193 / 602 = 32.1%** |
+| 其余 | `evaluate_factor` 263、`eval_on_train_set` 4、`eval_on_val_set` 1 |
+| 工件可读性 | 461/461 可读，`sha256` 461/461 吻合，相对路径 461/461 解析得到 |
+
+### 二、丢的不只是 `result`：`arguments_raw` 一起没了
+
+存根是**白名单重建**的，只留 5 个键。对比同一行的工件内真值：
+
+```
+STUB  KEYS : elapsed_seconds, name, result_ref, result_sha256, tool_call_id
+INNER KEYS : arguments_raw, elapsed_seconds, name, result, tool_call_id
+```
+
+⇒ 461 行里**每一行的 `arguments_raw` 都只存在于工件中**（`evaluate_factor` 263、`submit_factor`
+193、`eval_on_train_set` 4、`eval_on_val_set` 1）。这一条的后果比 `result` 更隐蔽：所有从
+`arguments_raw` 里取 `factor_name` / `multi_line_expr` 的读侧（表达式语料、去重指纹、
+`scripts/replay_anchor_on_run.py` 的锚点回放）**不是读成空值，而是整条行消失**——没有 `None`
+可以抓，只有「数目少了」。
+
+### 三、被这个缺陷污染的三条历史结论（必须订正）
+
+1. **LL（§70.207）「submit 结果里带 `similarity` / `production_similarity` 的 0 条」**——
+   那 47 次提交样本里恰好有外置行。真实情况：193 条外置 submit payload 里 `similarity` /
+   `candidate_similarity` / `offline_orthogonality` **各 64 条**。
+2. **LL「库内相关只有 1 个 run 有样本（n=55）」**——修复后同一批 95 个 run 的
+   `library_novelty.n_samples` 合计 **96 → 333（+237，3.5 倍）**；单个 run
+   （`1bcda380c469`）从 0 → **n=37（`eval_similar_existing` 33 + `submit_similarity` 4）**、
+   中位 0.6983、P90 0.9143、≥0.40 占 91.9%。「只有一个 run 有样本」是缺陷的产物，不是语料事实。
+3. **LX（§70.209）「payload 里 `offline_orthogonality` 只 1 条，`submit_failures` 里却 43 条」**——
+   这个不一致本身就是 LY 的指纹：被拦的提交 payload 大（带 `similar_factors` 清单）⇒ 更容易超线。
+   现在两个来源能对上：外置行里 `promotion_status` 49 条、`review_status` 15 条、
+   `candidate_storage` 15 条，样例 `max_abs_corr=0.9422 / threshold 0.7 / blocked_factor_id=vwap_...`
+   ——**正交性门是真在拦，不是「自己跟自己比」**（LY 最初的假设就此结案：payload 里 `compared_factors=36`，
+   参照集不是自己）。
+
+### 四、修法：一个读回器 + 六个来源标签
+
+新增 `alphaagent/factor/mining/toolresults.py`（唯一真源，写侧格式变只需改这里）：
+
+- `resolve_tool_result_rows(event, run_dir=None) -> (rows, source_tag)`：未外置原样返回（`inline`）；
+  外置则按 `result_ref`（相对 run 目录，绝对路径也吃）读 `.gz`、**校验 sha256**、`json.loads` 后返回；
+- 六档来源：`inline` / `external_ref` / `external_missing`（工件不在）/ `external_hash_mismatch`
+  （哈希不符，宁可报缺也不用可疑内容）/ `external_unparsable` / `external_no_run_dir`（相对路径但没有
+  run 目录）；任何一档都**不抛异常**，失败时返回存根行（`result=None`）——保持旧行为的形状，
+  但把原因记进来源计数（纪律 221）；读回器带 `lru_cache`（同一工件被多个读侧消费）。
+
+接上的六个离线消费点（全部走同一个函数）：
+
+| 位置 | 用途 | 修复前表现 |
+|---|---|---|
+| `bench/extended_metrics.py` L364 | 探索/质量/漏斗全量统计 | `library_novelty` 样本少 3.5 倍 |
+| `run_metrics.py` L125 工具普查 + L223 错误/建议 | scorecard | `stored_candidate` 恒 0 |
+| `memory/backfill.py` L68 `record_tool_result` | 重放评估结果 | 缺 461 条 |
+| `memory/backfill.py` L170 `_stage_ic_from_result` | 证据链 | 同上 |
+| `backend/alphaagent_service.py` L1008 | 续跑上下文（喂给模型的历史轨迹） | 渲染成「IC=None RankIC=None 状态: ok」 |
+| `scripts/replay_anchor_on_run.py` L109 | 锚点回放表达式 | 461 条表达式整条消失 |
+
+**实时链路一律不碰**：`observe_event(live_metrics, "tool_results", payload)` 拿到的是**外置之前**的
+payload（`agentscope_run.py:1365`），本来就完整。新口径只在离线读侧生效，且输出里带
+`integrity.tool_result_source` / `m["tool_result_source"]`（`inline` / `external_ref` / …），
+**「读回来了」与「键没人写」从此分得开**。
+
+### 五、修完才看得见的读数
+
+95 个含外置事件的 run，同一份语料跑两遍（新口径 vs 强行无视 `result_ref` 的旧口径）：
+
+| 字段 | 旧 | 新 | 说明 |
+|---|---|---|---|
+| `library_novelty.n_samples` | 96 | **333** | 库内相关三格终于有样本母体 |
+| `run_metrics.stored_candidate`（逐 run 求和） | **0** | **15** | 「候选入库」列此前全是 0 |
+| `run_metrics.dup_dead_end` | 8,567 | 8,584 | 去重死路多数了 17 次 |
+| `run_metrics.tool_error_rate` | 25.978 | 26.483 | 外置 payload 里的错误此前看不见 |
+| `run_metrics.minutes_per_delivered` | 0（实为 None） | 1,958.6 | 分母 `delivered=0` 是假的 |
+| 全语料 `eval` 的 `ok` 标记 | 40,989 | 41,256（**+267**） | |
+| 全语料 `submit` 的 `skipped_reason` | 279 | 472（**+193**） | 恰好等于外置 submit 行数 |
+
+`n_eval` / `n_submit` / `n_tool_results` **逐位不变**——那三个数只数行数，不读 payload，
+正好反向印证「丢的是内容不是行」。
+
+### 六、边界与影响
+
+- **不动写侧**：12,000 字节阈值保持不变（外置本身是对的：一条 submit payload 序列化后可达
+  数十 KB，5 万条事件的 JSONL 会被撑爆）；也不改工件命名与哈希算法；
+- **默认读数不动**：`extended_metrics` / `backfill_report.json` 的历史落盘文件不重写，
+  只有重新计算时才变 ⇒ **跨 2026-12-09 的 `library_novelty` / `stored_candidate` /
+  `tool_error_rate` 不可同表**（纪律 213 同族）；
+- 不碰引擎/净值链 ⇒ **§70.62 四窗基线（z +1.68/+1.90/+2.46/+2.27）一字未动**。
+
+### 七、两条纪律
+
+**纪律 227**：**「写侧把数据搬去另一个文件」也是半个生产者**。`*_ref` / `*_path` / `*_file` 型
+键必须和普通字段一样做**写侧/读侧双 grep**（纪律 207 的迁移）：只要读侧 0 命中，这份数据
+就等于**不存在**；而且它比「键没人写」更毒——键明明在，读出来的 `None` 看起来像「工具没返回」，
+排查方向会被引到工具实现上去（本次先怀疑了 `_orthogonality_check` 的自我比较，绕了两轮才回到
+外置）。**清点方式**：对每个 `*_ref` 键做一次 `grep -c`，写侧 1 处而读侧 0 处即恒空。
+
+**纪律 228**：**外置/裁剪的存根要按字段逐个数，不能只数 payload**。这次存根留了
+`result_ref` 却丢了 `arguments_raw`，于是「结果读不回来」和「表达式整条消失」是两个不同量级的
+后果，而它们出自同一行代码。判据是：「如果这一行被替换成存根，**下游还有哪些字段的消费面会
+静默变成空/少**」，逐个字段回答完才算清点完毕；存根应当**要么保留全部元数据**（`name` /
+`arguments_raw` / `tool_call_id` / `elapsed_seconds`），**要么在读侧提供统一读回器**——
+本轮的取舍是后者（不改写侧历史数据，读侧一处修全部消费面）。
+
+回归 `tests/test_tool_result_externalized.py`（9 项：inline 直传 / gz 读回 + 哈希校验 /
+哈希不符 / 工件缺失 / 工件不可解析 / 无 run 目录 + 绝对路径 / 端到端 `extended_metrics` /
+读不回来时来源计数）。
