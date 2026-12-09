@@ -31732,3 +31732,112 @@ if is_pp:
 - **纪律 266**：**跨 run 聚合必须先按母体筛样本，再算中位/均值**——`is not None` 只是
   「这个键有没有值」，不是「这个值该不该被平均」；写侧改成 `None` 不会追溯修好历史假零，
   读侧必须自己判母体（纪律 264 的第二次命中：假零有写侧与读侧两个家）。
+
+
+## §70.229 对比表与趋势表仍在读那 84 份「假零」：母体判据在 scorecard 里根本不存在（缺陷 MS，2026-12-11 已修）
+
+### 一、现象
+
+MR（§70.228）只修了**面板**那一处聚合。`bench.compare` / `bench.trend` 这两条读侧一直在
+把历史 84 份空母体 run 的落盘假值当真实读数用：`compare_scorecards` 逐格相减并投票，
+`trend.py` 逐 run 算 Δ。面板已经说「这六个键有 84 份是假的」，而**对比表/趋势表从不看母体**
+⇒ 同一批语料，两个界面给出互相矛盾的结论（面板剔掉、对比表照样拿它投票）。
+
+### 二、取证一：假值在哪一格、有多少（`testtmp/ms3_probe_mother_proxy.py`）
+
+263 份 `schema_version == 4` 的 `scorecard.json`，用**活算** `compute_run_metrics(run_id, dir)`
+的 `n_eval` 当母体真值（12 秒跑完全部 263 份）：
+
+- 空母体（`n_eval <= 0`）**84 份 / 31.9%**，有母体 179 份；
+- `n_eval` 分布：min 0、p25 0、median 92、max 2653，**`n_eval == 1` 的 0 份** ⇒ 分词边界干净；
+- 这 84 份的六栏全是**合法浮点数**（`0.0`/`1.0`），`is not None` 一个都挡不住（纪律 264）。
+
+### 三、取证二：为什么不能像面板那样直接读 `n_eval`
+
+面板手里有活算的 `rows`（`compute_run_metrics` 输出），`n_eval` 就在里面。
+`bench/compare.py` 与 `bench/trend.py` 手里**只有落盘 scorecard**，而
+`n_eval` 在 `scorecard.json` 里**根本不存在**——`testtmp/ms1_probe_blocks.py` 深度 ≤4 递归遍历
+全部 263 份，`n_eval` 命中 **0 次**；顶层 20 个键
+（`cognition/cost/created_at/dynamics/exploration/funnel/gate_failure_reasons/headline/integrity/
+oos_retention/process/quality/run_id/schema_version/stage_one_failure_reasons/summary/time_meta`）
+里没有它，`summary` 里也没有评估次数。⇒ 母体必须**从 scorecard 内部可得的证据里代理**。
+
+### 四、取证三：三个候选母体源的判别力（TP/FP 矩阵）
+
+以活算 `n_eval` 为金标准，在 263 份上逐个撞：
+
+| 候选源 | 空母体 84 份里可得 | 有母体 179 份里可得 | 判别力 |
+|---|---|---|---|
+| `exploration.eval_attempts_n`（§70.226 新增的声明式母体） | **0/84** | **0/179** | 历史 263/263 不存在 ⇒ 拿它当判据会把全部历史算成「有母体」 |
+| `process.prediction_eval_n` | 0/84 | 0/179 | 同上（§70.226 新增） |
+| `funnel.unique_train_evaluated == 1`（`max(1, n_eval)` 的指纹，§70.221） | **84/84** | **0/179** | **TP=84 FP=0 FN=0 TN=179** |
+
+⇒ 判据定为**三源优先级**（新记录优先声明式，历史靠指纹）：
+`declared`（`eval_attempts_n`，需 `>0` 才算有母体）→ `declared_partial`（`prediction_eval_n > 0`）
+→ `funnel_fingerprint`（`unique_train_evaluated == 1` ⇒ 母体 0）→ `absent`（三源都无 ⇒ **放行**）。
+`absent` 放行是刻意的：纪律 240「不知道 ≠ 空」——判据不许把「没证据」当「母体为空」。
+`bool` 不算数（`True` 是 `int` 子类，会被读成 1 次评估）；`prediction_eval_n == 0` 不许当确证
+（它只说明对账没跑）。
+
+**指纹的局限（写清楚）**：`unique_train_evaluated == 1` 分不开「0 次评估」与「恰好 1 次评估、
+1 个唯一表达式」；语料里**恰好 0 份**是后者，且抑制是保守方向（少报一次真实读数 < 把假零当真）。
+新记录必须用 `declared`——`eval_attempts_n` 一旦写上，指纹就不再参与。
+
+### 五、处置（只动读侧）
+
+1. `bench/compare.py`
+   - 新增 `EVAL_SCOPED_METRICS`（**12 个键** + 每键一句「为什么它依赖评估母体」）：
+     六个 §70.226 假零栏、四个覆盖/熵（与 §70.228 面板剔除的集合一致）、
+     `temporal_stability`、`unsubmitted_passing_rate`。
+   - 新增 `run_eval_mother(sc) -> (int | None, str)`（四源）与 `_mother_blocks(sc, key)`。
+   - `_extract_metric` 拆成两层：`_lookup_metric`（纯取值，取证/对账用）+
+     `_extract_metric`（`_lookup_metric` 后过母体闸门，**闸门只有一处**）。
+   - **单侧缺读数的格改判 `-`**（旧默认 `[=]`）：母体闸门让「一次评估都没发生」的对侧从
+     `0.0` 变成 `None`，沿用 `[=]` 会在一张对比表里印出成片的「无变化」——把「没测过」
+     读成「一样好」，与纪律 240 正面冲突。
+2. `bench/trend.py`
+   - 每行新增 `mother_n` / `mother_source` / `not_measured`；
+   - 表格里空母体行印 **`未测`**（`N/A` 留给「这份记录没有这个键」——两种缺失长得不一样）；
+   - 表尾一行注记：「N 行的母体为空……读侧已置为「未测」且不参与 Δ」；
+   - Δ 的「上一 run」跳过未测行（`prev_val_by_cfg[cfg]` 只在 `curr_v is not None` 时更新，
+     修前假零会把基线拉成 0.0）。
+
+### 六、读数变化（263 份真实语料，`testtmp/ms4_probe_impact.py`）
+
+逐键「值 → `None`」（修前 = `_mother_blocks` 恒 False，修后 = 真闸门）：
+
+| 键 | 修前有值 | 修后有值 | 置 `None` |
+|---|---|---|---|
+| `effective_novelty_rate` / `repeat_attempt_rate` / `structure_variety` / `family_concentration` / `no_interaction_rate` / `prediction_coverage` / `facet_coverage` / `facet_entropy` / `family_coverage` / `operator_entropy` | 262 | 178 | **84**（全部 `mother=0/funnel_fingerprint`） |
+| `unsubmitted_passing_rate` | 261 | 178 | **83** |
+| `temporal_stability` | 1 | 1 | 0（存量只有 1 份有这个键，闸门未生效；留在清单里是为新记录） |
+| **合计** | — | — | **923 格** |
+
+成对对比（27 键全表，34,453 对）：
+
+- **总评迁移 5,081 对（14.75%）**：`MOSTLY_IMPROVED→REGRESSED` 2,031、
+  `REGRESSED→IMPROVED` 2,722、`REGRESSED→NO_CLEAR_CHANGE` 205、
+  `IMPROVED→NO_CLEAR_CHANGE` 123 ⇒ 旧实现**同时**伪造「变好」和「退步」，不是单向偏差。
+- 改善票总数 127,431 → **70,947**（−56,484），回归票总数 132,883 → **70,088**（−62,795）
+  ⇒ 约 45% 的票是假读数投出来的。
+
+趋势相邻对（同配置段内、按 `created_at` 升序）：11 个键各 **51** 个 Δ 消失，合计 **561**。
+
+### 七、边界与没处置的部分（不假装收口）
+
+- **行为边界 2026-12-11**：对比表的「改善/回归计数」「总评」、趋势表的 Δ 列与判定列，
+  跨此不可同表；历史报告文本不会自动更新。
+- 存量 84 份**不回填**：假值就在 `scorecard.json` 里，重算需要重跑轨迹。
+- 前端不显示 `mother_source`（只影响取证细节，读数本身已是 `null → '-'`）。
+- 已核对**不受影响**的读侧：`scripts/benchmark_agent_run.py` 的卡片与 `--compare` 一次都
+  不引用这 12 个键（逐键 grep 计数 **0**），`bench.py` 台账（MQ）只读落盘列名。
+- 只动读侧报表层，写侧/引擎/净值链未碰 ⇒ **§70.62 四窗基线不用重跑**。
+- **纪律 267**：**读侧没有母体字段时，必须先在数据里找代理并证明判别力**——
+  「面板能分组」不等于「报表也能分组」；代理判据要给出 TP/FP/FN/TN 与「最坏情况往哪边错」，
+  三源都无证据时必须放行（`absent`），否则会把「不知道」判成「空」（纪律 240 的第三次命中）。
+- **回归**：`tests/test_bench_metric_mother_gate.py`（**19 项**：四源判别、`bool`/`==0` 陷阱、
+  12 键逐键闸门、母体非空时取值一字未改、非评估派生键不受影响、`_lookup_metric` 仍能取到假零、
+  对比侧不投假票且两侧真值照旧比较、趋势印 `未测` 且 Δ 跳过未测行、`N/A` 与 `未测` 不许混同）。
+  连带更新三处旧断言：`test_bench_fake_denominator_mother_population.py`（单侧缺值 ⇒ `-`）、
+  `test_bench_compare_band_symmetry.py`（同）、`test_bench_trend_inflight.py`（不受影响）。
+  相关 8 个文件共 **208 项**通过。
