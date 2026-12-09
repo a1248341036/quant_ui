@@ -68,6 +68,84 @@ _NON_METRIC_BLOCKS = ("time_meta", "gate_failure_reasons", "stage_one_failure_re
 _REL_BAND_EPS = 1e-9
 
 
+# ── 母体判据（缺陷 MS / §70.229，纪律 267）──────────────────────────────────
+# 登记表：哪些指标**分子取自 `evaluate_factor` 的评估流**。一次评估都没发生
+# （`n_eval == 0`）的 run，写侧在 §70.226 之前会算出一个**假零或假一**
+# （`effective_novelty_rate 0.0` / `repeat_attempt_rate 1.0` / `prediction_coverage 0.0` …），
+# 而落盘 scorecard 里的这些假值**不会**因为写侧改 `None` 而消失 ⇒ 读侧必须自己判母体。
+# 263 份 `schema_version == 4` 实测 84 份（31.9%）是空母体、六个 MP 栏逐列 84/84 是假值。
+#
+# 为什么覆盖/熵四栏（`facet_coverage` / `facet_entropy` / `family_coverage` /
+# `operator_entropy`）也在表里：它们和 MP 六栏取自**同一条评估流**，空母体时算出来的是
+# 「探索广度 0」这个听起来像质量结论的数。§70.228 的面板聚合已经把它们按母体剔除了
+# （中位 `facet_coverage` 9 → 11、`family_coverage` 18 → 24），读侧必须用同一把尺，
+# 否则「面板说 11、对比表说 9」——同一个量两个数（纪律 253）。
+EVAL_SCOPED_METRICS: dict[str, str] = {
+    "effective_novelty_rate": "新颖率（分母 = 评估次数）",
+    "repeat_attempt_rate": "重复尝试率（= 1 − 新颖率，继承出来的同一个假值）",
+    "structure_variety": "结构指纹多样率（分母 = 表达式数）",
+    "family_concentration": "信号族集中度（分母 = 评估次数）",
+    "no_interaction_rate": "无交互率（分母 = 评估次数）",
+    "prediction_coverage": "预测对账覆盖率（分母 = 评估次数）",
+    "facet_coverage": "数据面覆盖数（评估流上碰过的面）",
+    "facet_entropy": "数据面分布熵（评估流上的分布）",
+    "family_coverage": "信号族覆盖数（评估流上碰过的族）",
+    "operator_entropy": "算子分布熵（评估流上的分布）",
+    "temporal_stability": "月度符号稳定性（需要多条评估记录）",
+    "unsubmitted_passing_rate": "未交付过线率（分母 = 过线的评估）",
+}
+
+# 母体取法的三个来源（按可靠度降序，见 `run_eval_mother`）。
+_MOTHER_DECLARED_EVAL_N = ("exploration", "eval_attempts_n")
+_MOTHER_DECLARED_PRED_N = ("process", "prediction_eval_n")
+# `funnel.unique_train_evaluated == 1` 是**空母体的历史指纹**：`max(1, n_eval)` 口径下
+# 分母被顶成 1（§70.221 / 缺陷 MK）。实测 263 份：`== 1` 的 84 份 `n_eval` 全 0、
+# 其余 179 份全为正（TP=84 FP=0 FN=0 TN=179），且全语料 `n_eval == 1` 的 run **0 份**
+# ⇒ 它是历史语料的权宜代理，**不是口径**，新记录必须走 declared。
+_MOTHER_FUNNEL_FINGERPRINT = ("funnel", "unique_train_evaluated")
+
+
+def _block_int(sc: dict[str, Any], blk: str, key: str) -> int | None:
+    """读 `sc[blk][key]` 的整数值；块非 dict / 缺键 / 非整数 / bool ⇒ `None`。"""
+    block = sc.get(blk)
+    if not isinstance(block, dict):
+        return None
+    v = block.get(key)
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v
+
+
+def run_eval_mother(sc: dict[str, Any]) -> tuple[int | None, str]:
+    """判定这份 scorecard 的「评估母体」：`(母体评估次数, 来源)`。
+
+    来源 ∈ `declared` / `declared_partial` / `funnel_fingerprint` / `absent`：
+      · `declared` —— `exploration.eval_attempts_n`（§70.226 起随读数落盘，唯一真源）；
+      · `declared_partial` —— 退而用 `process.prediction_eval_n > 0`，只能证明「非空」；
+      · `funnel_fingerprint` —— `funnel.unique_train_evaluated == 1` ⇒ 判 **0**（历史代理）；
+      · `absent` —— 都拿不到 ⇒ 母体未知。**未知不等于空**（纪律 240），调用方必须放行读数。
+    """
+    n = _block_int(sc, *_MOTHER_DECLARED_EVAL_N)
+    if n is not None:
+        return n, "declared"
+    n = _block_int(sc, *_MOTHER_DECLARED_PRED_N)
+    if n:
+        return n, "declared_partial"
+    ute = _block_int(sc, *_MOTHER_FUNNEL_FINGERPRINT)
+    if ute == 1:
+        return 0, "funnel_fingerprint"
+    return None, "absent"
+
+
+def _mother_blocks(sc: dict[str, Any], key: str) -> bool:
+    """这个键在这份 scorecard 上是不是「母体为空 ⇒ 读数不成立」。"""
+    if key not in EVAL_SCOPED_METRICS:
+        return False
+    mother, _src = run_eval_mother(sc)
+    return mother == 0
+
+
+
 def _group_names(sc: dict[str, Any]) -> list[str]:
     """scorecard 里所有「指标块」的名字：优先顺序在前，其余字典块按字母序补在后面。
 
@@ -91,7 +169,22 @@ def _extract_metric(sc: dict[str, Any], key: str) -> float | None:
 
     返回 `None` 只表示「这份 scorecard 在这个 key 上没有可读读数」；**`0.0` 是读数**
     （纪律 243：没测过 ≠ 零 ≠ 最低档），调用方不得再用 `or` 兜底。
+
+    缺陷 MS（§70.229）：**母体为空（一次评估都没发生）的 run，评估派生栏一律读不到**
+    ——那些 0.0 / 1.0 是写侧 `max(1, 分母)` 造出来的假值，而写侧改 `None` 只对**新**记录
+    生效，历史 84 份的假值还在文件里（纪律 264：假零有写侧与读侧两个家）。
+    判据见 `run_eval_mother` / `EVAL_SCOPED_METRICS`。
     """
+    val = _lookup_metric(sc, key)
+    if val is None:
+        return None
+    if _mother_blocks(sc, key):
+        return None
+    return val
+
+
+def _lookup_metric(sc: dict[str, Any], key: str) -> float | None:
+    """纯取值，不判母体（`_extract_metric` 的下半截，拆出来是为了让母体闸门只有一处）。"""
     # 优先从 headline 取
     hl = sc.get("headline") or {}
     if isinstance(hl, dict) and key in hl and hl[key] is not None:
@@ -303,7 +396,11 @@ def compare_scorecards(
             "curr_val": curr_v,
             "delta": None,
             "rel_delta": None,
-            "verdict": "[=]",
+            # 只有一侧有读数 ⇒ 判不了，印 `-`（不是 `[=]`）。缺陷 MS / §70.229：
+            # 母体闸门让「一次评估都没发生」的对侧从 `0.0` 变成 `None`，若沿用旧默认
+            # `[=]`，一张对比表里会印出成片的「无变化」——把「没测过」读成「一样好」，
+            # 与纪律 240（不知道 ≠ 空 ≠ 不同）正面冲突。
+            "verdict": "-",
         }
 
         if base_v is not None and curr_v is not None:

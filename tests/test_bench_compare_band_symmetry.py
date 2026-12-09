@@ -165,7 +165,9 @@ def test_missing_values_never_become_zero(base_v, curr_v, listed, has_delta) -> 
     if listed:
         it = _item(res, "dup_dead_end_rate")
         assert (it["delta"] is not None) is has_delta
-        assert it["verdict"] == "[=]"
+        # 单侧缺读数 ⇒ `-`（不是 `[=]`）。§70.229（缺陷 MS）改掉旧默认：母体闸门让
+        # 「一次评估都没发生」的一侧从 `0.0` 变成 `None`，沿用 `[=]` 会印成片的「无变化」。
+        assert it["verdict"] == "-"
     assert res["improved_count"] == 0 and res["regressed_count"] == 0
 
 

@@ -9,9 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from alphaagent.factor.mining.bench.compare import (
+    EVAL_SCOPED_METRICS,
     METRIC_SPECS,
     _extract_metric,
     config_group_key,
+    run_eval_mother,
     same_config,
 )
 
@@ -83,6 +85,10 @@ def get_metric_trend(
             continue
 
         val = _extract_metric(sc, metric_key)
+        # 缺陷 MS / §70.229：趋势表也得自己判母体——`_extract_metric` 已经把空母体的
+        # 假零读成 `None`，这里还要记下**为什么**是 None，否则「一次评估都没发生」与
+        # 「这份记录没有这个键」在一张表里长得一模一样。
+        mother_n, mother_src = run_eval_mother(sc)
         run_records.append({
             "run_id": sc.get("run_id") or d.name,
             "created_at": created_at,
@@ -93,6 +99,9 @@ def get_metric_trend(
             "config_hash": cfg_hash,
             "config_key": config_group_key(t_meta),
             "value": val,
+            "mother_n": mother_n,
+            "mother_source": mother_src,
+            "not_measured": (val is None and mother_n == 0 and metric_key in EVAL_SCOPED_METRICS),
         })
 
     # 按 created_at 严格升序排序
@@ -150,6 +159,7 @@ def format_trend_table(metric_key: str, trend_items: list[dict[str, Any]]) -> st
     lines.append("  " + "-" * 78)
 
     last_cfg = None
+    not_measured = 0
     for r in trend_items:
         cfg = r.get("config_key") or r["config_hash"]
         if last_cfg is not None and cfg != last_cfg:
@@ -159,11 +169,26 @@ def format_trend_table(metric_key: str, trend_items: list[dict[str, Any]]) -> st
 
         c_ts = (r["created_at"] or "")[5:16].replace("T", " ")
         wall = f"{r['wall_minutes']:.0f}m"
-        v_str = f"{r['value']:.4g}" if r["value"] is not None else "N/A"
+        if r["value"] is not None:
+            v_str = f"{r['value']:.4g}"
+        elif r.get("not_measured"):
+            # 「一次评估都没发生」≠「这份记录缺这个键」：前者是 run 的属性，后者是 schema
+            # 的性质（纪律 251：率的读数必须连母体一起给）。
+            v_str = "未测"
+            not_measured += 1
+        else:
+            v_str = "N/A"
         d_str = f"{r['delta']:+.4g}" if r["delta"] is not None else "—"
         note = (r["note"] or "—")[:22]
         commit = r["commit"] or "—"
         lines.append(fmt.format(c_ts, wall, commit, note, v_str, d_str, r["verdict"]))
+
+    if not_measured:
+        lines.append("  " + "-" * 78)
+        lines.append(
+            f"  注: {not_measured} 行的母体为空（该 run 一次评估都没发生），"
+            "其落盘值是写侧造出来的假零/假一，读侧已置为「未测」且不参与 Δ。"
+        )
 
     lines.append("=" * 82)
     return "\n".join(lines)

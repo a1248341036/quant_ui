@@ -202,7 +202,9 @@ def test_compare_skips_cell_when_one_side_unknown():
     item = keys["repeat_attempt_rate"]
     assert item["curr_val"] is None
     assert item["delta"] is None
-    assert item["verdict"] == "[=]"
+    # 一侧缺读数 ⇒ 判不了，印 `-`；§70.229（缺陷 MS）把旧默认 `[=]` 改掉：母体闸门让
+    # 「一次评估都没发生」的对侧从 `0.0` 变成 `None`，沿用 `[=]` 会把这些格印成「无变化」。
+    assert item["verdict"] == "-"
     assert out["regressed_count"] == 0
 
 
