@@ -480,6 +480,36 @@ def _weighted_cache_hit_rate(rows: list[dict[str, Any]]) -> float | None:
     return round(num / den, 4) if den > 0 else None
 
 
+def _v4_series(rows: list[dict[str, Any]], block: str, key: str) -> tuple[list[float], int, int]:
+    """取 v4 跨 run 聚合的样本：**空母体的 run 不进样本**（缺陷 MR，§70.228）。
+
+    面板这几个量都是「跨 run 取中位/均值」，而**一次评估都没发生**的 run（`n_eval == 0`）
+    里它们在数学上没有定义——旧口径给的是 `0.0`/`1.0` 假值（缺陷 MP / §70.226 已停写，
+    但**存量那 84 份落盘的假零改不回来**）。把这些假零平均进真读数，印出来的既不是旧口径
+    也不是新口径：实测 263 份 `scorecard.json`，`mean_prediction_coverage`
+    **0.6724（含假零）vs 0.9897（只在有母体的 178 份里算）**、`median_family_coverage`
+    **18 vs 24**、`median_effective_novelty_rate` **0.9187 vs 0.9434** —— 面板上那几格
+    「效果很差」有 84 份是「这个 run 一次都没测」被算成了「测出来是零」。
+
+    返回 `(样本, 因空母体被剔除的 run 数, 该块无此键的 run 数)`——纪律 222：读数带母体。
+    母体判据用 `n_eval`（`compute_run_metrics` 给的实测量），不用 `exploration.eval_attempts_n`
+    ——后者是 §70.226 新加的键，**存量 263 份一份都没有**，拿它判等于把历史全算成「有母体」。
+    """
+    vals: list[float] = []
+    skipped_no_mother = 0
+    absent = 0
+    for r in rows:
+        if int(r.get("n_eval") or 0) <= 0:
+            skipped_no_mother += 1
+            continue
+        v = ((r.get("v4") or {}).get(block) or {}).get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            absent += 1
+            continue
+        vals.append(float(v))
+    return vals, skipped_no_mother, absent
+
+
 @router.get("/metrics/overview")
 def metrics_overview(last: int = 20) -> dict[str, Any]:
     """整体统计：扫描全部 run 的效率/漏斗指标聚合 + Reviewer 校准 + 数据面/算子成功率。"""
@@ -611,26 +641,39 @@ def metrics_overview(last: int = 20) -> dict[str, Any]:
         "mean_temporal_stability": None,
         "mean_unsubmitted_passing_rate": None,
     }
-    novelties = [r["v4"]["headline"]["effective_novelty_rate"] for r in rows if r.get("v4", {}).get("headline", {}).get("effective_novelty_rate") is not None]
+    # 缺陷 MR / §70.228：样本一律走 `_v4_series`——**空母体（`n_eval==0`）的 run 不进样本**。
+    # 修前这四个 `is not None` 过滤只挡住写侧改成 `None` 的新记录，**存量 84 份落盘假零照样进样本**
+    # （§70.226 只改了写侧、改不回来历史值），于是面板印的是「假零与真值的混合」
+    # ⇒ `mean_prediction_coverage` 67.2% 而真值 99.0%。
+    novelties, nov_no_mother, nov_absent = _v4_series(rows, "headline", "effective_novelty_rate")
     # 三个字段名里写着 median，值就必须是 median（缺陷 LI / 纪律 216）：修前是
     # `sorted(x)[len(x)//2]` ＝**上中位**，n 为偶数时系统性偏高一格。
     if novelties:
         v4_agg["median_effective_novelty_rate"] = round(float(statistics.median(novelties)), 4)
-    facet_covs = [r["v4"]["exploration"]["facet_coverage"] for r in rows if r.get("v4", {}).get("exploration", {}).get("facet_coverage") is not None]
+    facet_covs, facet_no_mother, facet_absent = _v4_series(rows, "exploration", "facet_coverage")
     if facet_covs:
         v4_agg["median_facet_coverage"] = int(round(statistics.median(facet_covs)))
-    family_covs = [r["v4"]["exploration"]["family_coverage"] for r in rows if r.get("v4", {}).get("exploration", {}).get("family_coverage") is not None]
+    family_covs, family_no_mother, family_absent = _v4_series(rows, "exploration", "family_coverage")
     if family_covs:
         v4_agg["median_family_coverage"] = int(round(statistics.median(family_covs)))
-    pred_covs = [r["v4"]["process"]["prediction_coverage"] for r in rows if r.get("v4", {}).get("process", {}).get("prediction_coverage") is not None]
+    pred_covs, pred_no_mother, pred_absent = _v4_series(rows, "process", "prediction_coverage")
     if pred_covs:
         v4_agg["mean_prediction_coverage"] = round(sum(pred_covs) / len(pred_covs), 4)
-    temp_stabs = [r["v4"]["quality"]["temporal_stability"] for r in rows if r.get("v4", {}).get("quality", {}).get("temporal_stability") is not None]
+    temp_stabs, temp_no_mother, temp_absent = _v4_series(rows, "quality", "temporal_stability")
     if temp_stabs:
         v4_agg["mean_temporal_stability"] = round(sum(temp_stabs) / len(temp_stabs), 4)
-    unsub_rates = [r["v4"]["integrity"]["unsubmitted_passing_rate"] for r in rows if r.get("v4", {}).get("integrity", {}).get("unsubmitted_passing_rate") is not None]
+    unsub_rates, unsub_no_mother, unsub_absent = _v4_series(rows, "integrity", "unsubmitted_passing_rate")
     if unsub_rates:
         v4_agg["mean_unsubmitted_passing_rate"] = round(sum(unsub_rates) / len(unsub_rates), 4)
+    # 母体随读数走（纪律 222/251）：每个聚合值旁边必须能看出「用了几份、为什么少了几份」。
+    v4_agg["samples"] = {
+        "effective_novelty_rate": {"n_used": len(novelties), "n_skipped_no_eval": nov_no_mother, "n_absent": nov_absent},
+        "facet_coverage": {"n_used": len(facet_covs), "n_skipped_no_eval": facet_no_mother, "n_absent": facet_absent},
+        "family_coverage": {"n_used": len(family_covs), "n_skipped_no_eval": family_no_mother, "n_absent": family_absent},
+        "prediction_coverage": {"n_used": len(pred_covs), "n_skipped_no_eval": pred_no_mother, "n_absent": pred_absent},
+        "temporal_stability": {"n_used": len(temp_stabs), "n_skipped_no_eval": temp_no_mother, "n_absent": temp_absent},
+        "unsubmitted_passing_rate": {"n_used": len(unsub_rates), "n_skipped_no_eval": unsub_no_mother, "n_absent": unsub_absent},
+    }
 
     # 缺陷 MD / §70.214：评估期裁决按「裁决者」分档的跨 run 合计。同一个 verdict 词
     # 由三个裁决者共用（规则预检 / 模型 reviewer / 解析兜底），合成一个数字会把规则表态
