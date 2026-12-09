@@ -31558,11 +31558,13 @@ if is_pp:
 回归里用 2 次不同表达式（`eff=1.0` / `rep=0.0`）、2 次同表达式（`0.5/0.5`）、
 3 次同表达式（`structure_variety=1.0`，分母是表达式数不是评估次数）三组钉住。
 
-**读侧已经 Null-safe，不必再改**：`backend/routers/alphaagent.py` 的
-`median_effective_novelty_rate` / `mean_prediction_coverage` 等四个聚合都在
-`is not None` 过滤后才算中位数/均值（⇒ 顺带修好了「中位数被 84 个假 0 拉低」）；
-前端 `MetricsPanel.vue` 三个位置都是 `!= null ? … : '-'`；`trend.py` 的 Δ 也在两侧都有值时才算。
-`_extract_metric` 对 `None` 返回 `None` ⇒ 该格不判、不投票。
+**读侧 Null-safe 只解决「未来」的一半，历史那半没解决**：`backend/routers/alphaagent.py` 的
+六个聚合确实都在 `is not None` 过滤后才算中位数/均值，前端 `MetricsPanel.vue` 三个位置都是
+`!= null ? … : '-'`，`trend.py` 的 Δ 也在两侧都有值时才算，`_extract_metric` 对 `None` 返回
+`None`。**但本节修的是写侧**——存量 84 份落盘的假零仍在 `scorecard.json` 里，`is not None`
+挡不住它们，于是面板那六格印的是「假零与真值的混合」。
+**此处原写「顺带修好了『中位数被 84 个假 0 拉低』」是错的（纪律 255 命中），读侧那一半由
+§70.228 处置。**
 
 ### 五、为什么不靠「`or 0.0` 兜底 + 读侧解释」
 
@@ -31656,3 +31658,77 @@ if is_pp:
 **回归**：`tests/test_bench_ledger_cell_parse.py`（**12 项**：`_cell_num` 的 8 种输入、
 `cmd_ls` 对真实形状的行印 `0.96` / `0.0%`、真缺值印 `—`、键完全缺失不抛、
 真 0 与缺值在同一张表里可区分）。
+
+
+## §70.228 面板的六格聚合把「一次都没测」平均成了「测出来是零」（缺陷 MR，2026-12-11 已修）
+
+### 一、现象
+
+面板概览那六格（新颖性中位、facet/family 覆盖中位、预测覆盖率均值、时序稳定性均值、
+未提交过线率均值）长期偏低，用户据此判断「效果太差」。§70.226 修完写侧之后这六格
+**一点没变**——因为面板读的是**落盘 scorecard**，而历史那 84 份空母体假零还在文件里。
+
+### 二、取证（`testtmp/mr6b_panel_agg_caliber.py`，263 份 `schema_version==4`）
+
+复刻 `metrics_overview` 的读取路径（读落盘 `headline/exploration/process/quality/integrity`
+块），按「凡不是 `None` 都进样本」（修前）与「只算母体非空的 run」（修后）两种口径对撞：
+
+| 聚合字段 | 修前（含 84 份假零） | 修后（只在 178 份里算） | 差 |
+|---|---|---|---|
+| `median_effective_novelty_rate` | 0.9187 | **0.9434** | +0.0247 |
+| `median_facet_coverage` | 9 | **11** | +2 |
+| `median_family_coverage` | 18 | **24** | +6 |
+| `median_structure_variety`（面板未取，同源） | 0.7755 | **0.8299** | +0.0544 |
+| `median_operator_entropy`（同上） | 0.7574 | **0.7852** | +0.0278 |
+| **`mean_prediction_coverage`** | **0.6724** | **0.9897** | **+0.3173** |
+| `mean_unsubmitted_passing_rate` | 0.0035 | **0.0052** | +0.0016 |
+
+被剔除的那 84 份**六个键全部取同一个值 `0.0`**（`facet/family` 也是 0）⇒ 不是数据波动，
+是同一行假读数被复制了 84 遍。`mean_prediction_coverage` 那 0.3173 的量级最刺眼：
+面板写着「预测覆盖率 67%」，真值是 **99%**。
+
+### 三、根因：`is not None` 只挡住「新记录」，挡不住「历史假零」
+
+修前六格的取样是手写列表推导 `[... for r in rows if r["v4"][块][键] is not None]`。
+§70.226 让写侧在空母体时给 `None`，于是**新 run** 不进样本；但存量 84 份里写的是
+`0.0`/`1.0` 这些**合法的浮点数**，`is not None` 一个都挡不住 ⇒ 样本 = 178 真读数 + 84 假零。
+§70.226 当时写「读侧已 Null-safe ⇒ 顺带修好了中位数被假零拉低」正是纪律 255 的反例
+（文档说已修、代码没修），那一句已就地订正并指向本节。
+
+### 四、母体判据为什么用 `n_eval`，不用 §70.226 新加的母体键
+
+`MR` 探针第一版按 `exploration.eval_attempts_n` 判母体，结果 **263/263 份都没有这个键**
+（它是 §70.226 新增的，历史 scorecard 里不存在）⇒ 若拿它当判据，历史全部会被算成「有母体」，
+缺陷原地不动。改用 `compute_run_metrics` 已经算出的实测量 `n_eval`（就是 `metrics_overview`
+自己 `total_eval` 用的那个字段），**口径无关、历史可得**。
+同批验证（`testtmp/mr7_n_eval_vs_ute.py`）：`funnel.unique_train_evaluated == 1` 的 12 份抽样
+`n_eval` **全为 0**，`>1` 的 12 份抽样 `n_eval` 全为正（40/70/101/176/233/258/264/326/351/529/548/**1627**）
+⇒ 两个判据同一批 run。
+
+### 五、处置（只动读侧）
+
+`backend/routers/alphaagent.py` 新增 `_v4_series(rows, 块, 键) -> (样本, 跳过数, 缺键数)`：
+
+1. `n_eval <= 0` 的 run **先剔除**（`n_eval` 缺失/`None` 也按空母体处理——「不知道有没有测」
+   不许当成「测过」）；
+2. `bool` / 非数值 / 缺键 → 计 `n_absent`，不进样本；
+3. 六格全部改走它（`median_*` 三格仍是 `statistics.median`，§70.214 的老约束不许被本次重写破坏）；
+4. 新增 `v4_aggregates.samples`：每格 `{n_used, n_skipped_no_eval, n_absent}`
+   ——纪律 222/251：读数旁必须能看出「用了几份、为什么少了几份」。键名一个没改，
+   前端无需重建。
+
+### 六、没处置的部分（写清楚，不假装收口）
+
+- `trend.py` 的逐 run Δ：两侧都有值才算，但**假零那一侧照样参与**——它手里没有 `n_eval`
+  （只读 scorecard），无法按母体过滤。读旧趋势表以本节为界，跨 2026-12-11 的两点差值仍可能
+  是「真值 vs 假零」。
+- 前端不显示 `samples`（要动 bundle，本轮只交付 API）。
+- 存量 84 份不回填：假值就在 `scorecard.json` 里，重算需要重跑轨迹，没有回填计划。
+
+### 七、边界
+
+- **行为边界 2026-12-11**：面板这六格（以及任何消费 `v4_aggregates` 的读数）跨此不可同表。
+- 只动读侧聚合，写侧、引擎、净值链未碰 ⇒ **§70.62 四窗基线不用重跑**。
+- **纪律 266**：**跨 run 聚合必须先按母体筛样本，再算中位/均值**——`is not None` 只是
+  「这个键有没有值」，不是「这个值该不该被平均」；写侧改成 `None` 不会追溯修好历史假零，
+  读侧必须自己判母体（纪律 264 的第二次命中：假零有写侧与读侧两个家）。

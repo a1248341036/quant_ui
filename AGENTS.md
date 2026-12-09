@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **271 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **272 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.7k 行，§1–§70.227）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.7k 行，§1–§70.228）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -555,9 +555,10 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   （`exploration.eval_attempts_n / unique_expr_n / fingerprint_n`、
   `process.prediction_checked_n / prediction_eval_n`）；读侧两处假零一并改
   （`ledger.py` 的 `, 0.0` 默认、`scripts/bench.py` 的 `or 0.0`）。**母体非空时六栏取值一字未改**。
-  读侧已 Null-safe（`backend` 四个聚合先 `is not None` 过滤 ⇒ 中位数不再被 84 个假 0 拉低；
-  前端 `MetricsPanel.vue` 三处 `!= null ? … : '-'`；`trend.py` Δ 两侧有值才算）
-  ⇒ 「中位数被假零拉低」这一格顺带修好。存量 306 份不回填、行为边界 2026-12-11 跨界不可同表；
+  读侧 `is not None` 过滤只挡住新记录、**挡不住存量 84 份落盘假零**（原写「中位数不再被
+  假 0 拉低」是错的，纪律 255 命中 ⇒ 由 §70.228 处置；前端 `MetricsPanel.vue` 三处
+  `!= null ? … : '-'`、`trend.py` Δ 两侧有值才算，这两处不受影响）
+  ⇒ 存量 306 份不回填、行为边界 2026-12-11 跨界不可同表；
   只动报表层 ⇒ §70.62 四窗基线不用重跑。**纪律 263**：**分母为 0 是有信息的状态，不是待填的
   坑**——`max(1, 分母)` / `if 分母 else 0.0` 出现就地改 `None` + 母体计数；**纪律 264**：
   **修「假零」必须同时清点它的读侧兄弟**——写侧给 `None` 之后，读侧 `or 0.0` 会把它变回 0，
@@ -575,6 +576,25 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   CSV/JSON/HTTP 边界上是「永远缺值」，`or 0.0` 是「永远有值」，方向相反、同属假读数；
   清点口径：凡 `load_*` 返回 `dict[str,str]` 的地方逐个看守卫写的是类型还是值。
   回归 `tests/test_bench_ledger_cell_parse.py`（**12 项**）。
+- **面板六格聚合把「一次都没测」平均成了「测出来是零」（§70.228，缺陷 MR）**：§70.226 只改了
+  写侧，`metrics_overview` 读的是**落盘 scorecard**，历史那 84 份空母体假零还在文件里，
+  而取样是手写推导 `if r["v4"][块][键] is not None`——假零是**合法的浮点数**，一个都挡不住。
+  263 份 `schema_version==4` 按两种口径对撞：`mean_prediction_coverage` **0.6724 → 0.9897**
+  （面板写「预测覆盖率 67%」，真值 99%）、`median_family_coverage` 18 → **24**、
+  `median_facet_coverage` 9 → **11**、`median_effective_novelty_rate` 0.9187 → **0.9434**、
+  `mean_unsubmitted_passing_rate` 0.0035 → **0.0052**；被剔除的 84 份**六个键全是 `0.0`**。
+  **处置**：新增 `_v4_series(rows, 块, 键) -> (样本, 跳过数, 缺键数)`——`n_eval <= 0`（含缺失/
+  `None`）先剔除，`bool`/非数值/缺键计 `n_absent`，六格全走它；新增
+  `v4_aggregates.samples`（每格 `n_used` / `n_skipped_no_eval` / `n_absent`），键名一个没改、
+  前端无需重建。**母体判据用 `n_eval` 而不是 §70.226 新加的 `eval_attempts_n`**——后者历史
+  scorecard **263/263 不存在**，拿它当判据历史全部会被算成「有母体」；同批验证
+  `unique_train_evaluated == 1` 的 12 份抽样 `n_eval` 全 0、`>1` 的 12 份全为正（最高 1627）。
+  **未处置**：`trend.py` 的逐 run Δ 手里没有 `n_eval`，假零那侧照样参与 ⇒ 读跨 2026-12-11
+  的趋势差值要留这个口子；前端不显示 `samples`；存量不回填。**纪律 266**：**跨 run 聚合必须
+  先按母体筛样本、再算中位/均值**——`is not None` 只回答「这个键有没有值」，不回答「这个值
+  该不该被平均」；写侧改 `None` 不会追溯修好历史假零（纪律 264 的第二次命中：假零有写侧与
+  读侧两个家）。只动读侧聚合 ⇒ §70.62 四窗基线不用重跑。复现 `testtmp/mr6b_panel_agg_caliber.py`
+  / `mr7_n_eval_vs_ute.py`；回归 `tests/test_backend_v4_aggregate_mother_population.py`（**8 项**）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。
