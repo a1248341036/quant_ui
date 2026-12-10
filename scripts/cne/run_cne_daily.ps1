@@ -117,7 +117,31 @@ $WaveList      = @("core", "fundamentals", "capital", "macro_risk", "signals", "
 $GateWaves     = @("core")
 $SoftFailOk    = $true
 $StaleRetry    = -not $NoStaleRetry
-$StaleDelaySec = 1800
+# 阶段 8 补抓的重试策略（2026-12-10 重写）。
+# 原来只有 `$StaleDelaySec = 1800`：stale 探测一旦非 0，就**无条件睡 30 分钟**再重试一次。
+# 2026-12-10 实测一次白天补跑 68 分钟，其中 30.7 分钟是这段死等 —— 而当天唯一的故障是
+# 通达信 16 台主机全无响应（源端硬故障），睡 30 分钟不会让它复活，只让同步时长翻倍。
+# 现在按**错误类型**分流：
+#   硬故障（TDX/网络/DNS/TLS 指纹命中）→ 本轮直接放弃，不等待，交给下一次触发点；
+#   锁冲突（另一个 daily 组还在跑）→ 短退避 60s，最多 2 次；
+#   其余（限流、偶发超时等）→ 退避 $StaleDelaySec 秒，最多 $StaleRetryMaxTry 次。
+$StaleDelaySec      = 120
+$StaleRetryMaxTry   = 2
+$LockConflictWaitSec = 60
+$HardFailurePatterns = @(
+    'no TDX server responded',
+    'network down or all feeds degraded',
+    'getaddrinfo failed',
+    'Name or service not known',
+    'Temporary failure in name resolution',
+    'ConnectError',
+    'ConnectionError',
+    'Read timed out',
+    'certificate verify failed',
+    'SSLError',
+    'CneUnavailable'
+)
+$LockConflictPattern = 'Another daily group is still running'
 
 # ── 判断是否启用 GUI 模式 ─────────────────────────────────────────────
 $UseGui = (-not $NoGui) -and [System.Environment]::UserInteractive -and (Test-Path $GuiModule)
@@ -476,6 +500,18 @@ function Execute-CnePipeline {
         }
     }
 
+    # 命中任一指纹即返回 $true（按字面匹配，不用正则语义）。
+    function Test-ErrorPattern([object]$Errors, [string[]]$Patterns) {
+        foreach ($e in @($Errors)) {
+            if ($null -eq $e) { continue }
+            $t = [string]$e
+            foreach ($p in $Patterns) {
+                if ($t.IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+            }
+        }
+        return $false
+    }
+
     # data/etf/etf_panel.parquet 最新一行的日期距今多少个日历日；读不到返回 $null。
     # 用它把"面板停止更新"变成可判定的条件，而不是靠人偶尔看一眼。
     function Get-EtfPanelLagDays() {
@@ -563,38 +599,64 @@ print((dt.date.today() - col.max().date()).days)
             $staleStatus = "not needed"
             Record-Result "stale_retry" "skip" 0 "--" "全量对齐，无需补抓"
         } else {
-            # 只有在非交互环境或未指定立即跳过时才等待大延时，避免阻塞界面
-            Write-PipelineLog "something is stale; waiting ${delaySec}s before re-fetching"
-            Notify-Step "部分数据滞后，等待重试补抓 (${delaySec}s)..."
-            if ($delaySec -gt 0) {
-                # 细分 sleep 期间更新倒计时提示
-                $rem = $delaySec
-                while ($rem -gt 0) {
-                    Notify-Step "部分数据滞后，等待重试补抓 (${rem}s)..."
-                    $sleepStep = [math]::Min(5, $rem)
-                    Start-Sleep -Seconds $sleepStep
-                    $rem -= $sleepStep
-                }
-            }
-            # 漏跑场景把 trade_date 钉在 anchor 上，否则 --stale-only 今天跑会被 skip
-            $staleDateArg = $dateArg
-            if (-not $TradeDate -and $anchor -and $anchor -lt $today) {
-                $staleDateArg = @("--trade-date", $anchor)
-            }
-            $retryExit = Run-CneCommand (@("run", "daily", "--stale-only") + $staleDateArg)
-            if ($retryExit -eq 0) {
-                Write-PipelineLog "stale retry OK"
-                $staleStatus = "OK"
-                Record-Result "stale_retry" "success" 0 "--" "补抓完成"
+            # 先诊断这次"stale"的性质，再决定要不要等、等多久。
+            # 硬故障类（TDX 全挂、DNS 掉、TLS 断）等待无意义：直接记 skip 并写明原因，
+            # 把补抓交给 23:00 的 QuantUIDataStaleRetry 或次日轮次。
+            $probeErrors = @($script:LastCmdErrors) + @($failErrors)
+            $errFirst = ""
+            if (@($probeErrors).Count -gt 0) { $errFirst = (([string]@($probeErrors)[0]) -replace '\s+', ' ').Trim() }
+            $err60 = if ($errFirst.Length -gt 120) { $errFirst.Substring(0, 120) } else { $errFirst }
+
+            if (Test-ErrorPattern $probeErrors $HardFailurePatterns) {
+                Write-PipelineLog "stale retry 跳过：源端硬故障（$err60）—— 等待不会恢复，交给下一次触发点"
+                $staleStatus = "skipped-hard-failure"
+                Record-Result "stale_retry" "skip" 0 "--" "源端硬故障，本轮不重试（$err60）"
             } else {
-                Write-PipelineLog "stale retry FAILED (see $LogFile)"
-                $staleStatus = "FAILED"
-                $failedSoft += "stale-retry"
-                foreach ($e in $script:LastCmdErrors) { $failErrors.Add($e) }
-                $errFirst = ""
-                if ($script:LastCmdErrors.Count -gt 0) { $errFirst = ($script:LastCmdErrors[0] -replace '\s+', ' ').Trim() }
-                $note = if ($errFirst) { "补抓失败: $errFirst" } else { "部分补抓失败" }
-                Record-Result "stale_retry" "failed" 0 "--" $note
+                $staleDateArg = $dateArg
+                if (-not $TradeDate -and $anchor -and $anchor -lt $today) {
+                    $staleDateArg = @("--trade-date", $anchor)
+                }
+                $attempt = 0
+                $retryExit = 1
+                while ($attempt -lt $StaleRetryMaxTry -and $retryExit -ne 0) {
+                    $attempt++
+                    # 锁冲突只等 60s（另一个 daily 组快跑完了，没必要等 2 分钟以上）
+                    $waitSec = if ($attempt -eq 1 -and (Test-ErrorPattern $probeErrors @($LockConflictPattern))) {
+                        $LockConflictWaitSec
+                    } else {
+                        $delaySec
+                    }
+                    if ($waitSec -gt 0) {
+                        Write-PipelineLog "第 $attempt/$StaleRetryMaxTry 次补抓前退避 ${waitSec}s（原因：$(if ($waitSec -eq $LockConflictWaitSec) { '锁冲突' } else { '疑似瞬时抖动' })）"
+                        Notify-Step "等待 ${waitSec}s 后重试补抓（第 $attempt 次）..."
+                        $rem = $waitSec
+                        while ($rem -gt 0) {
+                            $sleepStep = [math]::Min(5, $rem)
+                            Start-Sleep -Seconds $sleepStep
+                            $rem -= $sleepStep
+                        }
+                    }
+                    $retryExit = Run-CneCommand (@("run", "daily", "--stale-only") + $staleDateArg)
+                    $probeErrors = @($script:LastCmdErrors)
+                }
+                if ($retryExit -eq 0) {
+                    Write-PipelineLog "stale retry OK（第 $attempt 次）"
+                    $staleStatus = "OK"
+                    Record-Result "stale_retry" "success" 0 "--" "补抓完成（第 $attempt 次）"
+                } elseif (Test-ErrorPattern $probeErrors @($LockConflictPattern)) {
+                    Write-PipelineLog "stale retry 放弃：ingestion 锁被另一 daily 组占用（已试 $attempt 次）"
+                    $staleStatus = "skipped-locked"
+                    Record-Result "stale_retry" "skip" 0 "--" "ingestion 锁被占用，已试 $attempt 次"
+                } else {
+                    $note = ""
+                    if (@($probeErrors).Count -gt 0) { $note = (([string]@($probeErrors)[0]) -replace '\s+', ' ').Trim() }
+                    if ($note.Length -gt 120) { $note = $note.Substring(0, 120) }
+                    Write-PipelineLog "stale retry FAILED（已试 $attempt 次，see $LogFile）"
+                    $staleStatus = "FAILED"
+                    $failedSoft += "stale-retry"
+                    foreach ($e in $probeErrors) { $failErrors.Add($e) }
+                    Record-Result "stale_retry" "failed" 0 "--" $(if ($note) { "补抓失败: $note" } else { "部分补抓失败" })
+                }
             }
         }
     } else {
