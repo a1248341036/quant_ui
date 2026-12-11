@@ -407,7 +407,7 @@ export default {
             { key: 'prediction_coverage', name: '预测对账覆盖率', isPct: true, higherGood: true },
             { key: 'ablation_coverage', name: '门控消融覆盖率', isPct: true, higherGood: true },
             { key: 'advisory_follow_rate', name: '死路提示遵循率', isPct: true, higherGood: true },
-            { key: 'min_gap', name: '近线最小差距', isPct: true, higherGood: false },
+            { key: 'min_gap', name: '近线最小差距(相对门槛)', isPct: true, higherGood: false },
           ],
         },
         {
