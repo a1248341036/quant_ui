@@ -34179,3 +34179,65 @@ for p in sorted(glob.glob(r'D:\Quant\quant_ui\artifacts\alphaagent\stacking\*\re
 - 复现：`testtmp/probe_nl_review_gate.py`（15 份 registry 回放两套门槛，逐条列出翻转项）、
   `testtmp/probe_nl_review_gate_dedup.py`（按 `factor_id` 去重，248 / 10）、
   `testtmp/demo_nl_hook.py`（七组输入）。
+
+## §70.252 下单表把「今天没有价格」读成 0 元，且 NaN 让整份订单 500（缺陷 NM，2026-12-12 已修）
+
+`backend/routers/backtest.py::signal_orders`（前端「今日信号 → 生成下单表」）修前所有价格
+都走真值回落：`float(it.get("close") or 0.0)`、`close_map.get(c, 0.0)`、
+`float(pos["avg_cost"] or 0.0)`、`px or None`。三处病，**第一处是接口级故障**：
+
+1. **`float("nan")` 在 Python 里是真值**，`or 0.0` 拦不住它。NaN 价格原样进
+   `_buy_shares` 的 `int(req.capital * pct // (px * (1 + req.buy_cost)) // lot) * lot`
+   ⇒ `ValueError: cannot convert float NaN to integer` ⇒ **整条 `/api/signals/orders`
+   返回 500**：一只票没有价格，整份下单表消失。
+2. **`inf` 躲过整数运算**（`int(100000//inf//100)*100` = 0）却走进响应体的 `close` 字段，
+   再被 FastAPI 的 JSON 编码器（Starlette 用 `allow_nan=False`）拒掉
+   ⇒ `ValueError: Out of range float values are not JSON compliant` ⇒ 同样 500。
+3. **真缺值被读成 0 元**（`None` / 键缺）⇒ 该票 `shares=0` 且 `action="资金不足一手"`、
+   `target_value=0`，把「这只票今天没有价格」报成「你的钱不够买一手」；`avg_cost` 缺值
+   则在止损表里印 `0.00` 成本 + 空 `pnl_pct` + 空 `trigger_price`（纪律 305 同一族）。
+
+**可达性要分两半说清（纪律 243）**：
+
+- **实测到的**：持仓侧现价补查（`load_signal_panel(missing)` → `last["close"]`）把面板
+  `close` **原样**塞进 `close_map`，`pivot("close")` 对**当日无行情的票**（停牌/退市/
+  未上市）给 NaN ⇒ 只要有一只持仓票停牌，`sells[*]["close"|"pnl_pct"|"limit_price"]` 与
+  `stoploss[*]["close"|"pnl_pct"]` 全是 NaN，响应编码失败 ⇒ **整份订单 500**。已用桩
+  （`testtmp/probe_nm_order_nan_backfill.py`）逐字段复现：修前 `json(allow_nan=False)`
+  抛 `ValueError: ... nan`，修后 `close=None / pnl_pct=None / limit_price=None` 且
+  `stoploss.trigger_price` 仍按已知成本算得出 11.16。
+- **潜伏未实测**：名单条目侧的 NaN/inf——`core/engine/result.py::latest_signals` 的
+  `valid` 掩码已经要求 `close_row.notna()`（L502-503），所以**这条链路上 `items` 的
+  `close` 恒有限**，`or 0.0` 在买入侧今天是不可达的；另一半 `load_signal_panel` 走的是
+  另一份面板（duck / 预计算 `panel.parquet`，本 worktree 内该文件不存在 ⇒ 实际回落到
+  预计算分支），与 α 面板缓存不是同一个数据源。**本机面板抽样**（α 缓存 2026-11 整月，
+  逐日 5,216 只票）`close` 为 NaN 的 **0 只 / 0.0000%**，`is_trade` 为假的也是 0 只
+  ⇒ **本语料没有实测发生率，不得写成「污染了 N 次下单」**。所以本条的价值是「失败模式
+  未守护 + 一票能让整个接口消失」，不是「读数被系统性带偏」。
+
+**处置**：新增模块级 `_finite_price(*candidates)` 三态助手（缺键 / `None` / 非数值 /
+NaN / inf / ≤0 一律 `None`，有限正值原样返回），`signal_orders` 内**唯一**价格入口；
+`close_map` 只收有限正值 ⇒ 「键在不在」从此等价于「有没有可用价格」，`missing` 补查
+清单也才真的表示缺价格；`_buy_shares` 收 `float | None`、`None` 直接 0；
+无价格的目标票改印 `action="价格缺失，未生成订单"` + `shares=0` + `target_value=None` +
+`limit_price=None`；`avg_cost` 走同一助手（缺值印 `None`，前端 `fmt` 显示 `-`，
+不再显示 `0.00`）；响应新增 `unknown_price: [code…]`（哪些票今天没有可用价格，
+卖出侧与止损侧也计入）。**有限输入的读数逐位不变**（`[2400,1200,800]` 股、
+`target_value` 三项 24000.00、限价 10.2），回归已锁。行为边界 2026-12-12；
+只动这一条路由 ⇒ §70.53 四窗基线不用重跑。
+
+**纪律 307**：`or` 的真值语义**不是**「缺值检测」——`0`/`0.0`/`""`/`nan` 里只有前三个是
+假值，而 `float("nan")` 是真值，于是「NaN 回落」既拦不住 NaN 又吃掉真 0；价格/数量/成本
+这类量一律走三态助手，并且**下游凡是做整数运算或写进 JSON 的，都必须在入口处挡住
+非有限值**（`int()` 抛 `ValueError`、JSON 编码器抛 `ValueError`，两处都在同一个函数里）。
+**纪律 308**：「这条路现在不可达」不是「不需要守护」——把可达性判据（这里：
+`valid` 掩码要求 `close_row.notna()`）写进注释与文档，同时把不可达的那一侧也纳入三态，
+否则上游一改掩码就静默复活。
+
+回归 `tests/test_signal_orders_price_guard.py`（**23 项**，含 `_finite_price` 11 组取值、
+三处缺值形态、持仓侧 NaN/有限两臂、`avg_cost` 三种缺值、以及「`signal_orders` 里不许再
+出现 `it.get("close") or 0.0` / `close_map.get(c, 0.0)` / `px or None` / `float(px)`」
+这条结构锁）。复现：`testtmp/probe_nm_order_price.py`（六组输入，修前 `one_nan` 抛
+`ValueError`、`one_none` 印「资金不足一手」、`one_inf` 编码崩）、
+`testtmp/probe_nm_order_nan_backfill.py`（持仓停牌两臂）、
+`testtmp/probe_nm_panel_nan_close.py`（α 面板 2026-11 逐日 NaN close 计数）。

@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **292 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **293 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.2k 行，§1–§70.251）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.2k 行，§1–§70.252）。
   **读之前先看索引**，别从第一行读。
 - **入库优劣判定的两端都可以是假值：`abs(IC)` 让反向模型最容易被判「更好」（§70.250，缺陷 NK，2026-12-12 已修）**：
   `backend/composite_factor_service.py::save_composite_factor` 修前用
@@ -311,6 +311,33 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   回归 `tests/test_lab_save_review_hook.py`（**35 项**，含「门槛必须等于 `CandidateCriteria`
   当前值」这条会跟着真源一起红的结构锁）。**记为潜在项（不动）**：
   `stacking_ops_service._paper_accounts` 的 `or 0` 同类写法，本地 0 个模拟盘账户 ⇒ 不可测。
+- **下单表把「今天没有价格」读成 0 元，且 NaN 让整份订单 500（§70.252，缺陷 NM，2026-12-12 已修）**：
+  `backend/routers/backtest.py::signal_orders` 修前价格全走真值回落
+  （`float(it.get("close") or 0.0)` / `close_map.get(c, 0.0)` / `float(pos["avg_cost"] or 0.0)`
+  / `px or None`），三处病：①**`float("nan")` 是真值**，`or 0.0` 拦不住 ⇒ NaN 进
+  `int(capital * pct // (px * …) // lot)` 抛 `ValueError: cannot convert float NaN to integer`
+  ⇒ **整条 `/api/signals/orders` 500**；②`inf` 躲过整数运算却进响应体，FastAPI 的 JSON 编码器
+  （`allow_nan=False`）再抛 ⇒ 同样 500；③真缺值读成 **0 元** ⇒ 印
+  `action="资金不足一手"` + `target_value: 0`，把「没价格」报成「钱不够」，`avg_cost` 缺值印
+  `0.00` 成本。**可达性分两半**：实测到的只有持仓侧——现价补查把面板 `close` 原样塞进
+  `close_map`，`pivot("close")` 对当日无行情（停牌/退市/未上市）给 NaN ⇒ 一只停牌持仓就让
+  `close`/`pnl_pct`/`limit_price` 全是 NaN、整份订单 500（桩已复现）；名单条目侧的 NaN/inf
+  **今天不可达**（`core/engine/result.py::latest_signals` 的 `valid` 掩码已要求
+  `close_row.notna()`），且 α 面板 2026-11 整月逐日 5,216 只票 `close` NaN **0 只**
+  ⇒ **不得写成「污染了 N 次下单」**。**处置**：`_finite_price()` 三态助手（缺键/`None`/非数值/
+  NaN/inf/≤0 ⇒ `None`）成为唯一价格入口，`close_map` 只收有限正值（「键在不在」从此 =
+  「有没有可用价格」），`_buy_shares` 收 `float | None`，无价格票印
+  `action="价格缺失，未生成订单"` + `target_value/limit_price=None`，`avg_cost` 缺值印 `None`
+  （前端 `fmt` 显示 `-`），响应新增 `unknown_price: [code…]`。**有限输入读数逐位不变**
+  （2400/1200/800 股、24000.00、限价 10.2）。行为边界 2026-12-12，只动这条路由 ⇒ §70.53 四窗
+  基线不用重跑。**纪律 307**：`or` 的真值语义**不是**缺值检测——`nan` 是真值、真 `0` 是假值，
+  价格/数量/成本一律走三态助手，且下游凡做整数运算或写进 JSON 的必须在入口挡住非有限值
+  （`int()` 与 JSON 编码器**都**抛 `ValueError`）；**纪律 308**：「这条路现在不可达」不是
+  「不需要守护」——把可达性判据写进注释与文档，同时把不可达那侧也纳入三态，否则上游一改
+  掩码就静默复活。回归 `tests/test_signal_orders_price_guard.py`（**23 项**，含
+  `_finite_price` 11 组取值与「不许再出现 `or 0.0` 式价格读法」的结构锁）。
+  复现 `testtmp/probe_nm_order_price.py` / `probe_nm_order_nan_backfill.py` /
+  `probe_nm_panel_nan_close.py`。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
   但只落三个数 ⇒ 无法重采样/切块/喂 PBO·DSR，且它的正确性依赖两个**没人校验**的前提
