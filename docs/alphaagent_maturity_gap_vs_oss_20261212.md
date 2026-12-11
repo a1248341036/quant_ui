@@ -37,7 +37,7 @@
 | **样本重叠权重** | **—** | — | ● `uniqueness` | — | P0-4 |
 | **真样本外池（滚动训练后只在未见段打分）** | **—**（裁决窗口中位 0.50 年，§70.25） | ● `OnlineManager` | ○ | ○ | **P0-1** |
 | PBO（cscv） | ● `pbo.py`（真实数据跑过，§70.54/§70.55） | — | ● | — | **本项目已对齐，qlib 都没有** |
-| DSR / PSR / MinTRL | ● `significance.py`（`DSR_CONFIDENCE=0.95`） | — | ● | ○ `qs` 代理 | 缺 `N_eff`，P0-2 |
+| DSR / PSR / MinTRL | ● `significance.py`（`DSR_CONFIDENCE=0.95`） | — | ● | ○ `qs` 代理 | `N_eff` 已落码（§70.237） |
 | 单因子交付门 | ● `delivery_criteria` + 三门已降级为记录量（§70.21） | ○ | — | — | **本项目更保守** |
 | 否决器（底部剔除） | ● `stacking/veto.py`（方向有据，§70.24） | — | — | — | **本项目独有** |
 | 成本口径 | ● 事后分账 `trades_detail.fee`（§70.32）+ 零成本重跑分解 | ○ `Exchange` 费率 | — | ○ 费率 | **本项目更硬** |
@@ -70,16 +70,26 @@
 
 ### P0-2 DSR 的试验次数没有去重（`N_eff`）
 
-- **现状**：`significance.py::deflated_sharpe` 的 `n_trials` 直接用 run 个数。
-  §70.55 实测：所谓「86 run」不是 86 次独立试验——逐位相同的 `scores.parquet` 去重后
-  A 簇 **32→26**、B 簇 **10→7**。把 `n_trials` 填成 raw 会**低估** `E[max SR]`，从而**高估** DSR。
+- **现状（2026-12-12 已落地，§70.237）**：`significance.py::deflated_sharpe` 原先的 `n_trials`
+  只能用 run 个数。§70.55 实测：所谓「86 run」不是 86 次独立试验——逐位相同的 `scores.parquet`
+  去重后 A 簇 **32→26**、B 簇 **10→7**（本轮按 51 份真实 `scores.parquet` 实测 `n_raw=51`、
+  `n_eff=42`、重复组 `[3,2,2,2,2,2,2,2]`）。
+  **方向必须写对**：`E[max SR]` 随 `N` **单调递增** ⇒ 把 `n_trials` 填成 raw（更大的 N）会
+  **高估** `E[max SR]`，从而**压低（过头惩罚）** DSR，不是「低估 / 高估 DSR」的反向。
+  实测 42 vs 51：`E[max SR]` **1.8981 vs 1.9601**（超额口径，Δ −0.0620；绝对口径 2.9542 vs 3.0319），
+  DSR 因此**上升** +0.0005~+0.0363。⇒ 它是**数值修正、不是结论修正**：8 组读数裁决翻转 **0** 次，
+  没有任何 run 越过 `DSR_CONFIDENCE=0.95`，**不许当「效果变好」引用**。
 - **成熟做法**：mlfinlab 的 DSR 文档明确要求 `n_trials` 是有效独立试验数；多重比较的分母必须是
   独立试验，不是「跑过几次脚本」。
-- **落点**：`alphaagent/factor/stacking/significance.py` 增加 `n_eff` 入参 +
-  新函数 `dedup_trials(scores_by_run) -> (n_raw, n_eff)`（按分数矩阵逐位哈希去重）。
-- **验收判据**：报告里同时出现 `n_trials_raw / n_eff / dsr_raw / dsr_eff` 四列，且 `n_eff <= n_raw`
-  恒成立；回归锁住「n_eff < n_raw 时 dsr_eff < dsr_raw」。
-- **成本**：小（半天内可完成，无需重训）。
+- **落点（已实现）**：`alphaagent/factor/stacking/significance.py` 新增 `trial_fingerprint()` /
+  `count_effective_trials()`（**逐位哈希去重**，`sha256` over `struct.pack("<d")`，`TRIAL_FP_DIGITS=12`；
+  不指纹化的条目按独立计——纪律 240 口径）+ `deflated_sharpe(n_trials_effective=…)`；
+  `scripts/train_ml_composite.py --dsr-trials-n-eff`。**去重必须逐位精确，不许用「相关 >0.99」近似**
+  （纪律 254 同族：近似会把真实假设折掉，方向偏向显著）。
+- **验收判据（已兑现）**：报告里同时出现 `n_trials / n_trials_effective / dsr / dsr_at_raw_trials` 四格，
+  `n_eff + n_duplicate == n_raw` 恒成立；回归锁住「`n_eff < n_raw` ⇒ DSR 反向变化」且
+  「`n_eff > n_raw` 被拒」。回归 `tests/test_stacking_significance_dedup.py`（17 项）。
+- **成本**：小（无需重训，读侧一次性读 51 份 `scores.parquet` 即得）。
 
 ### P0-3 训练折缺 embargo（只有 purge）
 
@@ -146,15 +156,18 @@
 
 **反过来**：以下四项本项目**已经超过**对标对象，不要为了「对齐 qlib / vectorbt」而回退——
 ① PBO 在真实数据上跑通过（qlib、vectorbt 都没有）；② 成本用 `trades_detail.fee` 事后分账，
-比费率近似硬；③ 单因子否决器（底部剔除，`p=0.0005`）成熟库都不做；④ 280 条缺陷 + 纪律体系的
+比费率近似硬；③ 单因子否决器（底部剔除，`p=0.0005`）成熟库都不做；④ 281 条缺陷 + 纪律体系的
 口径考古资产。
 
 ---
 
 ## 六、下一步排序（按「单位成本能改动的判读数」）
 
-1. **P0-2 `N_eff`**（小、无需重训、直接改 DSR 判读）——先做这个。
-2. **P0-3 embargo**（小、与 P0-1 同一处代码，顺手做）。
+1. ~~**P0-2 `N_eff`**（小、无需重训、直接改 DSR 判读）——先做这个。~~
+   **已完成 2026-12-12（§70.237）**：`trial_fingerprint` / `count_effective_trials` +
+   `deflated_sharpe(n_trials_effective=…)` + `--dsr-trials-n-eff`；实测 51→42、
+   `E[max SR]` −0.0620、DSR 上升 0.0005~0.0363、**裁决翻转 0 次**。
+2. **P0-3 embargo**（小、与 P0-1 同一处代码，顺手做）——**下一个做这个**。
 3. **P0-1 真样本外池**（贵，但它决定其余所有读数的可信度；必须排在「再挖一批因子」之前）。
 4. **P0-4 样本重叠权重**（要 A/B，与 P0-1 的池子共用一次训练成本）。
 5. **P0-5 敏感性表**（P0-1 落地后自然产出）。

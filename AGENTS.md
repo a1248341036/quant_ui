@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **280 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **281 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.6k 行，§1–§70.236）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.7k 行，§1–§70.237）。
   **读之前先看索引**，别从第一行读。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
   alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`、embargo、样本重叠权重、
@@ -2079,6 +2079,11 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   独立试验——逐位相同者去重后 A **32→26**、B **10→7** ⇒ 报 PBO 必须同时报 **`N_eff`**，DSR 的
   `n_trials` 填 `N_eff`；②跨 run 超额**必须用固定基准**（各臂池不同）；③`open`/`close` 的 0 值出
   `inf` ⇒ 超额整列 `NaN`，等权基准先 `where(>0)` + `isfinite`。复现 `probe_pbo_hypo.py`（~12 分钟）。
+  **`N_eff` 已落码（§70.237，2026-12-12）**：`significance.trial_fingerprint` /
+  `count_effective_trials` + `deflated_sharpe(n_trials_effective=…)` + `--dsr-trials-n-eff`；
+  实测 51 份 `scores.parquet` → **`n_eff`=42**（`[3,2,2,2,2,2,2,2]`）。**方向**：`E[max SR]` 随 `N`
+  单调增 ⇒ 填目录数是**过头惩罚**（`E[max]` −0.062、DSR +0.01~+0.04），**8 组读数裁决翻转 0 次**
+  ⇒ 修的是数值不是结论，**不许当「效果变好」引用**。
   **下一件该做的是「真样本外池」**（滚动训练 + 只在盲测/未来段打分），不是再挑一个 run。
 
 - **`max_abs_corr` 有两把尺子、一条死门（§70.28，缺陷 DX；2026-12-05）**：三门降级后重放 3 条旧
