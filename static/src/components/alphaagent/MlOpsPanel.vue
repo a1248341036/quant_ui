@@ -62,14 +62,13 @@
               <tr><th>日期覆盖</th><td>{{ ops.score.date_min }} ~ {{ ops.score.date_max }}（{{ ops.score.days }} 个交易日）</td></tr>
               <tr><th>股票数</th><td>{{ ops.score.n_codes }} 只 / 最新日 {{ ops.score.latest_day_codes ?? '—' }} 只（其中 {{ ops.score.latest_day_priced ?? '—' }} 只有收盘价）</td></tr>
               <tr>
-                <th>低价过滤（≤10 元）</th>
+                <th>低价过滤（≤{{ ops.score.filter_low_price_threshold ?? '?' }} 元）</th>
                 <td>
-                  <span v-if="ops.score.filter_low_price === true" class="badge ok">已启用</span>
-                  <span v-else-if="ops.score.filter_low_price === false" class="badge bad">未启用</span>
-                  <span v-else class="badge">未知</span>
-                  <span v-if="ops.score.filter_low_price_priced != null && ops.score.filter_low_price == null" class="muted">
-                    （有价子集读数：{{ ops.score.filter_low_price_priced ? '全部 ≤10 元' : '存在 >10 元' }}，但只覆盖 {{ ((ops.score.filter_low_price_coverage ?? 0) * 100).toFixed(1) }}% 的只数，不下结论）
-                  </span>
+                  <span :class="lowPrice.cls">{{ lowPrice.text }}</span>
+                  <span v-if="lowPrice.note" class="muted">　{{ lowPrice.note }}</span>
+                  <div v-if="lowPrice.state === 'unknown'" class="warn-text" style="margin-top:2px">
+                    {{ lowPrice.title }}
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -158,7 +157,7 @@
 import { api } from '../../utils/api.js'
 import {
   decayRetentionText, gateCell as gateCellOf, trainHorizonMixNote, trainHorizonText,
-  affordableLotCell, watchlistLotText,
+  affordableLotCell, watchlistLotText, lowPriceFilterText,
 } from '../../utils/format.js'
 
 export default {
@@ -174,6 +173,10 @@ export default {
     /** 「最新名单」头部那句话走唯一实现（缺陷 OL / §70.276：合计必须带分母）。 */
     lotHeadline() {
       return watchlistLotText(this.ops?.watchlist || {})
+    },
+    /** 「低价过滤」三态走唯一实现（缺陷 OM / §70.277：阈值与分母都来自后端下发）。 */
+    lowPrice() {
+      return lowPriceFilterText(this.ops?.score || {})
     },
   },
   mounted() { this.load() },

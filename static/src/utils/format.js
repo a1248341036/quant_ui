@@ -789,6 +789,68 @@ export function affordableLotCell(it, budget) {
   };
 }
 
+/**
+ * 「低价过滤」那一格的三态（缺陷 OM / §70.277）。
+ *
+ * 修前组件里自算：`filter_low_price === true` → 已启用、`=== false` → 未启用、其余「未知」，
+ * 阈值 `≤10 元` 与「全部 ≤10 元」两处文案都写死在模板里，覆盖率缺失还会印成 `0.0%`
+ * （`(coverage ?? 0) * 100`）。
+ *
+ * 现在判据只在这里写一次，阈值/价格日/有价只数全部来自后端下发：
+ * - `filter_low_price === true`  ⇒ 有价子集**全部** ≤ 上界（低价池生效）
+ * - `filter_low_price === false` ⇒ 存在 >上界 的票，并给出「几只 / 几只」的分母
+ * - `filter_low_price === null`  ⇒ 未测（价格取不到 / 覆盖率不足 / 上界读不出），
+ *   **不许**用裸 `—` 混过去，也不许把有价子集读数当成结论（纪律 366）。
+ *
+ * @returns {{ text: string, state: 'ok'|'bad'|'unknown', cls: string, note: string, title: string }}
+ */
+export function lowPriceFilterText(score) {
+  const s = score || {};
+  const ceil = typeof s.filter_low_price_threshold === 'number'
+    && Number.isFinite(s.filter_low_price_threshold)
+    ? s.filter_low_price_threshold : null;
+  const limit = ceil === null ? '上界' : `≤${ceil} 元`;
+  const ceilText = ceil === null ? '上界' : `${ceil} 元`;
+  const nPriced = typeof s.latest_day_priced === 'number' ? s.latest_day_priced : null;
+  const nAll = typeof s.latest_day_codes === 'number' ? s.latest_day_codes : null;
+  const share = typeof s.filter_low_price_share === 'number'
+    && Number.isFinite(s.filter_low_price_share) ? s.filter_low_price_share : null;
+  const cov = typeof s.filter_low_price_coverage === 'number'
+    && Number.isFinite(s.filter_low_price_coverage) ? s.filter_low_price_coverage : null;
+  const priceDate = s.filter_price_date || null;
+  const dateNote = s.filter_price_note || (priceDate ? `价格取 ${priceDate}` : '价格日期未知');
+  const basis = nPriced === null
+    ? ''
+    : `（有价 ${nPriced}${nAll === null ? '' : `/${nAll}`} 只${cov === null ? '' : `，覆盖 ${(cov * 100).toFixed(1)}%`}）`;
+
+  if (s.filter_low_price === true) {
+    return {
+      text: '已启用', state: 'ok', cls: 'badge ok',
+      note: basis,
+      title: `最新日有价子集全部 ${limit}（低价池生效）；${dateNote}`,
+    };
+  }
+  if (s.filter_low_price === false) {
+    const above = nPriced !== null && share !== null
+      ? Math.round(nPriced * (1 - share)) : null;
+    const ratio = above !== null && nPriced
+      ? `（${above}/${nPriced} 只 >${ceilText}）` : '';
+    return {
+      text: `未启用${ratio}`, state: 'bad', cls: 'badge bad',
+      note: basis,
+      title: `存在高于 ${ceilText} 的票 ⇒ 低价池没有把这个池子完全过滤；`
+        + `${share === null ? '' : `≤上界的占有价子集 ${(share * 100).toFixed(1)}%；`}${dateNote}`,
+    };
+  }
+  const why = s.filter_check_error || s.filter_price_note
+    || '价格取不到或上界读不出 ⇒ 不下结论';
+  return {
+    text: '未测', state: 'unknown', cls: 'badge warn',
+    note: `${why}`,
+    title: `不知道低价过滤是否生效（缺价 ≠ 没过滤）；${dateNote}`,
+  };
+}
+
 export function sortCompare(x, y, dir) {
   const nx = numOrNull(x), ny = numOrNull(y);
   if (nx !== null && ny !== null) return (nx - ny) * dir;

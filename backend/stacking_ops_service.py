@@ -311,19 +311,47 @@ def _score_overview(score_df: pd.DataFrame) -> dict[str, Any]:
         out["source_train_id"] = None
         out["source_rows"] = None
         out["rows_ratio"] = None
-    # 低价过滤检测：抽样最新日 join panel close。
-    # 语义提示而非结论：仅当存在 >10 元股票才能断言"未过滤"；
-    # 全部 ≤10 元也可能是当日行情使然；行情缺失（close 空）时返回 None=未知。
+    # 低价过滤检测：最新日 join panel close。
+    # 语义提示而非结论：仅当存在 >上界 的股票才能断言「未过滤」；
+    # 全部 ≤上界 也可能是当日行情使然；行情缺失（close 空）时返回 None=未知。
     # 同族第二病（缺陷 OP / §70.275）：修前 `(low <= 10).all()` 只在**有价**子集上算，
     # `latest_day_codes` 却是 pred 侧的只数 ⇒ 「全部 ≤10 元」这半句的母体是捏在一起的。
     # 现在把有价只数与覆盖率一起下发；覆盖率不到 PRED_PRICE_MIN_COVERAGE 就不下结论。
-    try:
-        from alphaagent.data.adapters.cnequity import load_panel_from_cne
-
-        last = df["date"].max()
-        p = load_panel_from_cne(start=str(last.date()), end=str(last.date()),
-                                include_fundamentals=False)
-        pday = p.xs(last, level="datetime")
+    # 缺陷 OM / §70.277 三病：①请求是 `start=end=分数日` 的单日截面，面板比 pred 晚一天就
+    # 整份取空（真实语料 pred 2026-11-27 / 面板 2026-11-25 ⇒ `xs` 抛 KeyError 被吞成
+    # 「不可判定」，这一格在真实语料上**从未**给出过读数）；②上界 `10.0` 写死在判定里，
+    # 而它的唯一真源是 `core.trading_config.GATE_PRICE_CEILING`（改配置页面照旧说 10 元）；
+    # ③读数没有日期主语（用了哪一天的价格）。现在走 `_load_price_slice`（与最新名单同一实现）
+    # + `_low_price_ceiling`，并把价格日/上界/≤上界占比一起下发。
+    ceiling = _low_price_ceiling()
+    out["filter_low_price_threshold"] = ceiling
+    out["filter_price_date"] = None
+    out["filter_price_note"] = ""
+    out["filter_low_price_share"] = None
+    # 三态/分母的键形状先摆好（缺什么一律 None），读侧不需要按分支猜键在不在
+    out["filter_low_price"] = None
+    out["filter_low_price_priced"] = None
+    out["filter_low_price_coverage"] = None
+    out["latest_day_codes"] = None
+    out["latest_day_priced"] = None
+    last = df["date"].max()
+    pday, price_date, price_err = _load_price_slice(last)
+    if price_date is not None:
+        out["filter_price_date"] = price_date.date().isoformat()
+        if price_date != pd.Timestamp(last):
+            out["filter_price_note"] = (
+                f"价格取 {price_date.date().isoformat()}（不晚于分数日 "
+                f"{pd.Timestamp(last).date().isoformat()} 的最后一个交易日），"
+                f"不是分数日当天")
+    if price_err is not None:
+        out["filter_low_price"] = None
+        out["filter_check_error"] = f"面板加载失败：{price_err}"
+    elif pday is None:
+        out["filter_low_price"] = None
+        out["filter_check_error"] = (
+            f"面板在分数日 {pd.Timestamp(last).date().isoformat()} 及之前 "
+            f"{WATCHLIST_PRICE_LOOKBACK_DAYS} 天内没有收盘价 ⇒ 低价过滤判定不可下结论")
+    else:
         prices = pd.Series(pday["close"].to_numpy(float),
                            index=[_norm6(c) for c in pday.index])
         last_day = df[df["date"] == last].drop_duplicates("code")
@@ -334,11 +362,24 @@ def _score_overview(score_df: pd.DataFrame) -> dict[str, Any]:
         out["latest_day_priced"] = int(len(low))
         out["filter_low_price_coverage"] = (
             round(len(low) / out["latest_day_codes"], 4) if out["latest_day_codes"] else None)
+        if len(low) and ceiling is not None:
+            # ≤上界 的只会数 / 有价只数：布尔判定只说「有没有例外」，比例说「例外多大」。
+            out["filter_low_price_share"] = round(
+                float((low <= ceiling).sum()) / len(low), 4)
         if low.empty:
             out["filter_low_price"] = None
             out["filter_low_price_priced"] = None
+            out["filter_check_error"] = (
+                f"最新日 {out['latest_day_codes']} 只一只都没取到收盘价"
+                f"（价格日 {out['filter_price_date'] or '无'}）⇒ 不可下结论")
+        elif ceiling is None:
+            out["filter_low_price"] = None
+            out["filter_low_price_priced"] = None
+            out["filter_check_error"] = (
+                "`core.trading_config.GATE_PRICE_CEILING` 读不出或 ≤0（= 不过滤）"
+                "⇒ 没有可比的低价池上界，不判低价过滤")
         else:
-            verdict = bool((low <= 10.0).all())
+            verdict = bool((low <= ceiling).all())
             out["filter_low_price_priced"] = verdict
             partial = (out["filter_low_price_coverage"] or 0.0) < PRED_PRICE_MIN_COVERAGE
             out["filter_low_price"] = None if partial else verdict
@@ -347,9 +388,6 @@ def _score_overview(score_df: pd.DataFrame) -> dict[str, Any]:
                     f"只有 {len(low)}/{out['latest_day_codes']} 只取到收盘价"
                     f"（{out['filter_low_price_coverage']:.1%} < "
                     f"{PRED_PRICE_MIN_COVERAGE:.0%}）⇒ 低价过滤判定不可下结论")
-    except Exception as exc:  # noqa: BLE001
-        out["filter_low_price"] = None
-        out["filter_check_error"] = f"{type(exc).__name__}: {exc}"
     return out
 
 
@@ -363,6 +401,24 @@ def _watchlist_lot_budget() -> float | None:
 
     try:
         v = float(getattr(tc, "WATCHLIST_LOT_BUDGET_YUAN"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0.0 else None
+
+
+def _low_price_ceiling() -> float | None:
+    """低价池上界（元）：唯一真源 `core.trading_config.GATE_PRICE_CEILING`。
+
+    修前这个 `10.0` 写死在判定表达式里，而同一个数在配置中心是 `GATE_PRICE_CEILING`
+    （推分链路 `--low-price-floor` 的默认值）⇒ 改配置后页面照旧说「≤10 元」
+    （纪律 369：展示层用到的每个阈值都必须在配置中心有名字）。
+    读不出 / 非有限 / ≤0 一律 `None`——配置中心里 `0` 的语义是「不过滤」，此时没有
+    可比的低价池上界，**不许**拿它去判「全部 ≤0 元」。
+    """
+    from core import trading_config as tc
+
+    try:
+        v = float(getattr(tc, "GATE_PRICE_CEILING"))
     except (AttributeError, TypeError, ValueError):
         return None
     return v if math.isfinite(v) and v > 0.0 else None
@@ -385,6 +441,43 @@ def _price_day(panel: pd.DataFrame | None, day) -> tuple[pd.DataFrame | None, pd
     pday.index = [_norm6(c) for c in pday.index]
     pday = pday[~pday.index.duplicated()]
     return pday, price_day
+
+
+def _load_price_slice(
+    day,
+    columns: tuple[str, ...] = (),
+) -> tuple[pd.DataFrame | None, pd.Timestamp | None, str | None]:
+    """加载「不晚于 day 的最后一个交易日」的价格截面（唯一实现）。
+
+    两个消费方——最新名单的一手金额（`_latest_watchlist`）与低价过滤判定
+    （`_score_overview`）——都走这里，口径只有一份（纪律 350/363）：
+
+    * 窗口向前留 `WATCHLIST_PRICE_LOOKBACK_DAYS` 天：面板数据常常比 pred 最新分晚 1~3 天
+      （真实语料 pred 2026-11-27 / 面板 2026-11-25），只求 `day` 那一天必空
+      （缺陷 OL ① / OM ①）；
+    * `keep_columns` 必带（内存红线，全量 232 列会让展示页触发重建）；
+    * 用了哪一天必须回传，否则「收盘价 6.23」在页面上没有日期主语（纪律 364）。
+
+    返回 `(pday, price_date, error)`：加载抛异常时 `error` 带类型名，其余两格 `None`；
+    面板里没有不晚于 `day` 的交易日时 `pday`/`price_date` 均为 `None` 而 `error` 为 `None`
+    ——「没取到」与「加载失败」是两件事，页面上的解释也不同。
+    """
+    last = pd.Timestamp(day)
+    lookback = last - pd.Timedelta(days=WATCHLIST_PRICE_LOOKBACK_DAYS)
+    cols = tuple(dict.fromkeys(("close",) + tuple(columns)))
+    try:
+        from alphaagent.data.adapters.cnequity import load_panel_from_cne
+
+        panel = load_panel_from_cne(
+            start=lookback.strftime("%Y-%m-%d"),
+            end=last.strftime("%Y-%m-%d"),
+            include_fundamentals=False,
+            keep_columns=cols,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return None, None, f"{type(exc).__name__}: {exc}"
+    pday, price_date = _price_day(panel, last)
+    return pday, price_date, None
 
 
 def _lot_block(
@@ -455,27 +548,12 @@ def _latest_watchlist(score_df: pd.DataFrame, top_n: int = 10) -> dict[str, Any]
     lookback = pd.Timestamp(last) - pd.Timedelta(days=WATCHLIST_PRICE_LOOKBACK_DAYS)
 
     close_map: pd.Series = pd.Series(dtype=float)
-    snap_panel = None
-    price_date: pd.Timestamp | None = None
-    load_error: str | None = None
-    try:
-        from alphaagent.data.adapters.cnequity import load_panel_from_cne
-
-        # 窗口向前留 WATCHLIST_PRICE_LOOKBACK_DAYS 天：面板数据常常比 pred 最新分晚 1~3 天
-        # （真实语料 pred 2026-11-27 / 面板 2026-11-25），只求 `last` 那一天必空（缺陷 OL）。
-        # keep_columns 只物化要用的两列（内存红线），并把 is_st 显式带上——
-        # 掩码的 ST 判定读的就是它，缺了会静默退回「不剔 ST」。
-        p = load_panel_from_cne(
-            start=lookback.strftime("%Y-%m-%d"),
-            end=pd.Timestamp(last).strftime("%Y-%m-%d"),
-            include_fundamentals=False,
-            keep_columns=("close", "is_st"),
-        )
-        snap_panel, price_date = _price_day(p, last)
-        if snap_panel is not None:
-            close_map = pd.Series(snap_panel["close"].to_numpy(float), index=snap_panel.index)
-    except Exception as exc:  # noqa: BLE001
-        load_error = f"{type(exc).__name__}: {exc}"
+    # 价格窗口走 `_load_price_slice`（与低价过滤判定同一实现）：窗口宽度、keep_columns、
+    # 「用了哪一天」都只有一份口径。`is_st` 必须显式带上——掩码的 ST 判定读的就是它，
+    # 缺了会静默退回「不剔 ST」。
+    snap_panel, price_date, load_error = _load_price_slice(last, ("is_st",))
+    if snap_panel is not None:
+        close_map = pd.Series(snap_panel["close"].to_numpy(float), index=snap_panel.index)
 
     masked, caliber = signal_universe_mask(
         snap, snap_panel,
