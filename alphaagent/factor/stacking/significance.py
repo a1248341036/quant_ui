@@ -20,7 +20,10 @@
 
 判读（本项目口径）：
 - `dsr < DSR_CONFIDENCE` ⇒ **不能声称该策略有正夏普**，哪怕它是最好的那个 run；
-- `MinTRL > 可用窗口` ⇒ 现在无论看哪个数都还早（这是比 p 值更硬的「等数据」判据）。
+- `MinTRL > 可用窗口` ⇒ 现在无论看哪个数都还早（这是比 p 值更硬的「等数据」判据）；
+- `n_trials` 必须填**去重后的独立试验数**（`count_effective_trials`）：同一份分数被两个 run
+  目录共用、只改了报告层参数的复跑，都不是新试验。`E[max SR]` 随 `N` 单调增 ⇒ 填原始条数会
+  **过头惩罚**（把 DSR 压低），填去重数才是这一批假设真正的多重比较代价；两个数必须同屏。
 
 注意本项目已知的两个上界（缺陷 CS/BC/DA/DB）：`t_max = √(2T)`、`t_agg = SR√D/√(1+SR²/2)`
 与窗口切法无关 ⇒ **多跑实验不增加统计功效**，只抬高 E[max SR]。这两个事实在本模块里
@@ -149,11 +152,105 @@ def min_track_record_length(
     return n_obs / float(periods_per_year)
 
 
+#: 一次试验的收益率序列落成指纹时的数值精度（float64 逐位；改它 = 改「算不算同一个」的口径）。
+TRIAL_FP_DIGITS = 12
+
+
+def _iter_floats(obj, depth: int = 0):
+    """把嵌套序列/数组摊平成 float 流（不 import numpy：优先 ``to_numpy()``，退回迭代）。"""
+    if depth > 4:
+        raise TypeError("nested too deep")
+    if obj is None:
+        return
+    # numpy 标量（np.float64 等）也有 `.ravel()`，会返回 0 维数组 ⇒ 必须先按维度判标量，
+    # 否则 ravel→iterable→ravel… 一路递归到深度上限（这是本节第一版实测踩到的坑）。
+    if getattr(obj, "ndim", None) == 0:
+        yield float(obj)
+        return
+    # pandas 的 `Series.ravel` 已弃用并会打 FutureWarning ⇒ 先试 `to_numpy()`。
+    to_numpy = getattr(obj, "to_numpy", None)
+    if callable(to_numpy):
+        obj = to_numpy()
+    else:
+        ravel = getattr(obj, "ravel", None)
+        if callable(ravel):
+            obj = ravel()
+    if getattr(obj, "ndim", None) == 0:
+        yield float(obj)
+        return
+    if isinstance(obj, (str, bytes)):
+        raise TypeError("text is not a trial series")
+    try:
+        it = iter(obj)
+    except TypeError:
+        yield float(obj)
+        return
+    for x in it:
+        yield from _iter_floats(x, depth + 1)
+
+
+def trial_fingerprint(values) -> str | None:
+    """一次试验（收益率序列 / 分数矩阵）的**稳定指纹**，用来判「跑了几次」与「几个假设」。
+
+    逐位比较：同一份 `scores.parquet` 被两个 run 目录共用 ⇒ 指纹相同 ⇒ 它们不是两次独立试验。
+    `NaN` 有位置信息（位置相同才算同一个）；空序列、全非数值、嵌套过深 ⇒ ``None``
+    （调用方按「无法判重 = 当作独立」处理，见 `count_effective_trials`）。
+    """
+    import hashlib
+    import struct
+
+    h = hashlib.sha256()
+    n = 0
+    try:
+        for v in _iter_floats(values):
+            h.update(struct.pack("<d", v))
+            n += 1
+    except (TypeError, ValueError):
+        return None
+    if n == 0:
+        return None
+    h.update(struct.pack("<q", n))
+    return h.hexdigest()[:TRIAL_FP_DIGITS]
+
+
+def count_effective_trials(fingerprints) -> dict:
+    """把「跑了多少次」换成「有多少个**互不相同**的假设」（§70.55 的 `N_eff`）。
+
+    返回 ``{n_raw, n_eff, n_duplicate, n_unfingerprintable, duplicate_groups}``：
+
+    - ``n_raw``：收到的试验条数（含无法判重的那几条）；
+    - ``n_eff``：去重后的独立假设数；**无法判重的一律当作独立**（缺证据不等于重复，
+      纪律 240 的同一口径：`known` 与 `matched` 分开）；
+    - ``n_duplicate``：被折叠掉的条数（``n_raw − n_eff``）；
+    - ``duplicate_groups``：重复组的大小（≥2，降序），用来报「最大一组重了几次」。
+
+    只做计数，不做统计——DSR 的 ``n_trials`` 该填 ``n_eff``（见 `deflated_sharpe`）。
+    """
+    fps = list(fingerprints)
+    seen: dict[str, int] = {}
+    n_unfingerprintable = 0
+    for fp in fps:
+        if not fp:
+            n_unfingerprintable += 1
+            continue
+        seen[fp] = seen.get(fp, 0) + 1
+    n_eff = len(seen) + n_unfingerprintable
+    groups = sorted((c for c in seen.values() if c >= 2), reverse=True)
+    return {
+        "n_raw": len(fps),
+        "n_eff": n_eff,
+        "n_duplicate": len(fps) - n_eff,
+        "n_unfingerprintable": n_unfingerprintable,
+        "duplicate_groups": groups,
+    }
+
+
 def deflated_sharpe(
     *,
     sr_annual: float,
     t_years: float,
     n_trials: float = 1.0,
+    n_trials_effective: float | None = None,
     sr_std_annual: float = 0.0,
     mean_sharpe_annual: float = 0.0,
     skew: float = 0.0,
@@ -161,24 +258,46 @@ def deflated_sharpe(
     confidence: float = DSR_CONFIDENCE,
     periods_per_year: float = TRADING_DAYS_PER_YEAR,
 ) -> dict:
-    """返回 ``{expected_max_sharpe, psr, dsr, judged, min_track_record_years}``。
+    """返回 ``{expected_max_sharpe, psr, dsr, judged, min_track_record_years, …}``。
 
     - ``psr``：对 ``SR*=0`` 的概率（单条读数、无多重比较）；
     - ``dsr``：对 ``SR* = E[max SR]`` 的概率（**这才是「最好的那个 run」该看的数**）；
     - ``judged``：``dsr >= confidence``；
     - ``min_track_record_years``：达到 ``confidence``（对本条 ``SR*=0``）所需年数。
 
+    ``n_trials_effective``（§70.55 的 `N_eff`）**去重后的独立试验数**：给了它、且它确实小于
+    ``n_trials`` 时，``dsr``/``expected_max_sharpe`` 按 ``N_eff`` 算（正确口径），同时把
+    ``dsr_at_raw_trials``/``expected_max_sharpe_at_raw_trials``/``judged_at_raw_trials``
+    一并返回——**「去重前说是多少」必须与新读数同屏**，否则读者无从判断这次改口径是宽松了
+    还是严了。``n_trials_effective > n_trials``（独立试验不可能多于总试验）⇒ 视作无证据、
+    忽略，``n_trials_effective`` 回填 ``None``。
+
     退化：``t_years<=0`` 或分母非正 ⇒ 相关项 ``None``、``judged=False``。
     """
+    eff = None
+    if n_trials_effective is not None:
+        try:
+            eff = float(n_trials_effective)
+        except (TypeError, ValueError):
+            eff = None
+        if eff is not None and (not (eff > 0) or (n_trials is not None and eff > float(n_trials))):
+            eff = None
+    n_used = eff if eff is not None else n_trials
     out: dict = {
         "expected_max_sharpe": expected_max_sharpe(
-            n_trials=n_trials, sr_std_annual=sr_std_annual,
+            n_trials=n_used, sr_std_annual=sr_std_annual,
             mean_sharpe_annual=mean_sharpe_annual, periods_per_year=periods_per_year),
         "psr": None,
         "dsr": None,
         "judged": False,
         "min_track_record_years": None,
+        "n_trials": float(n_trials) if n_trials is not None else None,
+        "n_trials_effective": eff,
     }
+    if eff is not None:
+        out["expected_max_sharpe_at_raw_trials"] = expected_max_sharpe(
+            n_trials=n_trials, sr_std_annual=sr_std_annual,
+            mean_sharpe_annual=mean_sharpe_annual, periods_per_year=periods_per_year)
     emax = out["expected_max_sharpe"] or 0.0
     out["psr"] = probabilistic_sharpe_ratio(
         sr_annual=sr_annual, t_years=t_years, sr_benchmark_annual=0.0,
@@ -187,6 +306,14 @@ def deflated_sharpe(
         sr_annual=sr_annual, t_years=t_years, sr_benchmark_annual=emax,
         skew=skew, kurt=kurt, periods_per_year=periods_per_year)
     out["judged"] = out["dsr"] is not None and out["dsr"] >= float(confidence)
+    if eff is not None:
+        out["dsr_at_raw_trials"] = probabilistic_sharpe_ratio(
+            sr_annual=sr_annual, t_years=t_years,
+            sr_benchmark_annual=out["expected_max_sharpe_at_raw_trials"] or 0.0,
+            skew=skew, kurt=kurt, periods_per_year=periods_per_year)
+        out["judged_at_raw_trials"] = (
+            out["dsr_at_raw_trials"] is not None
+            and out["dsr_at_raw_trials"] >= float(confidence))
     out["min_track_record_years"] = min_track_record_length(
         sr_annual=sr_annual, sr_benchmark_annual=0.0, confidence=confidence,
         skew=skew, kurt=kurt, periods_per_year=periods_per_year)
@@ -203,5 +330,13 @@ def format_line(result: dict, *, label: str = "夏普显著性") -> str:
     verdict = "可判读" if result.get("judged") else "不显著（不得据此声称有正夏普）"
     mtrl = result.get("min_track_record_years")
     mtrl_txt = "不可达" if mtrl is None else f"{mtrl:.2f}y"
+    n_eff = result.get("n_trials_effective")
+    n_raw = result.get("n_trials")
+    dedup_txt = ""
+    if n_eff is not None and n_raw is not None:
+        dedup_txt = (f"  N_eff={float(n_eff):.0f}/{float(n_raw):.0f}"
+                     f"  DSR(按 N={float(n_raw):.0f})={_p(result.get('dsr_at_raw_trials'))}")
+        if result.get("judged") != result.get("judged_at_raw_trials"):
+            verdict += "（去重前/后的结论不同，差异全部来自 N_eff）"
     return (f"{label}：E[max SR]={emax_txt}  PSR={_p(result.get('psr'))}  "
-            f"DSR={_p(result.get('dsr'))}  MinTRL={mtrl_txt}  ⇒ {verdict}")
+            f"DSR={_p(result.get('dsr'))}  MinTRL={mtrl_txt}{dedup_txt}  ⇒ {verdict}")

@@ -195,6 +195,13 @@ def _parse_args() -> argparse.Namespace:
              "为什么需要：86 个历史 run 的 σ_SR=0.825 时 E[max SR]=2.120，"
              "而实测最好只有 2.264 ⇒ 校正后 DSR=0.529（86 个里 0 个过 0.95）。")
     ap.add_argument(
+        "--dsr-trials-n-eff", type=float, default=None,
+        help="上述试验里**互不相同的假设**有多少个（去重后的独立试验数，docs §70.55 的 N_eff，"
+             "§70.237 落码）。同一份 scores 被两个 run 目录复用、只改报告层参数的复跑都不是新试验。"
+             "给了它且小于 --dsr-trials 时，DSR 按 N_eff 算（正确口径），同时把「按原始 N 算」的"
+             "DSR 一并落盘同屏显示——E[max SR] 随 N 单调增，填原始条数会过头惩罚。"
+             "用 alphaagent.factor.stacking.significance.count_effective_trials(fingerprints) 得这个数。")
+    ap.add_argument(
         "--dsr-sr-std", type=float, default=None,
         help="上述试验年化夏普的标准差（Bailey 框架的 σ_SR，年化口径）。"
              "86 个历史 run 的实测值：超额夏普 0.8251、绝对夏普 1.0339。缺省按 0 处理（不退化为无校正）。")
@@ -1476,6 +1483,7 @@ def main() -> None:
                 sr_annual=gm.get("excess_sharpe") or 0.0,
                 t_years=gate_resolution.get("t_years") or 0.0,
                 n_trials=float(args.dsr_trials),
+                n_trials_effective=getattr(args, "dsr_trials_n_eff", None),
                 sr_std_annual=float(args.dsr_sr_std or 0.0),
                 mean_sharpe_annual=float(args.dsr_mean_sharpe or 0.0),
             )
