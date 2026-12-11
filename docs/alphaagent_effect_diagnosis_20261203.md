@@ -36034,3 +36034,144 @@ opt-in 开关，**只有 1 份带 `subset_curve`**：`20260907_221540`（12 个�
 **353**：长任务的读侧收尾不许裸引用条件分支里的变量——一次几百次拟合最后崩在打印上，
 等于把全部证据一起丢掉；收尾函数必须对「一个读数都没有」也有明确出口。
 
+## §70.271 「衰减对照 Top20」是按 |IC| 挑的、曲线峰值把后端口径丢掉了（缺陷 OF，2026-12-12 已修）
+
+`static/src/components/alphaagent/MlPanel.vue` 有两处读侧自算，病根同一个：**挑极值时既不
+看符号，也不看母体**。
+
+一、量级
+--------
+
+**(a) 衰减对照的挑行**。修前 `decayRows()` 是
+
+```js
+rows.slice().sort((a, b) => Math.abs(b.ic_oos || 0) - Math.abs(a.ic_oos || 0)).slice(0, 20)
+```
+
+两处病：①**对量值取绝对值做排序**（纪律 302）——OOS IC 方向反掉的因子绝对值也可以很大，
+于是「排序方向错了的因子」被当成「最强的因子」排到图的最上面，而图例、颜色、标题一个字都
+没提这件事；②**`|| 0` 当真值回落**（纪律 307）——`null` / 缺键 / `NaN` 全变 0 参与排序，
+「没测到」与「测到就是 0」同形。
+
+真实语料（97 份 `artifacts/alphaagent/stacking/*/report.json`，**95 份带 `decay_table`**，
+合计 **3435 行**，复现 `testtmp/probe_of_decay_sort.py`）：
+
+| 量 | 读数 |
+|---|---|
+| `ic_oos` 读数状态 | `ok 3435` / `missing 0` / `nonfinite 0` / `nonnumeric 0` |
+| `ic_oos < 0` 的行 | **268 行（7.80%）** |
+| 至少有一条反向行的 report | **95/95** |
+| 全部行都为负的 report | **0/95** |
+| 衰减表 ≤20 行（根本无需挑选） | **46/95** |
+| 按 \|IC\| 取前 20 时图里混进反向行 | **49/95 份，合计 130 行** |
+| 按 \|IC\| 取前 20 时**顶掉**一个正 IC 行 | **3/95 份** |
+
+三个被顶掉的实例（`legacy` = 修前那批行，`signed` = 修后取到的末位正行）：
+
+| run | 行数 | 修前被排进 Top20 的反向行 | 它的 `ic_oos` | 该位本该是 |
+|---|---|---|---|---|
+| `20261128_130550` | 25 | `ov_gap_w20_q05_e3` | −0.024917 | +0.022350 |
+| `ml_update_blind_20261108_20261108_171954` | 76 | `b1c_mgnbuy_gate_lowto` | −0.08286697518195464 | +0.0714797996035085 |
+| `ml_update_blind_holdout_20261108_20261108_173221` | 76 | 同上 | 同上 | 同上 |
+
+**诚实边界**：`|| 0` 那半在本语料**从未点火**（3435 行读数齐全、缺失 0）⇒ 记「潜伏但可达」，
+不写成「把缺值印成了 0」；能写成实测的只有 (a) 的绝对值那半——**49/95 份的图里混进 130 条
+方向反掉的因子，3/95 份因此少画了一条正 IC 因子**。
+
+**(b) 曲线峰值**。修前 `bestSubset()` 是
+
+```js
+const valid = curve.filter(r => r.blended != null)
+return valid.reduce((a, b) => (b.blended > a.blended ? b : a))
+```
+
+§70.270 刚在 Python 侧把口径补齐（`subset_curve_summary` 带 `best_z` / `best_n_days` /
+`inference="none_unpaired"` / `delta_best_vs_full` / `flags`，并对 NaN/Inf 做 `_finite_num`
+三态），`stacking_service.get_training()` 又是整份 `report` 原样下发 ⇒ **这些键已经到了前端，
+但页面一个都不印**，仍然自己 reduce 一遍。第二处病比第一处更硬：**`NaN != null` 在 JS 里为
+`true`**，`b.blended > a.blended` 遇 `NaN` 恒 `false` ⇒ `reduce` 恒返回首元素 ⇒ 页面印
+`k=NaN：blended NaN`（与 §70.270 在 Python 侧修掉的 `max()` 同型，纪律 307 的 JS 版本）。
+
+**本语料只有 1 份 run 跑过曲线**（`20260907_221540`，12 行）：无 NaN、无缺读数 ⇒ 这个
+`NaN` 格子今天**不可达**，同样记「潜伏但可达」。而同一份 run 上「页面印什么」现在是：
+`k=11` 与 `0.04857`，既没有天数也没有 z，读者读不出「12 个点估计里挑的最大值高出全量
++0.00642、且没有配对检验」——这正是纪律 351 要求必须同屏的那个分母。
+
+二、处置
+--------
+
+判据只在 `static/src/utils/format.js` 写一次（该文件已是读侧口径的既有归口：`numOrNull` /
+`decayRetentionText` / `seriesMetrics` / `TRADING_DAYS_PER_YEAR`），组件只搬（纪律 350 同款）。
+
+1. `pickDecayRows(rows, topN = DECAY_TOP_N)` → `{rows, negative_rows, n_total, n_usable,
+   n_positive, n_negative, n_missing, top_n, caliber, note, title}`。
+   - 排序键 = **带符号** `numOrNull(ic_oos)` 降序（`null` / `NaN` / 空串 / 非数值一律
+     `null`，不进排序但**计入母体** `n_missing`；真 `0.0` 保留）；
+   - `ic_oos < 0` 的行**单列**进 `negative_rows`（越负越前），既不进 Top20 也不被删掉
+     ——它们是「排序反了」的信号，必须仍然可见；
+   - 并列按因子名 `localeCompare('zh-Hans-CN')` tie-break（纪律 346：`sort` 稳定 ≠ 可复现）；
+   - `caliber ∈ {signed_ic_oos, empty}`，`note` 是那句母体句
+     （「共 76 个因子：按带符号 OOS IC 取前 20；另有 3 个方向为负（OOS IC < 0），已单列标红、
+     不参与 Top 排名」），`title` 另点名反向行是谁。
+2. `subsetPeakText(report)` → `{text, title, warn}`，三态：
+   - **有后端 `subset_curve_summary`** ⇒ 印 `k=11：0.04857 · 118 天 · z=2.61`，
+     `inference==='none_unpaired'` 或 `|z|<2` 时**带 `*` 并 `warn=true`**，`title` 写明
+     `caliber` / `blend_rule` / 全量 k 与 IC / 峰值−全量 / 「未配对检验：只能记录，不得据此
+     删因子」/ `flags`；`best_k` 或 `best_ic` 为 `null` 时印「IC 峰值未测」（第三态）；
+   - **只有曲线**（早于 §70.270 的 run）⇒ 前端自算但**先过滤非有限 `blended`**，印
+     `k=4：0.04100*` + `warn=true`，`title` 写明「此 run 早于 §70.270，峰值由前端按 blended
+     最大值自算（跨模型等权 nanmean 融合），与报告 headline（`--blend-weight` / 分数平滑）
+     不是同一口径，且没有天数与 z」；并列取更小的 k；
+   - **曲线里一个有限读数都没有** ⇒ 印「未测（曲线没有 IC 读数）」，不印数字。
+3. 组件侧：新增 computed `subsetPeak` / `decayPick` / `decayRows` / `decayNegativeRows` /
+   `decayChartRows`（= Top20 + 全部反向行），删掉 `bestSubset`；模板把
+   `bestSubset.k` / `fmtNum(bestSubset.blended)` 换成 `subsetPeak.text` 并带 `:title` 与
+   `mlv-warn` 红色类（该组件此前没有这个类，新加在 scoped style），衰减块头把母体句
+   `decayPick.note` 印出来；`renderDecay` 画 `decayChartRows`，**反向行的 OOS 柱单独标红
+   `#e2705a`**；两处图表序列的非有限读数一律走 `numOrNull`（`blended` 曲线与 `ic_mining`
+   柱），不再让 echarts 把 `null` 当 0 拉下来。
+
+**未动**：`bestSingleIc` / `diversificationGain`（「最强单因子」 vs 组合）——那里的口径问题
+是「对手该取 max 还是中位」，属于要另做决定的口径题，不是绝对值排序，留作下一轮；
+`schemeRows` 表、`contribution` 榜（§70.268 已修）不动。
+
+三、验证
+--------
+
+- 新增 `tests/test_mlpanel_read_side.py`（**16 项**）：
+  - 挑行语义 6 项：反向行不进 Top20 且单列 / 全负时 `rows` 为空但反向行仍在 / `null`+`NaN`
+    +缺键 ≠ 0 且真 `0.0` 保留 / 并列按名 tie-break / `caliber` 两态 / `note` 带母体与反向计数；
+  - 峰值三态 6 项：后端 summary 优先（印天数与 z、不算 `*`）/ `none_unpaired`+`z` 缺失时
+    带 `*` 与告警 / `best_k=null` 印「未测」/ **回落分支跳过 NaN 并取到 k=4** / 回落并列取小 k /
+    无曲线与全非有限两种空出口；
+  - 结构锁 2 项：组件里**不许再出现** `Math.abs(b.ic_oos` / `ic_oos || 0` /
+    `b.blended > a.blended`，且两个 helper 只许在 `format.js` 里定义、组件必须 import；
+  - 真语料不变式 1 项：95 份 report 逐份跑 `pickDecayRows`，**修后 Top20 里反向行数 == 0**，
+    且至少 1 份的挑行集合与 `|IC|` 口径不同（证明修前修后不是同一批行）。
+- 相关组（`test_decay_retention_display` 9 / `test_subset_curve_summary` 32 /
+  `test_frontend_bench_annualization` / `test_stacking_decay_table` 11）**合计 80 项全绿**。
+- 复现：`testtmp/probe_of_decay_sort.py`（语料统计）、`tests/test_mlpanel_read_side.py`
+  （helper 逐位对账，真跑 `node --input-type=module` 导入 `format.js`）。
+
+四、顺带否证与未动
+------------------
+
+- **不是「印错了 N 次」**：这是读侧选择与展示缺陷，引擎 / 训练 / 净值链一行未动
+  ⇒ §70.53 四窗基线不用重跑；存量 95 份 report 与那 1 份曲线 run **不回填**（历史页面不会
+  自己变），新开页面即生效。
+- `renderSubsetCurve` 原本把 `r.blended` 原样交给 echarts（`null` 会断线、`NaN` 会静默丢掉
+  该点）⇒ 顺手改走 `numOrNull`，属同族清理，不单列缺陷。
+- `fmtNum` 仍在别处使用（与 `icClass` 等），不动。
+
+五、纪律
+--------
+
+**354**：「按某指标取前 N」的那个指标必须与它的**方向语义**一致——IC / 超额 / 动量这类带符号
+的量取前 N 一律按代数值排，`abs()` 只许用在本身无方向的量（波动率、换手、相关强度的绝对值）
+上；反向项要么排最后、要么单列并标红，「绝对值最大的排第一」等于把方向错了读成最强
+（本条是纪律 302 的读侧落地：302 管判定，354 管展示与挑选）。
+**355**：后端已经把口径算好并下发时，组件**不许自己再算一遍**——不是「算得对不对」的问题，
+而是重算那一份必然缺 `n_days` / `z` / `inference` / `delta` 与告警位，页面于是印出一个没有
+分母的极值；要判「口径到没到前端」，看的是那几个键**有没有被读**（本条是纪律 350 的加强：
+350 要求组件只搬运，355 要求搬运时把口径键一起搬运）。
+

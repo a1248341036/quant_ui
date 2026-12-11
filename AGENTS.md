@@ -251,14 +251,36 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **310 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **312 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.9k 行，§1–§70.269）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（36.2k 行，§1–§70.271）。
   **读之前先看索引**，别从第一行读。
+- **「衰减对照 Top20」按 |IC| 挑、曲线峰值把后端口径丢掉（§70.271，缺陷 OF，2026-12-12 已修）**：
+  `MlPanel.vue` 两处读侧自算，同一病根——**挑极值时既不看符号也不看母体**。
+  ①`decayRows` 按 `Math.abs(b.ic_oos || 0)` 降序取前 20（纪律 302/307）⇒ 方向反掉的因子被当
+  「最强」排到图最上面；真实语料（97 份 `stacking/*/report.json`、95 份带衰减表、3435 行）
+  **`ic_oos < 0` 268 行（7.80%）**，按 |IC| 取前 20 时 **49/95 份的图里混进负 IC 行（130 行）**、
+  **3/95 份被顶掉一个正 IC 行**（`ml_update_blind_20261108_171954` 用 −0.08287 的
+  `b1c_mgnbuy_gate_lowto` 挤掉 +0.07148）；46/95 份本来就 ≤20 行。②`bestSubset` 自己
+  `reduce` 取 max，**丢掉 §70.270 刚下发的 `subset_curve_summary`**（`best_z`/`best_n_days`/
+  `inference`/`delta_best_vs_full`/`flags` 一个不印），且 `r.blended != null` 放过 `NaN`
+  （JS 里 `NaN != null` 为真）⇒ 首行 NaN 时 reduce 恒返回它、页面印 `k=NaN`。**处置**：判据只在
+  `format.js` 写一次——`pickDecayRows`（带符号降序、缺读数不进排序但计入母体、负行单列越负越前、
+  并列按名 tie-break、真 0.0 保留、`caliber`/`note`/`title`）+ `subsetPeakText`（有 summary 就印
+  k/IC/天数/z，`none_unpaired` 或 |z|<2 带 `*` 与告警；只有曲线则前端自算但标 `*`+告警+写明
+  口径不同；无有限读数印「未测」）；组件只搬（`subsetPeak`/`decayPick`/`decayChartRows`），
+  反向行 OOS 柱标红 `#e2705a`、块头印母体句。**诚实边界**：`|| 0` 那半本语料 0 缺失 ⇒ 潜伏但
+  可达；曲线 NaN 格只有 1 份曲线 run 且无 NaN ⇒ 同样不可达；读侧改动 ⇒ §70.53 四窗基线不用
+  重跑、存量不回填。回归 `tests/test_mlpanel_read_side.py`（**16 项**，真跑 node 对账 + 结构锁
+  「组件里不许再现 `Math.abs(b.ic_oos` / `ic_oos || 0` / `b.blended > a.blended`」+ 真语料不变式
+  「修后 Top20 里 0 条负 IC」），相关组 **80 项**全绿；复现 `testtmp/probe_of_decay_sort.py`。
+  **纪律 354**：带符号的量（IC/超额/动量）取前 N 一律按代数值排，`abs()` 只许用于本身无方向的量；
+  **纪律 355**：后端已把口径算好并下发时组件不许再算一遍——缺的正是 `n_days`/`z`/`inference`/
+  `delta` 与告警位，判据是那几个键**有没有被读**（350 的加强版）。
 - **「最优规模 k」是在 12 个点估计里挑出来的最大，而且那个「全量」不是报告里的全量（§70.270，缺陷 OE，2026-12-12 已修）**：
   `train_ml_composite.py` 的 ⑦b 块（`--subset-curve`）修前五行内联代码三个病：①`valid` 空而
   `risk_valid` 非空 ⇒ 引 `best['k']` 抛 `NameError`，**崩在一次 24 次重训的长跑末尾**；
