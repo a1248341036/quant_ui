@@ -61,7 +61,7 @@
         <div class="summary-panel">
           <div class="summary-panel-head">
             <h3>评测维度矩阵 A–F（卡片随 Run 动态变化 · 点击指标直达下方折线图）</h3>
-            <span class="summary-facet-hint">每行展示该指标在最新 Run 的数值、相对上一 Run 的 Δ 增量，以及随历史各个 Run 演进的迷你走势线 (Sparkline)</span>
+            <span class="summary-facet-hint">每行展示该指标在最新 Run 的数值、相对上一条有值 Run 的 Δ 增量（带内判 [=]），以及随历史各个 Run 演进的迷你走势线 (Sparkline)；◷ 表示最新 Run 未测到该指标、数值回退自更早的 Run</span>
           </div>
           <div class="abcd-cards-grid">
             <div v-for="grp in metricGroups" :key="grp.id" class="abcd-group-card">
@@ -78,17 +78,24 @@
                   :title="(m.hint ? m.hint + '\n\n' : '') + '点击在下方折线图查看 ' + m.name + ' 的逐 Run 趋势'"
                 >
                   <span class="abcd-metric-name">{{ m.name }}</span>
-                  <span class="abcd-metric-val">{{ formatMetricVal(m, getSpark(m.key).lastVal) }}</span>
+                  <span class="abcd-metric-val">
+                    {{ sparkMap[m.key].valText }}<i
+                      v-if="sparkMap[m.key].latestMissing"
+                      class="metrics-stale-mark"
+                      :title="sparkMap[m.key].staleTitle"
+                    >◷</i>
+                  </span>
                   <span
                     class="abcd-metric-delta"
-                    :class="deltaClass(m, getSpark(m.key).delta)"
+                    :class="sparkMap[m.key].deltaCls"
+                    :title="sparkMap[m.key].deltaTitle"
                   >
-                    {{ formatDelta(m, getSpark(m.key).delta) }}
+                    {{ sparkMap[m.key].deltaText }}
                   </span>
                   <div class="abcd-metric-spark">
-                    <svg v-if="getSpark(m.key).points" viewBox="0 0 76 18" style="width:100%;height:100%;overflow:visible;">
+                    <svg v-if="sparkMap[m.key].points" viewBox="0 0 76 18" style="width:100%;height:100%;overflow:visible;">
                       <polyline
-                        :points="getSpark(m.key).points"
+                        :points="sparkMap[m.key].points"
                         fill="none"
                         :stroke="trendMetric === m.key ? '#4fc3a1' : '#4f8cff'"
                         stroke-width="1.8"
@@ -96,11 +103,11 @@
                         stroke-linejoin="round"
                       />
                       <circle
-                        v-if="getSpark(m.key).lastPoint"
-                        :cx="getSpark(m.key).lastPoint.x"
-                        :cy="getSpark(m.key).lastPoint.y"
+                        v-if="sparkMap[m.key].lastPoint"
+                        :cx="sparkMap[m.key].lastPoint.x"
+                        :cy="sparkMap[m.key].lastPoint.y"
                         r="2.5"
-                        :fill="deltaColor(m, getSpark(m.key).delta)"
+                        :fill="sparkMap[m.key].color"
                       />
                     </svg>
                     <span v-else style="color:var(--muted);font-size:10px;">—</span>
@@ -119,9 +126,9 @@
                 <span class="abcd-trend-key">({{ trendMetric }}) 逐 Run 动态演进走势</span>
               </div>
               <div class="abcd-trend-stats">
-                <span class="abcd-stat-pill">最新值: <b>{{ currentMetricInfo.lastValStr }}</b></span>
-                <span class="abcd-stat-pill" v-if="currentMetricInfo.delta != null">
-                  较上一Run: <b :class="currentMetricInfo.deltaClass">{{ currentMetricInfo.deltaStr }}</b>
+                <span class="abcd-stat-pill" :title="currentMetricInfo.staleTitle">最新值: <b>{{ currentMetricInfo.lastValStr }}</b><i v-if="currentMetricInfo.latestMissing" class="metrics-stale-mark">◷</i></span>
+                <span class="abcd-stat-pill" v-if="currentMetricInfo.delta != null" :title="currentMetricInfo.deltaTitle">
+                  Δ上一条有值Run: <b :class="currentMetricInfo.deltaClass">{{ currentMetricInfo.deltaStr }}</b>
                 </span>
                 <span class="abcd-stat-pill" v-if="currentMetricInfo.maxVal != null">
                   历史极值: <b>Max {{ currentMetricInfo.maxValStr }} / Min {{ currentMetricInfo.minValStr }}</b>
@@ -321,6 +328,15 @@ import { chart } from '../../utils/charts.js'
 
 const AXIS_LABEL = { color: '#8494b5', fontSize: 10 }
 
+// 「这条读数算不算变了」的容差带 —— 与 Python 侧
+// `alphaagent/factor/mining/bench/compare.py` 的模块常量逐字对齐
+// （`_DEFAULT_REL_TOL` / `_DEFAULT_ABS_TOL_PP` / `_REL_BAND_EPS`）。
+// 改这里 = 改口径：前端与 bench 对比表/趋势表必须是同一把尺子，否则同一对读数
+// 在两张表上给出相反答案（纪律 239）。带宽定义见 §70.224 / §70.225，不是随手取的数。
+const DELTA_REL_TOL = 0.10        // 对称相对带：分母取 max(|base|,|curr|)
+const DELTA_ABS_TOL_PP = 1.5      // 百分点量（isPp）的绝对带
+const DELTA_REL_BAND_EPS = 1e-9   // 两侧同在零尺度时的保护阈值
+
 export default {
   name: 'MetricsPanel',
   data() {
@@ -396,8 +412,11 @@ export default {
           id: 'F',
           name: '诚实性与漏斗 (Integrity & Funnel)',
           metrics: [
-            { key: 'stage_one_yield_pct', name: '海选过线率', isPct: true, higherGood: true },
-            { key: 'gate_survival_pct', name: '实盘门存活率', isPct: true, higherGood: true },
+            // 缺陷 MX / §70.234：这两个键的值域是 0~100（百分点），不是 0~1 的率。
+            // 修前共用 `isPct`，渲染时靠 `Math.abs(v) <= 1.0` 猜量纲 —— 一条 0.4% 的
+            // 真实过线率会被乘 100 印成 40%。量纲必须是声明出来的，不许从取值反推。
+            { key: 'stage_one_yield_pct', name: '海选过线率', isPp: true, higherGood: true },
+            { key: 'gate_survival_pct', name: '实盘门存活率', isPp: true, higherGood: true },
             { key: 'unsubmitted_passing_rate', name: '未交付过线率', isPct: true, higherGood: false },
             { key: 'reviewer_calibration_lift', name: 'Reviewer 校准 Lift', isPct: false, higherGood: true },
           ],
@@ -498,6 +517,17 @@ export default {
       })
       return withDelta.reverse()
     },
+    // 24 张卡片的渲染材料一次算完，模板只查表。修前模板每行调 `getSpark` 5 次，
+    // 每次都要重扫全部 run 并重算一遍 Δ（284 run × 24 指标 × 5 = 34,080 次扫描）。
+    sparkMap() {
+      const out = {}
+      for (const grp of this.metricGroups) {
+        for (const m of grp.metrics) {
+          if (!out[m.key]) out[m.key] = this.buildSpark(m)
+        }
+      }
+      return out
+    },
     currentMetricInfo() {
       const key = this.trendMetric
       let grpId = 'A'
@@ -511,9 +541,9 @@ export default {
         }
       }
       if (!spec) {
-        spec = { key, name: key, isPct: false, higherGood: true }
+        spec = { key, name: key, isPp: false, isPct: false, higherGood: true }
       }
-      const spark = this.getSpark(key)
+      const spark = this.sparkMap[key] || this.buildSpark(spec)
       const runs = (this.data?.runs || []).slice().reverse()
       const vals = []
       runs.forEach(r => {
@@ -527,12 +557,16 @@ export default {
         key,
         grpId,
         name: spec.name,
+        isPp: spec.isPp,
         isPct: spec.isPct,
         higherGood: spec.higherGood,
-        lastValStr: this.formatMetricVal(spec, spark.lastVal),
-        delta: spark.delta,
-        deltaStr: this.formatDelta(spec, spark.delta),
-        deltaClass: this.deltaClass(spec, spark.delta),
+        lastValStr: spark.valText,
+        latestMissing: spark.latestMissing,
+        staleTitle: spark.staleTitle,
+        delta: spark.verdict.delta,
+        deltaStr: spark.deltaText,
+        deltaClass: spark.deltaCls,
+        deltaTitle: spark.deltaTitle,
         maxVal: maxV,
         minVal: minV,
         maxValStr: this.formatMetricVal(spec, maxV),
@@ -582,40 +616,100 @@ export default {
       if (r.summary && r.summary[key] != null) return Number(r.summary[key])
       return null
     },
-    getSpark(key) {
-      const runs = (this.data?.runs || []).slice().reverse()
-      if (!runs.length) return { points: '', lastVal: null, delta: null, lastPoint: null }
-      const pointsData = []
-      runs.forEach(r => {
-        const v = this.getMetricVal(r, key)
-        if (v != null && !isNaN(v)) pointsData.push(v)
-      })
-      if (!pointsData.length) return { points: '', lastVal: null, delta: null, lastPoint: null }
-
-      const lastVal = pointsData[pointsData.length - 1]
-      let delta = null
-      if (pointsData.length >= 2) {
-        delta = Number((lastVal - pointsData[pointsData.length - 2]).toFixed(4))
+    // ── 缺陷 MX / §70.234：卡片读侧口径 ─────────────────────────────────────
+    // 「这条读数算不算变了」的唯一判据。逐字镜像 Python 侧
+    // `bench/compare.py::classify_delta`：**先用原始差值判带、再四舍五入用于显示**
+    // ——修前是 `Number((curr-base).toFixed(4))` 之后再比 `1e-4`，那条带结构上
+    // 一次都没生效过（纪律 268）。任一侧缺值 ⇒ `verdict='-'` / `inBand=null`
+    // （「判不了」不等于「没变化」，纪律 240）。
+    classifyDelta(spec, baseV, currV) {
+      const base = baseV == null || isNaN(baseV) ? null : Number(baseV)
+      const curr = currV == null || isNaN(currV) ? null : Number(currV)
+      if (base == null || curr == null) {
+        return { verdict: '-', delta: null, relDelta: null, inBand: null }
       }
+      const deltaRaw = curr - base
+      const bandDenom = Math.max(Math.abs(base), Math.abs(curr))
+      const relRaw = bandDenom > DELTA_REL_BAND_EPS ? deltaRaw / bandDenom : 0
+      const out = {
+        delta: Number(deltaRaw.toFixed(4)),
+        relDelta: Number(relRaw.toFixed(4)),
+      }
+      out.inBand = spec.isPp
+        ? Math.abs(deltaRaw) <= DELTA_ABS_TOL_PP
+        : Math.abs(relRaw) <= DELTA_REL_TOL
+      if (out.inBand) {
+        out.verdict = '[=]'
+      } else {
+        const higherGood = spec.higherGood !== false
+        out.verdict = (higherGood ? deltaRaw > 0 : deltaRaw < 0) ? '[+]' : '[-]'
+      }
+      return out
+    },
+    // 一个指标的卡片全部渲染材料，一次算完。修前模板里 `getSpark(key)` 每行调 5 次
+    // （24 个指标 × 5 × 每次重扫 284 个 run），且 delta 与判带各算各的。
+    buildSpark(spec) {
+      const key = spec.key
+      const runs = (this.data?.runs || []).slice().reverse()
+      const verdictNone = { verdict: '-', delta: null, relDelta: null, inBand: null }
+      const measured = []
+      runs.forEach((r, idx) => {
+        const v = this.getMetricVal(r, key)
+        if (v != null && !isNaN(v)) measured.push({ idx, v: Number(v) })
+      })
+      if (!measured.length) {
+        return {
+          points: '', lastPoint: null, lastVal: null,
+          valText: '-', latestMissing: false, staleTitle: '',
+          verdict: verdictNone, deltaText: '—', deltaCls: '', deltaTitle: '', color: '#8ab4d8',
+        }
+      }
+
+      // 1)「最新值」的主语是最新那个 run。最新 run 缺测时印最后一条有值的读数，
+      //    但必须留标记 + 说清回退到哪个 run —— 静默回退会让 281 个 run 前的读数
+      //    挂着「最新值」的名头（实测 `cost_of_first_pass_k_tokens` 就是 281，
+      //    `temporal_stability` 140；纪律 218：缺值必须可见）。
+      const lastIdx = runs.length - 1
+      const last = measured[measured.length - 1]
+      const latestMissing = last.idx !== lastIdx
+      const staleRuns = latestMissing ? lastIdx - last.idx : 0
+      const staleRunId = last.idx < runs.length ? (runs[last.idx]?.run_id || '') : ''
+      const staleTitle = latestMissing
+        ? `最新 Run（${runs[lastIdx]?.run_id || '?'}）未测到该指标；此处印的是往前 ${staleRuns} 个 Run（${staleRunId}）的读数`
+        : ''
+
+      // 2) Δ 仍与「上一条有值的读数」比，但跨过缺测 run 时标签要印出跳过的轮数
+      //    —— 修前它挂着「较上一 Run」，实测 21/24 个指标都存在跨间隙相减
+      //    （`saturation_turn` 38~39 轮、`min_gap` 22~23 轮）。
+      const base = measured.length >= 2 ? measured[measured.length - 2] : null
+      const verdict = this.classifyDelta(spec, base ? base.v : null, last.v)
+      const gapRuns = base ? last.idx - base.idx - 1 : 0
 
       const w = 76
       const h = 18
-      const min = Math.min(...pointsData)
-      const max = Math.max(...pointsData)
+      const data = measured.map(m => m.v)
+      const min = Math.min(...data)
+      const max = Math.max(...data)
       const range = max - min
-
-      const pts = pointsData.map((val, idx) => {
-        const x = pointsData.length === 1 ? w / 2 : (idx / (pointsData.length - 1)) * w
+      const pts = data.map((val, idx) => {
+        const x = data.length === 1 ? w / 2 : (idx / (data.length - 1)) * w
         const y = range <= 1e-6 ? h / 2 : h - 2 - ((val - min) / range) * (h - 4)
         return `${x.toFixed(1)},${y.toFixed(1)}`
       })
-
       const lastCoord = pts[pts.length - 1].split(',')
+
       return {
         points: pts.join(' '),
-        lastVal,
-        delta,
         lastPoint: { x: Number(lastCoord[0]), y: Number(lastCoord[1]) },
+        lastVal: last.v,
+        valText: this.formatMetricVal(spec, last.v),
+        latestMissing,
+        staleTitle,
+        verdict,
+        deltaText: this.formatDelta(spec, verdict),
+        deltaCls: this.deltaClass(spec, verdict),
+        deltaTitle: this.deltaTitle(spec, verdict, base ? base.v : null, last.v, gapRuns, staleRuns),
+        color: this.deltaColor(spec, verdict),
       }
     },
     selectTrendMetric(key) {
@@ -626,29 +720,51 @@ export default {
     },
     formatMetricVal(spec, val) {
       if (val == null || isNaN(val)) return '-'
-      if (spec.isPct) {
-        return Math.abs(val) <= 1.0 ? (val * 100).toFixed(1) + '%' : val.toFixed(1) + '%'
-      }
+      // 量纲必须由 spec 声明，不许从取值反推（缺陷 MX）：
+      // 修前是 `Math.abs(val) <= 1.0 ? val*100 : val` —— 一条真实 0.4% 的过线率
+      // 会被乘 100 印成 40%，而 130% 的破界值会被原样印成「130.0%」。
+      if (spec.isPp) return Number(val).toFixed(2) + '%'
+      if (spec.isPct) return (Number(val) * 100).toFixed(1) + '%'
       return Math.abs(val) >= 100 ? val.toFixed(0) : Math.abs(val) >= 10 ? val.toFixed(1) : val.toFixed(3)
     },
-    formatDelta(spec, delta) {
-      if (delta == null || isNaN(delta)) return '—'
-      if (Math.abs(delta) < 1e-4) return '0.0'
-      const sign = delta > 0 ? '+' : ''
-      if (spec.isPct) {
-        return Math.abs(delta) <= 1.0 ? `${sign}${(delta * 100).toFixed(1)}%` : `${sign}${delta.toFixed(1)}%`
-      }
-      return `${sign}${delta.toFixed(3)}`
+    // 差值单位跟着量走（纪律 242）：两个 0~1 的率相减，差值的单位是**百分点**，
+    // 不是百分比 —— 修前印 `+1.1%`，读起来像「涨了 1.1%」，真义是 1.1 个点。
+    formatDelta(spec, verdictObj) {
+      const c = verdictObj || {}
+      if (c.verdict == null || c.verdict === '-') return '—'
+      if (c.verdict === '[=]') return '[=]'
+      const sign = c.delta > 0 ? '+' : ''
+      if (spec.isPp) return `${sign}${c.delta.toFixed(2)}pp`
+      if (spec.isPct) return `${sign}${(c.delta * 100).toFixed(1)}pp`
+      return `${sign}${Math.abs(c.delta) >= 10 ? c.delta.toFixed(1) : c.delta.toFixed(3)}`
     },
-    deltaClass(spec, delta) {
-      if (delta == null || Math.abs(delta) < 1e-4) return ''
-      const isGood = spec.higherGood ? delta > 0 : delta < 0
-      return isGood ? 'metrics-delta-up' : 'metrics-delta-down'
+    deltaClass(spec, verdictObj) {
+      const v = (verdictObj || {}).verdict
+      if (v === '[+]') return 'metrics-delta-up'
+      if (v === '[-]') return 'metrics-delta-down'
+      return ''
     },
-    deltaColor(spec, delta) {
-      if (delta == null || Math.abs(delta) < 1e-4) return '#8ab4d8'
-      const isGood = spec.higherGood ? delta > 0 : delta < 0
-      return isGood ? '#4fc3a1' : '#ef6b73'
+    deltaColor(spec, verdictObj) {
+      const v = (verdictObj || {}).verdict
+      if (v === '[+]') return '#4fc3a1'
+      if (v === '[-]') return '#ef6b73'
+      return '#8ab4d8'
+    },
+    deltaTitle(spec, verdictObj, baseV, currV, gapRuns, staleRuns) {
+      const c = verdictObj || {}
+      if (c.verdict === '-') return '相邻两个 Run 没有都测到这个指标，Δ 判不了（不是「没变化」）'
+      const band = spec.isPp
+        ? `±${DELTA_ABS_TOL_PP} 个百分点`
+        : `对称相对 ${(DELTA_REL_TOL * 100).toFixed(0)}%（分母取 max(|上一|,|本|)）`
+      const head = `Δ = ${c.delta}（相对 ${c.relDelta}），判据带 ${band}`
+      const tail = c.verdict === '[=]'
+        ? '：带内 ⇒ [=]（落在容差带内，不等于数值完全相同）'
+        : `：${c.verdict}`
+      const gap = gapRuns > 0
+        ? `；与「上一个有值的 Run」比较，中间跳过 ${gapRuns} 个 Run`
+        : '；与上一 Run 相邻比较'
+      const stale = staleRuns > 0 ? `；最新 Run 缺测，读数回退 ${staleRuns} 个 Run` : ''
+      return head + tail + gap + stale
     },
     fmt(v) {
       const n = Number(v)
@@ -913,14 +1029,23 @@ export default {
             if (idx == null) return ''
             const r = chrono[idx]
             const val = vals[idx]
-            const prev = idx > 0 ? vals[idx - 1] : null
-            const delta = (val != null && prev != null) ? (val - prev) : null
-            const deltaStr = delta != null ? this.formatDelta(spec, delta) : '-'
+            // 折线图的相邻 Δ 走同一把尺子（classify_delta 的镜像），不再自带第二套
+            // `val - prev` 裸差 + 另一份格式串（纪律 239 / 269）。缺测的 run 不参与相减：
+            // 往前找最近一条有值的读数，并把跳过的轮数写进 tooltip。
+            let prevIdx = -1
+            for (let k = idx - 1; k >= 0; k -= 1) {
+              if (vals[k] != null && !isNaN(vals[k])) { prevIdx = k; break }
+            }
+            const prev = prevIdx >= 0 ? vals[prevIdx] : null
+            const verdict = this.classifyDelta(spec, prev, val)
+            const gapRuns = prevIdx >= 0 ? idx - prevIdx - 1 : 0
+            const deltaStr = this.formatDelta(spec, verdict)
+            const gapNote = gapRuns > 0 ? `，跳过 ${gapRuns} 个缺测 Run` : ''
             const note = r.bench_note || r.bench_commit || ''
             const valFormatted = this.formatMetricVal(spec, val)
             return `<b>${r.run_id}</b><br/>`
               + `开始时间: ${times[idx]} (时长 ${Number(r.wall_minutes || 0).toFixed(0)}m)<br/>`
-              + `${spec.name}: <b>${valFormatted}</b> (Δ上一run: ${deltaStr})`
+              + `${spec.name}: <b>${valFormatted}</b> (Δ上一有值run: ${deltaStr}${gapNote})`
               + (note ? `<br/>说明: ${note}` : '')
           },
         },
@@ -934,7 +1059,13 @@ export default {
           type: 'value',
           axisLabel: {
             ...AXIS_LABEL,
-            formatter: v => (spec.isPct && Math.abs(v) <= 1.0) ? (v * 100).toFixed(0) + '%' : v,
+            // 量纲由 spec 声明（缺陷 MX 的第三处）：修前 `Math.abs(v) <= 1.0` 猜量纲，
+            // 一条真实 0.4% 的过线率会在坐标轴上被读成 40%。
+            formatter: v => (
+              spec.isPp ? v.toFixed(1) + '%'
+                : spec.isPct ? (v * 100).toFixed(0) + '%'
+                  : v
+            ),
           },
           splitLine: { lineStyle: { color: '#1c2536' } },
         },

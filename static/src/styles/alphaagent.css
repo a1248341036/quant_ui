@@ -845,8 +845,10 @@ textarea.lab-input { resize:vertical; font:12px/1.5 var(--font-mono); }
 .abcd-metric-row:hover { background: rgba(255, 255, 255, 0.05); }
 .abcd-metric-row.active { background: rgba(79, 140, 255, 0.12); border-color: rgba(79, 140, 255, 0.25); }
 .abcd-metric-name { color: var(--muted, #8494b5); flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 6px; }
-.abcd-metric-val { font-family: var(--font-mono, monospace); font-weight: 600; color: #e6ecf7; min-width: 52px; text-align: right; margin-right: 6px; font-size: 11px; }
+.abcd-metric-val { font-family: var(--font-mono, monospace); font-weight: 600; color: #e6ecf7; min-width: 52px; text-align: right; margin-right: 6px; font-size: 11px; white-space: nowrap; }
 .abcd-metric-delta { font-family: var(--font-mono, monospace); font-size: 10px; min-width: 44px; text-align: right; margin-right: 8px; }
+/* 缺陷 MX / §70.234：最新 Run 未测到该指标、读数回退自更早的 Run —— 缺值必须可见 */
+.metrics-stale-mark { color: #d8a24f; font-style: normal; font-size: 10px; margin-left: 3px; cursor: help; }
 .abcd-metric-spark { width: 76px; height: 18px; display: flex; align-items: center; flex-shrink: 0; }
 
 /* ABCD 趋势详情折线图容器 */
