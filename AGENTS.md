@@ -251,14 +251,40 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **306 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **307 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.5k 行，§1–§70.265）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.6k 行，§1–§70.266）。
   **读之前先看索引**，别从第一行读。
+- **部署对象的融合权重一次都没算过：card 里那份来自训练折（§70.266，缺陷 OA，2026-12-12 已修）**：
+  §70.262 把「名义 ≠ 生效」补在**训练侧**（每折 `effective_weights`/`dropped`），但
+  ①`meta["blend_effective_weights"]` 取的是 `fw_rows[-1]`，即**最后一折 OOS 窗口**的份额，
+  而 served model 拟合吃的是「截至训练日全部有效行」⇒ 这个键描述**训练折**不是**部署对象**；
+  ②推理侧真正决定份额的 `blend_group_scores_fixed` 逐日有限值归一**只返回融合值**、
+  `predict_ml_composite` 只印名义权重 ⇒ 「哪几条腿在起作用、份额各多少」既不在控制台也不在磁盘。
+  **真实语料**：4 份 `model_card.json` 带 `meta.blend_effective_weights` **0/4**、带 `blend_dropped`
+  **0/4**，同目录 `report.json` 末折带 `effective_weights` **0/4**（三份早于 §70.262）⇒ 这 4 个部署
+  对象今天**一条生效权重读数都没有**。诚实边界：不加载面板 ⇒ 给不出「部署权重与 card 差多少」的
+  实测值，这是**结构缺口**不是已知错数（同现象在训练折已实测：20d 腿 12.6% 的日子零贡献）。
+  **处置**：`blend_group_scores_fixed(..., diag=None)` + 唯一实现 `_blend_with_diag`（`num`/`den`
+  各一次累加，结构锁钉住）一次遍历产出 `nominal_weights`/`effective_weights`/`leg_days_present`/
+  `leg_days_contributing`/`n_rows`/`n_rows_no_leg`/`n_days`/`n_days_no_leg`/`zero_weight_legs`
+  （**行数与天数是两个母体**，分别下发）；`predict_served(diag=)` 透传 + progress 多印
+  「融合完成（实际生效）」；`predict_ml_composite` 新增 `_report_blend_diag`（`|生效−名义|>0.05`
+  点名告警 + 无腿天数告警）并**每次写 pred 落 `<pred>_blend_diag.json` 侧车**，
+  `summary` 加三键。**融合值逐位不变**（与旧手写公式 `np.nan_to_num` 对撞相等）。
+  **未动**：card 的 `blend_effective_weights` 保留训练折原义（改语义会让存量 4 份不可比）、
+  存量 card 与历史 pred 不回填、不重跑 `predict_ml_composite`（需面板）。
+  回归 `tests/test_served_blend_diag.py`（**12 项**）+ 相关组 **111 项**全绿；复现
+  `testtmp/probe_oa_blend_diag.py`。**纪律 343**：派生文件必须回答「描述的是部署对象还是某次
+  训练折」，同键两义要么改名要么在部署那一次重算；**纪律 344**：逐日重归一的权重，部署侧读数
+  只能由部署那一次算出（同族 335/340）。
+  顺带**否证四个候选缺陷**（记在此处免得重跑）：空 `blend_weights` 不算死模型（`fit_served_model`
+  回落等权）、推理侧已做市值中性化（`_group_matrix` 传 `size_neutral`）、blend/smooth 顺序两侧一致、
+  `_paper_accounts` 的 `pnl_pct ×100` 不是双缩放（`core/paper/rebalance.py` 存的是比例）。
 - **尺子被判失真后裁决权没收回：臂矩阵至今印着反解 σ 的 z（§70.265，缺陷 NZ，2026-12-12 已修）**：
   §70.57（EH）只把「`judgement_resolution` 里的 z 作废」，**没收回尺子**——
   `scripts/probe_gate_matrix.py::resolution()` 修前**从不传 `sigma_ann`** ⇒ 它印的 z 列走的正是

@@ -35555,3 +35555,88 @@ AGENTS 里早记过这个陷阱（「超额正源是 `result["metrics"]["超额�
 **342**：`x.get("键", nan)` 在读一个**从不存在的键**时造的是**假读数**而不是缺省值——
 先确认那个键在不在（`resolution_stats` 不返回 `excess_annual`），再决定要不要接；
 三态格式化同理，`np.isfinite(None)` 不是判空，是崩溃点。
+
+## §70.266 部署对象的融合权重一次都没算过：model_card 里那份来自训练折，推理侧读数从未落盘（缺陷 OA，2026-12-12 已修）
+
+§70.262（缺陷 NW）把「名义权重 ≠ 实际生效权重」这件事补在了**训练侧**——每折新增
+`effective_weights` / `dropped`，served model 的 `meta` 也加了同名键。但那张网漏了两处，
+合起来等于**部署对象今天没有任何生效权重读数**：
+
+1. `meta["blend_effective_weights"]` 的取值是 `fw_rows[-1].get("effective_weights")`，即
+   **最后一折 OOS 窗口**的份额。served model 拟合用的是「截至训练日的全部有效行」（报告是评估
+   口径、served 是上线口径，见 `train_ml_composite.py:2039-2041` 的注释），两者本来就不是同一段
+   日子 ⇒ 这个键描述的是**训练折**，不是**部署对象**（纪律 340 的原意正是这一条）。
+2. 推理侧真正决定生效份额的是 `blend_group_scores_fixed` 的逐日有限值归一
+   （`num += where(finite, z*w, 0)` / `den += where(finite, w, 0)`），而它修前**只返回融合值**，
+   一个读数都不留；`scripts/predict_ml_composite.py` 只印名义权重
+   （`f"融合权重：{served.blend_weights.get(k, 0.0):.3f}"`）。⇒ 每次推理「到底哪几条腿在起作用、
+   份额各多少」既不在控制台也不在磁盘上。
+
+### 一、量级
+
+语料：`artifacts/alphaagent/stacking/*/model_card.json` **4 份**（`20261212_014911` /
+`20261212_020929` / `ab_embargo_E0` / `ab_embargo_E40`），`testtmp/probe_oa_blend_diag.py`，不加载面板：
+
+| 项 | 读数 |
+|---|---|
+| card 带 `meta.blend_effective_weights` | **0 / 4** |
+| card 带 `meta.blend_dropped` | **0 / 4** |
+| 同目录 `report.json` 末折带 `effective_weights` | **0 / 4**（三份早于 §70.262 落盘） |
+| card 的名义权重 | 三份有值且与末折 `weights` 逐位相同（如 `0.370096/0.373389/0.256515`） |
+
+⇒ 这 4 个部署对象（`served_model.joblib` + 它们产出的 pred）**当前一条生效权重读数都没有**。
+诚实边界：本机在压测红线内、不加载面板 ⇒ **给不出「部署生效权重与 card 差多少」的实测数字**，
+这是**结构缺口**（读数不存在），不是一条已知写错的数。旁证在同一份代码的另一个口径上已有实测：
+§70.262 在**训练折**里量到 20d 腿在 **15/119 = 12.6%** 的样本外日子权重归零、另两腿被放大
+`1/0.4536 = 2.20` 倍；推理面板换了一段日子、覆盖结构只会换不会变整齐。
+
+### 二、处置
+
+1. `alphaagent/factor/stacking/serve.py`：`blend_group_scores_fixed(..., diag=None)` 增加**可选
+   出参**，融合逻辑搬进唯一实现 `_blend_with_diag`（`num`/`den` 各一次累加，结构锁钉住），
+   一次遍历同时产出：`nominal_weights` / `effective_weights`（`den_by_leg.mean()/den.mean()`，
+   与 `split_fusion.blend_group_scores` 同口径）/ `leg_days_present` / `leg_days_contributing` /
+   `n_rows` / `n_rows_no_leg` / `n_days` / `n_days_no_leg` / `zero_weight_legs` / `note`。
+   **行数与天数是两个母体**，分别下发（纪律 317）。
+2. `predict_served(..., diag=None)` 透传并在 `progress` 里多印一行「融合完成（实际生效）」。
+3. `scripts/predict_ml_composite.py`：`_report_blend_diag()` 打印「生效（名义）」对照，任一腿
+   `|生效 − 名义| > 0.05` 时打**可见告警**并点名那条腿，无腿天数另告警；**每次写 pred 落一份
+   `<pred>_blend_diag.json` 侧车**（纪律 303：判定依据与读数一起落盘），`summary` 加
+   `weights_off_nominal` / `blend_effective_weights` / `blend_nominal_weights` 三键。
+
+### 三、验证
+
+`tests/test_served_blend_diag.py`（**12 项**）：三条腿全在场 ⇒ 生效逐位等于名义（`abs=1e-6`）；
+一条腿在 3/6 天全 NaN ⇒ 该腿生效降 >0.05、另两腿被放大、三者和仍为 1、贡献天数按天报；
+零权腿被 `zero_weight_legs` 点名而不是静默 `continue`；**加 diag 不改融合值**（与旧手写公式
+`np.nan_to_num` 逐位相等，不只自比）；全腿 NaN ⇒ `n_days=0`、`n_days_no_leg>0`、`blended` 全 NaN；
+`note` 必须同时出现 `model_card.json` 与「部署对象」；两条结构锁（`num`/`den` 各只许一处累加、
+`predict_served` 必须透传 `diag=diag`）+ 脚本层 4 项（告警触发/不触发/空输入/侧车键名）。
+相关组（served / blend legs / resolution / repro / decay / oos pool / significance）**111 项全绿**。
+
+### 四、顺带否证与未动
+
+本轮先在真实语料上读了四个候选缺陷，**全部被源码否证**，记在此处免得下一个人重跑：
+
+1. **「`blend_weights={}` 会把每条腿乘零、模型全 NaN」——否证**：`fit_served_model` 里
+   `total <= 1e-12` 分支回落等权（`1.0/len(groups)`），空 dict 等于「等权模型」，不是死模型。
+2. **「推理侧漏做市值中性化」——否证**：`serve.py::_group_matrix` 已传
+   `size_neutral=served.size_neutral`。
+3. **「训练 blend-then-smooth、推理 smooth-then-blend 顺序不一致」——否证**：
+   `train_ml_composite.py` 是 `blend_group_scores`(1335) → `wma_smooth_scores`(1428)，
+   `serve.py::predict_served` 同为「先融合(426)后平滑(427-428)」。
+4. **「`_paper_accounts` 的 `pnl_pct × 100` 是双倍缩放」——否证**：
+   `core/paper/rebalance.py:333`、`:595` 定义 `pnl_pct = equity/capital - 1.0`（存的是比例），
+   乘 100 是对的；其旁 `or 0` 三态问题在 0 个本地模拟盘账户下不可测，维持 §70.251 的「潜在项」。
+
+未动：`model_card.json` 的 `blend_effective_weights` **保留训练折原义**（改语义会让存量 4 份
+card 与新 card 不可比），存量 4 份 card 与历史 pred **不回填**（推理侧读数必须由那一次推理现算，
+不可反推）；不重跑 `predict_ml_composite`（需面板）。只加读数、不改融合值、不改权重 ⇒ §70.53
+四窗基线不用重跑。
+
+### 五、纪律
+
+**343**：元数据/派生文件必须回答「它描述的是**部署对象**还是**某次训练折**」——同一个键名在两处
+含义不同时，要么改名，要么在**部署那一次**重算，不许用评估口径的值去描述上线口径的对象。
+**344**：凡「逐日重归一」的权重，部署侧的读数只能由**部署那一次**算出；拿训练窗口的份额替代
+推理窗口的份额，与拿名义权重替代生效权重是同一个错误的两面（同族 335 / 340）。
