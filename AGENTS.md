@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **296 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **297 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.4k 行，§1–§70.255）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.4k 行，§1–§70.256）。
   **读之前先看索引**，别从第一行读。
 - **入库优劣判定的两端都可以是假值：`abs(IC)` 让反向模型最容易被判「更好」（§70.250，缺陷 NK，2026-12-12 已修）**：
   `backend/composite_factor_service.py::save_composite_factor` 修前用
@@ -419,6 +419,32 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   「不许再出现 `borrow_fee_total ... or 0.0`」「`simulate` 出口必须带 `borrow_charged`」
   「`cost_report` 里不许复活 `nav_days or int(len(`」三条结构锁）；
   `tests/test_engine_cost_reporting.py` 的现金支路断言同步改三态。
+- **扫描/滚动汇总的三个分母：缺值当失败、单点当零方差、不同母体一起排序（§70.256，缺陷 NQ，2026-12-12 已修）**：
+  `core/walkforward.py::_aggregate` / `_rolling_summary` 修前一处病，扩散成三个读数：
+  ①`win_rate = (windows["total"] > 0).mean()` —— `NaN` 比较恒 `False`、引擎「这一折不交易」
+  给的 `total == 0.0` 也是 `False` ⇒ **没测到与平盘都被记成亏损票且都进分母**，而同行的
+  `mean_sharpe` 走 pandas NaN 跳过（分母=有读数的折）⇒ 一行两列两个母体；②`std_total` /
+  `std_sharpe` 在 `len(windows) <= 1` 时写 `0.0` ⇒「只有一折」与「所有折完全一致」同形，
+  而这一页正是挑最稳参数用的；③`golden_cross_sweep` 逐字按 `mean_sharpe` 排序，而各组均值
+  来自**不同数量的折** ⇒ 只测了 1/4 折的组合能靠那一折的点估计排第一。构造读数（+4%/−2%/
+  平盘/没测到）：`win_rate` **0.25 → 0.50**；单折 `std_sharpe` **0.0 → None**；两臂排序
+  （1 折夏普 3.0 vs 4 折各 1.0）修前把缺折臂排第一。**存量说实话**：本地落盘 `nav.parquet`
+  只有 4 份，按 4 折等分代理切分 16 个折**全部有读数、0 平盘、0 没测** ⇒ 本语料读数逐位不变，
+  记「潜伏但可达」（折窗不足 2 交易日 ⇒ `compute_metrics` 全 NaN；折内无成交 ⇒ 净值不动），
+  **不得写成「历史扫描结果都错了」**。**处置**：`_measured`（`isfinite` 掩码，真 `0.0` 保留）+
+  `_col_stat`（三态，单折 `std=None`）+ `_outcome_counts`（`win_rate = 赢/(赢+亏)`，平盘与
+  没测到各自计数不进分母，无可裁决折 ⇒ `None`）；`_aggregate`/`_rolling_summary` 随行下发
+  `n_total_measured`/`n_sharpe_measured`/`partial_measure`；排序改
+  `["partial_measure","mean_sharpe","mean_total"]`/`[True,False,False]`/`na_position="last"`；
+  前端 `format.js::winRateText/measureText` 替掉两处 `Math.round((r.win_rate||0)*100)`
+  （`null` 印「未测」，有平盘/缺折时印 `50.0% (1/2)`），两张表各加一列「读数折」；
+  `scripts/parameter_sweep.py` 的 Top10 加 `n_total_measured`。逐折行与净值链一行未动
+  ⇒ §70.53 四窗基线不用重跑，行为边界 2026-12-12。**纪律 317**：汇总表的每个统计量都必须
+  能回答「它是在几个样本上算的」，母体要么随行下发、要么不许出现在同一行；**纪律 318**：
+  「没测到 / 测到且为零 / 测到且非零」三态在汇总层也必须保留，`(x > 0).mean()` 把前两态
+  合并且方向恒为「更坏」；**纪律 319**：排序前先比母体，`partial_measure` 之前不许比点估计。
+  回归 `tests/test_walkforward_fold_population.py`（**12 项**，含三条结构锁）；
+  复现 `testtmp/probe_nq_win_rate.py`（构造 + 真实语料，不加载面板）。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
   但只落三个数 ⇒ 无法重采样/切块/喂 PBO·DSR，且它的正确性依赖两个**没人校验**的前提

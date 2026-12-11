@@ -34534,3 +34534,100 @@ NaN / inf / ≤0 一律 `None`，有限正值原样返回），`signal_orders` �
 - **㊰ 把归一净值当货币量是最容易犯的 5 个数量级错误**。任何 `nav` 进读数前先确认量纲
   （倍数 / 货币），并且用「真跑一遍、比值自证」的测试钉住，而不是靠读代码相信。
 
+## §70.256 扫描/滚动汇总的三个分母：缺值当失败、单点当零方差、不同母体一起排序（缺陷 NQ，2026-12-12 已修）
+
+参数扫描页（`/api/backtest` 的 sweep 模式）与滚动训练-测试页共用一层汇总：
+`core/walkforward.py::_aggregate` / `_rolling_summary`。这一层修前有三处独立的分母病，
+共同表现是**「稳健性」这个词在这一页没有主语**——「胜率 75%」「均值夏普 1.53」
+「夏普std 0.00」都可以由不同数量的折算出来，而页面没有任何一列能追问这件事。
+
+### 一、量级
+
+**病 1：`win_rate = (windows["total"] > 0).mean()` 把「没测到」与「平盘」都记成失败票。**
+`total` 为 `NaN`（折窗没测出收益）时 `NaN > 0` 恒 `False`；引擎在「这一折没成交、
+净值全程不动」时给出 `total == 0.0`（`core/metrics.py::compute_metrics` 对 `vol == 0`
+的序列把夏普判成 `NaN`，总收益照算是 0），`0.0 > 0` 也是 `False`。于是两类折都进
+**分母**且都算「没赢」。更刺眼的是同一行的相邻列：`mean_sharpe` 走 pandas 的 NaN 跳过
+语义，分母是**有读数的折**；`win_rate` 的分母是**全部折**。一行的两列两个母体。
+
+构造读数（4 折：+4% / −2% / 平盘 / 没测到）：修前 `win_rate = 0.25`，修后
+`win_rate = 0.50`（赢 1 / 亏 1 / 平 1 / 没测 1），且四个计数随行下发。
+同样的 4 折在滚动页（`_rolling_summary`，逐字相同的写法）上同样是 0.25 → 0.50。
+
+**病 2：`std_total` / `std_sharpe` 在只有 1 折时写 `0.0`。**
+`float(...std(ddof=1)) if len(windows) > 1 else 0.0` ——「只有一折」与「所有折完全一致」
+在页面上同形，而这一页的用途正是**挑最稳的那组参数**。构造读数：单折 `std_sharpe`
+修前 `0.0`、修后 `None`（前端印 `-`）。`ddof=1` 在两折上就是「两个点」，此时标准差
+也只是记录量，但至少不是 0（纪律 315：没有这条腿 ≠ 测到零）。
+
+**病 3：排名用的是不同母体上的均值。**
+`golden_cross_sweep` 修前 `sort_values(["mean_sharpe", "mean_total"])` 逐字按点估计降序，
+而每个参数组合的 `mean_sharpe` 可以来自**不同数量的折**。构造两臂：臂 A（1 折，夏普 3.0）、
+臂 B（4 折，夏普各 1.0）⇒ 修前 A 排第一，「最稳健参数」被一个**只测了四分之一**的组合
+摘走（同族纪律 285：单点估计不配排序；同族 §70.241 参数敏感性 ≫ 效应量）。
+
+**存量语料说实话：本次不是「污染了 N 条读数」。** 本地落盘 `nav.parquet` 只有 4 份
+（`artifacts/alphaagent/stacking/{20261212_014911, 20261212_020929, ab_embargo_E0, ab_embargo_E40}`），
+按 4 折等分代理切分（**代理：真实扫描页的折窗由请求区间决定，与这里不同**）共 16 个折，
+**有总收益读数 16/16、有夏普读数 16/16、平盘 0 个、没测到 0 个**
+⇒ 本语料里修前那三个分母没有被放大，读数逐位不变（`mean_sharpe` 1.734 / 0.060 /
+1.734 / 2.080，`win_rate` 0.75 / 0.25 / 0.75 / 1.00 修前修后完全相同）。
+**记作「潜伏但可达」**，可达路径有两条且都是用户的正常操作：①扫描区间短 + `folds` 多
+⇒ 某一折不足 2 个交易日，`compute_metrics` 直接返回全 `NaN`；②某折窗口内没有任何成交
+（现金不足一手 / 池子被 `amount_q` 筛空）⇒ 净值全程不动，`total = 0.0` 且 `sharpe = NaN`。
+不得写成「历史扫描结果都错了」。
+
+### 二、处置
+
+只动**汇总层**，逐折行（`_metrics_row`）与净值链一行未动：
+
+1. `_measured(rows, key)`：唯一取数入口，`pd.to_numeric` + `np.isfinite` 掩码
+   （缺列 ⇒ 空序列）。**真 `0.0` 保留、`NaN`/`±inf` 剔除**。
+2. `_col_stat(rows, key) -> (mean, median, std, n_measured)`：一折都没读数 ⇒ 三个值
+   全 `None`；**只有一折 ⇒ `std = None`**；否则 `std(ddof=1)`。
+3. `_outcome_counts(rows) -> {win_n, loss_n, tie_n, unmeasured_n, win_rate}`：
+   `win_rate = 赢 / (赢 + 亏)`，**平盘与没测到各自计数、都不进分母**；一个可裁决折
+   都没有时 `win_rate = None`（不是 0%）。
+4. `_aggregate` / `_rolling_summary` 改用上面两个助手，并把母体随行下发：
+   `n_total_measured` / `n_sharpe_measured` / `partial_measure`（任一列有折缺读数即
+   `True`）。`mean_total` / `median_total` / `std_total` / `mean_sharpe` / `median_sharpe`
+   / `std_sharpe` / `mean_mdd` / `worst_total` / `best_total` 全部 `None` 可承载。
+   `mean_fee_annual_pct` / `mean_turnover_annual` / `cost_available`（§70.141 的 HP）
+   语义不变。
+5. `golden_cross_sweep` 排序改 `["partial_measure", "mean_sharpe", "mean_total"]`
+   / `ascending=[True, False, False]` / `na_position="last"`：**先把缺折组合排到后面，
+   再在母体可比的组内比点估计**。
+6. 前端（缺陷的三态必须镜像到读侧）：`static/src/utils/format.js` 新增
+   `winRateText(rate, row)`（`null` ⇒ 「未测」；存在平盘或缺折时印 `50.0% (1/2)`
+   把母体一起显示）与 `measureText(row)`（`4/4` / `1/4`）；`Backtest.vue` 两处
+   `Math.round((r.win_rate||0)*100)` 换成 `winRateText`，两张表各加一列「读数折」。
+7. `scripts/parameter_sweep.py` 的 Top10 表加入 `n_total_measured` 列并把标题改成
+   「缺少折的组合排后」，否则命令行同样会把 1 折组合印在第一位。
+
+### 三、验证
+
+回归 `tests/test_walkforward_fold_population.py`（12 项）：`_measured` 的 0/NaN/inf
+三态、`_col_stat` 的 0/1/2 折分支、`_outcome_counts` 的赢亏平缺四类与「全是平盘
+⇒ `None`」、`_aggregate`/`_rolling_summary` 的计数与母体、单折 `std is None`、
+`golden_cross_sweep` 的缺折臂排后（monkeypatch `walk_forward_event`，不起面板）、
+以及三条结构锁——`core/` 里不许再出现 `(windows["total"] > 0)` 这个指纹、
+`core/walkforward.py` 里不许再对 `windows` 列直接求 std、
+`Backtest.vue` 里不许再出现 `win_rate||0`。
+
+既有 419 项相关子集（`-k "walk or sweep or metrics or cost or frontend or finite or
+json_out or three_state"`）全绿；`tests/test_cost_report_walkforward.py` 的成本均值
+断言（6.0 / 30.0）与「全缺列回落 `None`」不变。
+复现 `testtmp/probe_nq_win_rate.py`（构造 + 真实语料两段，不加载面板）。
+`docs/alphaagent_defect_index.md` 与 `AGENTS.md` 指针已重新生成/更新。
+
+### 四、纪律
+
+**纪律 317**：跨样本汇总的**每一个**统计量都必须能回答「它是在几个样本上算的」——
+一张汇总表里两列各用一套分母，是最难被肉眼发现的一类错（本节的病 1 就长在
+`mean_sharpe` 旁边）。母体要么随行下发（`n_*_measured` / `partial_measure`），要么
+根本不该出现在同一行。
+**纪律 318**：「没测到」「测到且为零」「测到且非零」是三态，**汇总层也必须三态**：
+`(x > 0).mean()` 这类写法把前两态合并成同一张票，且合并方向恒为「更坏」
+（同族纪律 307 的 `or 0` 是「更好」那侧）。
+**纪律 319**：排序/择优前先比母体，`partial_measure` 之前不许比点估计——否则缺样本的
+组合总能靠「挑到的那一折」赢（同族纪律 285）。
