@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **284 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **285 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.0k 行，§1–§70.240）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.1k 行，§1–§70.241）。
   **读之前先看索引**，别从第一行读。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
@@ -295,6 +295,37 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 282**：声称「做了重叠加权」必须同时报权重分布（p99/max/被降权占比）与两个不同名的
   等效样本量；**纪律 283**：不许在逐组循环里用布尔掩码扫全数组，声称提速前必须证明逐位等价。
   回归 `tests/test_stacking_overlap_weights.py`（**16 项**）。
+- **超参敏感性表此前根本不存在，「最好参数」是脚本手算的单点（§70.241，缺陷 NE）**：
+  「这套参数是否过拟合」一直没有产品化读法——`probe_gate_matrix.py` 跑臂、`pbo.cscv` 算稳定性，
+  两件事各写各的、跑在不同窗口/不同臂集 ⇒ 臂矩阵的 T/M 与 PBO 的 T/M 无关（两份口径），
+  而**汇总表本身不存在**，只能看一列点估计凭感觉挑。**处置**：`stacking/pbo.py` 新增
+  `_arm_stats`（`total/annual/sharpe/mdd`；`std==0` ⇒ `sharpe=None` 不写 0；`r≤-1` 判
+  `bankrupt`，年化给 `None`；`DEFAULT_PERIODS_PER_YEAR=244`）/ `sensitivity_table`
+  （→ `best/median/worst/sharpe_spread/pbo/n_arms_matches_pbo/duplicate_arms/note`，
+  **两条硬校验**：`len(params)!=n_arms` 抛、`pbo_result["n_strategies"]!=n_arms` 抛——宁可跑失败，
+  不许「表 10 臂、PBO 14 臂」）/ `format_sensitivity_line`（三行 + 「最好臂是 M 次取最大」这句
+  不许删）；`train_ml_composite.py` 接 `--sensitivity-top-n` / `--sensitivity-bands`（**缺省不跑**，
+  两个都空 ⇒ 历史 run 逐位不变），逐臂重跑 `run_engine_gate`（`ruler_source="ml_sensitivity"`）
+  写 `sensitivity/<arm>.parquet`，再从各臂 `nav.parquet` 反推每日超额（`nav.pct_change() −
+  bench.pct_change()`）拼成 `(T, M)`——**同一个矩阵对象既喂 `cscv` 又喂 `sensitivity_table`**。
+  **真实语料首测**（run `20261212_020929`，2023-07-03~2024-12-31 / 366 期 / 6 臂
+  =`top_n{5,10,20}×band{0.20,0.25}`）：最好 `n5_b0.20` 年化 **+6.51%** / 夏普 0.437 / 回撤 −18.79%，
+  中位 `n10_b0.20` −0.30% / 0.054，最差 `n20_b0.20` −2.48% / −0.117；**夏普极差 0.554**、
+  `best−median 0.383`、**PBO 0.621**（M=6、S=16、12,870 分法、OOS 名次中位 4）⇒ 六臂里挑参数≈抛硬币。
+  三条必须一起读：①**参数敏感性 ≫ 效应量**（`top_n` 5→20 让超额年化走 8.99pp，而 §70.53 四窗
+  z 只有 +0.43~+0.91 ⇒ 挑错一格大于整个 alpha 假设）；②**`no_trade_band` 是阶梯不是旋钮**
+  （`floor(band·top_n)` ⇒ 实测 `n5_b0.20 = n5_b0.25`、`n10_b0.20 = n10_b0.25` **净值逐位相同**，
+  6 臂只有 4 条独立净值；真被区分的是 `n20`：−2.48% vs **+4.05%**，一格 6.53pp）⇒ 新增
+  `duplicate_arms` 分组并在人话里印「实际只有 4 条独立净值」，否则复制品会被当成独立臂去数 M
+  虚高 PBO 分法数；③**PBO 不可跨 M/T 比大小**（§70.54 的 14 臂/747 期是 0.318，这里 6 臂/366 期
+  是 0.621，不是变差——纯噪声 T=256/M=8/S=8 的均值就 0.418、极值 0.029~0.957）。
+  **口径告警**：本次面板 `is_st` 全 0、无 ST 来源 ⇒ 引擎按 §70.44 告警降级（`exclude_st` 不生效），
+  这些绝对数**不得**与 §70.53 四窗表同表比较；结论是三行读数的**形状**与网格方差，不是绝对数。
+  **纪律 284**：**「调了一个参数」≠「换了一个策略」**——报网格前先证明网格点两两不同
+  （逐位比净值序列，不是比参数值；阶梯旋钮/整手取整/`max(1,·)` 都会产生同一条曲线）；
+  **纪律 285**：**敏感性是形状指标不是择优指标**——三行必须与 PBO **同一矩阵**输出（校验 M 并抛）
+  且随表印出「最好臂是 M 次取最大」，一张没有 PBO 的最好臂读数等于两份口径。
+  回归 `tests/test_stacking_sensitivity.py`（**20 项**）+ `tests/test_ml_sensitivity_grid.py`（**6 项**）。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
   alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重（已落码）、
   敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以
