@@ -30977,6 +30977,15 @@ summary 也是 0、`n_eval` 退化为 0 ⇒ `max(1, 0) = 1`），于是那 84 �
 `test_ablation_contract_passthrough.py`（13）/ `test_process_rate_mother_population.py`（16）/
 `test_bench_config_identity.py` 共 **154 项**全绿。
 
+**残留 3 格盘点（2026-12-12，结案为「不是缺陷」）**：全部语料里 `headline` 为 `None` 而
+`funnel` 侧有数字的只剩 3 格 —— `4050b3b028dd` 的 `gate_survival_pct`、
+`a25521764585` 的 `stage_one_yield_pct` 与 `gate_survival_pct`。两 run 都是**旧 schema**：
+`funnel` 里 `stage_one_pass/fail`、`gate_pass/fail`、`stage_two_pass/fail` **六个计数全缺**
+（连 `funnel_source` 都没有），而 `headline` 侧照实写 `absent` / `base_pct`。⇒ 落盘的
+`0.0` 是**修前的写侧遗留值**，headline 的 `None` 才是当前口径的正解（本 run 没有任何
+阶段判定、无法折算），读侧闸门与来源标签都已覆盖。**不回填、不再追**；`testtmp/nf_residual.py`
+是这次盘点的复现脚本。
+
 ## §70.222 `summary` 四个「率」：母体为空时印 1.0 / 0.0 / 0.1，真值大于 1 时被夹成 1.0（缺陷 ML，2026-12-11 已修）
 
 ### 一、现场：306 份 `scorecard.json` 里四个率的分布
