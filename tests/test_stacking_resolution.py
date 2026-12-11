@@ -31,14 +31,17 @@ def test_longer_window_raises_z() -> None:
     要过 2，年化超额得 ≥ 2·σ/√T（σ=25%、T=7 → 18.9%）。这条本身就是结论：
     **靠拉长窗口救不了小超额，只有提高名数降 σ 或接受「只否决不择优」。**
     """
-    short = R.resolution_stats(annual_return=0.25, sharpe=1.0, n_days=122, excess_annual=0.05)
-    long = R.resolution_stats(annual_return=0.25, sharpe=1.0, n_days=1708, excess_annual=0.05)
+    short = R.resolution_stats(annual_return=0.25, sharpe=1.0, n_days=122, excess_annual=0.05,
+                               sigma_ann=0.25)
+    long = R.resolution_stats(annual_return=0.25, sharpe=1.0, n_days=1708, excess_annual=0.05,
+                              sigma_ann=0.25)
     ratio = abs(long["z"]) / abs(short["z"])
     assert math.isclose(ratio, math.sqrt(1708 / 122), rel_tol=1e-9)
     assert long["judged"] is False and short["judged"] is False   # 放大 4 倍仍然判读不了
 
-    # 同一 7 年窗口，超额抬到 25% 才过线
-    strong = R.resolution_stats(annual_return=0.25, sharpe=1.0, n_days=1708, excess_annual=0.25)
+    # 同一 7 年窗口，超额抬到 25% 才过线（σ 必须同源，否则 §70.265 不给判读权）
+    strong = R.resolution_stats(annual_return=0.25, sharpe=1.0, n_days=1708, excess_annual=0.25,
+                               sigma_ann=0.25)
     assert strong["judged"] is True
 
 
@@ -74,7 +77,8 @@ def test_zero_volatility_no_z() -> None:
 
 
 def test_format_line_never_hides_z() -> None:
-    ok = R.format_line(R.resolution_stats(annual_return=0.3, sharpe=1.0, n_days=1708, excess_annual=0.25))
+    ok = R.format_line(R.resolution_stats(annual_return=0.3, sharpe=1.0, n_days=1708,
+                                          excess_annual=0.25, sigma_ann=0.25))
     assert "可判读" in ok and "z=" in ok
     noise = R.format_line(R.resolution_stats(annual_return=0.42, sharpe=1.12, n_days=119, excess_annual=-0.17))
     assert "无分辨力" in noise
@@ -153,4 +157,77 @@ def test_excess_sigma_ann_degrades_safely() -> None:
     assert R.excess_sigma_ann([1.0, 1.1, 1.2, 1.3], [1.0, -1.0, 1.0, 1.0]) is None
     # 零波动（恒定超额）⇒ None，避免 se=0 造出 z=inf
     assert R.excess_sigma_ann([1.0, 1.1, 1.21, 1.331], [1.0, 1.0, 1.0, 1.0]) is None
+
+
+# ── §70.265 / 缺陷 NZ：反解口径的 z 不许被判读 ────────────────────────────────
+
+
+def test_derived_sigma_is_never_judged() -> None:
+    """σ 反解出来的 z 再大也只有记录权：judged=False、z_usable=False。
+
+    构造：几何年化 50% / 夏普 1.0 ⇒ σ_反解=50%，7 年窗口 SE≈18.9pp，超额 60% ⇒ z≈3.17
+    （旧法会判「可判读」）；真 σ 若为 100%，SE≈37.8pp ⇒ z≈1.59，判不动。
+    """
+    derived = R.resolution_stats(annual_return=0.50, sharpe=1.0, n_days=1708, excess_annual=0.60)
+    assert derived["sigma_source"] == "derived"
+    assert abs(derived["z"]) >= R.MIN_ABS_Z          # 数字照给
+    assert derived["judged"] is False                 # 判读权收回
+    assert derived["z_usable"] is False
+
+    real = R.resolution_stats(annual_return=0.50, sharpe=1.0, n_days=1708,
+                              excess_annual=0.60, sigma_ann=1.0)
+    assert real["sigma_source"] == "excess_series"
+    assert abs(real["z"]) < R.MIN_ABS_Z
+    assert real["judged"] is False and real["z_usable"] is True
+
+
+def test_excess_series_sigma_keeps_judging_power() -> None:
+    """同源 σ 的 z 过线仍然可判读：修 NZ 只收反解口径，没把判据关掉。"""
+    s = R.resolution_stats(annual_return=0.30, sharpe=1.0, n_days=1708,
+                           excess_annual=0.40, sigma_ann=0.20)
+    assert s["z_usable"] is True and s["judged"] is True
+    assert abs(s["z"]) >= R.MIN_ABS_Z
+
+
+def test_z_usable_is_always_present() -> None:
+    """三态键位在各退化分支都必须存在（读侧不需要 .get 兜底）。"""
+    cases = [
+        dict(annual_return=0.2, sharpe=1.0, n_days=244),
+        dict(annual_return=0.2, sharpe=0.0, n_days=244, excess_annual=0.05),
+        dict(annual_return=0.2, sharpe=1.0, n_days=0, excess_annual=0.05),
+        dict(annual_return=0.2, sharpe=1.0, n_days=244, excess_annual=0.05, sigma_ann=0.3),
+    ]
+    for kw in cases:
+        out = R.resolution_stats(**kw)
+        assert "z_usable" in out and isinstance(out["z_usable"], bool)
+        assert out["judged"] is (out["z_usable"] and out["z"] is not None
+                                 and abs(out["z"]) >= R.MIN_ABS_Z)
+
+
+def test_format_line_marks_derived_as_unjudgeable() -> None:
+    """反解口径即使 |z|≥2 也必须在人话里说不许判读（否则读的人只看得到「可判读」）。"""
+    line = R.format_line(R.resolution_stats(annual_return=0.50, sharpe=1.0,
+                                            n_days=1708, excess_annual=0.60))
+    assert "不可判读" in line and "反解" in line
+    ok = R.format_line(R.resolution_stats(annual_return=0.30, sharpe=1.0, n_days=1708,
+                                          excess_annual=0.40, sigma_ann=0.20))
+    assert "可判读" in ok and "超额净值序列" in ok
+
+
+def test_probe_gate_matrix_passes_real_sigma() -> None:
+    """结构锁：臂矩阵探针必须把超额序列的 σ 传进去，且不许再对 None 调 isfinite。
+
+    缺陷 NZ 修前 `resolution()` 从不传 `sigma_ann`、z 列用
+    `f"{r['z']:+.2f}" if np.isfinite(r["z"])` 格式化 ⇒ 一是印失效口径的 z，
+    二是任一臂退化成 `z=None` 时整张表抛 TypeError。
+    """
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "scripts" / "probe_gate_matrix.py").read_text(
+        encoding="utf-8")
+    body = src.split("def resolution(", 1)[1].split("\ndef ", 1)[0]
+    assert "excess_sigma_ann(" in body
+    assert "sigma_ann=sigma" in body
+    assert "np.isfinite(r[\"z\"])" not in src        # None 必须走三态，不许交给 isfinite
+    assert "可判读" in src                            # 判读列随表印出
 

@@ -194,16 +194,42 @@ def run_arm(frame: pd.DataFrame, wide: pd.DataFrame, cfg: dict) -> dict:
     }
 
 
-def resolution(m: dict, nav_len: int) -> tuple[float, float, float]:
-    """返回 (超额年化, SE(超额年化), z)。resolution_stats 的签名/键名以模块为准。"""
-    from alphaagent.factor.stacking.resolution import resolution_stats
+def _num(v) -> float | None:
+    """三态数值：缺键/``None``/非数值/非有限值 ⇒ ``None``，真 0 保留（纪律 307）。"""
+    if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
+        return None
+    f = float(v)
+    return f if np.isfinite(f) else None
+
+
+def resolution(m: dict, nav, bench) -> dict:
+    """超额读数 → ``{excess_annual, sigma_ann, se_excess, z, judged, z_usable, sigma_source}``。
+
+    缺陷 NZ（§70.265）：修前**从不传** ``sigma_ann``，而 `resolution_stats` 退回
+    ``annual_return / sharpe`` 的混合口径（几何年化 ÷ 算术夏普，§70.57 / 缺陷 EH
+    实测差 3.29~158 倍且随臂摆动）⇒ 本脚本印出的 z 列既不能跨臂比、也不能判读。
+    现在 σ 一律由 ``excess_sigma_ann(nav, bench)`` 从被检验的超额序列现算；
+    真算不出来时如实标 ``derived``，``judged`` 由模块侧收回（不给判读权）。
+    """
+    from alphaagent.factor.stacking.resolution import excess_sigma_ann, resolution_stats
+
+    keys = ("excess_annual", "sigma_ann", "se_excess", "z", "judged", "z_usable", "sigma_source")
+    empty = dict.fromkeys(keys)
+    empty["judged"] = empty["z_usable"] = False
+    ann, sr = _num(m.get("年化收益")), _num(m.get("夏普"))
+    ex = _num(m.get("超额年化"))
+    if ann is None or sr is None:
+        # 读数缺项不许用 0 顶替：给不出 σ 就只回记录量
+        return {**empty, "excess_annual": ex}
+    sigma = excess_sigma_ann(nav, bench)
     st = resolution_stats(
-        annual_return=m.get("年化收益"),
-        sharpe=m.get("夏普"),
-        n_days=float(nav_len),
-        excess_annual=m.get("超额年化"),
+        annual_return=ann,
+        sharpe=sr,
+        n_days=float(len(nav)),
+        excess_annual=ex,
+        sigma_ann=sigma,
     )
-    return st.get("excess_annual", float("nan")), st.get("se_excess", float("nan")), st.get("z", float("nan"))
+    return {**empty, **{k: st.get(k) for k in keys}}
 
 
 def fmt_pct(v) -> str:
@@ -247,7 +273,7 @@ def main() -> int:
             dev = float(np.nanmax(np.abs(out["nav"][:n] - rn[:n])))
             print(f"[guard] 与 --nav-ref 的 nav 最大偏差 = {dev:.2e}（应 <1e-6）")
         ex_ann = out["metrics"].get("超额年化")
-        ex_sh, se, z = resolution(out["metrics"], len(out["nav"]))
+        st = resolution(out["metrics"], out["nav"], out["bench"])
         rows.append({
             "arm": name,
             "capital": cfg["capital"],
@@ -262,14 +288,17 @@ def main() -> int:
             "超额": ex_ann,
             "夏普": out["metrics"].get("夏普"),
             "超额夏普": out["metrics"].get("超额夏普"),
-            "SE(超额)": se,
-            "z": z,
+            "σ(超额)": st["sigma_ann"],
+            "σ来源": st["sigma_source"],
+            "SE(超额)": st["se_excess"],
+            "z": st["z"],
+            "可判读": st["judged"],
             "回撤": out["metrics"].get("最大回撤"),
         })
         print(f"  done {name}", flush=True)
 
     hdr = ("arm", "capital", "top_n", "名数", "拒单", "年化", "超额", "夏普",
-           "超额夏普", "SE(超额)", "z", "回撤")
+           "超额夏普", "σ(超额)", "SE(超额)", "z", "可判读", "回撤")
     lines = ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
     for r in rows:
         lines.append("| " + " | ".join([
@@ -278,10 +307,16 @@ def main() -> int:
             fmt_pct(r["年化"]).strip(), fmt_pct(r["超额"]).strip(),
             "-" if r["夏普"] is None else f"{r['夏普']:.2f}",
             "-" if r["超额夏普"] is None else f"{r['超额夏普']:.3f}",
-            fmt_pct(r["SE(超额)"]).strip(), f"{r['z']:+.2f}" if np.isfinite(r["z"]) else "-",
+            fmt_pct(r["σ(超额)"]).strip(),
+            fmt_pct(r["SE(超额)"]).strip(),
+            "-" if r["z"] is None else f"{r['z']:+.2f}",
+            "是" if r["可判读"] else "否",
             fmt_pct(r["回撤"]).strip(),
         ]) + " |")
     print("\n".join(lines))
+    derived = [r["arm"] for r in rows if r["σ来源"] != "excess_series"]
+    if derived:
+        print(f"\n[告警] 这些臂的 σ 不是从超额净值序列算出来的（z 只能记录，不可判读）：{derived}")
     print("\n拒因明细：")
     for r in rows:
         print(f"  {r['arm']:20s} 换手={r['换手']:.3f}  {r['主要拒因']}")

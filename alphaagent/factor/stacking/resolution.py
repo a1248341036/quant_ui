@@ -20,9 +20,16 @@ SE 与 z 跟着整体失真（同一批 run 实测 SE 在 6.2pp~53.1pp 之间摆
 ⇒ 有净值序列就**必须**用 `excess_sigma_ann()` 算真实波动再传进来；退回分支只为兼容旧调用，
 输出里 `sigma_source="derived"` 标记出来。
 
+**退回分支的 z 一律不可判读（缺陷 NZ，2026-12-12）**：上面那段告警只写在注释里，而
+``judged`` 修前只看 ``|z| ≥ 2``、不看 σ 从哪来 ⇒ 一个由 ann/sharpe 反解出来的 σ 照样能
+把 z 判成「可判读」，与本模块自己承认「差 3.5 倍」直接矛盾。现在 ``judged`` 额外要求
+``sigma_source == "excess_series"``，另给 ``z_usable`` 表达同一件事（供读侧做三态）。
+
 判断：
 - ``|z| < 2`` → 这条超额读数**没有分辨力**，不得用于「好/差」结论（可以记录、不可裁决）；
-- ``|z| ≥ 2`` → 可判读，但仍受多重比较影响（跑得多，总会撞出几个）。
+- ``|z| ≥ 2`` → 可判读，但仍受多重比较影响（跑得多，总会撞出几个）；
+- ``sigma_source == "derived"`` → **分母与分子不同源**，``z`` 只是记录量，
+  ``judged`` 恒 ``False``、``z_usable`` 恒 ``False``（纪律㉞的判据落点）。
 
 为什么不用 ``excess_sharpe`` 的 t：本项目 `excess_sharpe` 对偏度不敏感、且有解析上界
 `t_max = √(2T)`（缺陷 CS/BC/BO），半年窗口下 t_max≈1.0 ⇒ 永远不可能显著。上式的 z
@@ -86,7 +93,7 @@ def resolution_stats(
     excess_annual: float | None = None,
     sigma_ann: float | None = None,
 ) -> dict:
-    """返回 ``{t_years, sigma_ann, se_excess, z, judged, sigma_source}``。
+    """返回 ``{t_years, sigma_ann, se_excess, z, judged, z_usable, sigma_source}``。
 
     参数
     ----
@@ -107,6 +114,7 @@ def resolution_stats(
         "se_excess": None,
         "z": None,
         "judged": False,
+        "z_usable": False,
         "sigma_source": None,
     }
     if not n_days or n_days <= 0:
@@ -134,7 +142,10 @@ def resolution_stats(
     if se and excess_annual is not None:
         z = float(excess_annual) / se
         out["z"] = z
-        out["judged"] = abs(z) >= MIN_ABS_Z
+        # 纪律㉞ 的落点：分子（超额年化）与分母（σ）必须同源于被检验的那条序列。
+        # 反解口径下 z 只是记录量 —— 数字照给，判读权收回。
+        out["z_usable"] = source == "excess_series"
+        out["judged"] = out["z_usable"] and abs(z) >= MIN_ABS_Z
     return out
 
 
@@ -144,8 +155,13 @@ def format_line(stats: dict, *, label: str = "超额") -> str:
         return f"{label}：分辨率不可算（缺夏普或窗口为空）"
     z = stats.get("z")
     z_txt = "  -  " if z is None else f"{z:+.2f}"
-    verdict = "可判读" if stats.get("judged") else "无分辨力（|z|<2，只能记录不能裁决）"
     src = stats.get("sigma_source")
+    if stats.get("judged"):
+        verdict = "可判读"
+    elif src == "derived" and z is not None and abs(z) >= MIN_ABS_Z:
+        verdict = "不可判读（σ 反解口径，|z| 再大也只能记录）"
+    else:
+        verdict = "无分辨力（|z|<2，只能记录不能裁决）"
     if src == "derived":
         src_txt = "σ 由 ann/sharpe 反解（混合口径，建议传净值序列）"
     elif src == "excess_series":
