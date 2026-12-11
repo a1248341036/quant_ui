@@ -126,25 +126,9 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     return 1
 
 
-def _cell_num(v: Any) -> float | None:
-    """台账单元格 → 数值，缺值 / 非数值一律 `None`。
-
-    台账是 CSV，`csv.DictReader` 交回来的**每个值都是 `str`**（`"0.0"`、`"0.9577"`、
-    空串代表缺值）。只认 `(int, float)` 的守卫会把**全部**行判成缺值——实测真实台账
-    8/8 行两列都印 `—`（缺陷 MQ / §70.227，纪律 263），读起来像「一次都没测过」，
-    而 CSV 里明明写着 `0.95`。
-    """
-    if v is None or isinstance(v, bool):
-        return None
-    if isinstance(v, (int, float)):
-        return float(v)
-    s = str(v).strip()
-    if not s:
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        return None
+# 单元格解析搬到 `bench.cells`（缺陷 MU / §70.231：消融汇总表也要用同一把尺，
+# 复制第二份等于下次改口径时分叉）。这里只留别名，实现不在这里。
+from alphaagent.factor.mining.bench.cells import cell_num as _cell_num  # noqa: E402
 
 
 def cmd_ls(args: argparse.Namespace) -> int:

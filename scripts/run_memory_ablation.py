@@ -48,6 +48,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from alphaagent.core.timeutil import utc_now_iso
+from alphaagent.factor.mining.bench.cells import cell_text
 from alphaagent.factor.mining.research_spec import default_research_spec
 from alphaagent.factor.mining.run_metrics import generate_scorecard
 
@@ -203,7 +204,15 @@ def write_run_meta(study_dir: Path, arms: list[str], max_turns: int, repeats: in
 
 
 def generate_ablation_summary(study_dir: Path) -> None:
-    """遍历 study 目录下的所有 arm，生成统一对比表格与 CSV。"""
+    """遍历 study 目录下的所有 arm，生成统一对比表格与 CSV。
+
+    读侧口径（缺陷 MU / §70.231）：记录解析**复用** `run_ablation_study._arm_record`
+    （同一份 `scorecard.json` → 同一把尺），修前这里是自己抄的第二份 `, 0` / `or 0.0` /
+    `dup_dead_end_rate * 100` 三件套——`None * 100` 抛 `TypeError` 被 `except: continue`
+    吞掉 ⇒ 整只 arm 消失，而格式化处的 `f"{None:.1f}%"` 也会直接崩掉整张表。
+    """
+    from scripts.run_ablation_study import _arm_record
+
     arm_dirs = [d for d in study_dir.iterdir() if d.is_dir() and not d.name.startswith("_")]
     if not arm_dirs:
         print("未找到有效实验组数据。")
@@ -211,29 +220,13 @@ def generate_ablation_summary(study_dir: Path) -> None:
 
     records = []
     for d in arm_dirs:
-        sc_file = d / "scorecard.json"
-        if not sc_file.is_file():
+        if not (d / "scorecard.json").is_file():
             continue
         try:
-            sc = json.loads(sc_file.read_text(encoding="utf-8"))
-            sm = sc.get("summary", {})
-            fn = sc.get("funnel", {})
-            cg = sc.get("cognition", {})
-            records.append({
-                "Arm": sc.get("run_id") or d.name,
-                "Turns": sm.get("total_turns", 0),
-                "Throughput": sm.get("eval_throughput", 0),
-                "Attempts": fn.get("unique_train_evaluated", 0),
-                "CandStored": fn.get("candidate_stored", 0),
-                "ProdStored": fn.get("production_stored", 0),
-                "StageOneYield%": fn.get("stage_one_yield_pct", 0),
-                "GateSurvival%": fn.get("gate_survival_pct", 0),
-                "ConfRatio%": cg.get("confirmed_ratio_pct") or 0.0,
-                "DeadEnd%": round((cg.get("dup_dead_end_rate", 0) * 100), 1),
-                "Unsubmitted": fn.get("unsubmitted_promising", 0),
-                "NearMiss": fn.get("near_miss_count", 0),
-            })
-        except Exception:
+            records.append(_arm_record(d))
+        except Exception as e:  # noqa: BLE001
+            print(f"  [跳过] {d.name}: scorecard 读取/解析失败（{type(e).__name__}: {e}）",
+                  file=sys.stderr)
             continue
 
     if not records:
@@ -242,6 +235,9 @@ def generate_ablation_summary(study_dir: Path) -> None:
 
     import pandas as pd
     df = pd.DataFrame(records)
+    for c in df.columns:
+        if c != "Arm":
+            df[c] = pd.to_numeric(df[c], errors="coerce")
     csv_out = study_dir / "memory_ablation_summary.csv"
     df.to_csv(csv_out, index=False, encoding="utf-8-sig")
 
@@ -253,14 +249,14 @@ def generate_ablation_summary(study_dir: Path) -> None:
     print("-" * 90)
     for r in records:
         print(fmt_str.format(
-            r["Arm"],
-            r["Turns"],
-            f"{r['Throughput']:.2f}/m",
-            r["Attempts"],
-            r["CandStored"],
-            r["ProdStored"],
-            f"{r['StageOneYield%']:.1f}%",
-            f"{r['GateSurvival%']:.1f}%",
+            str(r.get("Arm") or "")[:18],
+            cell_text(r.get("Turns"), 0),
+            cell_text(r.get("Throughput"), 2, "/m"),
+            cell_text(r.get("Attempts"), 0),
+            cell_text(r.get("CandStored"), 0),
+            cell_text(r.get("ProdStored"), 0),
+            cell_text(r.get("StageOneYield%"), 1, "%"),
+            cell_text(r.get("GateSurvival%"), 1, "%"),
         ))
     print("=" * 90)
 

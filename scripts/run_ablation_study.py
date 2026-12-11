@@ -39,6 +39,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from alphaagent.core.timeutil import utc_now_iso
+from alphaagent.factor.mining.bench.cells import MISSING_CELL, cell_num, cell_text
 from alphaagent.factor.mining.research_spec import default_research_spec
 from alphaagent.factor.mining.run_metrics import generate_scorecard
 
@@ -233,11 +234,47 @@ def evaluate_arm_candidates_blind_test(arm_dir: Path) -> dict[str, Any]:
     return blind_test_report
 
 
+def _arm_record(d: Path, arm_name: str | None = None) -> dict[str, Any]:
+    """一份 arm 的 scorecard → 汇总表一行（**原始值，缺值就是 None**）。
+
+    缺陷 MU / §70.231：修前这里是 `.get(k, 0)` / `or 0.0` / `.get(k, 0) * 100` 三件套——
+      ① `.get(k, 0)` 在「键存在且值为 `None`」时**返回 `None`**（不是 0），格式化时
+         `f"{None:.1f}"` 直接抛 `TypeError`，被外层 `except Exception: continue` 吞掉
+         ⇒ **整只 arm 从大表里静默消失**；
+      ② `cg.get("confirmed_ratio_pct") or 0.0` 把「一次核对都没发生」印成 `0.0%`；
+      ③ `cg.get("dup_dead_end_rate", 0) * 100` 遇到 `None` 抛 `TypeError`（同上，丢行）。
+    现在统一：取值不兜底，渲染交给 `bench.cells`（缺值印 `—`）。
+    """
+    sc = json.loads((d / "scorecard.json").read_text(encoding="utf-8"))
+    sm = sc.get("summary") or {}
+    fn = sc.get("funnel") or {}
+    cg = sc.get("cognition") or {}
+    der = cell_num(cg.get("dup_dead_end_rate"))
+    return {
+        "Arm": arm_name or (sc.get("run_id") or d.name),
+        "Turns": cell_num(sm.get("total_turns")),
+        "Throughput": cell_num(sm.get("eval_throughput")),
+        "Attempts": cell_num(fn.get("unique_train_evaluated")),
+        "CandStored": cell_num(fn.get("candidate_stored")),
+        "ProdStored": cell_num(fn.get("production_stored")),
+        "StageOneYield%": cell_num(fn.get("stage_one_yield_pct")),
+        "GateSurvival%": cell_num(fn.get("gate_survival_pct")),
+        "ConfRatio%": cell_num(cg.get("confirmed_ratio_pct")),
+        "DeadEnd%": None if der is None else round(der * 100, 1),
+        "Unsubmitted": cell_num(fn.get("unsubmitted_promising")),
+        "NearMiss": cell_num(fn.get("near_miss_count")),
+    }
+
+
 def generate_ablation_summary(study_dir: Path) -> None:
     """遍历 study 目录下的所有 arm，生成统一对比表格与 CSV。
 
     重复实验（arm_repN 目录）按 arm 名聚合：输出均值 ± 标准差，
     满足统计纪律"每组 ≥3 次重复，报告均值 ± 波动范围"。
+
+    读侧口径（缺陷 MU / §70.231）：缺值一律 `None` → 印 `—`、CSV 留空、聚合时按 NaN
+    跳过（`mean` 不能用 0 顶替「这个 arm 没测到」）；读不出来的 arm 打一行可见告警，
+    **不再静默丢行**（纪律 218/254）。
     """
     arm_dirs = [d for d in study_dir.iterdir() if d.is_dir() and not d.name.startswith("_")]
     if not arm_dirs:
@@ -249,28 +286,13 @@ def generate_ablation_summary(study_dir: Path) -> None:
         sc_file = d / "scorecard.json"
         if not sc_file.is_file():
             continue
+        # 重复目录（arm_repN）归并到 arm 名；首轮（无后缀）保持原名
+        base = d.name.rsplit("_rep", 1)[0] if "_rep" in d.name else d.name
         try:
-            sc = json.loads(sc_file.read_text(encoding="utf-8"))
-            sm = sc.get("summary", {})
-            fn = sc.get("funnel", {})
-            cg = sc.get("cognition", {})
-            # 重复目录（arm_repN）归并到 arm 名；首轮（无后缀）保持原名
-            base = d.name.rsplit("_rep", 1)[0] if "_rep" in d.name else d.name
-            records.append({
-                "Arm": base,
-                "Turns": sm.get("total_turns", 0),
-                "Throughput": sm.get("eval_throughput", 0),
-                "Attempts": fn.get("unique_train_evaluated", 0),
-                "CandStored": fn.get("candidate_stored", 0),
-                "ProdStored": fn.get("production_stored", 0),
-                "StageOneYield%": fn.get("stage_one_yield_pct", 0),
-                "GateSurvival%": fn.get("gate_survival_pct", 0),
-                "ConfRatio%": cg.get("confirmed_ratio_pct") or 0.0,
-                "DeadEnd%": round((cg.get("dup_dead_end_rate", 0) * 100), 1),
-                "Unsubmitted": fn.get("unsubmitted_promising", 0),
-                "NearMiss": fn.get("near_miss_count", 0),
-            })
-        except Exception:
+            records.append(_arm_record(d, arm_name=base))
+        except Exception as e:  # noqa: BLE001
+            print(f"  [跳过] {d.name}: scorecard 读取/解析失败（{type(e).__name__}: {e}）",
+                  file=sys.stderr)
             continue
 
     if not records:
@@ -279,12 +301,14 @@ def generate_ablation_summary(study_dir: Path) -> None:
 
     import pandas as pd
     df = pd.DataFrame(records)
-    # 按 arm 聚合：均值 ± 标准差（重复数 >1 时）
     num_cols = [c for c in df.columns if c != "Arm"]
+    # 缺值 -> NaN（不是 0）：`mean`/`std`/`count` 必须按「有读数的那几次」算。
+    for c in num_cols:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
     agg = df.groupby("Arm")[num_cols].agg(["mean", "std", "count"])
     agg.columns = ["_".join(c).rstrip("_") for c in agg.columns]
     agg = agg.reset_index()
-    # 生成可读列：mean ± std（std 为 0 或 NaN 时只显示 mean）
+    # 生成可读列：mean ± std（std 为 0 或 NaN 时只显示 mean；全缺值印 —）
     for c in num_cols:
         mean_c, std_c, cnt_c = f"{c}_mean", f"{c}_std", f"{c}_count"
         if mean_c in agg.columns:
@@ -292,7 +316,7 @@ def generate_ablation_summary(study_dir: Path) -> None:
                 lambda r: (
                     f"{r[mean_c]:.2f}±{r[std_c]:.2f}"
                     if r[cnt_c] > 1 and pd.notna(r[std_c]) and r[std_c] > 0
-                    else f"{r[mean_c]:.2f}"
+                    else (MISSING_CELL if pd.isna(r[mean_c]) else f"{r[mean_c]:.2f}")
                 ),
                 axis=1,
             )
@@ -306,16 +330,20 @@ def generate_ablation_summary(study_dir: Path) -> None:
     print(fmt_str.format("Arm 实验组", "轮次", "评估吞吐", "训练尝试", "入候选池", "正式入库", "海选过线%", "Gate存活%"))
     print("-" * 90)
     for _, r in agg.iterrows():
+        cnt = int(r.get("StageOneYield%_count") or 0)
         print(fmt_str.format(
             r["Arm"],
-            f"{r['Turns_mean']:.0f}",
-            f"{r['Throughput_mean']:.2f}/m",
-            f"{r['Attempts_mean']:.0f}",
-            f"{r['CandStored_mean']:.0f}",
-            f"{r['ProdStored_mean']:.0f}",
-            f"{r['StageOneYield%_mean']:.1f}%",
-            f"{r['GateSurvival%_mean']:.1f}%",
+            cell_text(r.get("Turns_mean"), 0),
+            cell_text(r.get("Throughput_mean"), 2, "/m"),
+            cell_text(r.get("Attempts_mean"), 0),
+            cell_text(r.get("CandStored_mean"), 0),
+            cell_text(r.get("ProdStored_mean"), 0),
+            cell_text(r.get("StageOneYield%_mean"), 1, "%"),
+            cell_text(r.get("GateSurvival%_mean"), 1, "%"),
         ))
+        if cnt == 0:
+            print(f"    注: {r['Arm']} 的海选过线率一次都没有读数（分母为空），"
+                  f"印 {MISSING_CELL} 而不是 0.0%（纪律 218/254）")
     print("=" * 90)
 
 
