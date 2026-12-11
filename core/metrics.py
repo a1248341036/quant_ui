@@ -13,11 +13,23 @@ TRADING_DAYS_PER_YEAR = 244
 
 
 def compute_metrics(nav: pd.Series, periods_per_year: int = TRADING_DAYS_PER_YEAR) -> dict:
+    """净值序列 → 主报表指标。
+
+    缺陷 NT（§70.259）：`胜率` 的**母体**此前是 `(rets > 0).mean()` —— 收益恰为
+    `0.0` 的平盘日与亏损同形，都进分母、都判「没赢」。而 0 收益在这套引擎里是
+    **真实可发生的状态**（清仓 `position_scale=0`、整天没成交、全停牌、免调带
+    不调仓且价格不动），不是「没测到」。后果：一段全程持币的窗口净值恒定 ⇒
+    `胜率 = 0.0`，印出来就是「每一场都输」；可裁决日数其实是 0。
+    修后与 `core/walkforward.py::_outcome_counts`（缺陷 NQ / §70.256）同一语义：
+    `胜率 = 赢 / (赢 + 亏)`，平盘单独计数、不进分母；无可裁决日 ⇒ `NaN`
+    （「没测到」不是「0% 胜率」）。`裁决日数` / `平盘日数` 随行下发，
+    满足纪律 317（每个统计量都要能回答「在几个样本上算的」）。
+    """
     nav = nav.dropna()
     if len(nav) < 2:
         return {"总收益": np.nan, "年化收益": np.nan, "年化波动": np.nan,
                 "夏普": np.nan, "最大回撤": np.nan, "卡玛": np.nan,
-                "胜率": np.nan}
+                "胜率": np.nan, "裁决日数": 0, "平盘日数": 0}
 
     rets = nav.pct_change().dropna()
     total = nav.iloc[-1] / nav.iloc[0] - 1
@@ -32,7 +44,11 @@ def compute_metrics(nav: pd.Series, periods_per_year: int = TRADING_DAYS_PER_YEA
     max_dd = float(drawdown.min())
     calmar = ann / abs(max_dd) if max_dd < 0 else np.nan
 
-    win = float((rets > 0).mean()) if len(rets) else np.nan
+    win_n = int((rets > 0).sum())
+    loss_n = int((rets < 0).sum())
+    flat_n = int(n - win_n - loss_n)          # 收益恰为 0.0 的平盘日
+    decisive = win_n + loss_n                 # 可裁决日 = 赢 + 亏
+    win = (win_n / decisive) if decisive else np.nan
     return {
         "总收益": float(total),
         "年化收益": float(ann),
@@ -40,7 +56,9 @@ def compute_metrics(nav: pd.Series, periods_per_year: int = TRADING_DAYS_PER_YEA
         "夏普": float(sharpe),
         "最大回撤": float(max_dd),
         "卡玛": float(calmar),
-        "胜率": win,
+        "胜率": float(win),
+        "裁决日数": decisive,
+        "平盘日数": flat_n,
     }
 
 
@@ -76,7 +94,8 @@ def compute_excess_profile(nav: pd.Series, bench: pd.Series) -> dict:
 
     - `累计超额`：active_nav 首末比 − 1，与窗口长度无关地可比
     - `超额最大回撤`：active_nav 的最大回撤（相对基准的失血幅度）
-    - `月度超额胜率`：按月重采样 active_nav，收益 > 0 的月份占比
+    - `月度超额胜率`：按月重采样 active_nav，赢月 / (赢月 + 亏月)
+      —— 与 `胜率` 同一语义（缺陷 NT）：恰为 0 的月份是平盘，单独计数、不进分母
     - `月度超额均值/中位`：单月超额分布的中心
     - `超额最差月`：最差单月
     - `覆盖月数`：参与统计的月份数，低于 12 时胜率本身也不稳
@@ -91,6 +110,7 @@ def compute_excess_profile(nav: pd.Series, bench: pd.Series) -> dict:
         "月度超额中位": None,
         "超额最差月": None,
         "覆盖月数": 0,
+        "月度平盘数": 0,
     }
     aligned = pd.concat([nav.rename("nav"), bench.rename("bench")], axis=1).dropna()
     if len(aligned) < 2:
@@ -108,7 +128,12 @@ def compute_excess_profile(nav: pd.Series, bench: pd.Series) -> dict:
         except (TypeError, ValueError):
             monthly = pd.Series(dtype=float)
         if len(monthly):
-            out["月度超额胜率"] = float((monthly > 0).mean())
+            # 缺陷 NT（§70.259）：平盘月（超额恰为 0）既不是赢也不是输。
+            m_win = int((monthly > 0).sum())
+            m_loss = int((monthly < 0).sum())
+            m_flat = int(len(monthly) - m_win - m_loss)
+            out["月度超额胜率"] = (m_win / (m_win + m_loss)) if (m_win + m_loss) else None
+            out["月度平盘数"] = m_flat
             out["月度超额均值"] = float(monthly.mean())
             out["月度超额中位"] = float(monthly.median())
             out["超额最差月"] = float(monthly.min())

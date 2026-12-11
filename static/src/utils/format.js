@@ -72,7 +72,9 @@ const PCT_KEYS = new Set([
   'long_group_annual_excess_return',
 ]);
 
-const INT_KEYS = new Set(['盈利次数', '亏损次数', '覆盖月数']);
+// 缺陷 NT（§70.259）：胜率的**母体**随行下发，天数/月数都是整数计数。
+const INT_KEYS = new Set(['盈利次数', '亏损次数', '覆盖月数',
+  '裁决日数', '平盘日数', '月度平盘数']);
 
 const RATIO_KEYS = new Set([
   '夏普', '超额夏普', '卡玛',
