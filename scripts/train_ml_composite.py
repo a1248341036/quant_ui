@@ -43,6 +43,7 @@ except (AttributeError, ValueError):  # 非交互 stdout（重定向对象无 re
 from alphaagent.data.adapters.cnequity import load_panel_from_cne  # noqa: E402
 from alphaagent.factor.cache import FactorValueCache  # noqa: E402
 from alphaagent.factor.stacking import (  # noqa: E402
+    CONTRIB_REL_MIN_BASE_IC,
     EMBARGO_DAYS_DEFAULT,
     OVERLAP_WEIGHT_MODES,
     READABLE_CROSS_SECTION,
@@ -1387,8 +1388,12 @@ def main() -> None:
                 print(f"  权重 Top5: {top}")
             if feat_c:
                 feature_contribution[kind] = feat_c
-                top_c = "、".join(f"{x['name']}({x['ic_drop']:+.4f})" for x in feat_c[:5])
-                print(f"  置换贡献 Top5: {top_c}")
+                top_c = "、".join(
+                    f"{x['name']}({x['ic_drop']:+.4f})" if x.get("ic_drop") is not None
+                    else f"{x['name']}(未测到)"
+                    for x in feat_c[:5]
+                )
+                print(f"  置换贡献 Top5: {top_c}{_contrib_rel_note(feat_c)}")
                 dd_drags = [x for x in feat_c if x.get("dd_impact") is not None]
                 if dd_drags:
                     worst = min(dd_drags, key=lambda x: x["dd_impact"])
@@ -2790,6 +2795,31 @@ def _decay_note(row: dict) -> str:
     if usable is None:
         return f"{span}（保留比未算出：{detail}）"
     return f"{span}（保留比不可读：{detail}）"
+
+
+def _contrib_rel_note(rows: list[dict]) -> str:
+    """置换贡献的可读性注记（缺陷 OC，§70.268）。
+
+    ``ic_drop_rel`` 是「该因子驱动的组合 IC 份额」，分母是组合平均 IC ``base_ic``；
+    分母落在 ``CONTRIB_REL_MIN_BASE_IC`` 以下时这个百分比只是把噪声放大，**只在真有
+    不可读行 / 缺测行时说话**（全可读时不刷屏）。**只加后缀，不改任何数字**。
+    """
+    if not rows:
+        return ""
+    base = rows[0].get("base_ic")
+    near = [r for r in rows if r.get("rel_note") == "denominator_near_zero"]
+    missing = [r for r in rows if r.get("ic_drop") is None]
+    parts: list[str] = []
+    if base is not None and near:
+        parts.append(
+            f"份额不可读：组合平均 IC 只有 {base:+.4f}（< {CONTRIB_REL_MIN_BASE_IC:g}），"
+            f"{len(near)}/{len(rows)} 行 ic_drop_rel 已标 usable=False"
+        )
+    if missing:
+        parts.append(f"{len(missing)}/{len(rows)} 行置换 IC 未测到（ic_drop=None，非零贡献）")
+    if not parts:
+        return ""
+    return "  ⚠ " + "；".join(parts)
 
 
 def _blend_legs_note(fw_row: dict) -> str:

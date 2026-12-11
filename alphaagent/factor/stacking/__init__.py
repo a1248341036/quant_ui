@@ -39,9 +39,11 @@ from .groups import (
     parse_label_days,
 )
 from .model import (
+    CONTRIB_REL_MIN_BASE_IC,
     EMBARGO_DAYS_DEFAULT,
     OVERLAP_WEIGHT_MODES,
     WEIGHT_FLAT_EPS,
+    contribution_rel,
     make_model,
     fit_predict_walkforward,
     overlap_sample_weights,
@@ -105,6 +107,8 @@ __all__ = [
     "sample_weight_summary",
     "OVERLAP_WEIGHT_MODES",
     "WEIGHT_FLAT_EPS",
+    "CONTRIB_REL_MIN_BASE_IC",
+    "contribution_rel",
     "walk_forward_splits",
     "EMBARGO_DAYS_DEFAULT",
     "FrequencyGroupResult",

@@ -10,6 +10,7 @@ OOS 之间留 ``purge_days`` 个交易日的 purge gap（≥ 标签期），消�
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Callable, Literal, Sequence
 
 import numpy as np
@@ -487,6 +488,56 @@ OVERLAP_WEIGHT_MODES = ("none", "uniqueness")
 WEIGHT_FLAT_EPS = 1e-12
 """权重「全等于同一个值」的判定阈值；flat 时不传 ``sample_weight``，保证与等权逐位可比。"""
 
+CONTRIB_REL_MIN_BASE_IC = 0.01
+"""置换贡献「IC 份额」``ic_drop_rel = ic_drop / base_ic`` 的分母可读性下限（§70.268，缺陷 OC）。
+
+含义：``base_ic`` 是该折/该模型的**组合平均日频截面 IC**（``fold_metrics[*].ic_mean`` 的跨折均值），
+``ic_drop_rel`` 声称它等于「这个因子驱动了组合 IC 的百分之多少」。分母低于 1% 时这个百分比
+只是把分母噪声放大：OOS 段 ``n_days`` 约 60~120 天、日频 IC 标准幅约 0.10，均值的标准误
+≈ ``0.10/√60 ≈ 0.013`` ⇒ **分母自身相对标准误已 ~90%~130%**，比值可以任意大。
+
+**不是拍出来的阈值**：本地 97 份 ``stacking/*/report.json``（64 份带 ``feature_contribution``、
+3717 行）里，按 ``ic_drop/ic_drop_rel`` 反解出每 run×model 的 ``|base_ic|`` 共 126 组，
+中位 0.0678、**最小 3.0e-3**；``|base_ic|<0.01`` 的 **6 组**恰好就是比值最难看的那几组
+（``max|rel|`` = **6.374**（反解 0.0042）/ **4.589**（反解 0.0030，而该 run 的
+``oos_ic_blended.ic_mean`` 是 **−0.0010**，负 IC 上「份额」连符号语义都没有））。
+
+只做标记、不改数值：``ic_drop_rel`` 数值照旧下发（存量报表可比），
+「能不能当百分比读」由同行的 ``ic_drop_rel_usable`` / ``rel_note`` 决定（纪律 333/334）。
+"""
+
+
+def contribution_rel(
+    ic_drop: float | None,
+    base_ic: float | None,
+) -> tuple[float | None, bool, str]:
+    """``ic_drop → ic_drop_rel`` 的唯一实现（§70.268，缺陷 OC）。
+
+    返回值 ``(rel, usable, note)``：
+
+    - ``rel``：分母过 ``1e-12`` 即照算（旧数值逐位不变）；分母不可用 / ``ic_drop`` 缺失 ⇒ ``None``。
+    - ``usable``：**``rel`` 能不能当「IC 份额」读**——要求 ``base_ic`` 有限且
+      ``|base_ic| ≥ CONTRIB_REL_MIN_BASE_IC``。
+    - ``note``：``"ok"`` / ``"denominator_near_zero"`` / ``"denominator_negative"`` /
+      ``"no_base_ic"`` / ``"ic_drop_missing"``。
+
+    「没测到」与「测到且为零」必须分开：``ic_drop`` 为 ``None``（该因子在所有折的置换 IC
+    都没测出）时走 ``ic_drop_missing``，**不许**回落成 ``0.0``（纪律 307/318）。
+    分母为负时比值符号语义翻面（正贡献印成「拖后腿 x%」）⇒ 同样只保留数值、收回判读权。
+    """
+    if ic_drop is None or not math.isfinite(ic_drop):
+        return None, False, "ic_drop_missing"
+    if base_ic is None or not math.isfinite(base_ic) or abs(base_ic) <= 1e-12:
+        return None, False, "no_base_ic"
+    rel = ic_drop / base_ic
+    if not math.isfinite(rel):
+        return None, False, "no_base_ic"
+    if base_ic < 0:
+        return float(rel), False, "denominator_negative"
+    if abs(base_ic) < CONTRIB_REL_MIN_BASE_IC:
+        return float(rel), False, "denominator_near_zero"
+    return float(rel), True, "ok"
+
 
 def _avg_uniqueness_one_code(p: np.ndarray, horizon: int) -> tuple[np.ndarray, np.ndarray]:
     """单票的平均唯一性（内部函数）。
@@ -675,10 +726,20 @@ def fit_predict_walkforward(
     打乱后 Sharpe（正 = 该因子在贡献收益稳定性）；dd_impact = 打乱后回撤
     幅度 − 基线回撤幅度（正 = 打乱后回撤更深 ⇒ 该因子在压回撤；负 = 该
     因子在放大回撤）。返回
-    [{name, ic_drop, ic_drop_rel, sharpe_drop, dd_impact}] 按 ic_drop 降序；
-    ic_drop_rel = ic_drop / 组合平均 IC（≈ 该因子驱动的组合 IC 份额）；负值
+    ``[{name, ic_drop, base_ic, ic_drop_rel, ic_drop_rel_usable, rel_note,
+    n_perm_measured, n_folds, n_folds_no_perm, sharpe_drop, dd_impact}]``
+    按 ``ic_drop`` 降序（``ic_drop is None`` 的行排最后）；
+    ``ic_drop_rel = ic_drop / base_ic``（≈ 该因子驱动的组合 IC 份额）；负值
     = 打乱后反而更好（该因子在拖后腿）。lgbm 侧该值近似线性化贡献，ridge
     侧精确。
+
+    **三态（§70.268，缺陷 OC）**：``ic_drop`` 的缺值保持 ``None``（置换后一天 IC
+    都没测出 ≠ 零贡献），并随行下发 ``n_perm_measured``/``n_folds_no_perm``；
+    ``ic_drop_rel`` 的分母 ``base_ic`` **随比值一起下发**，能不能当百分比读由
+    ``ic_drop_rel_usable``（``0 < base_ic`` 且 ``|base_ic| ≥ CONTRIB_REL_MIN_BASE_IC``）与
+    ``rel_note`` ∈ {``ok``, ``denominator_near_zero``, ``denominator_negative``,
+    ``no_base_ic``, ``ic_drop_missing``} 决定。
+    ``ic_drop_rel`` 数值本身与旧实现逐位相同（存量报表可比）。
 
     collect_diagnostics=False（累积曲线等批量重训场景）时跳过权重与置换
     采集——置换是 O(n_features) 次重预测，批量场景下是平方级浪费。
@@ -774,15 +835,22 @@ def fit_predict_walkforward(
             base_risk = _portfolio_risk_metrics(pred, yo, do, horizon_days=label_horizon)
             base_sharpe = base_risk["oos_sharpe"]
             base_mdd = abs(base_risk["oos_max_drawdown"]) if base_risk["oos_max_drawdown"] is not None else None
-            drops: dict[str, float] = {}
+            drops: dict[str, float | None] = {}
             sharpe_drops: dict[str, float | None] = {}
             dd_impacts: dict[str, float | None] = {}
+            n_perm_measured = 0
             for j, name in enumerate(feature_names):
                 Xp = Xo.copy()
                 rng.shuffle(Xp[:, j])
                 pred_p = np.asarray(model.predict(Xp), dtype=np.float32)
                 ic_p = daily_spearman_ic(pred_p, yo, do)
-                drops[str(name)] = base_ic - (float(ic_p.mean()) if len(ic_p) else 0.0)
+                # 置换后「一天 IC 都没测出」⇒ 这一折的贡献**没测到**，不许写成
+                # base_ic − 0.0（那等于宣布「这个因子贡献了组合 IC 的全部」，§70.268）
+                if len(ic_p):
+                    drops[str(name)] = base_ic - float(ic_p.mean())
+                    n_perm_measured += 1
+                else:
+                    drops[str(name)] = None
                 risk_p = _portfolio_risk_metrics(pred_p, yo, do, horizon_days=label_horizon)
                 sharpe_drops[str(name)] = (
                     base_sharpe - risk_p["oos_sharpe"]
@@ -799,6 +867,7 @@ def fit_predict_walkforward(
                 "drops": drops,
                 "sharpe_drops": sharpe_drops,
                 "dd_impacts": dd_impacts,
+                "n_perm_measured": n_perm_measured,
             })
 
     feature_weights: list[dict] | None = None
@@ -812,23 +881,39 @@ def fit_predict_walkforward(
     feature_contribution: list[dict] | None = None
     if feature_names and contrib_acc:
         base_ic = float(np.mean([c["base_ic"] for c in contrib_acc]))
+        n_folds = len(contrib_acc)
 
-        def _mean_nonull(key: str, name: str) -> float | None:
+        def _mean_nonull(key: str, name: str) -> tuple[float | None, int]:
+            """跨折均值 + **参与平均的折数**（缺值折不进平均，也不再被当成 0）。"""
             vals = [c[key][str(name)] for c in contrib_acc if c[key].get(str(name)) is not None]
-            return float(np.mean(vals)) if vals else None
+            return (float(np.mean(vals)) if vals else None), len(vals)
 
+        rows: list[dict] = []
+        for n in feature_names:
+            ic_drop, n_folds_measured = _mean_nonull("drops", n)
+            rel, rel_usable, rel_note = contribution_rel(ic_drop, base_ic)
+            sharpe_drop, _ = _mean_nonull("sharpe_drops", n)
+            dd_impact, _ = _mean_nonull("dd_impacts", n)
+            rows.append({
+                "name": n,
+                # 缺值保持 None：旧写法回落 0.0 让「没测到」与「零贡献」同形（§70.268）
+                "ic_drop": round(ic_drop, 6) if ic_drop is not None else None,
+                # 分母随比值一起落盘（纪律 333）——否则 ic_drop_rel 只是没有基数说明的百分比
+                "base_ic": round(base_ic, 6),
+                "ic_drop_rel": round(rel, 4) if rel is not None else None,
+                # 三态：None=比值没算出 / False=算出但分母不可读 / True=可当「IC 份额」读
+                "ic_drop_rel_usable": rel_usable if rel is not None else None,
+                "rel_note": rel_note,
+                "n_perm_measured": n_folds_measured,
+                "n_folds": n_folds,
+                "n_folds_no_perm": n_folds - n_folds_measured,
+                "sharpe_drop": round(sharpe_drop, 4) if sharpe_drop is not None else None,
+                "dd_impact": round(dd_impact, 5) if dd_impact is not None else None,
+            })
+        # 排序：有 ic_drop 的按降序在前，缺值的排最后（纪律 319：先比母体、缺值不许当零参与排名）
         feature_contribution = sorted(
-            (
-                {
-                    "name": n,
-                    "ic_drop": round(ic_drop, 6) if (ic_drop := _mean_nonull("drops", n)) is not None else 0.0,
-                    "ic_drop_rel": round(ic_drop / base_ic, 4) if (ic_drop is not None and abs(base_ic) > 1e-12) else None,
-                    "sharpe_drop": round(v, 4) if (v := _mean_nonull("sharpe_drops", n)) is not None else None,
-                    "dd_impact": round(v, 5) if (v := _mean_nonull("dd_impacts", n)) is not None else None,
-                }
-                for n in feature_names
-            ),
-            key=lambda x: -x["ic_drop"],
+            rows,
+            key=lambda x: (x["ic_drop"] is None, -(x["ic_drop"] if x["ic_drop"] is not None else 0.0)),
         )
     return oos_pred, report, feature_weights, feature_contribution
 
