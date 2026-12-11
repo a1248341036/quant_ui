@@ -178,9 +178,9 @@
 
 | 编号 | 差距 | 落点 | 说明 |
 |---|---|---|---|
-| P1-1 | 单因子 tear sheet（分位收益 / IC 分解 / 换手 / 行业市值对齐） | `bench/` 新渲染器 | alphalens 的形态；本项目有指标无逐因子分桶表 |
+| P1-1 | 单因子 tear sheet（分位收益 / IC 分解 / 换手 / 行业市值对齐） | `alphaagent/factor/evaluation/tear_sheet.py` + `scripts/factor_tear_sheet.py` | **已落码 2026-12-12**：纯函数 `factor_tear_sheet` 出五块读数（分位前向收益 / 单调性 / top−bottom / 逐日 IC / 成分重叠 / 行业市值画像），HAC 与逐日 IC **复用** `stacking.dataset.ic_significance`、`daily_spearman_ic`（模块里 `sqrt` 零命中，测试锁住「没有第二份 mean/std·√n」）；CLI 只 `pd.read_parquet` 指定列、**从不调面板加载器**（缓存文件缺失退 2，不回落全量）。口径边界写进 docstring 与屏上：`t_hac` 只是分辨率不是裁决、`fwd_ret` 由调用方给且是重叠标签、`turnover` 只是成分重叠代理、缺列 ⇒ `exposure=None` 不许 0 顶替。回归 `tests/test_factor_tear_sheet.py`（18 项）。**未做**：中性化/残差 IC（要走风险模型） |
 | P1-2 | 撮合层可插拔（向量化 signals 模式） | `core/engine/` | 现在只有一条 `simulate.py`；注意 `§70.31` 买入预算已修，别把旧读数带回来 |
-| P1-3 | PIT（point-in-time）审计 | `alphaagent/data/` | 本项目有 `include_fundamentals` 面板，但**没有一份「财报实际可得日 vs 使用日」的对账**；对齐是最便宜的前视消除手段 |
+| P1-3 | PIT（point-in-time）审计 | `alphaagent/data/` | **已落码 2026-12-12（§70.249 / 缺陷 NJ）**：`scripts/audit_pit_fundamentals.py` 三段式（数据面 / 第三方独立重算对账 / 存量缓存实证）+ 严格次一日锚点修复；实测公告日落在交易日上的记录占 43.5116%、受影响面板行 6.6879% |
 | P1-4 | 声明式工作流 | 新 yaml loader | 当前是长命令行 + `bench_meta.json` 部分落盘 |
 | P1-5 | 参数网格的官方入口 | 见 P0-5 | 与 P0-5 同一件事，工程侧（CLI 入口已落码，`--sensitivity-top-n/--sensitivity-bands`） |
 | P1-6 | 在线/滚动推理服务 | `scripts/ml_weekly_ops.py` 延伸 | 现在每周手工推分数；qlib 有 `OnlineManager` |
@@ -217,6 +217,11 @@
 5. **P0-5 敏感性表**——**已落码（§70.241）**：`pbo.py::sensitivity_table` +
    `train_ml_composite --sensitivity-top-n/--sensitivity-bands`（缺省不跑）；真实 6 臂首测
    夏普极差 0.554 / PBO 0.621 / 6 臂只有 4 条独立净值。P0 五项至此全部有代码。
+6. **P1-1 tear sheet**——**已落码 2026-12-12**（`alphaagent/factor/evaluation/tear_sheet.py`
+   + `scripts/factor_tear_sheet.py`）。它是**读数的形状**工具，不是新判据：能把「这个因子赚的
+   是什么钱、分位是否单调、两端差多宽、成分是否大换血」一次读出来，但 `t_hac` 明确不作
+   显著性裁决（裁决渠道仍是组合层净值），也不做中性化。
+7. **P1-2 撮合层可插拔** 与 **P1-6 在线推理** 仍是空档；P1-4/P1-5 只是工程形态，不动判读结论。
 
 **一句结论**：本项目的**统计判据层**已经不难看（PBO / DSR / MinTRL / 分辨率 z / 敏感性表都有），
 真正缺的是**「这些判据喂进去的样本是不是独立、是不是样本外」**——即 P0-1 到 P0-4 这四件事。

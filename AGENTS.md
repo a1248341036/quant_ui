@@ -488,8 +488,22 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   比较**静默返回空集**）。回归 `tests/test_pit_fundamental_anchor.py`（**10 项**）。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
   alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重（已落码）、
-  敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以
+  敏感性表，前三项会改判读结论）、P1 六项工程差距（**P1-1 tear sheet 与 P1-3 PIT 审计均已落码**）、
+  **四条已被本仓库实测否掉、不要以
   「对标」名义重开的方向**。补「新能力」之前先看这份。
+- **单因子 tear sheet（P1-1，2026-12-12 已落码）**：`alphaagent/factor/evaluation/tear_sheet.py`
+  （纯函数 `factor_tear_sheet`，不读文件、不加载面板、不 import 引擎）+ `scripts/factor_tear_sheet.py`
+  （只 `pd.read_parquet` 指定列，缓存文件缺失退 **2**、**绝不回落全量加载**）。五块读数：分位前向收益
+  （`mean`/`t_hac`/`n_dates`）、`monotonicity`（顶层，分位序号 vs 分位均值的 Spearman）、
+  `spread`（top−bottom / top−middle）、逐日 IC 摘要、`turnover`（**成分重叠代理**，不是成交额换手）、
+  `exposure`（行业前 3 + 对数市值；缺 `industry_sw_l1` 或 `tot_cap`/`float_cap` **任一** ⇒ 整块 `None`
+  + `exposure_missing`，不许 0 顶替）。**三条口径红线**：①`t_hac` 的值就是
+  `stacking.dataset.ic_significance(...)["z"]`（Bartlett-HAC，`lags=label_days-1`），**不是**
+  `mean/std·√n`（模块里 `sqrt` 零命中、`daily_spearman_ic(` 一处，测试锁住「没有第二份显著性实现」）；
+  ②`fwd_ret` 由**调用方**给且是**重叠标签**，模块不自己 shift（CLI 里 `close.shift(-h)/close-1`，
+  屏与 JSON 都标「重叠标签」，`n_eff_overlap=n_days/label_days` 是读数不是样本量）；
+  ③**`t_hac` 不作显著性裁决**：|t|≥2 也不等于「可以上实盘」，裁决渠道仍是组合层净值；
+  本模块**不做中性化/残差 IC**（要走 `core/risk_model.py`）。回归 `tests/test_factor_tear_sheet.py`（**18 项**）。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
   强制 `novelty=medium`、命中即**不调 LLM**）、`agentscope_factor_reviewer`(+`_repaired`)（模型，
