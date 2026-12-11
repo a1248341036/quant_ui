@@ -34,8 +34,8 @@
 | 冻结 profile 评估引擎 | ● `alphaagent/factor/evaluation/` | ○ | — | — | **本项目更细** |
 | 向量化参数网格 | ○ `scripts/probe_gate_matrix.py`（10 臂，一次性） | ○ | — | ● `stats(group_by)` | P1-5 |
 | Walk-forward 切分 | ● `--train-months/--step-months/--purge-days` | ● `RollingGen` | ● `PurgedKFold` | ● `rolling_split` | 缺 embargo，P0-3 |
-| **样本重叠权重** | **—** | — | ● `uniqueness` | — | P0-4 |
-| **真样本外池（滚动训练后只在未见段打分）** | **—**（裁决窗口中位 0.50 年，§70.25） | ● `OnlineManager` | ○ | ○ | **P0-1** |
+| **样本重叠权重** | ● `--sample-weights uniqueness`（默认 `none`，A/B 未跑） | — | ● `uniqueness` | — | 已落码（§70.240） |
+| **真样本外池（滚动训练后只在未见段打分）** | ● `out_dir/oos_pool.parquet` + `report["oos_pool"]`（裁决窗口中位 0.50 年，§70.25） | ● `OnlineManager` | ○ | ○ | 已落码（§70.239） |
 | PBO（cscv） | ● `pbo.py`（真实数据跑过，§70.54/§70.55） | — | ● | — | **本项目已对齐，qlib 都没有** |
 | DSR / PSR / MinTRL | ● `significance.py`（`DSR_CONFIDENCE=0.95`） | — | ● | ○ `qs` 代理 | `N_eff` 已落码（§70.237） |
 | 单因子交付门 | ● `delivery_criteria` + 三门已降级为记录量（§70.21） | ○ | — | — | **本项目更保守** |
@@ -46,13 +46,13 @@
 | 报告 / tear sheet | ○ 自研 `format_one_page_report` + 面板 | ● `contrib.report` | — | ● `stats` | P1-1 |
 | 声明式工作流 | — 长命令行 + `bench_meta.json` | ● `qrun` yaml | — | — | P1-4 |
 | 在线推理服务 | — 每周手工推分数 | ● `OnlineManager` | — | — | P1-6 |
-| 口径考古 / 缺陷纪律体系 | ● 280 条缺陷 + 27 条纪律（`alphaagent_defect_index.md`） | — | — | — | **本项目独有** |
+| 口径考古 / 缺陷纪律体系 | ● 284 条缺陷 + 283 条纪律（`alphaagent_defect_index.md`） | — | — | — | **本项目独有** |
 
 ---
 
 ## 三、P0：会改变判读结论的五项
 
-### P0-1 没有真样本外池（最贵的一项）
+### P0-1 没有真样本外池（最贵的一项）（已落码，2026-12-12；长度欠账仍开放）
 
 - **现状**：`scripts/train_ml_composite.py` 的 walk-forward 只产出**折内**指标；`--eval-mode blind_test`
   是「定稿后一次性消费」的终审通道（盲测段单次消费纪律），**不能当日常评估用**。
@@ -67,6 +67,17 @@
   一样说明还在读折内）。
 - **成本**：一次性约 5 折 × 18 分钟训练 + 面板命中缓存（`keep_columns=("close","amount")` +
   `include_fundamentals=True`，实测 5.3s / 峰值 2.27GB）。
+- **已落地（§70.239 / 缺陷 NC）**：新增 `build_oos_pool` / `_pool_ic` / `oos_pool_summary`，
+  落 `out_dir/oos_pool.parquet` + `report["oos_pool"]`（split 与非 split 两处都接），
+  池列 `date, code, score, fold_id, is_oos, train_end, gap_days, row_pos`；两折 OOS 重叠或
+  `gap<1` 一律抛 `ValueError`。**实测**：默认命令池 620,368 行 / 123 天 / 1 折；
+  `--train-months 6` 池 1,826,011 行 / 365 天 / 3 折、gap 全 20 ⇒ 池化 IC **+0.07732** vs
+  折均值 **+0.07657**、池化 z **+10.06** vs 折内 z 均值 **+7.29**；
+  **默认口径池化值与旧标量逐位相同（0.07731502768805214）⇒ 这次修的是可审计性，不是抬高读数**。
+  回归 `tests/test_stacking_oos_pool.py`（13 项）。
+- **仍未达标的判据②**：`meets_3y` 在现行隔离口径下**不可达**（tuning 面板止 2024-12-31、
+  `mining_end` 不晚于 2022-12-31 ⇒ 可用样本外上限 **2.00 年**）。如实记账，不假装达标；
+  要满足只能改隔离口径或延后 `mining_end`，属另一件事。
 
 ### P0-2 DSR 的试验次数没有去重（`N_eff`）
 
@@ -113,18 +124,26 @@
 - **缺省仍是 0**：`embargo > 0` 对 OOS IC / 折级 SE 的影响**未实测**，改默认属改口径，需单独 A/B。
 - **成本**：小（已交付）。
 
-### P0-4 前向收益重叠 ⇒ 有效样本数被高估
+### P0-4 前向收益重叠 ⇒ 有效样本数被高估（已落码，2026-12-12；默认仍关闭）
 
 - **现状**：`--label-days 5` 的标签在相邻样本间**重叠 4/5**；`--sample-step-days` 缺省是日频全量。
   于是「样本数 N」与「独立观测数」差一个 √5 量级的因子，IC 的 t 值、fold 的 SE 全部偏乐观。
   本项目已经在别处吃过同类亏（§70.25「裁决窗口中位 0.50 年」/ 纪律㉞「分子分母必须同源」）。
 - **成熟做法**：mlfinlab `sample_weights.uniqueness` — 每个标签的**平均唯一性**当样本权重
   （重叠越多权重越低），并在报告里给出 `n_samples_raw / n_eff_uniqueness`。
-- **落点**：`alphaagent/factor/stacking/model.py` 训练前构造 `sample_weight`，
-  Ridge/LGBM 两个分支都要传（LGBM 用 `sample_weight`，Ridge 用加权最小二乘或重采样）。
-- **验收判据**：①报告落 `n_samples_raw / n_eff_uniqueness`；②加上权重后 IC 的 HAC t **下降**
-  （下降方向对才算修好）；③权重全 1 时逐位退化为旧口径（回归锁）。
-- **成本**：中（要碰训练路径，必须跑一次 A/B）。
+- **已落地（§70.240 / 缺陷 ND）**：`overlap_sample_weights(dates, codes, horizon)` 按 mlfinlab 语义
+  算窗口平均唯一性（`mean_t 1/c_t`），均值归一到 1；`sample_weight_summary` 落
+  `report["sample_weights"]`；`--sample-weights {none,uniqueness}`，默认 `none`；Ridge/LGBM
+  两个分支都走 `_fit_model`，权重全等时**不传** `sample_weight` ⇒ 与历史 run 逐位相同（回归锁）。
+- **实测的关键结论（必须一起读）**：真实面板 5,820,963 行 / 1,273 天 / 5,304 只，
+  `horizon=5` 平均并发数 **4.988** ⇒ **独立观测上界只占行数 20.0%**（`horizon=10` 为 10.0%）；
+  但权重 p1~p75 全在 0.990~0.996、被放大 2 倍以上的行只占 **0.212%**、被压到半权以下 **0%**
+  ⇒ **这个加权在稳态密集面板上近似空转**。真正被区分的是窗口边缘/停牌/上市退市处。
+  另外池化 IC 的 `n` 是**天数**（361）不是行数 ⇒ 本诊断不给 IC 的 z 打折，别混读。
+- **验收判据**：①报告落两个**不同名字**的等效样本量——`n_eff_overlap`（重叠上界，事实读数）
+  与 `n_eff_kish`（权重离散度，尺度无关）；②flat 权重逐位退化为旧口径（回归锁）；③A/B 未跑
+  ⇒ **不进默认流程**（第三节已说明预期差异极小，优先级低于 P0-5）。
+- **成本**：中（已交付代码；A/B 一次训练，未做）。
 
 ### P0-5 超参敏感性没有一等输出
 
@@ -166,7 +185,7 @@
 
 **反过来**：以下四项本项目**已经超过**对标对象，不要为了「对齐 qlib / vectorbt」而回退——
 ① PBO 在真实数据上跑通过（qlib、vectorbt 都没有）；② 成本用 `trades_detail.fee` 事后分账，
-比费率近似硬；③ 单因子否决器（底部剔除，`p=0.0005`）成熟库都不做；④ 281 条缺陷 + 纪律体系的
+比费率近似硬；③ 单因子否决器（底部剔除，`p=0.0005`）成熟库都不做；④ 284 条缺陷 + 纪律体系的
 口径考古资产。
 
 ---
@@ -177,10 +196,10 @@
    **已完成 2026-12-12（§70.237）**：`trial_fingerprint` / `count_effective_trials` +
    `deflated_sharpe(n_trials_effective=…)` + `--dsr-trials-n-eff`；实测 51→42、
    `E[max SR]` −0.0620、DSR 上升 0.0005~0.0363、**裁决翻转 0 次**。
-2. **P0-3 embargo**（小、与 P0-1 同一处代码，顺手做）——**下一个做这个**。
-3. **P0-1 真样本外池**（贵，但它决定其余所有读数的可信度；必须排在「再挖一批因子」之前）。
-4. **P0-4 样本重叠权重**（要 A/B，与 P0-1 的池子共用一次训练成本）。
-5. **P0-5 敏感性表**（P0-1 落地后自然产出）。
+2. **P0-3 embargo**（小、与 P0-1 同一处代码）——**已落码（§70.238）**，缺省仍 0、A/B 未跑。
+3. **P0-1 真样本外池**——**已落码（§70.239）**，`oos_pool.parquet` 已产出；长度判据②仍欠账。
+4. **P0-4 样本重叠权重**——**已落码（§70.240）**，缺省 `none`；实测权重近似空转（见该节）。
+5. **P0-5 敏感性表**（P0-1 落地后自然产出）——**下一个做这个**（`pbo.py::sensitivity_table`）。
 
 **一句结论**：本项目的**统计判据层**已经不难看（PBO / DSR / MinTRL / 分辨率 z 都有），
 真正缺的是**「这些判据喂进去的样本是不是独立、是不是样本外」**——即 P0-1 到 P0-4 这四件事。

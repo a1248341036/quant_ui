@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **283 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **284 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.9k 行，§1–§70.239）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.0k 行，§1–§70.240）。
   **读之前先看索引**，别从第一行读。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
@@ -276,8 +276,27 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 281**：定位读数问题先分三问——数值对不对 / 以什么形状存在 / 合法性由谁保证；
   「没有对象」≠「算错了」；池化 z 与折内 z **不可比大小**（`√n` 不同源）。
   回归 `tests/test_stacking_oos_pool.py`（**13 项**）。
+- **样本重叠权重落地了，但在密集面板上近乎空转（§70.240，缺陷 ND）**：
+  `stacking/model.py` 新增 `overlap_sample_weights(dates, codes, horizon)`（按 mlfinlab
+  `get_av_uniqueness_from_t1` 语义：逐行取标签窗口内 `1/c_t` 的均值，`c_t` = 同代码在交易日槽位
+  `t` 上覆盖的标签数，再均值归一到 1）+ `sample_weight_summary` + `--sample-weights`
+  `{none,uniqueness}`，**缺省 `none`**；Ridge/LGBM 两个分支都走 `_fit_model`，权重全等时
+  **不传** `sample_weight` ⇒ 与历史 run 逐位相同（回归锁）。**真实面板实测**（5,820,963 行 /
+  1,273 天 / 5,304 只）：`horizon=5` 平均并发数 **4.988** ⇒ 独立观测上界只占行数 **20.0%**
+  （`horizon=10` 为 10.0%），**但权重 p1~p75 全在 0.990~0.996、被放大 2 倍以上的行只占
+  0.212%、被压到半权以下 0%** ⇒ 这个加权在稳态密集面板上**近似空转**，真正被区分的是窗口
+  边缘 / 停牌 / 上市退市处。两个等效样本量**不同名、不可混读**：`n_eff_kish = (Σw)²/Σw²`
+  （权重离散度，尺度无关，平权时 = 行数）vs `n_eff_overlap = 行数 / 平均并发数`（重叠上界，
+  **是读数，加权改不了它**）；池化 IC 的 `n` 是**天数**（361）不是行数 ⇒ 这个 20% 不给 IC 的 z
+  打折（§70.239 已说明池化 z 与折内 z 不可比大小）。**缺省不改**：加权会改
+  `min_child_samples` 的语义（行数 vs 权重质量），且实测影响只在 0.2~0.4% 的行上 ⇒ 没有改
+  缺省的统计与工程依据；A/B 未跑。性能：逐代码分组从 `c == code` 全数组掩码（O(n×n_codes)）
+  改为 `pd.factorize` + 一次 `argsort` + `bounds` 切片：**230.8s → 1.7s（136×）、权重逐位相同**。
+  **纪律 282**：声称「做了重叠加权」必须同时报权重分布（p99/max/被降权占比）与两个不同名的
+  等效样本量；**纪律 283**：不许在逐组循环里用布尔掩码扫全数组，声称提速前必须证明逐位等价。
+  回归 `tests/test_stacking_overlap_weights.py`（**16 项**）。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
-  alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重、
+  alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重（已落码）、
   敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以
   「对标」名义重开的方向**。补「新能力」之前先看这份。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
