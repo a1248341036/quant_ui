@@ -252,7 +252,12 @@ def test_repro_command_dynamic_modes(tmp_path):
     cmd = _repro_command(report, out_dir)
     assert "--modes technical fundamental" in cmd
     assert "--include-factors f1 f2" in cmd
-    assert "--isolation holdout" in cmd
+    # §70.263：isolation 既不在 params.json 也不在 report ⇒ 必须进「未能还原」清单，
+    # 不许再像修前那样硬编码 `--isolation holdout`（漏印参数 = 照着跑不是同一次 run）
+    from backend.composite_factor_service import _repro_gaps
+
+    assert "--isolation holdout" not in cmd
+    assert "--isolation" in _repro_gaps(report, out_dir)
 
 
 def test_save_composite_factor_auto_ingest_and_dedup(tmp_path, monkeypatch):

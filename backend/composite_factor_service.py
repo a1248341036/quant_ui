@@ -148,39 +148,117 @@ from backend.report_io import read_report_json
 _read_report_json = read_report_json
 
 
-def _repro_command(report: dict[str, Any], out_dir: Path) -> str:
-    """从 report 元数据重建可复现命令行（与 report/分数文件所在 out_dir 一致）。"""
-    params_file = out_dir / "params.json"
-    modes = None
-    if params_file.is_file():
-        try:
-            params = json.loads(params_file.read_text(encoding="utf-8"))
-            modes = params.get("modes")
-        except Exception:
-            pass
-    if not modes:
-        modes = report.get("modes") or ["technical"]
-    if isinstance(modes, (list, tuple)):
-        modes_arg = " ".join(str(m) for m in modes)
-    else:
-        modes_arg = str(modes)
+# ── 复现命令的「运行身份参数」（§70.263 / 缺陷 NX，2026-12-12）───────────────
+# 一张一键复现命令唯一的价值是「照着跑 = 同一次 run」。修前只印 5~7 个参数、其余静默落回
+# 脚本默认值，还把 --out-dir 指回**被复现的那个目录**（等于用默认参数覆盖掉证据）。
+# 取值优先级：params.json（真实入参，键名 = argparse dest）→ report.json（落盘读数）→
+# 都没有 ⇒ 进「未能还原」清单，在命令尾部注释里点名，绝不静默丢参。
+_REPRO_VALUE_ARGS: tuple[tuple[str, str], ...] = (
+    ("modes", "--modes"),
+    ("scheme", "--scheme"),
+    ("model", "--model"),
+    ("label_days", "--label-days"),
+    ("score_smooth", "--score-smooth"),
+    ("eval_mode", "--eval-mode"),
+    ("isolation", "--isolation"),
+    ("mining_end", "--mining-end"),
+    ("train_months", "--train-months"),
+    ("step_months", "--step-months"),
+    ("purge_days", "--purge-days"),
+    ("warmup_days", "--warmup-days"),
+    ("decay_months", "--decay-months"),
+    ("max_corr", "--max-corr"),
+    ("blend_weight", "--blend-weight"),
+    ("n_seeds", "--n-seeds"),
+)
+# 开关型（store_true / store_false）：只印 True 那一侧，False 与脚本默认等价故省略
+_REPRO_FLAG_ARGS: tuple[tuple[str, str], ...] = (
+    ("split_models", "--split-models"),
+    ("include_ml_increment", "--include-ml-increment"),
+    ("no_candidate", "--no-candidate"),
+    ("no_gate", "--no-gate"),
+    ("write_pred", "--write-pred"),
+)
+_SIZE_NEUTRAL_OFF = "--no-size-neutral"   # size_neutral 默认 True，只有 False 才需要印
+_REPRO_OUT_SUFFIX = "_repro"
 
-    parts = [
-        ".venv\\Scripts\\python.exe scripts\\train_ml_composite.py",
-        f"--modes {modes_arg}",
-        f"--scheme {report.get('scheme') or 'ml'}",
-        f"--label-days {report.get('label_days', 5)}",
-    ]
-    if int(report.get("score_smooth") or 0) > 1:
-        parts.append(f"--score-smooth {report.get('score_smooth')}")
+
+def _read_run_params(out_dir: Path) -> dict[str, Any]:
+    """params.json 里的真实入参（argparse dest 命名）；缺失/坏文件 ⇒ 空 dict。"""
+    f = out_dir / "params.json"
+    if not f.is_file():
+        return {}
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _repro_value(key: str, report: dict[str, Any], params: dict[str, Any]) -> Any:
+    """params → report 顺序取第一次出现的有效值；缺失/None/空串/NaN ⇒ None。"""
+    for src in (params, report):
+        if not isinstance(src, dict) or key not in src:
+            continue
+        v = src[key]
+        if v is None or v == "":
+            continue
+        if isinstance(v, float) and v != v:      # NaN 是真值，真值判断拦不住（纪律 307）
+            continue
+        return v
+    return None
+
+
+def _repro_out_dir(out_dir: Path) -> Path:
+    """复现写入独立目录：绝不许指回原始 out_dir（一次「复现」就把证据覆盖掉）。"""
+    return out_dir.with_name(out_dir.name + _REPRO_OUT_SUFFIX)
+
+
+def _repro_plan(report: dict[str, Any], out_dir: Path) -> tuple[str, list[str]]:
+    """重建命令行 + 「未能还原」参数清单（空列表 ⇒ 命令可保真复现）。"""
+    params = _read_run_params(out_dir)
+    gaps: list[str] = []
+    parts = [".venv\\Scripts\\python.exe scripts\\train_ml_composite.py"]
+    for key, flag in _REPRO_VALUE_ARGS:
+        value = _repro_value(key, report, params)
+        if value is None:
+            gaps.append(flag)
+            continue
+        if isinstance(value, (list, tuple)):
+            parts.append(f"{flag} " + " ".join(str(x) for x in value))
+        else:
+            parts.append(f"{flag} {value}")
+    for key, flag in _REPRO_FLAG_ARGS:
+        value = _repro_value(key, report, params)
+        if value is None:
+            gaps.append(flag)
+        elif bool(value):
+            parts.append(flag)
+    size_neutral = _repro_value("size_neutral", report, params)
+    if size_neutral is None:
+        gaps.append(_SIZE_NEUTRAL_OFF)
+    elif not bool(size_neutral):
+        parts.append(_SIZE_NEUTRAL_OFF)
     include = report.get("include_factors") or report.get("feature_names")
     if include:
         parts.append("--include-factors " + " ".join(str(n) for n in include))
-    parts.append(f"--mining-end {report.get('mining_end')}")
-    parts.append("--isolation holdout")
-    parts.append(f'--out-dir "{out_dir}"')
-    parts.append(f'--pred-out "{out_dir / "scores.parquet"}"')
-    return " ".join(parts)
+    repro_out = _repro_out_dir(out_dir)
+    parts.append(f'--out-dir "{repro_out}"')
+    parts.append(f'--pred-out "{repro_out / "scores.parquet"}"')
+    note = f"# 复现写入 {repro_out.name}/，原产物留在 {out_dir.name}/"
+    if gaps:
+        note += "；未能还原（会按脚本默认值跑）: " + " ".join(gaps)
+    return " ".join(parts) + " " + note, gaps
+
+
+def _repro_command(report: dict[str, Any], out_dir: Path) -> str:
+    """一键复现命令行（参数不全时在尾部注释里点名，不静默丢参）。"""
+    return _repro_plan(report, out_dir)[0]
+
+
+def _repro_gaps(report: dict[str, Any], out_dir: Path) -> list[str]:
+    """复现命令里无法还原的参数（会按脚本默认值跑）。"""
+    return _repro_plan(report, out_dir)[1]
 
 
 def compute_combo_fingerprint(scheme: str, features: list[str], mining_end: str | None) -> str:
@@ -273,6 +351,8 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
         "score_path": _find_score_file(out_dir),
         "report_path": str(out_dir / "report.json"),
         "repro_command": _repro_command(report, out_dir),
+        # 命令里没能还原的参数（会按脚本默认跑）随条目落库：事后能判「这条能不能真复现」
+        "repro_unknown": _repro_gaps(report, out_dir),
         "saved_from_train_id": out_dir.name,
         "combo_fp": combo_fp,
     }
