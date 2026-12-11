@@ -89,56 +89,169 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+_MAIN_ROOT: "Path | None | bool" = False  # False = 未解析；None = 解析不到
+_DATASET_DIR: "Path | None | bool" = False  # 自动发现的 dataset_dir 进程级缓存
+
+
+def _main_checkout_root() -> Path | None:
+    """主检出根目录（worktree 里 ``CNEquity`` 数据只存在于主检出）。
+
+    **为什么需要**：``_repo_root()`` 按 ``__file__`` 上溯，在 worktree 里指到
+    ``<主检出>/.worktrees/<name>``——那里的 ``CNEquity`` 只有源码没数据
+    （``data/quant_dataset/_cnequity/curated/stock_st`` 不存在）⇒ ``dataset_dir()``
+    返回 ``None`` ⇒ ``st_row_mask`` 返回 ``None`` ⇒ ``_enrich_trade_flags`` 回落到
+    CNE 面板 ``is_st``（2018–2024 **全为 0**，缺陷 EQ）⇒ 引擎按板块 10% 判涨跌停
+    （缺陷 ED）且 ``exclude_st`` 一只也剔不掉（缺陷 GG），**两者都静默空转**。
+    所有在本 worktree 里跑的诊断读数都踩这一条，且症状与「这批票本来没有 ST」无法区分。
+
+    ``git rev-parse --git-common-dir`` 在 worktree 内返回主检出的 ``.git``，
+    其父目录即主检出根；取不到再退回 ``<仓库根>/../..``（本仓库
+    ``<主检出>/.worktrees/<name>`` 布局）。结果进程级缓存（一次 ``git`` 子进程）。
+    """
+    global _MAIN_ROOT
+    if _MAIN_ROOT is not False:
+        return _MAIN_ROOT  # type: ignore[return-value]
+
+    root = _repo_root()
+    main: Path | None = None
+    try:
+        import subprocess
+
+        out = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        text = (out.stdout or "").strip().splitlines()
+        if out.returncode == 0 and text:
+            cand = Path(text[0])
+            # 普通检出返回 <root>/.git；worktree 返回 <main>/.git
+            main = cand.parent if cand.name == ".git" else cand
+    except Exception:  # noqa: BLE001 — 没有 git / 超时都只是少一个候选目录
+        main = None
+    if main is None:
+        # <主检出>/.worktrees/<name> → parents[2]
+        try:
+            main = root.parents[2]
+        except IndexError:
+            main = None
+    if main is not None and main.resolve() == root.resolve():
+        main = None  # 不是 worktree，别重复一遍
+    _MAIN_ROOT = main
+    return main
+
+
+def _data_roots() -> list[Path]:
+    """候选仓库根（当前检出优先 → 主检出 → 上一层）：去重、保持顺序。"""
+    cands: list[Path] = [_repo_root()]
+    main = _main_checkout_root()
+    if main is not None:
+        cands.append(main)
+    try:
+        cands.append(_repo_root().parents[1])
+    except IndexError:
+        pass
+    seen: set[str] = set()
+    out: list[Path] = []
+    for c in cands:
+        try:
+            key = str(c.resolve())
+        except OSError:
+            key = str(c)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(c)
+    return out
+
+
 def dataset_dir() -> Path | None:
     """ST 数据集目录：``ALPHA_ST_MASK_PATH`` 优先，否则仓库内 CNE curated 默认路径。
 
     默认路径不存在时尝试从 CNE 运行时配置 ``[data].root`` 推导（数据湖可被
     配置迁移到别处）；都不可用返回 ``None``（调用方 fail-open）。
 
-    ``ALPHA_ST_MASK_PATH`` 仅接受仓库目录内的路径（白名单 = 仓库根，
+    **候选仓库根不止一个**（``_data_roots()``：当前检出 → 主检出 → 上一层）：
+    worktree 里的 ``CNEquity`` 只有源码、没有 ``data/quant_dataset/_cnequity``，
+    只认当前检出会让 ST 掩码在 worktree 里恒不可用（详细成因见
+    ``_main_checkout_root``）。结果进程级缓存——这里会被面板/评估热路径反复调用。
+
+    ``ALPHA_ST_MASK_PATH`` 仅接受候选仓库根目录内的路径（白名单 = 候选根，
     不再收窄到 ``CNEquity``），防止环境变量被注入任意路径读取 parquet。
     收窄到 ``CNEquity`` 是手挑前缀（纪律 102）：仓库内其它合法数据位置
     （迁移后的 ``data/quant_dataset``、测试夹具的临时目录）会被一并拒绝，
     表现是「路径设了但 ST 掩码恒不可用」，比不设路径更难查。
     """
+    global _DATASET_DIR
+    env_set = bool((os.environ.get("ALPHA_ST_MASK_PATH") or "").strip())
+    # 环境变量优先且**不进缓存**（测试与运维会中途改它）；只有自动发现才缓存
+    if env_set:
+        return _resolve_dataset_dir()
+    if _DATASET_DIR is not False:
+        return _DATASET_DIR  # type: ignore[return-value]
+
+    resolved = _resolve_dataset_dir()
+    _DATASET_DIR = resolved
+    return resolved
+
+
+def _resolve_dataset_dir() -> Path | None:
     env = os.environ.get("ALPHA_ST_MASK_PATH")
     if env and str(env).strip():
         cand = Path(str(env).strip())
-        root = _repo_root()
+        roots = _data_roots()
         try:
             cand_resolved = cand.resolve()
-            root_resolved = root.resolve()
+            ok = any(
+                cand_resolved == r.resolve() or r.resolve() in cand_resolved.parents
+                for r in roots
+            )
         except OSError:
             cand_resolved = cand.absolute()
-            root_resolved = root.absolute()
-        if cand_resolved == root_resolved or root_resolved in cand_resolved.parents:
+            ok = any(
+                cand_resolved == r.absolute() or r.absolute() in cand_resolved.parents
+                for r in roots
+            )
+        if ok:
             return cand
         logger.warning(
             "ST 掩码：ALPHA_ST_MASK_PATH=%s 不在仓库目录 %s 内，忽略该路径",
             env,
-            root,
+            [str(r) for r in roots],
         )
         return None
 
-    root = _repo_root() / "CNEquity"
-    default = root / "data" / "quant_dataset" / "_cnequity" / "curated" / DATASET
-    if default.is_dir():
-        return default
+    for repo in _data_roots():
+        root = repo / "CNEquity"
+        default = root / "data" / "quant_dataset" / "_cnequity" / "curated" / DATASET
+        if default.is_dir():
+            if repo.resolve() != _repo_root().resolve():
+                # worktree 里跑到主检出的数据：留一行可见记录（口径来源变了要能追）
+                logger.info(
+                    "ST 掩码：当前检出无 %s，改用主检出 %s（缺陷类 EQ/ED/GG 的同族："
+                    "worktree 里数据只存在于主检出）",
+                    DATASET,
+                    default,
+                )
+            return default
 
-    cfg = root / "configs" / "cnequity.quant_dataset.toml"
-    if cfg.is_file():
-        try:
-            import tomllib
+        cfg = root / "configs" / "cnequity.quant_dataset.toml"
+        if cfg.is_file():
+            try:
+                import tomllib
 
-            data = tomllib.loads(cfg.read_text(encoding="utf-8"))
-            rel = str((data.get("data") or {}).get("root") or "").strip()
-            if rel:
-                # 配置内 root 相对配置文件所在目录（CNE 以 cwd=CNEquity 加载）
-                cand = (cfg.parent / rel).resolve() / "curated" / DATASET
-                if cand.is_dir():
-                    return cand
-        except Exception as exc:  # noqa: BLE001 — 配置解析失败只降级不抛
-            logger.warning("ST 掩码：CNE 配置解析失败（%s）", exc)
+                data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+                rel = str((data.get("data") or {}).get("root") or "").strip()
+                if rel:
+                    # 配置内 root 相对配置文件所在目录（CNE 以 cwd=CNEquity 加载）
+                    cand = (cfg.parent / rel).resolve() / "curated" / DATASET
+                    if cand.is_dir():
+                        return cand
+            except Exception as exc:  # noqa: BLE001 — 配置解析失败只降级不抛
+                logger.warning("ST 掩码：CNE 配置解析失败（%s）", exc)
     return None
 
 
@@ -255,8 +368,12 @@ def st_row_mask(panel: pd.DataFrame, *, asset_type: str | None = None) -> np.nda
         if root is None:
             _warn_once(
                 "dataset_missing",
-                "ST 掩码数据源缺失（%s 下无 %s，且 ALPHA_ST_MASK_PATH 未设置）；跳过 ST 剔除（fail-open）",
-                _repo_root() / "CNEquity", DATASET,
+                "ST 掩码数据源缺失（候选根 %s 下均无 CNEquity/data/quant_dataset/"
+                "_cnequity/curated/%s，且 ALPHA_ST_MASK_PATH 未设置）；跳过 ST 剔除"
+                "（fail-open）——注意引擎的 is_st 会回落 CNE 口径，那里 2018–2024 全为 0"
+                "（缺陷 EQ/ED/GG 同族，§70.247）",
+                [str(r) for r in _data_roots()],
+                DATASET,
             )
             return None
         loaded = _load_membership(root)

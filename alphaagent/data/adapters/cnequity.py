@@ -1464,13 +1464,43 @@ def _enrich_trade_flags(panel: pd.DataFrame) -> None:
         # ST 真源可用：is_st/not_st 无条件按 stock_st 重写（同一真源，避免两列互相矛盾）
         panel["is_st"] = st_flags
         panel["not_st"] = (1 - st_flags).astype("int8")
-    elif _column_all_nan(panel, "not_st"):
-        # 数据集不可用：回落 CNE is_st 口径（fail-open，绝不因 ST 数据源失败而中断建面板）
-        if "is_st" in panel.columns:
-            # CNE is_st: 1=ST, 0=正常 → not_st = 1 - is_st
-            panel["not_st"] = (1 - panel["is_st"].fillna(0).astype(int)).astype("int8")
-        else:
-            panel["not_st"] = pd.Series(1, index=panel.index, dtype="int8")
+        try:
+            panel.attrs["st_source"] = "cne:stock_st"
+        except Exception:  # noqa: BLE001 — attrs 不可写不影响面板本身
+            pass
+    else:
+        # 真源不可用：**必须留可见痕迹**。CNE 面板的 is_st 在 2018–2024 全为 0（缺陷 EQ），
+        # 于是「引擎拿到 is_st」与「面板里一张 ST 都没有」在下游完全同形：ED 的 5% 判限
+        # 退回板块 10%，GG 的 exclude_st 一只也剔不掉，两条默认都静默空转（超额偏乐观
+        # 6.0~14.5pp）。此处只告警一次，并把来源写进 attrs 供读侧追溯。
+        _warn_once_st(
+            "st_flags_unavailable",
+            "ST 标记不可用（CNE curated stock_st 缺失或被禁用）⇒ 面板 is_st 走 CNE 兜底"
+            "（2018–2024 全为 0）：涨跌停按板块幅度判、ST 不会被剔除，读数偏乐观且不可与"
+            "有 ST 口径的数字同表（缺陷 EQ/ED/GG）",
+        )
+        try:
+            panel.attrs["st_source"] = "unavailable:cne_is_st"
+        except Exception:  # noqa: BLE001
+            pass
+        if _column_all_nan(panel, "not_st"):
+            # 数据集不可用：回落 CNE is_st 口径（fail-open，绝不因 ST 数据源失败而中断建面板）
+            if "is_st" in panel.columns:
+                # CNE is_st: 1=ST, 0=正常 → not_st = 1 - is_st
+                panel["not_st"] = (1 - panel["is_st"].fillna(0).astype(int)).astype("int8")
+            else:
+                panel["not_st"] = pd.Series(1, index=panel.index, dtype="int8")
+
+
+_ST_WARNED: set[str] = set()
+
+
+def _warn_once_st(key: str, message: str) -> None:
+    """同一进程内同一原因只打一行（这条路径每次评估都会被调到）。"""
+    if key in _ST_WARNED:
+        return
+    _ST_WARNED.add(key)
+    logger.warning(message)
 
 
 def _column_all_nan(panel: pd.DataFrame, column: str) -> bool:
