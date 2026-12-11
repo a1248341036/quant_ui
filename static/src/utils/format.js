@@ -176,6 +176,54 @@ export function measureText(row) {
   return `${m}/${n}`;
 }
 
+/**
+ * 一年按几个交易日折算 —— **唯一真源在 Python 侧**（`core/metrics.py::TRADING_DAYS_PER_YEAR`
+ * = 244，`core/cost_report.py` 同值）。缺陷 NR / §70.257：本文件此前没有这个常量，
+ * `store/index.js::calcSeriesMetrics` 用 **252** 自己算基准年化与基准夏普，而后端
+ * `compute_metrics` 用 **244** 算策略年化与夏普 ⇒ 同一屏上「基准年化」与「年化收益」
+ * 分母不同，人眼相减得到的「超额」里混着一项 252/244 = 1.0328 的纯放大器差
+ * （2024H2 那种 +70% 的半年窗，年化差 **约 +9.9pp**；3.1 年窗只有 9bp）。
+ * 改这里必须同时改 Python 那两处，`tests/test_frontend_bench_annualization.py` 会逐位对账。
+ */
+export const TRADING_DAYS_PER_YEAR = 244;
+
+/**
+ * 净值/指数序列的基础指标 —— 与后端 `core/metrics.py::compute_metrics` **同一套分母**
+ * （缺陷 NR / §70.257）。
+ *
+ * 修前（`store/index.js::calcSeriesMetrics`）三处与后端不同：
+ *  1. 年数 `(n-1)/252` ⇒ 指数 `252/(n-1)`，后端是 `244/(n-1)` ⇒ 年化被放大 3.28% 的指数；
+ *  2. 夏普 `mean/sd*√252`，后端是 `mean/sd*√244` ⇒ 基准夏普比策略夏普高 1.63%；
+ *  3. `sd > 0 ? ... : 0` ⇒ 零方差（价格恒定的停牌序列）写成 **0**，与「夏普测出来就是 0」
+ *     同形（纪律 318：三态不许在展示层塌成两态）；后端 `compute_metrics` 给的是 `NaN`。
+ *
+ * 返回 `null` 表示**没测到**（点数不足/非有限），调用方用 `pct()`/`fmt()` 印 `-`。
+ */
+export function seriesMetrics(points) {
+  if (!points || points.length < 2) return null;
+  const v = points.map(p => +p.value);
+  if (!v.every(x => Number.isFinite(x))) return null;
+  const n = v.length;
+  const rets = [];
+  for (let i = 1; i < n; i++) rets.push(v[i] / v[i - 1] - 1);
+  const total = v[n - 1] / v[0] - 1;
+  const periods = rets.length;  // 后端用 len(rets)，不是 len(nav)
+  const annual = periods > 0 && total > -1
+    ? Math.pow(1 + total, TRADING_DAYS_PER_YEAR / periods) - 1
+    : null;
+  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+  // 只有 1 个收益（2 个点）时 ddof=1 的样本标准差没有定义 —— 后端 `rets.std(ddof=1)`
+  // 给 NaN（未测），这里必须同形，不许靠 `max(1, n-1)` 的除零保护把它变成 0。
+  const sd = rets.length > 1
+    ? Math.sqrt(rets.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / (rets.length - 1))
+    : null;
+  const vol = sd === null ? null : sd * Math.sqrt(TRADING_DAYS_PER_YEAR);
+  const sharpe = vol !== null && vol > 0 ? (mean * TRADING_DAYS_PER_YEAR) / vol : null;
+  let peak = v[0], mdd = 0;
+  for (const x of v) { if (x > peak) peak = x; const dd = x / peak - 1; if (dd < mdd) mdd = dd; }
+  return { total, annual, vol, sharpe, mdd, n_days: n };
+}
+
 export function sortCompare(x, y, dir) {
   const nx = numOrNull(x), ny = numOrNull(y);
   if (nx !== null && ny !== null) return (nx - ny) * dir;

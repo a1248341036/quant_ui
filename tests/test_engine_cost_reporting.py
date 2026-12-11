@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from core.engine import run_backtest
 
@@ -169,7 +170,10 @@ def test_borrow_cost_is_reported_separately():
     assert cost["borrow_fee_total"] > 0.0
     assert cost["fee_annual_pct_incl_borrow"] > cost["fee_annual_pct"]
     # 成交费仍等于按日 `trades.fee` 之和 ⇒ 融券没有被并进去。
-    assert cost["fee_total"] == _fee_of(res["trades"].to_dict("records"))
+    # 用近似而不是 `==`：买入预算按当期权益算，融券日费率分母从 252 改 244（§70.257）
+    # 会让现金在最后几位上变化，进而让某几笔成交金额差 1 ULP —— 结构不变，浮点尾数变。
+    assert cost["fee_total"] == pytest.approx(
+        _fee_of(res["trades"].to_dict("records")), rel=1e-12)
     assert all(float(r.get("borrow_fee") or 0.0) >= 0.0
                for r in res["trades"].to_dict("records"))
 

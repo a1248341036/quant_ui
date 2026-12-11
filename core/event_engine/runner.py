@@ -7,7 +7,7 @@ import pandas as pd
 
 from ..cost_report import build_cost_report, build_fee_caliber, label_branch
 from ..limit import build_limit_flags
-from ..metrics import compute_excess_metrics, compute_metrics, drawdown_series
+from ..metrics import TRADING_DAYS_PER_YEAR, compute_excess_metrics, compute_metrics, drawdown_series
 from ..assets import AssetExecutionProfile, STOCK_PROFILE
 from .. import trading_config
 
@@ -92,7 +92,8 @@ def run_event_backtest(
     slippage_bps: 固定滑点（基点）。买入价=开盘×(1+bps/1e4)，卖出反向。
     max_participation: 流动性约束，单笔买入金额 <= 20日均成交额 × 该比例。
         0 表示不限。
-    short_rate: 空头年化融券费率（占空头市值比例/年），每日按 short_rate/252 扣。
+    short_rate: 空头年化融券费率（占空头市值比例/年），每日按
+        short_rate/TRADING_DAYS_PER_YEAR（244）扣。
     progress(done, total, date, nav): 每个交易日收盘估值后回调一次
         (done=t, total=T-1, 含窗口前预热段); 抛异常(如 BacktestAborted)即终止。
     bench_basis: 基准估值边界。本引擎的净值是**收盘对收盘**
@@ -376,7 +377,9 @@ def run_event_backtest(
         if short_rate > 0:
             short_val = sum(max(0.0, -sh * ctx._last_close.get(c, 0.0))
                             for c, sh in ctx.positions.items())
-            ctx.cash -= short_val * short_rate / 252.0
+            # 缺陷 NR（§70.257）：日费率分母 = 一年实际交易日（244），修前写死 252
+            # ⇒ 一年 244 个交易日只收标称年费率的 96.8%（同报表其它年化都是 244 基）。
+            ctx.cash -= short_val * short_rate / TRADING_DAYS_PER_YEAR
         nav[t] = ctx.portfolio_value / capital
         bench[t] = bench[t - 1] * (1.0 + bench_ret)
         if progress is not None:

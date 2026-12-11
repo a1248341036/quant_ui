@@ -3,8 +3,16 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+# 一年按几个交易日折算 —— **全仓唯一真源**（缺陷 NR / §70.257）。
+# A 股实际交易日 ≈ 244（节假日 + 两会/年末休市），历史一致采用 244；
+# 252 是欧美口径。混用会让「同一段日收益序列」的年化出来两个数：
+# 指数差 252/244 = 1.0328（+70% 的半年窗年化差约 9.9pp）、波动/夏普差 √1.0328 = 1.0163。
+# 引用方：`compute_metrics` 缺省值、`core/cost_report.py::TRADING_DAYS_PER_YEAR`（同值）、
+# 引擎融券日费率分摊、前端 `static/src/utils/format.js::TRADING_DAYS_PER_YEAR`。
+TRADING_DAYS_PER_YEAR = 244
 
-def compute_metrics(nav: pd.Series, periods_per_year: int = 244) -> dict:
+
+def compute_metrics(nav: pd.Series, periods_per_year: int = TRADING_DAYS_PER_YEAR) -> dict:
     nav = nav.dropna()
     if len(nav) < 2:
         return {"总收益": np.nan, "年化收益": np.nan, "年化波动": np.nan,

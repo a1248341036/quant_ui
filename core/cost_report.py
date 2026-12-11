@@ -25,10 +25,14 @@ from typing import Any
 
 import pandas as pd
 
+from .metrics import TRADING_DAYS_PER_YEAR as _DAYS
+
 logger = logging.getLogger(__name__)
 
 # 交易日年化基数：与 §70.32 的事后分账同源（不是日历天，见纪律 BB）。
-TRADING_DAYS_PER_YEAR = 244.0
+# 缺陷 NR（§70.257）起改为**引用唯一真源** `core/metrics.py::TRADING_DAYS_PER_YEAR`，
+# 不再在本文件写第二份 244 —— 两份数字即使当前相等，改一处就会静默分叉（纪律 309）。
+TRADING_DAYS_PER_YEAR = float(_DAYS)
 
 _TURNOVER_DEN_WARNED = False
 

@@ -7,7 +7,7 @@
  */
 import { reactive } from 'vue'
 import { api } from '../utils/api.js'
-import { today } from '../utils/format.js'
+import { today, seriesMetrics } from '../utils/format.js'
 
 export const store = reactive({
   // —— 共享状态 ——
@@ -169,21 +169,10 @@ export const store = reactive({
     return { name: idx.name, points: pts || [] };
   },
 
-  // calcSeriesMetrics — 从原 L2211-2226 提取
+  // calcSeriesMetrics — 保留方法名（3 个页面在用），实现**唯一**在
+  // `utils/format.js::seriesMetrics`（缺陷 NR / §70.257：本方法此前自带一份 252 天口径，
+  // 与后端 `core/metrics.py` 的 244 天不同，基准年化/夏普因此与策略读数不可比）。
   calcSeriesMetrics(points) {
-    if (!points || points.length < 2) return null;
-    const v = points.map(p => +p.value);
-    const n = v.length;
-    const total = v[n - 1] / v[0] - 1;
-    const years = (n - 1) / 252;
-    const annual = years > 0 ? Math.pow(1 + total, 1 / years) - 1 : 0;
-    const rets = [];
-    for (let i = 1; i < n; i++) rets.push(v[i] / v[i - 1] - 1);
-    const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
-    const sd = Math.sqrt(rets.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / (rets.length - 1 || 1));
-    const sharpe = sd > 0 ? mean / sd * Math.sqrt(252) : 0;
-    let peak = v[0], mdd = 0;
-    for (const x of v) { if (x > peak) peak = x; const dd = x / peak - 1; if (dd < mdd) mdd = dd; }
-    return { total, annual, sharpe, mdd };
+    return seriesMetrics(points)
   },
 })

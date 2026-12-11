@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from ..execution import ETFExecutionAdapter, FundNavExecutionAdapter, StockExecutionAdapter
+from ..metrics import TRADING_DAYS_PER_YEAR
 from ..selection import PortfolioBuilder
 
 
@@ -590,7 +591,10 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                                             / (1.0 + u_short))
                 hold = new_hold
                 # 缺陷 HL：融券费按日计（不随调仓发生），单列累计，不摊进成交费。
-                _borrow_today = short_notional * short_cost_rate / 252.0
+                # 缺陷 NR（§70.257）：分母从一个自然年**实际有几个交易日**（244）取，
+                # 修前写死 252 ⇒ 一年只收 244 份日费 = 标称年费率的 96.8%，与同报表里
+                # 244 口径的净值年化不一个基。
+                _borrow_today = short_notional * short_cost_rate / TRADING_DAYS_PER_YEAR
                 raw -= _borrow_today
             else:
                 gross = float(np.abs(hold).sum())
