@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **274 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **275 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.8k 行，§1–§70.230）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.1k 行，§1–§70.231）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -624,6 +624,28 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 269**：收敛重复判据时**必须让两个出口都调同一个函数并在回归里锁「两边恒等」**
   （端到端用例，不只是源码级防腐）。复现 `testtmp/mt1_probe_trend_band.py` /
   `mt2_probe_postfix.py`；回归 `tests/test_bench_trend_delta_band.py`（**26 项**）。
+- **消融汇总表把「没测到」印成 0，还让整只 arm 从大表里静默消失（§70.231，缺陷 MU）**：
+  两个消融脚本（`run_ablation_study.py` / `run_memory_ablation.py`）的
+  `generate_ablation_summary` 是**两份各抄一遍**的 `scorecard.json` → 大表读侧，都写成
+  `.get(k, 0)` / `or 0.0` / `round(cg.get("dup_dead_end_rate", 0) * 100, 1)` 外加
+  `except Exception: continue`。`.get` 的默认值**只在键不存在时生效**，而写侧
+  （§70.221/§70.222/§70.226）之后「键在、值 `None`」是常态 ⇒ `f"{None:.2f}/m"` 与
+  `None * 100` 抛 `TypeError`，被 `except` 吞掉 ⇒ **整只 arm 从大表消失**（记忆层那份在
+  循环里直接格式化，整张表崩）；`confirmed_ratio_pct or 0.0` 再把「空母体」印成 `0.0%`。
+  真语料 19 份 scorecard（MK/MP 之前落盘）实测：**丢 arm 0 份**（今天只兑现 1 行假
+  `0.0%`）——但写侧已经会给 `None`，「等下一批新 run 就复发」，按纪律 255 反向处理：
+  **没现形不等于没坏**。**处置**：新增 `bench/cells.py`（`cell_num` / `cell_text` /
+  `cell_pct`，缺值印 `—`）作为唯一真源，`scripts/bench.py::_cell_num` 改成它的别名
+  （MQ 那把尺从此只有一份）；`run_ablation_study._arm_record` **取值不兜底**、聚合前
+  `pd.to_numeric(errors="coerce")`（缺值 → NaN，mean 按「有读数那几份」算），
+  `run_memory_ablation` 改为复用 `_arm_record`；坏文件打 `[跳过] <arm>: …` 到 stderr，
+  不再静默丢行。**行为边界 2026-12-11**：两张消融表的缺值字形与 CSV 空格跨此不可同表
+  （有值时逐位不变）。只动读侧 ⇒ §70.62 基线不用重跑。**纪律 270**：`.get(k, 默认)`
+  **不是缺值守卫**，它只在键不存在时生效；凡 `.get(k, 0)` 与格式化相邻就要问「值可能是
+  `None` 吗」；**纪律 271**：`except Exception: continue` 会把读侧崩溃翻译成
+  「数据不存在」——报表循环的兜底必须留**可见痕迹**（跳过谁、为什么）。
+  复现 `testtmp/mu1_probe_ablation_readside.py`；回归 `tests/test_ablation_summary_cells.py`
+  （**17 项**）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

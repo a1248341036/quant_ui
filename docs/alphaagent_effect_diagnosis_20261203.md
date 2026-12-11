@@ -31995,3 +31995,101 @@ else:
   源码级防腐「趋势表里不许再有 `1e-4` 或 `round(curr_v - prev_v`」、
   「判定字面量不许在 `classify_delta` 之外被赋值」、表尾必须印带宽）。
   相关 13 个文件共 **255 项**通过。
+
+## §70.231 消融汇总表把「没测到」印成 0，还让整只 arm 从大表里静默消失（缺陷 MU，2026-12-11 已修）
+
+### 一、症状：两个消融脚本各写了一遍读侧
+
+`scripts/run_ablation_study.py` 与 `scripts/run_memory_ablation.py` 的
+`generate_ablation_summary` 是**两份各自抄的**「`scorecard.json` → 大表一行」（纪律 239：
+按读侧出口清点，这里是两个出口、两套守卫），两处都写成：
+
+```python
+"Turns": sm.get("total_turns", 0),
+"Throughput": sm.get("eval_throughput", 0),
+"StageOneYield%": fn.get("stage_one_yield_pct", 0),
+"GateSurvival%": fn.get("gate_survival_pct", 0),
+"ConfRatio%": cg.get("confirmed_ratio_pct") or 0.0,
+"DeadEnd%": round((cg.get("dup_dead_end_rate", 0) * 100), 1),
+...
+except Exception:
+    continue
+```
+
+三个独立错误叠在同一条读侧：
+
+1. **`.get(k, 0)` 挡不住 `None`**：`.get` 的默认值只在**键不存在**时生效，键存在而值为
+   `None` 时返回 `None`。而 §70.222 / §70.226 / §70.221 之后写侧**故意**给 `None`
+   （母体为空 = 一次都没发生）⇒ `f"{None:.2f}/m"` / `f"{None:.1f}%"` 抛 `TypeError`；
+2. **`cg.get("dup_dead_end_rate", 0) * 100`**：同上，`None * 100` 抛 `TypeError`；
+3. **`except Exception: continue`**：上面两个异常一起被吞 ⇒ **整只 arm 从大表里消失**
+   （报表读起来像「这个实验组没跑」）；记忆层那份更糟——它的格式化在**循环里直接抛**，
+   一张表整体崩掉。
+
+外加一处静默假读数：`confirmed_ratio_pct or 0.0` 把「一次核对都没发生」印成 `0.0%`，
+读成「一次都没证实」（纪律 218/254 的同一族，这是第 N 次在同一批脚本里出现）。
+
+### 二、取证：真语料 19 份 scorecard 摆成 study 目录
+
+复现 `testtmp/mu1_probe_ablation_readside.py`（只读 `artifacts/` 下的 5 个真实 study 目录，
+把 `scorecard.json` 复制到 `testtmp/mu2_study/` 再驱动真实函数）：
+
+| 口径 | 读数 |
+|---|---|
+| 真实 scorecard 份数 | **19** |
+| 修前：构造记录 / 格式化抛异常（＝整只 arm 被吞） | **0** |
+| 修前：`confirmed_ratio_pct is None` 却印成 `0.0%` | **1 / 19** |
+| 修后：至少一栏「未测」(`None`) 的记录 | **1 / 19** |
+| 修后 CSV：`ConfRatio%_count == 0` 的 arm | **1 / 19**（印 `—`） |
+
+**必须写清楚的一件事实**：这 19 份都是 MK/MH/MP 之前落盘的，`funnel` / `cognition` 的键
+都还在、值都是数字 ⇒ **今天的「丢 arm」现场是 0**，本缺陷当前只兑现了 1 行假 `0.0%`。
+丢 arm 与崩表是**结构上必然发生**（写侧已经会给 `None`，而读侧一个 `None` 都没接住），
+只是要等下一批新 run 落盘才会显形——这类「等新数据就复发」的读侧，按纪律 255 的反向
+方向处理：**没现形不等于没坏**，回归必须锁住。
+
+### 三、处置：一份解析 + 一份渲染
+
+- 新增 `alphaagent/factor/mining/bench/cells.py`（**唯一真源**）：
+  `cell_num(v)`（数值直转、数字串 `float()`、空串/非数值/`None`/`bool` ⇒ `None`）、
+  `cell_text(v, digits, suffix)`、`cell_pct(v)`（缺值印 `—`）。
+  **`scripts/bench.py::_cell_num` 删除本体，改成 `cell_num` 的别名**（纪律 258：删掉、
+  不要对齐）——MQ（§70.227）修的那把尺从此只有一份。
+- `run_ablation_study` 抽出 `_arm_record(d, arm_name=None)`：**取值不兜底**，
+  `dup_dead_end_rate` 先过 `cell_num` 再乘 100，缺值一律 `None`；
+  聚合前对每列 `pd.to_numeric(errors="coerce")`（缺值 → NaN），`mean/std/count`
+  因此按「有读数的那几份」算；渲染走 `cell_text`；某 arm 的海选过线率
+  `count == 0` 时额外打一行可见注记。
+- `run_memory_ablation.generate_ablation_summary` **改为复用** `_arm_record`（删掉自己那
+  一份解析），渲染同样走 `cell_text`。
+- 坏文件不再 `continue` 了事：打印 `[跳过] <arm>: scorecard 读取/解析失败（类型: 说明）`
+  到 stderr，报表里看得见少了一只 arm 以及为什么。
+
+### 四、读数变化（按同批 19 份真语料）
+
+- `confirmed_ratio_pct` 为 `None` 的那 1 只 arm：`0.0%` → **`—`**；
+- 其余 18 只 arm 数字**逐位不变**（`StageOneYield%` 全是历史落盘的 `0.0`——那是 MK 的
+  存量假零，不是本缺陷的范围，见 §70.221）；
+- CSV 从「0 顶替缺值」变为**真空格**（`ConfRatio%_mean` / `_count` 为空 or 0），
+  下游按 `count` 就知道这一栏没有母体。
+
+### 五、边界与没处置的部分
+
+- **行为边界 2026-12-11**：两张消融大表的缺值字形（`0.0%` → `—`）与 CSV 空格跨此不可
+  同表；数字有值时逐位不变，所以「趋势」不受影响，只是缺值不再伪装成零。
+- **存量不回填**：`scorecard.json` 里没有「这个 `0.0` 是读数还是缺值」的信息，
+  回填只能靠重跑。
+- 两张表都只看 `scorecard.json` 的顶层块；`ConfRatio%` / `DeadEnd%` 两列**打印时没用到**
+  （原样保留在记录与 CSV 里）——不在本缺陷范围内，但它们现在也是 `None`/数字分明的。
+- 只动读侧报表层 ⇒ §70.62 四窗基线不用重跑。
+- **纪律 270**：**`.get(k, 默认)` 不是缺值守卫**——它只在键不存在时生效；写侧会给 `None`
+  之后，「键在、值 `None`」是常态，凡 `.get(k, 0)` / `.get(k, "")` 与格式化相邻出现，
+  就要问「值可能是 `None` 吗」。
+- **纪律 271**：**`except Exception: continue` 会把读侧崩溃翻译成「数据不存在」**——
+  报表类循环里的兜底必须留下**可见痕迹**（跳过谁、为什么），否则丢行与没数据在读数上
+  完全等价（纪律 218 的静默版）。
+- **回归**：`tests/test_ablation_summary_cells.py`（**17 项**：三态解析/渲染、`0` 不许
+  变 `—`、`bench_cli._cell_num is cells.cell_num` 单实现、`_arm_record` 对缺键与
+  `None` 一律 `None`、**真跑两个脚本的 `generate_ablation_summary`** 断言含 `None` 的
+  arm 仍在大表里且缺值印 `—`、重复 arm 的均值跳过缺值（10.0 而不是 5.0）、
+  坏 `scorecard.json` 必须留 stderr 告警）。相关 13 个文件共 **253 项**通过。
