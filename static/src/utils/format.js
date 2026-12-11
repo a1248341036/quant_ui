@@ -179,6 +179,52 @@ export function measureText(row) {
 }
 
 /**
+ * 「衰减保留」那一格（缺陷 OD / §70.269）。
+ *
+ * 修前组件里无条件印全量均值、丢掉「可读行 / 总行」这个分母。真实语料
+ * （97 份 stacking report.json、95 份带衰减表）38 份印出超过 100%（最高 254%），
+ * 而其来源只是一行分母近零的比值；95 份存量 report 的可读子集均值全是 null。
+ *
+ * 三态按后端下发的 decay_retention_caliber（判据只在 Python 侧写一次）：
+ *  - usable ⇒ 印可读子集均值 + (n_usable/n)；
+ *  - legacy_all_mean ⇒ 只能印全量均值，带星号与「旧口径」标题，并印出可读行数；
+ *  - none / 字段缺 ⇒ 「未测」（不得落成 0%，纪律 307 同族）。
+ */
+export function decayRetentionText(row) {
+  if (!row) return { text: '未测', title: '', warn: false };
+  const usable = numOrNull(row.decay_retention_usable);
+  const all = numOrNull(row.decay_retention);
+  const nUsable = numOrNull(row.decay_retention_usable_n) ?? 0;
+  const nTotal = numOrNull(row.decay_retention_n);
+  const nUnreadable = numOrNull(row.decay_retention_unreadable_n) ?? 0;
+  const nNotMeasured = numOrNull(row.decay_retention_not_measured_n) ?? 0;
+  const denom = nTotal === null ? '' : `${nUsable}/${nTotal}`;
+  const caliber = row.decay_retention_caliber;
+  if (caliber === 'usable' && usable !== null) {
+    return {
+      text: `${(usable * 100).toFixed(0)}%（可读 ${denom}）`,
+      title: `可读子集均值 ${usable.toFixed(4)}（${denom} 行有可读性读数）`
+        + (all !== null ? `；全量均值 ${all.toFixed(4)}（旧口径，含分母近零的行）` : ''),
+      warn: false,
+    };
+  }
+  if (all === null) {
+    return { text: '未测', title: '衰减表里没有可算出的比值', warn: false };
+  }
+  const parts = [
+    `旧口径：全量均值 ${all.toFixed(4)}；不可读 ${nUnreadable} 行`
+      + (denom ? `，可读 ${denom}` : ''),
+  ];
+  if (nNotMeasured > 0) parts.push(`另有 ${nNotMeasured} 行没有可读性读数（不参与均值）`);
+  parts.push('该值可能被单行的近零分母放大，不能读成「保留了 N% 的 IC」');
+  return {
+    text: `${(all * 100).toFixed(0)}%*`,
+    title: parts.join('；'),
+    warn: true,
+  };
+}
+
+/**
  * 一年按几个交易日折算 —— **唯一真源在 Python 侧**（`core/metrics.py::TRADING_DAYS_PER_YEAR`
  * = 244，`core/cost_report.py` 同值）。缺陷 NR / §70.257：本文件此前没有这个常量，
  * `store/index.js::calcSeriesMetrics` 用 **252** 自己算基准年化与基准夏普，而后端

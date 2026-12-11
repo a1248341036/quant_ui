@@ -97,7 +97,7 @@
         <div class="card sub">
           <h4>训练历史 <span class="muted">（详见 AlphaAgent → ML 组合面板）</span></h4>
           <table v-if="ops.trainings?.length">
-            <thead><tr><th>训练</th><th>方案</th><th>特征/折</th><th>OOS IC</th><th>ICIR</th><th>衰减保留</th><th>Gate</th><th>状态</th></tr></thead>
+            <thead><tr><th>训练</th><th>方案</th><th>特征/折</th><th>OOS IC</th><th>ICIR</th><th :title="'保留比 = 样本外 IC / 挖掘段 IC。可读子集优先；带 * 的是旧口径全量均值（含分母近零的行，>100% 不代表增强）'">衰减保留</th><th>Gate</th><th>状态</th></tr></thead>
             <tbody>
               <tr v-for="t in ops.trainings" :key="t.train_id" :class="{ current: t.train_id === ops.score?.source_train_id }">
                 <td>{{ t.train_id }}</td>
@@ -105,7 +105,10 @@
                 <td>{{ t.n_features ?? '—' }} / {{ t.n_folds ?? '—' }}</td>
                 <td>{{ num(t.oos_ic_mean) }}</td>
                 <td>{{ num(t.oos_ic_ir) }}</td>
-                <td>{{ t.decay_retention != null ? (t.decay_retention * 100).toFixed(0) + '%' : '—' }}</td>
+                <td
+                  :class="{ neg: decayRetention(t).warn }"
+                  :title="decayRetention(t).title"
+                >{{ decayRetention(t).text }}</td>
                 <td><span :class="t.gate_passed ? 'badge ok' : 'badge'">{{ t.gate_passed ? '通过' : '未过' }}</span></td>
                 <td>{{ t.status }}</td>
               </tr>
@@ -120,6 +123,7 @@
 
 <script>
 import { api } from '../../utils/api.js'
+import { decayRetentionText } from '../../utils/format.js'
 
 export default {
   name: 'MlOpsPanel',
@@ -144,6 +148,10 @@ export default {
     },
     num(v) {
       return v == null ? '—' : Number(v).toFixed(4)
+    },
+    /** 「衰减保留」那一格走唯一实现（缺陷 OD / §70.269）。 */
+    decayRetention(row) {
+      return decayRetentionText(row)
     },
   },
 }

@@ -241,6 +241,12 @@ def list_trainings(limit: int = 30) -> list[dict[str, Any]]:
                     )
                     item["decay_retention_usable_n"] = decay_summary["n_usable"]
                     item["decay_retention_n"] = decay_summary["n_total"]
+                    # 展示口径（缺陷 OD，§70.269）：页面修前自己拍板「印 decay_retention」，
+                    # 于是 38/95 个 run 印出 >100%（最高 254%）而分母从不上屏。
+                    # 口径判据只在 decay_retention_summary 里写一次，这里只搬。
+                    item["decay_retention_caliber"] = decay_summary.get("display_caliber")
+                    item["decay_retention_unreadable_n"] = decay_summary.get("n_unreadable")
+                    item["decay_retention_not_measured_n"] = decay_summary.get("n_not_measured")
                     item["n_dropped"] = len(report.get("dropped") or [])
                     item["scheme"] = report.get("scheme") or "ml"
                     item["scheme_label"] = report.get("scheme_label")

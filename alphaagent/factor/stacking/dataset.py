@@ -1289,6 +1289,16 @@ def decay_retention_summary(rows: Iterable[dict]) -> dict:
 
     ``n_not_measured`` 是**没有可读性读数**的行——2026-12-12 之前落盘的 run 全都
     落在这里。它们既不算「不可读」也不算「可读」，**不参与任何一个均值**。
+
+    ``display_caliber``（缺陷 OD，§70.269）：**展示层该印哪一格**的唯一答案。
+    修前读侧（`static/src/components/alphaagent/MlOpsPanel.vue`）自己写
+    `decay_retention * 100`，即无条件印全量均值 ⇒ 95 份存量 report 里 **38 份印出
+    >100%**（最高 254%），而「可读 0/76」这个分母一次都没上过页面。三态：
+
+    - ``"usable"``：有可读行 ⇒ 印 ``retention_usable_mean``（带 ``n_usable/n_total``）；
+    - ``"legacy_all_mean"``：可读行为 0 但有有限比值 ⇒ 只能印全量均值，
+      **必须带「旧口径」标记**（它不是「保留了 N% 的 IC」）；
+    - ``"none"``：一行都算不出 ⇒ 印「未测」。
     """
     all_ratios: list[float] = []
     usable_ratios: list[float] = []
@@ -1318,6 +1328,12 @@ def decay_retention_summary(rows: Iterable[dict]) -> dict:
         "n_usable": len(usable_ratios),
         "n_unreadable": n_unreadable,
         "n_not_measured": n_not_measured,
+        # 展示层只许按这一格选值（缺陷 OD）：三态而非「要么有数要么没有」。
+        "display_caliber": (
+            "usable"
+            if usable_ratios
+            else ("legacy_all_mean" if all_ratios else "none")
+        ),
     }
 
 
