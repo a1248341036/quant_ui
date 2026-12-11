@@ -251,14 +251,31 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **282 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **283 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.8k 行，§1–§70.238）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.9k 行，§1–§70.239）。
   **读之前先看索引**，别从第一行读。
+- **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
+  `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
+  但只落三个数 ⇒ 无法重采样/切块/喂 PBO·DSR，且它的正确性依赖两个**没人校验**的前提
+  （`stacked` 样本内为 NaN、`first_oos` 等于首折起点）。**处置**：新增
+  `build_oos_pool` / `_pool_ic` / `oos_pool_summary` + `out_dir/oos_pool.parquet` +
+  `report["oos_pool"]`（split 与非 split 两处都接），池列
+  `date, code, score, fold_id, is_oos, train_end, gap_days, row_pos`；两折 OOS 重叠或
+  `gap<1` 一律抛 `ValueError`（宁可跑失败，不许混入样本内行）。**实测**：默认命令
+  （`--train-months 18`）池 620,368 行 / 123 天 / 1 折（切出 2）；`--train-months 6` 池
+  1,826,011 行 / 365 天 / 3 折（切出 4）/ gap 全 20 ⇒ 池化 IC **+0.07732** vs 折均值
+  **+0.07657**、池化 z +10.06 vs 折内 z 均值 +7.29；**默认口径池化值与旧标量逐位相同
+  （0.07731502768805214）⇒ 本次修的是可审计性，不是抬高读数**。
+  **`meets_3y` 在现行隔离口径下不可达**（tuning 面板止 2024-12-31、`mining_end` 不晚于
+  2022-12-31 ⇒ 可用样本外上限 2.00 年），如实记账、不假装达标。
+  **纪律 281**：定位读数问题先分三问——数值对不对 / 以什么形状存在 / 合法性由谁保证；
+  「没有对象」≠「算错了」；池化 z 与折内 z **不可比大小**（`√n` 不同源）。
+  回归 `tests/test_stacking_oos_pool.py`（**13 项**）。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
   alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重、
   敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以
