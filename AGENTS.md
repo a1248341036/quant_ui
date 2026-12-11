@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **294 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **295 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.3k 行，§1–§70.253）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.4k 行，§1–§70.254）。
   **读之前先看索引**，别从第一行读。
 - **入库优劣判定的两端都可以是假值：`abs(IC)` 让反向模型最容易被判「更好」（§70.250，缺陷 NK，2026-12-12 已修）**：
   `backend/composite_factor_service.py::save_composite_factor` 修前用
@@ -364,6 +364,31 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   「它挡不住什么」并把边界写进注释。回归 `tests/test_json_out_guard.py`（**28 项**，含
   「backend 里不许裸 `to_dict` 进响应」「不许路由自定 `response_class`」「两个别名函数体
   只许一句委托」三条结构锁）。复现 `testtmp/probe_nn_json_out.py`。
+- **请求体数值形参一路放行 `NaN` / `inf`：5 个风险旋钮静默失效、整手取整直接崩（§70.254，缺陷 NO，2026-12-12 已修）**：
+  `backend/` 下 **9 个文件 / 36 个请求模型 / 401 个注解字段**的数值形参全是裸 `float` /
+  `float | None` / `list[float]`，而 pydantic **默认就放行 `NaN`/`inf`**（`allow_inf_nan=True`
+  是出厂值，不是要打开的开关）⇒ 入口侧 `BacktestRequest` 的 **12 个 float 字段 × `nan`/`inf`
+  = 24/24 全通过**，扩到同类模型共 **65 组「字段×非有限值」全部放行**（修后 0 放行 / 65 被拒）。
+  引擎侧 11 个 case 三态：`capital`(nan/inf)/`slippage_bps`/`buy_cost` 崩在整手取整
+  （`cannot convert float NaN to integer`）、`amount_q` 崩在分位；`sell_cost` 跑通但末值
+  1.0748 ≠ 基线 1.0749、`price_ceiling`/`no_trade_band`/`position_scale`/`selection_pct`/
+  `max_participation` **跑通且与基线逐位相同 = 旋钮彻底 no-op**（`abs(新−旧)/top_n ≤ nan` 恒
+  `False` ⇒ 免调带被关掉、降仓位承诺落空、涨停判定失效，全都**不报错、净值照出**）。
+  **处置**：`backend/validation.py::StrictRequestModel`（`ConfigDict(allow_inf_nan=False)`）一处
+  基类收口 + **36 个模型改基类**（不是 83 处逐字段改，否则新增字段默认回到放行态，纪律 309）；
+  `core/engine/config.py::non_finite_params/require_finite_params` 在 `run_backtest_config` 入口
+  补第二道（门禁/探针/脚本直接构造 `BacktestConfig`，绕开请求体校验），报错**点名参数**
+  `回测参数必须是有限数（…）：capital=nan`。补守卫前已确认**没有合法调用方拿 `inf`/`nan` 当哨兵**
+  （`float("inf")`/`np.inf`/`math.inf` 只出现在统计代码）。**边界**：查询参数 `?capital=nan` 不在
+  模型校验范围（本仓库数值全走请求体，暂不可达）；`price_ceiling=inf` 当「不设限」的写法从此抛错，
+  请传 `None`。**纪律 311**：框架默认值不是安全默认值，有限性必须有**一次显式决定**且写在基类上；
+  **纪律 312**：「跑通」是三种状态里最危险的一种，「跑通但结果不可信」的缺陷优先级排在「抛异常」之前；
+  **纪律 313**：入口守卫与出口守卫不互替（本节守入口 / §70.253 守出口），各自在注释里写清
+  「它挡不住什么」。回归 `tests/test_request_finite_guard.py`（**26 项**，含 AST 结构锁「每个请求模型
+  必须经基类」「`allow_inf_nan=True` 只许出现在 validation.py」+ 框架层 422 + 引擎 ValueError）。
+  **别 import `backend.main` 做这类测试**：它带访问门禁，补环境变量会把同会话其它测试一起打成 401
+  （`test_json_out_guard` 的 NaN 真 app 用例实测被打红一次）；真 app 实测另存
+  `testtmp/probe_no_realapp_422.py`。有限值路径逐位不变 ⇒ §70.53 四窗基线不用重跑。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
   但只落三个数 ⇒ 无法重采样/切块/喂 PBO·DSR，且它的正确性依赖两个**没人校验**的前提

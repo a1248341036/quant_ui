@@ -34319,3 +34319,126 @@ NaN / inf / ≤0 一律 `None`，有限正值原样返回），`signal_orders` �
 经过的那条路）；收口后必须留**结构锁**，否则下一份会以「复制一下现成的」为名再长出来。
 **纪律 310**：出口守卫与入口守卫**不是替代关系**——编码器前后的两道关各挡一类，
 必须各自实测「它挡不住什么」，并把边界写进代码注释（本节第 5 条就是凭这一条写出来的）。
+
+## §70.254 请求体数值形参一路放行 `NaN` / `inf`：阈值判断静默失效、整手取整直接崩（缺陷 NO，2026-12-12 已修）
+
+**病根一句话**：`backend/` 下 **9 个文件、36 个请求模型、401 个注解字段**里，所有数值字段
+都是裸 `float` / `float | None` / `list[float]`，而 pydantic **默认就放行 `NaN` / `inf`**
+（`allow_inf_nan=True` 是默认值，不是需要打开的开关）⇒ 「调用方给了一个非数」这件事在
+**框架层没有任何人问过**，一直要等它走到引擎里才以两种难看的方式暴露：要么崩在
+`int()`（可见），要么让所有阈值比较恒 `False`（**静默**）。
+
+### 一、量级（修前实测，2026-12-12）
+
+**入口侧**（`testtmp/probe_no_inbound_nan.py`）：`BacktestRequest` 的 **12 个 float 字段
+× `nan`/`inf` = 24/24 全部通过校验**（`capital`/`amount_q`/`price_ceiling`/`slippage_bps`/
+`max_participation`/`buy_cost`/`sell_cost`/`impact_coef`/`impact_vol`/`short_cost_rate`/
+`adx_filter`/`min_score`）；把扫描扩到同类模型（`CompareRequest`/`SignalsRequest`/
+`SweepRequest`…）共 **65 组「字段 × 非有限值」全部放行**。修后同一探测：**放行 0 / 被拒 65**。
+
+**引擎侧**（`testtmp/probe_no_engine_nan.py`，合成 3 票 40 日面板，不读真实面板）——
+11 个 case 三态分明：
+
+| 注入 | 修前行为 | 归类 |
+|---|---|---|
+| `capital = nan` / `capital = inf` | `ValueError: cannot convert float NaN to integer` | 崩（整手取整） |
+| `slippage_bps = nan` | 同上 | 崩（整手取整） |
+| `buy_cost = nan` | 同上 | 崩（整手取整） |
+| `amount_q = nan` | `ValueError: Quantiles must be in the range [0, 1]` | 崩（分位） |
+| `sell_cost = nan` | 跑通，末值 1.0748（基线 1.0749） | **静默**：结果不可信 |
+| `price_ceiling / no_trade_band / position_scale / selection_pct / max_participation = nan` | 跑通，末值 **1.0749 = 与基线逐位相同** | **静默 no-op**：旋钮彻底失效 |
+
+修后 11/11 全部抛新错误并**点名参数**：
+`ValueError: 回测参数必须是有限数（NaN/inf 会让阈值判断静默失效，或让整手取整崩溃）：capital=nan`。
+
+**为什么「静默」比「崩」更值得修**：`no_trade_band=nan` 走的是
+`abs(new − old)/top_n ≤ band`，`NaN` 参与比较恒 `False` ⇒ **免调带被关掉**；`position_scale=nan`
+同理让降仓位承诺落空；`price_ceiling=nan` 让涨停判定失效。这三种情况**不报错、净值照出**，
+与「这个参数本来就该是 0」在读数上同形（纪律 305 家族：`abs(x) < t` 之前先答「x 有没有值」）。
+`amount_q=nan` 在候选域过滤上则是硬崩（`np.percentile` 拒绝 NaN 分位）——同一条纪律的另一头。
+
+### 二、处置（一处基类收口，不做 83 处逐字段改）
+
+1. **`backend/validation.py::StrictRequestModel`**（新文件）：
+
+   ```python
+   class StrictRequestModel(BaseModel):
+       model_config = ConfigDict(allow_inf_nan=False)
+   ```
+
+   实测 pydantic **2.13.4** 下这**一处配置**就覆盖 `float` / `float | None` / `list[float]` /
+   `dict[str, float]` / 嵌套模型（错误类型 `finite_number`、
+   `msg="Input should be a finite number"`）；有限值（含真 `0.0`、`-0.0`、负数）与字符串
+   数字 `"1.5"` 照原样通过，字符串 `"NaN"`/`"inf"` 也被拒。
+2. **36 个请求模型改基类**（`auth.py` 1 个 + 8 个 router 文件 35 个），全部经
+   `testtmp/swap_request_bases.py` 做精确的类声明行替换，`model_config` 与既有
+   `field_validator` 一行未动。
+   选「改基类」而不是「83 个字段加 `Field(allow_inf_nan=False)`」：后者是一次性的
+   83 处编辑，且**新增字段会默认回到放行状态**（纪律 309：同一清洗语义写 N 份就必然漏一份）。
+3. **`core/engine/config.py` 补入口守卫**：`non_finite_params(cfg)`（按 `dataclasses.fields`
+   逐字段**取值**判断，不看注解）+ `require_finite_params(cfg)`，
+   `run_backtest_config(cfg)` **第一件事**就调它。
+
+   为什么在 pydantic 之外再挡一道：`no_trade_band` 这类旋钮还有**非 HTTP 的调用方**
+   （`scripts/probe_gate_matrix.py`、`train_ml_composite` 的门禁、各类 A/B 探针），
+   它们直接构造 `BacktestConfig`，完全绕过请求体校验。**入口守卫与出口守卫不是替代关系**
+   （纪律 310 的同一条：§70.253 守出口、本节守入口，各挡一类，必须各自实测「它挡不住什么」）。
+   补这道守卫前已确认**没有合法调用方拿 `inf`/`nan` 当哨兵**：`float("inf")`/`np.inf`/
+   `math.inf` 在 `core/`、`scripts/`、`backend/`、`alphaagent/` 里只出现在统计代码
+   （分位、秩、`isfinite` 过滤），没有一个流进 `BacktestConfig`。
+
+### 三、边界（写进代码注释，否则下一个人会以为它万能）
+
+- **查询参数不在守卫范围内**：`?capital=nan` 走 `Query(...)`，`allow_inf_nan` 只作用于
+  **模型**字段。这类只能由路由自己校验（本仓库回测路由的数值全部走请求体，暂不可达）。
+- **`numpy` 标量不归 pydantic 管**：`np.float32("nan")` 传进 `float` 字段会被 pydantic 的
+  宽松转换接住并转成 `nan` ——修后这类**被 `allow_inf_nan=False` 拒**（它最终也是 `float`），
+  但 `np.float32` 直接塞进 `dict[str, Any]` 就不会，那种必须在产生数据处挡（同 §70.253）。
+- **`inf` 不是「很大」的同义词**：以前写 `price_ceiling=inf` 来表示「不设涨停限制」的调用
+  从此会抛错。全仓 grep 确认没有这种用法；要表达「不设限」请传 `None`（字段本身可空）。
+
+### 四、纪律
+
+**纪律 311**：**框架的默认值不是安全默认值**——`allow_inf_nan=True` 是 pydantic 的出厂设置，
+「我没配过它」不等于「它关着」；凡数值入参必须有**一次显式的有限性决定**，写在基类上而不是
+逐个字段上（同族 309：N 份实现必然漏一份，新增字段天然继承基类的决定）。
+
+**纪律 312**：**「跑通」是三种状态里最危险的一种**——`nan` 进引擎后 5 个旋钮「跑通且与基线
+逐位相同」，读数上完全看不出风险承诺已经落空；排缺陷优先级时，「跑通但结果不可信」要排在
+「抛异常」之前（同族 305 / §70.251 的缺值伪装成通过）。
+
+**纪律 313**：**入口守卫不能替代出口守卫，反之亦然**——一条数据链路至少两个关口，每个关口
+都要能回答「它挡不住什么」。本节与 §70.253 是同一对（入口 `finite_number` / 出口 `json_safe`），
+两边都在代码注释里写了对方的边界。
+
+### 五、回归与复制
+
+- `tests/test_request_finite_guard.py`（**26 项**）：①**行为表**——`float` / `float | None` /
+  `list[float]` / `dict[str, float]` / 嵌套模型对 `nan`/`inf`/`-inf` 一律拒，有限值与
+  `"1.5"` 照原样过，字符串 `"NaN"`/`"inf"` 拒；②**AST 结构锁**——`backend/` 里任何以
+  `BaseModel` / `StrictRequestModel` 为基的类都必须经 `StrictRequestModel`
+  （**唯一例外是基类自己**），且 `allow_inf_nan=True` 全仓只许出现在
+  `backend/validation.py`（用它自己的 AST 求值判定，**不用文本搜索**——本文件 docstring
+  里就写着 `allow_inf_nan=True`，文本匹配会把「解释」当「配置」，
+  §70.253 的 `test_known_aliases_stay_aliases` 栽过同一处）；③**框架层 422**——用**真实
+  请求模型**挂一个极小 app，`capital="NaN"` 得到 `422` +
+  `{"type":"finite_number","loc":["body","capital"]}`，`capital=100000.0` 得到 200；④**引擎
+  入口**——`non_finite_params` 点名 3 个参数、`require_finite_params` 报错文案、`0.0`/`-0.0`
+  照常通过。
+- **不要 import `backend.main` 做请求体校验测试**：那个模块带访问门禁（`_ACCESS_KEY` 取
+  `QUANT_UI_ACCESS_KEY`/`QUANT_UI_PASSWORD`，读到值时全站强制 401）与 `require_auth`，
+  为它补环境变量会把门禁打开，从而**把同一次 pytest 会话里其他测试一起打成 401**
+  （`tests/test_json_out_guard.py::test_nan_payload_renders_as_null_through_real_app` 实测
+  被这样打红一次）。真 app 的实测另存 `testtmp/probe_no_realapp_422.py`（结论：
+  `NaN`/`inf`/`-inf` → 422 + `finite_number`）。同一条纪律也要求
+  `tests/test_request_finite_guard.py` **不**用 import 方式扫描模型——`backend.auth` 在模块级
+  要求环境变量，import 式扫描会把「环境没配」变成「测试红」。
+- 复现：`testtmp/probe_no_inbound_nan.py`（入口三态 + 整手取整 + 比较语义）、
+  `testtmp/probe_no_engine_nan.py`（引擎 11 个 case；关掉守卫即可读「修前」——把
+  `core.engine.config.non_finite_params` 打成 `lambda cfg: []`）、
+  `testtmp/probe_no_field_inventory.py`（字段清单）、
+  `testtmp/swap_request_bases.py`（基类替换）。
+
+**不改任何默认口径**：有限值路径逐位不变（探针的对照臂 `末值=1.0749` 修前修后相同），
+引擎/训练/净值链一行未动 ⇒ §70.53 四窗基线不用重跑；行为边界 2026-12-12。
+
