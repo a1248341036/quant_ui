@@ -251,14 +251,31 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **309 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **310 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.8k 行，§1–§70.268）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.9k 行，§1–§70.269）。
   **读之前先看索引**，别从第一行读。
+- **「衰减保留」那格印的是没有分母的平均：38/95 个 run 显示 >100%、最高 254%（§70.269，缺陷 OD，2026-12-12 已修）**：
+  §70.261 把保留比算对了（`decay_usable` 三态 + 可读/全量两格），**但读侧没接**——
+  `MlOpsPanel.vue` 训练历史那格写死 `t.decay_retention * 100`，无条件印全量均值、把
+  `n_usable/n_total` 整格丢掉。真实语料（97 份 report，95 份带衰减表）：**38 份印 >100%**，
+  2 份 `254%`（`ml_update_blind_20261108_*`，76 行，可读 **0/76**）、接着 164%/161%/160%/123%/116%；
+  **95/95 的 `retention_usable_mean` 都是 `None`** ⇒ 这些数字今天一个都没有分母保护。
+  **处置**：口径判据只在 `decay_retention_summary()` 里写一次（新增
+  `display_caliber ∈ {usable, legacy_all_mean, none}`），后端只搬
+  （`decay_retention_caliber`/`_unreadable_n`/`_not_measured_n`），前端唯一实现
+  `format.js::decayRetentionText(row)` → `{text,title,warn}`：可读 ⇒ `85%（可读 70/76）`；
+  旧口径 ⇒ `254%*` + 红色 + 标题写明「旧口径/可读 0/76/可能被单行近零分母放大」；算不出 ⇒ `未测`。
+  **诚实边界**：数值零变化（今天 95/95 仍印全量均值，因为可读读数此前不存在），变的是
+  「带不带分母与旧口径标记」；新 run 一有可读行就自动切可读子集。回归
+  `tests/test_decay_retention_display.py`（**9 项**，含真跑 node 对账）+ 相关组 **120 项**全绿；
+  复现 `testtmp/probe_od_decay_display.py`。**纪律 349**：读数算对了不等于修完了，第三态必须在
+  **读侧**落地（谁印这个数谁负责选口径+印分母）；**纪律 350**：三态取值的判据只能由产出方给出
+  （`display_caliber`），组件只搬运（同族 306/309）。
 - **「因子贡献榜」的百分比没有分母（§70.268，缺陷 OC，2026-12-12 已修）**：
   `fit_predict_walkforward` 的 `ic_drop_rel = ic_drop / base_ic` 被当「该因子驱动的组合 IC 份额」
   用，而 `base_ic`（组合平均日频截面 IC）**从不落盘**（97 份 report / 3717 行带 `base_ic` **0 行**），

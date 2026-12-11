@@ -35834,3 +35834,85 @@ p90 0.0860、**最小 3.0e-3**，其中 `|base_ic| < 0.01` 的 **6 组**、`< 0.
 **348**：派生读数里的「没测到」不许以 `0.0` 参与**聚合与排序**——置换贡献的缺值曾被写成
 「贡献全部 IC」，又在均值里被当成一条观测、在排序里被当成「零贡献」。缺值必须保持 `None`、
 聚合必须随行下发**参与样本数**、排序必须把缺值排到最后（同族 307 / 318 / 319）。
+
+## §70.269 「衰减保留」那格印的是没有分母的平均：38/95 个 run 显示 >100%，最高 254%（缺陷 OD，2026-12-12 已修）
+
+### 一、量级
+
+`§70.261`（缺陷 NV）已经把保留比算对了：`decay_retention_summary()` 同时给
+`retention_all_mean`（旧口径，全部有限比值等权）与 `retention_usable_mean`（只平均
+`decay_usable is True` 的行），两个后端消费点也都改走它。**但没人接手第三态**——
+`static/src/components/alphaagent/MlOpsPanel.vue`「训练历史 → 衰减保留」那一格修前是：
+
+`t.decay_retention != null ? (t.decay_retention * 100).toFixed(0) + '%' : '—'`
+
+即**无条件印全量均值**，并把 `n_usable / n_total` 这个分母整格丢掉。真实语料
+（`artifacts/alphaagent/stacking/*/report.json`，**97 份，95 份带 `decay_table`**）：
+
+- **38 份**页面印出 **>100%**；其中 **2 份印 `254%`**：`ml_update_blind_20261108_20261108_171954`
+  与 `ml_update_blind_holdout_20261108_20261108_173221`（76 行）；接着 164%（`20261128_102434` /
+  `20261128_115257`，74 行）、161%（3 份）、160%（4 份）、123%（2 份）、116%（5 份）、110%、109%（5 份）、
+  107%、106%、105%、100%。
+- **95/95 份的 `retention_usable_mean` 都是 `None`**（可读性读数是 §70.261 之后才落盘的）
+  ⇒ 这 38 个数字**今天一个都没有分母保护**，页面上却与「OOS IC / ICIR」同排并列。
+- `254%` 的成因 §70.261 已证：76 行里 `t3_cold_trend80_mix_illiq60`（`ic_mining = 6.56e-4`、
+  `decay_ratio = 109.83`）**一条占掉整条均值 56.8%**，剔掉它是 1.1145。
+- 修后语料 `display_caliber` 分布：`legacy_all_mean` **95** / `usable` **0** / `none` **0**。
+
+**诚实边界**：这是**展示层口径缺陷**，不是新算错的数——数字在库里的值一个没动
+（修后 95/95 仍印全量均值，因为可读读数在此之前根本不存在），变的是「这个数带不带分母、
+带不带旧口径标记」。写成「页面上的 254% 被改成 85%」是不成立的。
+
+### 二、处置
+
+- **口径判据只在产出方写一次**：`dataset.py::decay_retention_summary()` 新增
+  `display_caliber ∈ {usable, legacy_all_mean, none}`（有可读行 ⇒ `usable`；可读行 0 但有有限
+  比值 ⇒ `legacy_all_mean`；一行都算不出 ⇒ `none`）。三格判据与两个均值同源，杜绝展示层各拍一次板。
+- **后端只搬运**：`backend/stacking_service.py` 的 ops 历史行新增
+  `decay_retention_caliber` / `decay_retention_unreadable_n` / `decay_retention_not_measured_n`
+  （原有 `decay_retention` / `decay_retention_usable` / `_usable_n` / `_n` 键名与语义一律不动）。
+- **前端唯一实现**：`static/src/utils/format.js::decayRetentionText(row)` →
+  `{text, title, warn}`：
+  - `usable` ⇒ `85%（可读 70/76）`，`title` 同时给出全量均值（对账用）；
+  - `legacy_all_mean` ⇒ `254%*` + `warn=true`（红色）+ `title` 印「旧口径：全量均值 2.5449；
+    不可读 0 行，可读 0/76；另有 76 行没有可读性读数（不参与均值）；该值可能被单行的近零分母
+    放大，不能读成「保留了 N% 的 IC」」；
+  - `none` / 字段缺 ⇒ `未测`（不落 `0%`，纪律 307 同族）。
+  `MlOpsPanel.vue` 那一格改为 `decayRetention(t).text` + `:title` + `:class="{neg: …warn}"`，
+  表头加悬停说明「带 `*` 的是旧口径全量均值（含分母近零的行，>100% 不代表增强）」。
+
+### 三、验证
+
+- 回归 `tests/test_decay_retention_display.py`（**9 项**）：Python 侧三态（含
+  `decay_ratio = 0.0` 必须算**可读且为零**、`nan` 不计入）、后端下发键的结构锁
+  （不许出现口径字面量 ⇒ 判据只在 dataset 里）、**真跑 node** 对 helper 逐格对账
+  （`85%（可读 70/76）` / `254%*` + `warn` + 标题含 `0/76` / 两种 `未测` / 真 0 印 `0%（可读 3/3）`）、
+  以及「组件里不许复活 `decay_retention * 100`」。
+- 相关组（`test_stacking_decay_table` / `test_stacking_contribution_rel` /
+  `test_stacking_blend_legs` / `test_composite_ingest_comparison` / `test_stacking_veto_quantile` /
+  `test_stacking_resolution` / `test_served_blend_diag` + 本节新增）**120 项全绿**。
+- 后端实跑（只读、不加载面板）：`list_trainings()` 在 worktree 的 8 个 run 目录上 4 行带衰减表
+  ⇒ `decay_retention_caliber` 全 `legacy_all_mean`、`n_total=76` / `n_usable=0` / `n_not_measured=76`；
+  另 4 行无 `decay_table` ⇒ `None`（三态在接口里真的走通了，不是只写在 docstring 里）。
+- 语料探针 `testtmp/probe_od_decay_display.py`（只读 `artifacts/`）产出本节全部数字，
+  并同时打印「修前 / 修后各印什么」的对照表。
+
+### 四、顺带否证与未动
+
+- **否证**：`composite_factor_service` 那条读 `decay_retention_mean` 的入库路径消费的是**数值**
+  （`retention_all_mean`），不是展示口径；给它换格子会改存量入库可比性 ⇒ 不动。
+- **未动（记账）**：`MlPanel.vue::decayRows` 按 `Math.abs(b.ic_oos || 0)` 降序取前 20 ——
+  `abs()` 在这里只是**展示排序**（图表里谁先画），不参与择优判定，纪律 302 不适用；
+  但 `bestSingleIc` 取 `ic_oos` 的 **max** 再去算 `diversificationGain = blendedIc − bestSingleIc`，
+  这个「对手」是 M 个噪声估计的**极大值**（无多重比较校正），它比 `blendedIc` 与 max 同屏相减
+  更容易把「分散化收益」读成负的。改它要先定「对手该是 max 还是中位/加权」，属单独一轮。
+- **未动**：存量 95 份 report 与 `static/dist` 已构建产物不回填/不重建（页面读的是 API，
+  不用重新 build 才能生效）；`decay_ratio` 数值与 `decay_usable` 判据一行未动。
+
+### 五、纪律
+
+**349**：读数算对了不等于修完了——**第三态必须在读侧落地**：谁在页面上印这个数，谁就要负责
+选口径、印分母、标旧口径；只把「可读/不可读」写进 API 而不改展示层，等于让页面继续替库里
+拍板（同族 306 / 309）。
+**350**：三态取值的判据**只能由产出方给出**（`display_caliber`），组件只做搬运与排版；
+每个新页面对同一批数据各挑一格，就是纪律 309 在展示层的复发。
