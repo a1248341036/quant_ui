@@ -609,6 +609,7 @@ def main() -> None:
     print(f"因子枚举：{len(entries)} 个（去重后）")
     # ⓪ DT 否决过滤（docs §70.24）：按 val 侧分位数剔掉周频底部。默认关闭（不传池子即不生效）。
     # 方向依据：择优无样本外依据、否决有（底 20% OOS −6.80% vs 全池 +7.30%，p=0.0005）。
+    _veto_diag: dict | None = None  # §70.267：判定依据随 report 落盘（不生效时为 None）
     if args.veto_val_pool:
         from alphaagent.factor.stacking import veto as _veto
 
@@ -617,20 +618,30 @@ def main() -> None:
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"读取 --veto-val-pool 失败：{exc}")
             sys.exit(1)
-        _set = _veto.build_veto_set(
-            _pool,
-            keep_quantile=(_veto.VETO_KEEP_QUANTILE if args.veto_quantile is None else args.veto_quantile),
-            # "all" 在 veto 模块里用 freq=None 表达（不限频率）
-            freq=(None if args.veto_freq == "all" else
-                  (_veto.VETO_FREQ if args.veto_freq is None else args.veto_freq)),
+        _q = (_veto.VETO_KEEP_QUANTILE if args.veto_quantile is None else args.veto_quantile)
+        # "all" 在 veto 模块里用 freq=None 表达（不限频率）
+        _fq = (None if args.veto_freq == "all" else
+               (_veto.VETO_FREQ if args.veto_freq is None else args.veto_freq))
+        # 判定与判定依据一次产出（§70.267 / 缺陷 OB）：母体、切点值、并列数随判定一起出去
+        _veto_diag = _veto.veto_diagnostics(
+            _pool, keep_quantile=_q, freq=_fq
         )
+        _set = {str(r["factor"]) for r in _veto_diag["vetoed"]}
         before = len(entries)
         entries, _dropped = _veto.apply_veto(entries, _set)
         print(f"DT 否决过滤：池 {args.veto_val_pool} 剔除名 {len(_set)} 个，"
-              f"实际命中 {len(_dropped)}/{before} 个（keep_quantile="
-              f"{_veto.VETO_KEEP_QUANTILE if args.veto_quantile is None else args.veto_quantile}、"
-              f"freq={_veto.VETO_FREQ if args.veto_freq is None else args.veto_freq}）；"
+              f"实际命中 {len(_dropped)}/{before} 个（keep_quantile={_q}、freq={_fq}）；"
               f"剩余 {len(entries)} 个")
+        print(f"  判定依据：池行 {_veto_diag['n_rows']} → 同频 {_veto_diag['n_freq']}"
+              f" → 有{_veto_diag['field']}读数 {_veto_diag['n_usable']}"
+              f"（无读数跳过 {_veto_diag['n_missing']}）；切点值 "
+              f"{_veto_diag['cut_value'] if _veto_diag['cut_value'] is None else format(_veto_diag['cut_value'], '+.4f')}"
+              f"、切点并列 {_veto_diag['tie_at_cut']} 行")
+        if _veto_diag["n_missing"]:
+            print(f"  ⚠ {_veto_diag['n_missing']} 行没有可比的 {_veto_diag['field']}"
+                  f"（nan/inf/缺键，按「缺失 ≠ 差」保留、不占名次）："
+                  f"{'、'.join(_veto_diag['missing_factors'][:5])}"
+                  f"{' …' if _veto_diag['n_missing'] > 5 else ''}")
     if len(entries) < 2:
         print("因子数不足（<2），无法组合。请先挖掘入库更多因子（或核对白名单拼写）。")
         sys.exit(1)
@@ -1962,6 +1973,9 @@ def main() -> None:
             "per_frequency": split_state["per_frequency"],
             "feature_names": split_feature_names,
             "dropped": split_dropped,
+            # DT 否决判据与判定依据（§70.267 / 缺陷 OB）：缺值行数、切点值、切点并列
+            # 与名单一起落盘，否则「为什么剔了这几个」只能靠重跑
+            "veto": _veto_diag,
             # 真样本外池读数（P0-1，§70.239）：跨折拼接 ≠ 折内平均，判读用这一格
             "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, blended_label, dts,
                                          horizon_days=args.label_days),
@@ -2012,6 +2026,8 @@ def main() -> None:
             "scheme_label": SCHEME_LABELS[args.scheme],
             "feature_names": dataset.feature_names,
             "dropped": dataset.dropped,
+            # DT 否决判据与判定依据（§70.267 / 缺陷 OB），与 split 分支同键
+            "veto": _veto_diag,
             # 真样本外池读数（P0-1，§70.239）：跨折拼接 ≠ 折内平均，判读用这一格
             "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, dataset.label, dts,
                                          horizon_days=args.label_days),
