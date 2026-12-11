@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **276 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **277 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.2k 行，§1–§70.232）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.3k 行，§1–§70.233）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -667,6 +667,31 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **同一个函数里的两个分支不许对同一件事有两套渲染**——判据分叉给出相反结论，渲染分叉
   只让**一部分读者**看得见缺失。复现 `testtmp/mv6_probe_before_after.py`；
   回归 `tests/test_bench_score_unmeasured_visible.py`（**14 项**）。
+- **同一个 IC 有三份读法，其中两份把「没测到」写成 `0.0`（§70.233，缺陷 MW）**：
+  `bench/extended_metrics.py` 读 IC 是 `summ = summary or metrics` + `abs(... or 0.0)`，**不展开**
+  `metrics.cross_sectional_core`；`factor_reviewer._precheck_summary` 展开 core 且缺值给 `None`
+  （§70.217 修对的那份）；`tools/_dispatch.py` 5 处是 `core or summary`（**优先级相反**）。
+  真语料 185 run / 41,256 条评估行：缺 `ic` **1,139 条（2.76%）**，其中 **342 条只是藏在
+  `metrics.cross_sectional_core`**（海选轻筛 profile 只跑那一个 metric plugin ⇒ 顶层没有 `ic` 键），
+  真缺 797；`mean_abs_ic` 在 **151/185 个 run** 被压低，放大中位 **1.023**、最高 **1.276**
+  （最差 `4050b3b028dd` 0.0267→0.0340）；`max_abs_ic` 是滚动最大值 ⇒ 中位不变，但 245 份 run 里
+  **60 份曲线首段印 `0.0`**。「假零污染 `saturation_turn`」**实测 0/245 改变** ⇒ 只记通道、
+  不作声明（猜想也要过探针）。
+  **处置**：新模块 `alphaagent/factor/mining/eval_evidence.py`（纯 stdlib）持有唯一视图——
+  `eval_metric_view(payload)`（`summary` → 为空才 `metrics`，含 `cross_sectional_core` 就展开、
+  顶层键优先）与 `eval_metric_num(payload, key)`（`None`/`bool`/非数值串 ⇒ `None`）；
+  `_precheck_summary` 改成一行委托（删副本，纪律 258）；`extended_metrics` 五处收口
+  （IC 读侧、`curr_max_ic: float|None`、curve 缺值 `None`、`saturation_turn` 判空、
+  `_turn_stats` 只除已测份数 + `n_ic_measured`）并新增 `dynamics.ic_measured_n`；
+  前端 `MetricsPanel.vue::getMetricVal` 两支先判 `== null` 再 `Number()`（`Number(null) === 0`
+  会把 `None` 印回假零）。`_dispatch` 那 5 处**未收口**：优先级不可观测（57,489 行里
+  `summary.ic` 与 core 同时存在 **0** 条）、缺值走 `log_step` 有痕，不属假零族。
+  **行为边界 2026-12-11**：只动读侧 ⇒ §70.62 四窗基线不用重跑；存量 `mean_abs_ic` 是修前
+  假零均值、不回填 ⇒ 该列跨此不可同表。**纪律 274**：同一个量的视图只许一份实现——写在 N 处
+  就必有 N-1 处带私货（本次是 `or 0.0`，它把「藏起来了」和「没测到」一起判成零）；
+  **纪律 275**：**「藏在子块里」不是「不存在」**，缺值判定必须在展开 schema 之后做。
+  复现 `testtmp/mw1_probe_ic_reader.py` / `mw2_probe_precedence.py` / `mw3_probe_saturation.py`；
+  回归 `tests/test_eval_metric_evidence_view.py`（**16 项**）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

@@ -32175,3 +32175,105 @@ for key, spec in METRIC_SPECS.items():
   有读数栏格式逐字不变、全有读数时不出计数行、`N/27` 计数正确、`0.0` 印 `0` 且不含
   `N/A`、对比分支仍用 `N/A` 且两种版式不混排、报告尾仍是分隔线且不带 `None`）。
   相关 14 个文件共 **284 项**通过。
+
+## §70.233 同一个 IC 有三份读法，其中两份把「没测到」写成 0.0：`mean_abs_ic` 被稀释、曲线首段造假零（缺陷 MW，2026-12-11 已修）
+
+### 一、病象（真语料）
+
+`extended_metrics` 的 `dynamics` 块里那两个 IC 读数是「这个 run 越挖越准还是越挖越瞎」的唯一读数。
+把 185 个 run 的 41,256 条 `evaluate_factor` / `eval_on_train_set` 结果行逐条撞过去：
+
+- 缺 `ic` **1,139 条（2.76%）**，其中 **342 条只是「藏在子块里」**——指标落在
+  `metrics.cross_sectional_core`，顶层 `summary` 里没有；真缺 797 条；非数值 0 条。
+- 修前 `mean_abs_ic` 在 **151 / 185 个 run** 上被压低，放大倍数中位 **1.023**、最高 **1.276**；
+  跨 run 中位 **0.0096 → 0.0099**；最差的两份是 `4050b3b028dd`（503 次评估里 103 次假零）
+  **0.0267 → 0.0340**、`ef50557f0186`（409 次里 75 次）**0.0251 → 0.0308**。
+- `max_abs_ic` 是**滚动最大值**，假零只在「还没有一次真 IC」时才可能当选 ⇒ 跨 run 中位不变
+  （0.0293 → 0.0293），但 245 份 run 里 **60 份曲线的首段印 `0.0`**（修后为 `None`）。
+
+**一个猜想被自己的探针否掉**：假零进了曲线，`saturation_turn` 又复用那条曲线，所以怀疑
+「饱和判定被污染」。同批 245 个 run 各跑两遍（只换 IC 读侧），`saturation_turn` 改变的
+**0 / 245** ⇒ 这条通道在这批语料上**没有兑现**，只记「结构上有此通道」，不作任何读数声明。
+
+真正的病根是**同一个量有三份读法**（纪律 239 的又一次命中）：
+
+| 出口 | 修前读法 | 缺值语义 |
+|---|---|---|
+| `factor_reviewer._precheck_summary` | `summary` →（为空才）`metrics`，并**展开** `cross_sectional_core` | 缺值 ⇒ `None`（§70.217 已修对） |
+| `bench/extended_metrics.py` | `summ = summary or metrics`，**不展开** `cross_sectional_core` | 缺值 ⇒ `or 0.0` |
+| `tools/_dispatch.py`（5 处） | `metrics.cross_sectional_core or summary`（**core 优先，与上两行相反**） | 缺值 ⇒ `log_step(... 指标缺失 -> 跳过)` |
+
+### 二、根因
+
+缺值在**两层**产生，谁都没把它们分开：
+
+1. **层一（schema）**：海选轻筛 profile 只跑 `cross_sectional_core` 一个 metric plugin，
+   于是 `metrics = {"cross_sectional_core": {...}}`，顶层根本没有 `ic` 键。`payload.get("ic")`
+   拿到 `None` 只说明「这一层没有」，不说明「没测到」。
+2. **层二（真缺）**：那次评估确实没算出 IC（覆盖率不足、样本不够等）。
+
+`summ = summary or metrics` 把层一的 342 条一起判成「没有」；随后的 `float(...)` 失败分支用
+`or 0.0` 把层二也抹平。假零再流进三处：`mean_abs_ic` 的**分母**（含假零 ⇒ 均值被稀释）、
+曲线的**首段**（印 0.0）、`saturation_turn`（复用曲线）。
+
+顺带量清了「优先级不一致」到底值多少钱：57,489 条评估行里，`summary.ic` 与
+`metrics.cross_sectional_core.ic` **同时存在的有 0 条**（只有 summary 40,117、只有 core 342、
+两边都没有 17,030）⇒ 三份读法的**优先级差别不可观测**，把它们收口到同一个视图是纯口径统一，
+没有一个数值会因此移动。
+
+### 三、处置
+
+1. 新模块 `alphaagent/factor/mining/eval_evidence.py`（纯 stdlib，唯一真源）：
+   - `eval_metric_view(payload)`：`summary` →（为空才）`metrics`；该层含 `cross_sectional_core`
+     字典就展开进同一层、**顶层键优先**（与 §70.217 定的口径一致）；非 dict 一律 `{}`。
+   - `eval_metric_num(payload, key)`：`None` / `bool` / 非数值串 ⇒ `None`；数值与可转数字的
+     字符串 ⇒ `float`。
+2. `factor_reviewer._precheck_summary` 改成**一行委托**（`return eval_metric_view(entry)`）——
+   MG 那把尺子从此只有一份实现，不是两份对齐（纪律 258）。
+3. `extended_metrics` 的五处：
+   - IC 读侧走 `eval_metric_num`，`eval_attempts` 里的 `"ic"` 缺值留 `None`（不再 `abs(... or 0.0)`）；
+   - `curr_max_ic: float | None = None`（原 `0.0`），曲线 `max_abs_ic` 在「一次都没测到」时给 `None`；
+   - `saturation_turn` 的窗口判空（`None` 参与比较会直接抛 `TypeError`）；
+   - `_turn_stats` 只对**已有 IC** 的那几份求均值，并输出母体 `n_ic_measured`；
+   - `dynamics.ic_measured_n = {"eval_attempts": …, "ic_measured": …}`（纪律 251：率必须有母体）。
+4. 前端 `static/src/components/alphaagent/MetricsPanel.vue::getMetricVal` 的
+   `early_mean_abs_ic` / `late_mean_abs_ic` 两支改为**先判 `== null` 再 `Number()`**——
+   `Number(null) === 0` 会把刚变成 `None` 的读数重新印成假零（纪律 264：改完写侧必须清点读侧兄弟）。
+5. `rank_ic` 在 `eval_attempts` 里没有消费者（只透传、不入盘），按同一规则留 `None`，不额外处理。
+
+### 四、行为边界（2026-12-11）
+
+- **只动读侧**（报表层 + 前端渲染）：写侧 `evaluate_factor` 的返回结构、引擎、净值链、阈值
+  一字未改 ⇒ §70.62 四窗基线不用重跑。
+- 存量 `report.json` / `scorecard.json` 里的 `mean_abs_ic` 是**修前算出来的假零均值**，
+  **不回填**（回算需要逐 run 轨迹，成本高于价值）⇒ `mean_abs_ic` 列跨此不可同表；
+  `n_ic_measured` / `ic_measured_n` 只出现在新 run 与活算路径里。
+- `tools/_dispatch.py` 的那 5 处 `core or summary` **本轮未收口**：优先级不可观测（0/57,489），
+  且它缺值时走 `log_step("... 指标缺失 -> 跳过")` 有痕、不会造假读数，不属「假零」族；
+  记为后续可选清理，不改任何读数。
+- 「曲线首段 `0.0` → `None`」会让 `bench`/面板里前几个点的折线从「贴地」变成「断开」——
+  这是正确的，那一段确实没测过。
+
+### 五、纪律
+
+- **纪律 274**：**同一个量的「视图」只许有一份实现**——`summary` / `metrics` /
+  `cross_sectional_core` 的展开与优先级是一份规则，写在 N 处就必然有 N-1 处带私货
+  （本次那份私货是 `or 0.0`，它把「藏起来了」与「没测到」一起判成零）。收敛动作是**删副本、
+  留一行委托**，并在回归里锁「两个出口恒等」（纪律 269）。
+- **纪律 275**：**「藏在子块里」不是「不存在」，缺值判定必须在展开 schema 之后做**——
+  读一个键之前先问「这个量在 schema 的哪一层、它有几种落法」；`payload.get(k) is None`
+  回答的是「这一层有没有」，不是「测没测到」。同族但方向相反的错是 `or 0.0`：
+  它把「没测到」翻译成「测出来是 0」（纪律 243 的读侧直译）。
+  附一条方法纪律：**猜想也要过探针**——「假零污染饱和判定」看着天经地义，
+  实测 0/245 才让它停在记录里、没被写进结论。
+
+### 六、复现与回归
+
+- 探针：`testtmp/mw1_probe_ic_reader.py`（逐 run 逐行的修前/修后 `mean_abs_ic`、`max_abs_ic`）、
+  `testtmp/mw2_probe_precedence.py`（`summary` 与 `cross_sectional_core` 是否同时存在）、
+  `testtmp/mw3_probe_saturation.py`（替换 IC 读侧跑两遍，比 `saturation_turn`）。
+- 回归：`tests/test_eval_metric_evidence_view.py`（**16 项**：视图的四种形状与顶层优先、
+  `eval_metric_num` 对 `None`/`bool`/非数值串、`_precheck_summary` 与视图恒等、
+  藏在 core 的 IC 被读出、真缺时 `max_abs_ic`/`mean_abs_ic` 是 `None` 而非 0、
+  混合样本的均值只除已测份数且母体正确、`saturation_turn` 不抛、负 IC 仍取绝对值）。
+  相关 4 个文件共 **57 项**通过。
