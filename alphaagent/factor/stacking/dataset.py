@@ -693,6 +693,65 @@ def daily_spearman_ic(
     return daily_spearman_ic_np(pred, label, dates)
 
 
+def ic_significance(ic: pd.Series, *, horizon_days: int = 1) -> dict:
+    """日频截面 IC 序列的显著性读数（§70.244 / 缺陷 NH，唯一实现）。
+
+    **为什么不能只用 `mean/std/√n_days`**：`label_days` 日前向标签让相邻交易日的 IC
+    共享同一段未来收益（h=5 时实测 lag1 自相关 **+0.827**、lag2 +0.590、lag3 +0.303），
+    日频 IC 序列因此强正自相关；把每个交易日当一个独立观测（iid 标准误）等于把有效
+    样本数算成 `n_days`，z 被系统性放大——同一批分数实测 **h=5：8.77 → 4.85**、
+    **h=10：7.59 → 3.01**，而 h=1 只有 1.23 倍（自相关几乎全来自标签重叠）。
+
+    口径：
+    - ``z``：Bartlett / Newey-West 标准误（``lags = horizon_days - 1``，下界 1），
+      **判读用这个**；
+    - ``z_iid``：旧写法 `mean/std·√n_days`，只留作与 §70.239 及历史 run 对账；
+    - ``n_eff_overlap``：``n_days / horizon_days``，是**重叠上界**、不是加权后的样本量，
+      与 `overlap_sample_weights` 的 `n_eff_kish` 不同名不可混读（§70.240）。
+    """
+    x = pd.Series(ic, dtype="float64").dropna().to_numpy()
+    n = int(x.size)
+    empty = {
+        "ic_mean": None, "ic_std": None, "ic_ir": None, "n_days": n,
+        "n_eff_overlap": None, "z": None, "z_iid": None, "z_lags": None,
+        "z_method": None, "autocorr_lag1": None, "variance_inflation": None,
+    }
+    if n < 2:
+        return empty
+    mean = float(x.mean())
+    sd = float(x.std(ddof=1))
+    lags = max(1, int(horizon_days) - 1)
+    if not np.isfinite(sd) or sd <= 1e-12:
+        return {**empty, "ic_mean": mean}
+    dev = x - mean
+    # ddof=1：与历史 `mean/std·√n` 的 z_iid 逐位对齐（对账要求），HAC 侧同比例缩放
+    var_iid = float(dev @ dev) / (n - 1)
+    var_hac = var_iid
+    for lag in range(1, min(lags, n - 1) + 1):
+        w = 1.0 - lag / (lags + 1.0)
+        var_hac += 2.0 * w * float(dev[lag:] @ dev[:-lag]) / (n - 1)
+    var_hac = max(var_hac, 0.0)
+    se_iid = float(np.sqrt(var_iid / n))
+    se_hac = float(np.sqrt(var_hac / n))
+    ac1 = None
+    if n >= 3:
+        ac1 = float(np.corrcoef(dev[1:], dev[:-1])[0, 1])
+        ac1 = None if not np.isfinite(ac1) else ac1
+    return {
+        "ic_mean": mean,
+        "ic_std": sd,
+        "ic_ir": mean / sd,
+        "n_days": n,
+        "n_eff_overlap": n / max(1, int(horizon_days)),
+        "z": (mean / se_hac) if se_hac > 0 else None,
+        "z_iid": (mean / se_iid) if se_iid > 0 else None,
+        "z_lags": lags,
+        "z_method": f"hac_bartlett(lags={lags})",
+        "autocorr_lag1": ac1,
+        "variance_inflation": (se_hac / se_iid) ** 2 if se_iid > 0 else None,
+    }
+
+
 def _entry_group(entry: FactorEntry) -> str:
     """因子主组（延迟导入，避免 dataset ↔ groups 循环依赖）。"""
     from .groups import derive_group

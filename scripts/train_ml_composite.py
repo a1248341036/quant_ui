@@ -50,6 +50,7 @@ from alphaagent.factor.stacking import (  # noqa: E402
     daily_spearman_ic,
     decay_table,
     fit_predict_walkforward,
+    ic_significance,
     overlap_sample_weights,
     sample_weight_summary,
     walk_forward_splits,
@@ -1306,7 +1307,8 @@ def main() -> None:
             blend_weight=args.blend_weight, blend_label_days=args.label_days,
         )
         fused_label = forward_return_label(panel, args.label_days)
-        fused_ic = _blended_oos_ic(stacked, fused_label, dts, first_oos)
+        fused_ic = _blended_oos_ic(stacked, fused_label, dts, first_oos,
+                                   horizon_days=args.label_days)
         if fused_ic:
             print(f"融合后统一节拍（{args.label_days}d）OOS（未平滑预览，平滑后以 report.oos_ic_blended 为准）："
                   f"IC={_fmt(fused_ic['ic_mean'])} ICIR={_fmt(fused_ic['ic_ir'])} "
@@ -1925,7 +1927,8 @@ def main() -> None:
             "feature_names": split_feature_names,
             "dropped": split_dropped,
             # 真样本外池读数（P0-1，§70.239）：跨折拼接 ≠ 折内平均，判读用这一格
-            "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, blended_label, dts),
+            "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, blended_label, dts,
+                                         horizon_days=args.label_days),
             # 训练样本权重口径（P0-4，§70.240）：mode=none 时旧行为（逐位不变）；
             # uniqueness 时同时给出 Kish 等效样本量，提醒行数 ≠ 独立观测数
             "sample_weights": sample_weight_meta,
@@ -1943,7 +1946,8 @@ def main() -> None:
             # 多重比较校正（§70.26）：E[max SR] / PSR / DSR / MinTRL。只在传
             # `--dsr-trials` 时有值，同样不参与 passed。
             "judgement_significance": gate_significance,
-            "oos_ic_blended": _blended_oos_ic(stacked, blended_label, dts, first_oos),
+            "oos_ic_blended": _blended_oos_ic(stacked, blended_label, dts, first_oos,
+                                              horizon_days=args.label_days),
             "scheme_compare": None,
             "multi_path": None,
             "screening": screening_summary,
@@ -1971,7 +1975,8 @@ def main() -> None:
             "feature_names": dataset.feature_names,
             "dropped": dataset.dropped,
             # 真样本外池读数（P0-1，§70.239）：跨折拼接 ≠ 折内平均，判读用这一格
-            "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, dataset.label, dts),
+            "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, dataset.label, dts,
+                                         horizon_days=args.label_days),
             # 训练样本权重口径（P0-4，§70.240）：mode=none 时旧行为（逐位不变）
             "sample_weights": sample_weight_meta,
             # 超参敏感性表 + 同源 PBO（P0-5，§70.241）：None = 没跑（不是「跑了没差异」）
@@ -1984,7 +1989,8 @@ def main() -> None:
             "gate": gate_result,
             "judgement_resolution": gate_resolution,
             "judgement_significance": gate_significance,
-            "oos_ic_blended": _blended_oos_ic(stacked, dataset.label, dts, first_oos),
+            "oos_ic_blended": _blended_oos_ic(stacked, dataset.label, dts, first_oos,
+                                              horizon_days=args.label_days),
             "scheme_compare": scheme_compare,
             "multi_path": multi_path,
             "screening": screening_summary,
@@ -2461,38 +2467,62 @@ def write_pred_parquet(values: np.ndarray, panel: pd.DataFrame, path: Path) -> N
     long.to_parquet(path, index=False)
 
 
-def _blended_oos_ic(stacked: np.ndarray, label: np.ndarray, dts, first_oos) -> dict | None:
+def _warn_z_straddle(sig: dict, horizon_days: int) -> None:
+    """两个 z 跨过 |z|=2 时打可见告警（缺陷 NH，§70.244）。
+
+    只有「旧口径过线、新口径不过线」或反向这种**判断会翻面**的情形才值得印，
+    免得每个 run 都多一行噪声。
+    """
+    z, z_iid = sig.get("z"), sig.get("z_iid")
+    if z is None or z_iid is None:
+        return
+    if (abs(z_iid) >= 2.0) != (abs(z) >= 2.0):
+        print(f"⚠ IC 显著性口径分歧：iid z={z_iid:+.2f} vs 重叠感知 z={z:+.2f}"
+              f"（label_days={horizon_days}，VIF={sig.get('variance_inflation') or 0:.2f}）"
+              f"——判读用后者，前者只作对账")
+
+
+def _blended_oos_ic(
+    stacked: np.ndarray, label: np.ndarray, dts, first_oos, *, horizon_days: int = 1,
+) -> dict | None:
     mask = (pd.Series(dts) >= pd.Timestamp(first_oos)) & np.isfinite(stacked) & np.isfinite(label)
     if mask.sum() < 100:
         return None
     ic = daily_spearman_ic(stacked[mask.to_numpy()], label[mask.to_numpy()], dts[mask.to_numpy()])
     if not len(ic):
         return None
-    return {"ic_mean": float(ic.mean()), "ic_ir": float(ic.mean() / ic.std()) if ic.std() > 1e-12 else None,
-            "n_days": int(len(ic))}
+    sig = ic_significance(ic, horizon_days=horizon_days)
+    _warn_z_straddle(sig, horizon_days)
+    return {
+        "ic_mean": sig["ic_mean"],
+        "ic_ir": sig["ic_ir"],
+        "n_days": sig["n_days"],
+        # 显著性口径（缺陷 NH，§70.244）：`z` 是重叠感知的 HAC 读数，`z_iid` 只作历史对账
+        "z": sig["z"],
+        "z_iid": sig["z_iid"],
+        "z_lags": sig["z_lags"],
+        "z_method": sig["z_method"],
+        "n_eff_overlap": sig["n_eff_overlap"],
+        "autocorr_lag1": sig["autocorr_lag1"],
+        "variance_inflation": sig["variance_inflation"],
+    }
 
 
-def _pool_ic(values: np.ndarray, label: np.ndarray, dts, mask: np.ndarray) -> dict | None:
-    """一段掩码内按日算截面 Spearman IC，返回 {ic_mean, ic_ir, n_days, z}。"""
+def _pool_ic(values: np.ndarray, label: np.ndarray, dts, mask: np.ndarray,
+             *, horizon_days: int = 1) -> dict | None:
+    """一段掩码内按日算截面 Spearman IC，返回 {ic_mean, ic_ir, n_days, z, ...}。"""
     m = mask & np.isfinite(label)
     if m.sum() < 100:
         return None
     ic = daily_spearman_ic(values[m], label[m], dts[m])
-    if not len(ic) or ic.std() < 1e-12:
-        return {"ic_mean": float(ic.mean()) if len(ic) else None, "ic_ir": None,
-                "n_days": int(len(ic)), "z": None}
-    n = int(len(ic))
-    return {
-        "ic_mean": float(ic.mean()),
-        "ic_ir": float(ic.mean() / ic.std()),
-        "n_days": n,
-        "z": float(ic.mean() / ic.std() * np.sqrt(n)),
-    }
+    if not len(ic):
+        return None
+    return ic_significance(ic, horizon_days=horizon_days)
 
 
 def oos_pool_summary(
     pool: pd.DataFrame | None, mask: np.ndarray | None, values: np.ndarray,
-    label: np.ndarray, dts,
+    label: np.ndarray, dts, *, horizon_days: int = 1,
 ) -> dict | None:
     """真样本外池的读数（差距盘点 P0-1，docs §70.239）。
 
@@ -2508,13 +2538,13 @@ def oos_pool_summary(
         return None
     dates = pd.DatetimeIndex(pool["date"])
     span_years = float((dates.max() - dates.min()).days / 365.25)
-    pooled = _pool_ic(values, label, dts, mask)
+    pooled = _pool_ic(values, label, dts, mask, horizon_days=horizon_days)
 
     fold_rows: list[dict] = []
     for fid, grp in pool.groupby("fold_id", sort=True):
         fmask = np.zeros(len(values), dtype=bool)
         fmask[grp["row_pos"].to_numpy()] = True  # 用原始面板行号，不是重排后的 0..n
-        fread = _pool_ic(values, label, dts, fmask)
+        fread = _pool_ic(values, label, dts, fmask, horizon_days=horizon_days)
         fold_rows.append({
             "fold_id": int(fid),
             "oos_start": str(pd.Timestamp(grp["date"].min()).date()),

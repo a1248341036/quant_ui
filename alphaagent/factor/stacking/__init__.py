@@ -17,6 +17,7 @@ from .dataset import (
     daily_spearman_ic,
     decay_table,
     forward_return_label,
+    ic_significance,
     materialize_entries,
     transform_factor_values,
 )
@@ -74,6 +75,7 @@ __all__ = [
     "collect_factor_entries",
     "daily_spearman_ic",
     "decay_table",
+    "ic_significance",
     "forward_return_label",
     "materialize_entries",
     "transform_factor_values",
