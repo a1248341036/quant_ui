@@ -79,9 +79,10 @@
 
         <!-- ── 最新名单 ── -->
         <div class="card sub">
-          <h4>最新主板名单 <span class="muted">（{{ ops.watchlist?.score_date }} · 池 {{ ops.watchlist?.pool_size }} 只 · top10 一手合计 {{ fmt(ops.watchlist?.total_lot_amount) }} 元）</span></h4>
+          <h4>最新主板名单 <span class="muted">（{{ ops.watchlist?.score_date }} · 池 {{ ops.watchlist?.pool_size }} 只 · {{ lotHeadline.text }}）</span></h4>
+          <p v-if="ops.watchlist?.price_note" class="muted" style="margin:2px 0 0">{{ ops.watchlist.price_note }}</p>
           <table v-if="ops.watchlist?.items?.length">
-            <thead><tr><th>#</th><th>代码</th><th>分数</th><th>收盘</th><th>一手金额</th><th>≤700元/手</th></tr></thead>
+            <thead><tr><th>#</th><th>代码</th><th>分数</th><th>收盘</th><th>一手金额</th><th>≤{{ ops.watchlist?.lot_budget ?? '?' }}元/手</th></tr></thead>
             <tbody>
               <tr v-for="it in ops.watchlist.items" :key="it.code">
                 <td>{{ it.rank }}</td>
@@ -89,11 +90,12 @@
                 <td>{{ it.score.toFixed(4) }}</td>
                 <td>{{ it.close ?? '—' }}</td>
                 <td>{{ it.lot_amount ?? '—' }}</td>
-                <td><span :class="it.affordable_700 ? 'badge ok' : 'badge bad'">{{ it.affordable_700 ? '✓' : '✗' }}</span></td>
+                <td><span :class="affordableCell(it).cls" :title="affordableCell(it).title">{{ affordableCell(it).text }}</span></td>
               </tr>
             </tbody>
           </table>
           <p v-else class="muted">暂无可出名单</p>
+          <p v-if="lotHeadline.warn" class="warn-text" style="margin-top:4px">{{ lotHeadline.title }}</p>
           <p class="muted" style="margin-top:6px">执行：周一开盘按序每只一手；无创业板/科创板权限，本表仅含沪深主板。</p>
         </div>
 
@@ -156,6 +158,7 @@
 import { api } from '../../utils/api.js'
 import {
   decayRetentionText, gateCell as gateCellOf, trainHorizonMixNote, trainHorizonText,
+  affordableLotCell, watchlistLotText,
 } from '../../utils/format.js'
 
 export default {
@@ -167,6 +170,10 @@ export default {
     /** 表里混了几种持有周期的提示（缺陷 OI / §70.274；纪律 357 的读侧落地）。 */
     horizonMix() {
       return trainHorizonMixNote(this.ops?.trainings || [])
+    },
+    /** 「最新名单」头部那句话走唯一实现（缺陷 OL / §70.276：合计必须带分母）。 */
+    lotHeadline() {
+      return watchlistLotText(this.ops?.watchlist || {})
     },
   },
   mounted() { this.load() },
@@ -199,6 +206,10 @@ export default {
     /** 「Gate」那一格走唯一实现（未测 ≠ 未过）。 */
     gateCell(row) {
       return gateCellOf(row)
+    },
+    /** 「≤预算元/手」那一格走唯一实现（缺陷 OL / §70.276：没价 ≠ 买不起）。 */
+    affordableCell(it) {
+      return affordableLotCell(it, this.ops?.watchlist?.lot_budget)
     },
   },
 }

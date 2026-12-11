@@ -715,6 +715,80 @@ export function gateCell(row) {
   };
 }
 
+/**
+ * 「最新名单」头部那句话：一手合计 + **分母**（缺陷 OL / §70.276）。
+ *
+ * 修前后端是 `fillna(0).sum()`，页面上 `{{ fmt(total_lot_amount) }} 元` 于是把
+ * 「10 只全都没有收盘价」印成「一手合计 0 元」（缺价 ≠ 免费），部分缺价时则静默少算。
+ * 现在唯一实现读三样：合计、有价只数、总数；一只都没价 ⇒ 印「未测」而不是 0。
+ *
+ * @returns {{ text: string, state: 'full'|'partial'|'none', warn: boolean, title: string }}
+ */
+export function watchlistLotText(w) {
+  const o = w || {};
+  const total = o.total_lot_amount;
+  const priced = o.lot_amount_priced;
+  const n = Array.isArray(o.items) ? o.items.length : null;
+  const priceDate = o.price_date || null;
+  const dateNote = priceDate && o.score_date && priceDate !== o.score_date
+    ? `价格取 ${priceDate}`
+    : '价格与分数同日';
+  if (typeof total !== 'number' || !Number.isFinite(total)) {
+    return {
+      text: '一手合计 未测',
+      state: 'none',
+      warn: true,
+      title: '一只都没有可用的收盘价 ⇒ 既算不出合计，也不知道要多少钱'
+        + '（缺价 ≠ 0 元，修前这里印的是「0 元」）',
+    };
+  }
+  const money = total.toLocaleString('zh-CN', { maximumFractionDigits: 0 });
+  if (typeof priced === 'number' && typeof n === 'number' && priced < n) {
+    return {
+      text: `一手合计 ${money} 元（只含 ${priced}/${n} 只有价的）`,
+      state: 'partial',
+      warn: true,
+      title: `${n - priced} 只没有收盘价，它们的一手金额没有计入合计`
+        + ` ⇒ 真实总额比这个数大；${dateNote}`,
+    };
+  }
+  return {
+    text: `一手合计 ${money} 元`,
+    state: 'full',
+    warn: false,
+    title: `${typeof n === 'number' ? n : '?'} 只全部有价；${dateNote}`,
+  };
+}
+
+/**
+ * 「≤预算元/手」那一格的三态（缺陷 OL 的第三病 / §70.276）。
+ *
+ * 修前 `it.affordable_700 ? '✓' : '✗'`：后端把 NaN 价算成 `False`，页面于是把
+ * 「不知道价」印成「买不起一手」。三态：`true` ✓ / `false` ✗ / `null` 未测（不标红）。
+ *
+ * @returns {{ text: string, state: 'ok'|'bad'|'unknown', cls: string, title: string }}
+ */
+export function affordableLotCell(it, budget) {
+  const v = (it || {}).affordable_lot;
+  const b = typeof budget === 'number' ? budget : null;
+  if (v === true) {
+    return {
+      text: '✓', state: 'ok', cls: 'badge ok',
+      title: b === null ? '一手金额不超过预算' : `一手金额 ≤ ${b} 元`,
+    };
+  }
+  if (v === false) {
+    return {
+      text: '✗', state: 'bad', cls: 'badge bad',
+      title: b === null ? '一手金额超过预算' : `一手金额 > ${b} 元`,
+    };
+  }
+  return {
+    text: '未测', state: 'unknown', cls: 'badge warn',
+    title: '这只没有收盘价 ⇒ 是「不知道一手多少钱」，不是「买不起」',
+  };
+}
+
 export function sortCompare(x, y, dir) {
   const nx = numOrNull(x), ny = numOrNull(y);
   if (nx !== null && ny !== null) return (nx - ny) * dir;

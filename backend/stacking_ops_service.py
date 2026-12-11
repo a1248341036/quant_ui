@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import Any
 
 import pandas as pd
@@ -57,6 +58,21 @@ PRED_SOURCE_CODE_TRIES = 2          # 最多读几份 code 列（读一份 2~4s�
 # 低价过滤判定的价格覆盖率下限：低于此不下「已启用/未启用」的结论（只给有价子集的读数）。
 # 修前 `(low <= 10).all()` 无声地在有价子集上算，而分母印的是 pred 侧只数。
 PRED_PRICE_MIN_COVERAGE = 0.99
+
+# ── 最新名单的价格口径（改这些数 = 改口径）──────────────────────────────────
+# 缺陷 OL / docs §70.276。修前三病叠加：
+# ①`load_panel_from_cne(start=last, end=last)` 只求「pred 最新那一天」的截面，面板数据
+#   只要比 pred 晚一天就整份取空（真实语料：pred 最新分 2026-11-27，面板数据止于
+#   2026-11-25 ⇒ `xs(last)` 抛 KeyError ⇒ 名单 10 只全部无价）；
+# ②`total_lot_amount = top["lot_amount"].fillna(0).sum()`：取不到价**读成 0 元**，
+#   页面于是印「top10 一手合计 0 元」（缺价 ≠ 免费）；部分缺价时是静默少算、且不给分母；
+# ③`affordable_700` 走 `bool(pd.notna(c) and c*100 <= 700)` ⇒ NaN 一律 **False**，
+#   「不知道价」被印成「买不起一手」；而 700 元这个预算写在判定里，配置中心没有它、
+#   读数也不带它 ⇒ 页面上的「✗」既无价格也无预算可复核。
+# 处置：价格窗口向前留 20 个日历天并取「≤ score_date 的最后一个交易日」，实际用的那一天
+# 随读数下发（纪律 364）；合计只加有价那几只并带 `priced/unknown` 分母（纪律 365）；
+# 「买不起」改成三态（`None` = 没价），预算唯一真源 `core.trading_config`（纪律 366）。
+WATCHLIST_PRICE_LOOKBACK_DAYS = 20
 
 # 扫描结果缓存：键是「pred 文件版本 + scores 文件清单版本」，值是一次实测的判定结果。
 # 一次全量实测约 3~5 秒（date 列 1.8s + code 列 1.3~3.7s），页面刷新不该每次付这个钱。
@@ -337,6 +353,81 @@ def _score_overview(score_df: pd.DataFrame) -> dict[str, Any]:
     return out
 
 
+def _watchlist_lot_budget() -> float | None:
+    """一手预算（元）：唯一真源 `core.trading_config.WATCHLIST_LOT_BUDGET_YUAN`。
+
+    读不到 / 非有限 / ≤0 一律返回 `None`——预算不可用时**不许**给出「买得起/买不起」的
+    结论（修前那个 700 是硬编码在判定表达式里的魔法数，页面与后端都说不出它从哪来）。
+    """
+    from core import trading_config as tc
+
+    try:
+        v = float(getattr(tc, "WATCHLIST_LOT_BUDGET_YUAN"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0.0 else None
+
+
+def _price_day(panel: pd.DataFrame | None, day) -> tuple[pd.DataFrame | None, pd.Timestamp | None]:
+    """面板里「不晚于 day 的最后一个交易日」的截面，外加实际用的那一天。
+
+    1 天窗口在面板滞后时必然取空（缺陷 OL），所以取「≤ score_date 的最大交易日」而不是
+    硬求那一天；用了哪一天必须回传，否则「收盘价 6.23」在页面上没有日期主语（纪律 364）。
+    """
+    if panel is None or len(panel) == 0:
+        return None, None
+    dts = panel.index.get_level_values("datetime")
+    avail = dts[dts <= pd.Timestamp(day)]
+    if len(avail) == 0:
+        return None, None
+    price_day = pd.Timestamp(avail.max())
+    pday = panel.xs(price_day, level="datetime").copy()
+    pday.index = [_norm6(c) for c in pday.index]
+    pday = pday[~pday.index.duplicated()]
+    return pday, price_day
+
+
+def _lot_block(
+    top: pd.DataFrame,
+    close_map: pd.Series,
+    lot_size: int,
+    budget: float | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """一手金额 / 可负担 / 合计分母（唯一实现，缺陷 OL / docs §70.276）。
+
+    缺价是第三态，**不是 0 元、也不是「买不起」**：`lot_amount` 与 `affordable_lot` 取
+    `None`，合计只加有价那几只，并把 `lot_amount_priced` / `lot_amount_unknown` /
+    `close_coverage` 一起下发。修前 `fillna(0).sum()` 让「10 只全无价」印成
+    「一手合计 0 元」、让部分缺价静默少算，两者都看不出少了多少（纪律 365）。
+    """
+    closes = top["code"].map(close_map)
+    lots = (closes * float(lot_size)).round(0)
+    n_total = int(len(top))
+    priced = int(lots.notna().sum())
+    if budget is None:
+        affordable = [None] * n_total
+    else:
+        affordable = [None if not pd.notna(v) else bool(v <= budget) for v in lots]
+    rows = [{
+        "rank": i + 1,
+        "code": str(r["code"]),
+        "score": round(float(r["score"]), 5),
+        "close": None if not pd.notna(c) else round(float(c), 3),
+        "lot_amount": None if not pd.notna(v) else float(v),
+        "affordable_lot": affordable[i],
+    } for i, (r, c, v) in enumerate(zip((row for _, row in top.iterrows()), closes, lots))]
+    agg = {
+        # 一只都没价时给 `None`：0 元是「免费」，缺价不是（纪律 348 的读侧版）
+        "total_lot_amount": None if priced == 0 else float(lots.dropna().sum()),
+        "lot_amount_priced": priced,
+        "lot_amount_unknown": n_total - priced,
+        "close_coverage": None if n_total == 0 else priced / n_total,
+        "lot_size": int(lot_size),
+        "lot_budget": None if budget is None else float(budget),
+    }
+    return rows, agg
+
+
 def _latest_watchlist(score_df: pd.DataFrame, top_n: int = 10) -> dict[str, Any]:
     """最新分数日的 top N 名单（可执行视角：可买集合 / 价格 / 一手金额）。
 
@@ -359,20 +450,32 @@ def _latest_watchlist(score_df: pd.DataFrame, top_n: int = 10) -> dict[str, Any]
     # 排序在掩码之前，但两者都只是筛/排，互不影响；先排序可让掩码后仍按分数降序
     snap = snap.sort_values(ascending=False)
 
+    lot_size = int(getattr(tc, "LOT_SIZE", 100) or 100)
+    budget = _watchlist_lot_budget()
+    lookback = pd.Timestamp(last) - pd.Timedelta(days=WATCHLIST_PRICE_LOOKBACK_DAYS)
+
     close_map: pd.Series = pd.Series(dtype=float)
+    snap_panel = None
+    price_date: pd.Timestamp | None = None
+    load_error: str | None = None
     try:
         from alphaagent.data.adapters.cnequity import load_panel_from_cne
 
-        p = load_panel_from_cne(start=str(last.date()), end=str(last.date()),
-                                include_fundamentals=False)
-        pday = p.xs(last, level="datetime")
-        pday = pday.copy()
-        pday.index = [_norm6(c) for c in pday.index]
-        pday = pday[~pday.index.duplicated()]
-        close_map = pd.Series(pday["close"].to_numpy(float), index=pday.index)
-        snap_panel = pday
-    except Exception:  # noqa: BLE001
-        snap_panel = None
+        # 窗口向前留 WATCHLIST_PRICE_LOOKBACK_DAYS 天：面板数据常常比 pred 最新分晚 1~3 天
+        # （真实语料 pred 2026-11-27 / 面板 2026-11-25），只求 `last` 那一天必空（缺陷 OL）。
+        # keep_columns 只物化要用的两列（内存红线），并把 is_st 显式带上——
+        # 掩码的 ST 判定读的就是它，缺了会静默退回「不剔 ST」。
+        p = load_panel_from_cne(
+            start=lookback.strftime("%Y-%m-%d"),
+            end=pd.Timestamp(last).strftime("%Y-%m-%d"),
+            include_fundamentals=False,
+            keep_columns=("close", "is_st"),
+        )
+        snap_panel, price_date = _price_day(p, last)
+        if snap_panel is not None:
+            close_map = pd.Series(snap_panel["close"].to_numpy(float), index=snap_panel.index)
+    except Exception as exc:  # noqa: BLE001
+        load_error = f"{type(exc).__name__}: {exc}"
 
     masked, caliber = signal_universe_mask(
         snap, snap_panel,
@@ -381,34 +484,39 @@ def _latest_watchlist(score_df: pd.DataFrame, top_n: int = 10) -> dict[str, Any]
         price_ceiling=0.0,
     )
     pool_size = int(len(masked))
-    # 价格/一手金额是这份名单的执行含义所在：取不到就说出来，别让它静默变成 null
-    if snap_panel is None:
-        caliber["not_delivered"].append("close（面板加载失败：价格与一手金额缺）")
-    elif close_map.empty:
-        caliber["not_delivered"].append(
-            f"close（面板无 {last.date().isoformat()} 的收盘价：价格与一手金额缺）")
     top = masked.head(top_n).rename("score").to_frame()
     top.index.name = "code"
     top = top.reset_index()
-    top["close"] = top["code"].map(close_map)
-    top["lot_amount"] = (top["close"] * 100).round(0)
-    top["affordable_700"] = top["close"].apply(
-        lambda c: bool(pd.notna(c) and c * 100 <= 700)
-    )
-    rows = [{
-        "rank": i + 1,
-        "code": str(r["code"]),
-        "score": round(float(r["score"]), 5),
-        "close": None if pd.isna(r.get("close")) else round(float(r["close"]), 3),
-        "lot_amount": None if pd.isna(r.get("lot_amount")) else float(r["lot_amount"]),
-        "affordable_700": bool(r["affordable_700"]),
-    } for i, (_, r) in enumerate(top.iterrows())]
+    rows, agg = _lot_block(top, close_map, lot_size, budget)
+
+    # 价格/一手金额是这份名单的执行含义所在：取不到就说出来（纪律 79/366），
+    # 并把「用的是哪一天的价格」写在读数上——缺日期主语的收盘价无法复核（纪律 364）。
+    if load_error is not None:
+        caliber["not_delivered"].append(f"close（面板加载失败：{load_error}）")
+    elif snap_panel is None:
+        caliber["not_delivered"].append(
+            f"close（面板在 {lookback.date().isoformat()}~"
+            f"{pd.Timestamp(last).date().isoformat()} 内没有数据：价格与一手金额缺）")
+    elif agg["lot_amount_unknown"]:
+        caliber["not_delivered"].append(
+            f"close（{agg['lot_amount_priced']}/{len(rows)} 只有收盘价："
+            f"其余 {agg['lot_amount_unknown']} 只的一手金额与可负担判定缺）")
+    if budget is None:
+        caliber["not_delivered"].append(
+            "lot_budget（core.trading_config.WATCHLIST_LOT_BUDGET_YUAN 读不出 ⇒ "
+            "不判「买不起一手」）")
+    price_note = None
+    if price_date is not None and price_date.normalize() != pd.Timestamp(last).normalize():
+        price_note = (f"收盘价取 {price_date.date().isoformat()}"
+                      f"（不晚于分数日 {pd.Timestamp(last).date().isoformat()} 的最后一个交易日）")
     return {
         "exists": True,
-        "score_date": last.date().isoformat(),
+        "score_date": pd.Timestamp(last).date().isoformat(),
+        "price_date": None if price_date is None else price_date.date().isoformat(),
+        "price_note": price_note,
         "pool_size": pool_size,
         "items": rows,
-        "total_lot_amount": float(top["lot_amount"].fillna(0).sum()),
+        **agg,
         # 缺陷 KO：可买集合的口径随读数返回（纪律 79），否则「名次」无法复核
         "caliber": caliber,
     }

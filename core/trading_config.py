@@ -165,6 +165,16 @@ GATE_BOARD: str = "main"
 # 引擎 `BacktestConfig.price_ceiling` 默认仍是 0.0（双口径故意，同 FB/FC/GG）。
 GATE_PRICE_CEILING: float = 10.0
 
+# ── 运营总览「最新名单」的一手预算（元）────────────────────────────────────
+# 含义：名单上「≤X 元/手」那一列拿什么预算去比。单位元，按整手（`LOT_SIZE` 股）计。
+# 为什么是 700：这是散户 10 万口径里「一只票一手不超过总资金 0.7%」的经验线，
+#   实际操作者是拿它做「10 只各一手能不能都买得起」的粗筛，不是资产配置比例。
+# 调大 → 更多名字显示 ✓（判「买得起」变宽松）；调小 → 名单里更多 ✗。
+# 影响范围：只有 `backend/stacking_ops_service._latest_watchlist` 的展示列，
+#   **不进回测、不进选股、不进任何交付门槛**（不是 `GATE_PRICE_CEILING` 那种产品口径）。
+# 读不出/非有限/≤0 时该列一律「未测」，不判「买不起」（缺陷 OL，docs §70.276）。
+WATCHLIST_LOT_BUDGET_YUAN: float = 700.0
+
 # ── ETF / 基金覆盖（当用户未显式指定时）──
 ETF_BUY_COST: float = 0.0003       # ETF 买入费率（万3）
 ETF_SELL_COST: float = 0.0003      # ETF 卖出费率（万3）
