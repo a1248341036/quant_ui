@@ -36,15 +36,40 @@
           <p v-if="ops.score?.error" class="err left">分数概况加载失败：{{ ops.score.error }}</p>
           <table v-else-if="ops.score?.exists">
             <tbody>
-              <tr><th>来源训练</th><td>{{ ops.score.source_train_id || '—' }}<span class="muted">（{{ ops.score.source_rows?.toLocaleString() ?? '—' }} 行全池分数）</span></td></tr>
+              <tr>
+                <th>来源训练</th>
+                <td>
+                  <template v-if="ops.score.source_rule === 'single_source'">
+                    {{ ops.score.source_train_id }}<span class="muted">（同期 {{ ops.score.source_rows_in_range?.toLocaleString() ?? '—' }} 行全池分数 · 行数比 {{ ops.score.rows_ratio ?? '—' }}）</span>
+                  </template>
+                  <template v-else>
+                    <span class="badge warn">不可判定</span><span v-if="typeof ops.score.source_n_scores_files === 'number'" class="muted">（{{ ops.score.source_n_scores_files }} 份 scores.parquet 全部核对过）</span>
+                  </template>
+                </td>
+              </tr>
+              <tr v-if="ops.score.source_note">
+                <th>{{ ops.score.source_rule === 'single_source' ? '判定依据' : '为什么不可判定' }}</th>
+                <td :class="ops.score.source_rule === 'single_source' ? '' : 'warn-text'">{{ ops.score.source_note }}</td>
+              </tr>
+              <tr v-if="ops.score.source_candidates?.length > 1">
+                <th>最接近的 run</th>
+                <td class="muted">
+                  <span v-for="(c, i) in ops.score.source_candidates.slice(1)" :key="c.train_id">
+                    <template v-if="i"> · </template>{{ c.train_id }} 覆盖 {{ (c.pair_coverage * 100).toFixed(1) }}%
+                  </span>
+                </td>
+              </tr>
               <tr><th>日期覆盖</th><td>{{ ops.score.date_min }} ~ {{ ops.score.date_max }}（{{ ops.score.days }} 个交易日）</td></tr>
-              <tr><th>股票数</th><td>{{ ops.score.n_codes }} 只 / 最新日 {{ ops.score.latest_day_codes ?? '—' }} 只</td></tr>
+              <tr><th>股票数</th><td>{{ ops.score.n_codes }} 只 / 最新日 {{ ops.score.latest_day_codes ?? '—' }} 只（其中 {{ ops.score.latest_day_priced ?? '—' }} 只有收盘价）</td></tr>
               <tr>
                 <th>低价过滤（≤10 元）</th>
                 <td>
                   <span v-if="ops.score.filter_low_price === true" class="badge ok">已启用</span>
                   <span v-else-if="ops.score.filter_low_price === false" class="badge bad">未启用</span>
                   <span v-else class="badge">未知</span>
+                  <span v-if="ops.score.filter_low_price_priced != null && ops.score.filter_low_price == null" class="muted">
+                    （有价子集读数：{{ ops.score.filter_low_price_priced ? '全部 ≤10 元' : '存在 >10 元' }}，但只覆盖 {{ ((ops.score.filter_low_price_coverage ?? 0) * 100).toFixed(1) }}% 的只数，不下结论）
+                  </span>
                 </td>
               </tr>
             </tbody>
@@ -190,6 +215,8 @@ export default {
 .ml-ops .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--muted-weak, #f3f4f6); }
 .ml-ops .badge.ok { color: #047857; background: rgba(16,185,129,.12); }
 .ml-ops .badge.bad { color: #b91c1c; background: rgba(239,68,68,.12); }
+.ml-ops .badge.warn { color: #b45309; background: rgba(245,158,11,.14); }
+.ml-ops .warn-text { color: #b45309; }
 .ml-ops .pos { color: #047857; }
 .ml-ops .neg { color: #b91c1c; }
 .ml-ops .left { text-align: left; }

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 import pandas as pd
@@ -38,20 +39,223 @@ def _parquet_rows(path) -> int | None:
         return None
 
 
-def _score_source_run() -> dict[str, Any]:
-    """判定 pred_demo 的来源训练：最新含 scores.parquet 的 stacking 目录。"""
+# ── 「当前生效分数的来源训练」判定口径（改这些数 = 改口径）──────────────────────
+# 缺陷 OP / docs §70.275：修前 `_score_source_run` 按 `scores.parquet` 的 **mtime** 认来源。
+# mtime 是文件写入时间——重训、补跑、A/B 臂、甚至手工 touch 都会刷新它，最新写的那个 run
+# 与「真正推到 pred_demo 的那一次」毫无关系。真实语料（51 个 scores.parquet / pred 586 天 /
+# 1,043,479 行）：mtime 最新的 `20261211_200005` 只覆盖 pred 的 119/586 天、逐日代码集合
+# 为超集的天数 **0/119**，却把它的行数当 `rows_ratio` 的分母印出 **0.896** ——
+# 「89.6% 的行被低价过滤掉了」这个读数是两个不同母体相除的产物，却完全像真的。
+# 判据改成按 (日期,代码) 对覆盖率 + 逐日集合包含实测；达不到下限就明写「不可判定」，
+# 不再猜一个名字上去（纪律 361：读不出必须印未知）。
+PRED_SOURCE_MIN_DATE_COV = 0.5      # 先按日期窗口重叠筛候选，低于此不读 code 列（省 IO）
+PRED_SOURCE_MIN_PAIR_COV = 0.95     # (日期,代码) 对覆盖率下限：低于此不是同一次推分
+PRED_SOURCE_MIN_SUBSET_FRAC = 0.95  # pred 逐日代码集合落在候选内的天数占比下限
+PRED_SOURCE_MAX_CANDIDATES = 3      # 明细最多回几行（不可判定时给操作员看现实）
+PRED_SOURCE_CODE_TRIES = 2          # 最多读几份 code 列（读一份 2~4s，懒升级：一命中就停）
+
+# 低价过滤判定的价格覆盖率下限：低于此不下「已启用/未启用」的结论（只给有价子集的读数）。
+# 修前 `(low <= 10).all()` 无声地在有价子集上算，而分母印的是 pred 侧只数。
+PRED_PRICE_MIN_COVERAGE = 0.99
+
+# 扫描结果缓存：键是「pred 文件版本 + scores 文件清单版本」，值是一次实测的判定结果。
+# 一次全量实测约 3~5 秒（date 列 1.8s + code 列 1.3~3.7s），页面刷新不该每次付这个钱。
+_PRED_SOURCE_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _scores_files() -> list[dict[str, Any]]:
+    """所有含 scores.parquet 的 training 目录（带 mtime 与行数，均只读元数据）。"""
+    out: list[dict[str, Any]] = []
+    if not STACKING_ROOT.is_dir():
+        return out
+    for d in STACKING_ROOT.iterdir():
+        sp = d / "scores.parquet"
+        if not (d.is_dir() and sp.is_file()):
+            continue
+        try:
+            mt = sp.stat().st_mtime
+        except OSError:
+            continue
+        out.append({"train_id": d.name, "path": sp, "mtime": mt,
+                    "rows": _parquet_rows(sp)})
+    return out
+
+
+def _day_code_sets(path, want_code: bool):
+    """读一份 scores.parquet 的日期集合（`want_code=False`）或「日期 → 代码集合」。
+
+    只读这两列（不解压分数）；`want_code=False` 只用于按日期窗口粗筛候选。
+    """
+    try:
+        cols = ["date", "code"] if want_code else ["date"]
+        frame = pd.read_parquet(path, columns=cols)
+    except Exception:  # noqa: BLE001
+        return None
+    if frame.empty or "date" not in frame:
+        return None
+    days = pd.to_datetime(frame["date"]).dt.normalize()
+    if not want_code:
+        return set(days.unique())
+    codes = frame["code"].map(_norm6)
+    pairs = pd.DataFrame({"d": days, "c": codes})
+    return {d: set(g) for d, g in pairs.groupby("d")["c"]}
+
+
+def _source_ok(cand: dict[str, Any]) -> bool:
+    """候选能否解释 pred：两条下限都要过（缺读数一律不算过）。"""
+    return (cand.get("pair_coverage") is not None
+            and cand["pair_coverage"] >= PRED_SOURCE_MIN_PAIR_COV
+            and (cand.get("subset_day_frac") or 0.0) >= PRED_SOURCE_MIN_SUBSET_FRAC)
+
+
+def _pred_day_sets(score_df: pd.DataFrame) -> dict[Any, set[str]]:
+    days = score_df["date"].dt.normalize()
+    pairs = pd.DataFrame({"d": days, "c": score_df["code"]})
+    return {d: set(g) for d, g in pairs.groupby("d")["c"]}
+
+
+def _pred_source(pred_days: dict[Any, set[str]]) -> dict[str, Any]:
+    """实测 pred_demo 的来源训练：按 (日期,代码) 对覆盖率判定，不按 mtime 猜。
+
+    返回 `rule` ∈ {`single_source`, `no_single_source`, `no_scores_files`}。
+    `no_single_source` 是**诚实结论**而不是失败：pred_demo 可以是由多个 run 的分数
+    拼/混出来的（本机就是这样），此时「来源训练」这个词本身没有主语，行数比也没有分母。
+    """
+    files = _scores_files()
+    base: dict[str, Any] = {"rule": "no_scores_files", "source_train_id": None,
+                            "pair_coverage": None, "subset_day_frac": None,
+                            "n_dates_common": 0, "n_dates_pred": len(pred_days),
+                            "candidates": [], "n_scores_files": len(files),
+                            "source_rows": None, "source_rows_in_range": None,
+                            "rows_ratio": None, "note": ""}
+    if not files:
+        base["note"] = "没有找到任何 scores.parquet ⇒ 来源训练无从判定"
+        return base
+    if not pred_days:
+        base["rule"] = "no_single_source"
+        base["note"] = "pred 无可用日期 ⇒ 来源训练无从判定"
+        return base
+
+    # 第一遍只读 date 列：按日期窗口重叠筛掉明显不相关的 run（51 份 → 1~3 份）
+    pred_set = set(pred_days)
+    staged: list[dict[str, Any]] = []
+    for f in files:
+        sets = _day_code_sets(f["path"], want_code=False)
+        if sets is None:
+            continue
+        common = len(pred_set & sets)
+        cov = common / len(pred_set)
+        staged.append({**f, "date_cov": cov, "n_dates_common": common})
+    staged = [s for s in staged if s["date_cov"] >= PRED_SOURCE_MIN_DATE_COV]
+    staged.sort(key=lambda s: s["date_cov"], reverse=True)
+    if not staged:
+        base["rule"] = "no_single_source"
+        base["note"] = (f"没有任何 run 的分数日期覆盖 pred 的 {PRED_SOURCE_MIN_DATE_COV:.0%}"
+                        f"（pred {len(pred_set)} 天）⇒ 来源训练不可判定")
+        return base
+
+    # 第二遍读 code 列：算 (日期,代码) 对覆盖率与「逐日集合超集」天数占比。
+    # 读 code 列是全流程最贵的一步（本机最大那份 4.6M 行 ≈3.8s/份），所以**懒升级**：
+    # 一旦某个候选同时过两条下限就立刻停，绝不为了填明细把剩下的读完；都没过才继续试，
+    # 且最多试 PRED_SOURCE_CODE_TRIES 份。没读到 code 的候选只报日期覆盖率（`pair_coverage=None`，
+    # 不填假值），页面上标记「仅日期」。
+    total = sum(len(v) for v in pred_days.values())
+    cands: list[dict[str, Any]] = []
     best: dict[str, Any] | None = None
-    if STACKING_ROOT.is_dir():
-        for d in STACKING_ROOT.iterdir():
-            if not d.is_dir():
-                continue
-            sp = d / "scores.parquet"
-            if sp.is_file():
-                mt = sp.stat().st_mtime
-                if best is None or mt > best["mtime"]:
-                    best = {"train_id": d.name, "mtime": mt,
-                            "source_rows": _parquet_rows(sp)}
-    return best or {}
+    for s in staged[:PRED_SOURCE_CODE_TRIES]:
+        sets = _day_code_sets(s["path"], want_code=True)
+        if sets is None:
+            continue
+        common = [d for d in pred_days if d in sets]
+        hit = sum(len(pred_days[d] & sets[d]) for d in common)
+        subset_days = sum(1 for d in common if pred_days[d] <= sets[d])
+        cand = {
+            "train_id": s["train_id"],
+            "pair_coverage": round(hit / total, 4) if total else None,
+            "subset_day_frac": round(subset_days / len(common), 4) if common else None,
+            "date_cov": round(s["date_cov"], 4),
+            "n_dates_common": len(common),
+            "n_dates_pred": len(pred_set),
+            "rows": s["rows"],
+            "mtime": s["mtime"],
+            "code_scanned": True,
+        }
+        cands.append(cand)
+        if best is None or (cand["pair_coverage"] or 0.0) > (best["pair_coverage"] or 0.0):
+            best = cand
+        if _source_ok(cand):
+            break
+    if best is None:
+        base["rule"] = "no_single_source"
+        base["note"] = "候选的 scores.parquet 读不出 code 列 ⇒ 来源训练不可判定"
+        return base
+    # 明细补足到 PRED_SOURCE_MAX_CANDIDATES（只带日期覆盖率，不再读 code 列）
+    for s in staged[len(cands):PRED_SOURCE_MAX_CANDIDATES]:
+        cands.append({
+            "train_id": s["train_id"], "pair_coverage": None, "subset_day_frac": None,
+            "date_cov": round(s["date_cov"], 4), "n_dates_common": s["n_dates_common"],
+            "n_dates_pred": len(pred_set), "rows": s["rows"], "mtime": s["mtime"],
+            "code_scanned": False,
+        })
+    base["candidates"] = cands
+    base["pair_coverage"] = best["pair_coverage"]
+    base["subset_day_frac"] = best["subset_day_frac"]
+    base["n_dates_common"] = best["n_dates_common"]
+
+    if not _source_ok(best):
+        base["rule"] = "no_single_source"
+        base["note"] = (
+            f"没有一个 run 能解释 pred：最接近的 {best['train_id']} 覆盖 "
+            f"{best['pair_coverage']:.1%} 的 (日期,代码) 对、"
+            f"落在其代码集合内的天数 {best['subset_day_frac']:.1%}"
+            f"（{best['n_dates_common']}/{best['n_dates_pred']} 天）——"
+            f"pred_demo 是多源拼出来的，来源训练不可判定；行数比没有分母，不给数")
+        return base
+
+    # 单一来源成立：行数比也只在**同一批日期**上算（否则分子分母是两个母体）
+    src_path = next((f["path"] for f in files if f["train_id"] == best["train_id"]), None)
+    in_range: int | None = None
+    if src_path is not None:
+        try:
+            frame = pd.read_parquet(src_path, columns=["date"])
+            days = pd.to_datetime(frame["date"]).dt.normalize()
+            in_range = int(days.isin(list(pred_set)).sum())
+        except Exception:  # noqa: BLE001
+            in_range = None
+    pred_rows = int(sum(len(v) for v in pred_days.values()))
+    base.update({
+        "rule": "single_source",
+        "source_train_id": best["train_id"],
+        "source_rows": best["rows"],
+        "source_rows_in_range": in_range,
+        "rows_ratio": (round(pred_rows / in_range, 3) if in_range else None),
+        "note": (f"{best['train_id']} 覆盖 {best['pair_coverage']:.1%} 的 (日期,代码) 对、"
+                 f"逐日超集 {best['subset_day_frac']:.1%}"
+                 f"（{best['n_dates_common']}/{best['n_dates_pred']} 天）；"
+                 + (f"行数比按同期日期 {in_range:,} 行算" if in_range
+                    else "行数比：同期日期行数读不出，不给数")),
+    })
+    return base
+
+
+def _score_source_run(pred_days: dict[Any, set[str]]) -> dict[str, Any]:
+    """`_pred_source` 的带缓存包装（键 = pred 内容版本 + scores 文件清单版本）。"""
+    files = _scores_files()
+    sig = "|".join([f"{f['train_id']}:{int(f['mtime'])}:{f['rows']}" for f in files])
+    if pred_days:
+        days = sorted(pred_days)
+        sig += (f"#n={len(days)}:{pd.Timestamp(days[0]).date()}"
+                f"~{pd.Timestamp(days[-1]).date()}"
+                f":rows={sum(len(v) for v in pred_days.values())}")
+    key = hashlib.md5(sig.encode("utf-8")).hexdigest()
+    cached = _PRED_SOURCE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    result = _pred_source(pred_days)
+    if len(_PRED_SOURCE_CACHE) > 4:      # 只留最近几份，避免页面长跑时涨内存
+        _PRED_SOURCE_CACHE.clear()
+    _PRED_SOURCE_CACHE[key] = result
+    return result
 
 
 def _score_overview(score_df: pd.DataFrame) -> dict[str, Any]:
@@ -74,14 +278,29 @@ def _score_overview(score_df: pd.DataFrame) -> dict[str, Any]:
         "n_codes": int(df["code"].nunique()),
         "days": int(df["date"].nunique()),
     })
-    src = _score_source_run()
-    if src:
-        out["source_train_id"] = src["train_id"]
+    # 来源训练：按覆盖率实测，不按 mtime 猜（缺陷 OP / §70.275）。
+    # `no_single_source` 时明确不给 `source_train_id`/`rows_ratio` —— 猜一个名字上去
+    # 会让「来源」和「行数比」两个读数同时变成假读数。
+    src = _score_source_run(_pred_day_sets(df))
+    out["source_rule"] = src["rule"]
+    out["source_note"] = src.get("note", "")
+    out["source_candidates"] = src.get("candidates", [])
+    out["source_n_scores_files"] = src.get("n_scores_files", 0)
+    if src["rule"] == "single_source":
+        out["source_train_id"] = src["source_train_id"]
         out["source_rows"] = src["source_rows"]
-        out["rows_ratio"] = round(len(df) / src["source_rows"], 3) if src["source_rows"] else None
+        out["source_rows_in_range"] = src.get("source_rows_in_range")
+        out["rows_ratio"] = src.get("rows_ratio")
+    else:
+        out["source_train_id"] = None
+        out["source_rows"] = None
+        out["rows_ratio"] = None
     # 低价过滤检测：抽样最新日 join panel close。
     # 语义提示而非结论：仅当存在 >10 元股票才能断言"未过滤"；
     # 全部 ≤10 元也可能是当日行情使然；行情缺失（close 空）时返回 None=未知。
+    # 同族第二病（缺陷 OP / §70.275）：修前 `(low <= 10).all()` 只在**有价**子集上算，
+    # `latest_day_codes` 却是 pred 侧的只数 ⇒ 「全部 ≤10 元」这半句的母体是捏在一起的。
+    # 现在把有价只数与覆盖率一起下发；覆盖率不到 PRED_PRICE_MIN_COVERAGE 就不下结论。
     try:
         from alphaagent.data.adapters.cnequity import load_panel_from_cne
 
@@ -96,10 +315,22 @@ def _score_overview(score_df: pd.DataFrame) -> dict[str, Any]:
                                 how="left")
         out["latest_day_codes"] = int(merged["code"].nunique())
         low = merged["close"].dropna()
+        out["latest_day_priced"] = int(len(low))
+        out["filter_low_price_coverage"] = (
+            round(len(low) / out["latest_day_codes"], 4) if out["latest_day_codes"] else None)
         if low.empty:
             out["filter_low_price"] = None
+            out["filter_low_price_priced"] = None
         else:
-            out["filter_low_price"] = bool((low <= 10.0).all())
+            verdict = bool((low <= 10.0).all())
+            out["filter_low_price_priced"] = verdict
+            partial = (out["filter_low_price_coverage"] or 0.0) < PRED_PRICE_MIN_COVERAGE
+            out["filter_low_price"] = None if partial else verdict
+            if partial:
+                out["filter_check_error"] = (
+                    f"只有 {len(low)}/{out['latest_day_codes']} 只取到收盘价"
+                    f"（{out['filter_low_price_coverage']:.1%} < "
+                    f"{PRED_PRICE_MIN_COVERAGE:.0%}）⇒ 低价过滤判定不可下结论")
     except Exception as exc:  # noqa: BLE001
         out["filter_low_price"] = None
         out["filter_check_error"] = f"{type(exc).__name__}: {exc}"
