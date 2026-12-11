@@ -251,14 +251,41 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **290 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **291 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.0k 行，§1–§70.249）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.1k 行，§1–§70.250）。
   **读之前先看索引**，别从第一行读。
+- **入库优劣判定的两端都可以是假值：`abs(IC)` 让反向模型最容易被判「更好」（§70.250，缺陷 NK，2026-12-12 已修）**：
+  `backend/composite_factor_service.py::save_composite_factor` 修前用
+  `abs(float(...oos_ic_blended.ic_mean... or 0.0))` 比大小，两处病：①**缺值回落 0** ⇒「这次没
+  算出 IC」与「IC 恰好为零」等价，且 0 恒落在「更差」那侧 ⇒ 没测过的 run 被写成
+  `skipped_reason="duplicate_inferior"`（报告一次没发生的比较）；②**`abs()` 吃掉符号** ⇒ 组合
+  分数是给 long-only top-N 用的，`ic_mean<0` 就是排序方向反了，而真实语料 `20260829_134634`
+  的 `ic_mean=−0.1305`（`|IC|` **0.1305**）**大于库里全部 17 条正确方向条目**（最高 +0.0887）
+  ⇒ 方向坏掉的模型反而最容易被判「更好」并覆盖掉它能找到的第一条正确条目。**量级**：97 份
+  `stacking/*/report.json` 中 `ic_mean<0` **6 份（6.19%）**、缺失 **0**（今天没踩到纯属运气，
+  非 ml 方案/门禁未跑时该块可为 `None`）；库内 17 条全正。**处置**：唯一实现
+  `_ic_mean()`（块缺/键缺/`None`/非数值/`NaN`/`inf` ⇒ **`None`**，真零照原样返回 `0.0`）+
+  `compare_composite_quality()`（三态 `decision` ∈ {`overwrite`,`skip`,`unknown`}、
+  `reason` ∈ {`new_ic_higher`,`existing_ic_missing`,`duplicate_inferior`,`new_ic_missing`}）+
+  `_INGEST_RULE="signed_ic_mean"`；**带符号比较**（反向 run 永不判更好），`unknown` **不许**
+  落到「更差」那侧（自动入库返回 `skipped_reason="ic_missing"` + 可见告警，手工入库照旧覆盖
+  但把 `comparison` 落库）。判定结果写 `metrics["ingest_comparison"]`（三条路径都带
+  `comparison`）⇒ 从此能回答「这条为什么被覆盖 / 为什么被跳过」。行为边界 2026-12-12，
+  存量 17 条不回填；**`duplicate_inferior` 语义已变**（从「|IC| 不大于」变成「有读数且代数值
+  不更高」），跨这天的跳过记录不得再当「实测更差」引用。只动入库判定与返回字段，
+  引擎/训练/净值链一行未动 ⇒ §70.53 四窗基线不用重跑。**纪律 301**：凡「A 比 B 好才覆盖」
+  的判定先答**两端各有值没有**，任一端没值必须走第三态并带自己的原因词（`or 0` = 给每一端
+  投假票，同族 243）；**纪律 302**：**择优/排序类比较不许对量取绝对值**——`abs()` 把「方向
+  错了」变成「更强」，只在被比较的量本身无方向语义时可用（波动率/换手可以，IC/超额/动量
+  不行）；**纪律 303**：判定结论必须与判定依据一起落库（`decision`+`reason`+两端取值+判据名），
+  否则「为什么被覆盖」只在出错后才有人问（同族 292）。
+  回归 `tests/test_composite_ingest_comparison.py`（**24 项**，tmp SQLite，含 9 种缺值形态与
+  `abs(float(`/`ic_mean") or 0.0` 两个指纹的结构锁）。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
   但只落三个数 ⇒ 无法重采样/切块/喂 PBO·DSR，且它的正确性依赖两个**没人校验**的前提

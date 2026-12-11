@@ -33953,3 +33953,124 @@ $env:PYTHONUTF8='1'; $env:PYTHONIOENCODING='utf-8'; $env:PYTHONPATH=(Get-Locatio
 B 段结构上不可能自己证明自己（它读的就是被审计的那个 `load()`），所以第三方重算必须是
 **另一套算法**；C 段读的是**修复前的 v11 缓存**，它的用途是量化旧产物的前视，不是用来
 "修数据"——看到 89.01% 不要试图回填，v12 起新面板按严格次一日展开。
+
+## §70.250 入库优劣判定的两端都可以是假值：`abs(IC)` 让反向模型最容易被判「更好」（缺陷 NK，2026-12-12 已修）
+
+### 一 量级
+
+组合因子库（`artifacts/alphaagent/composite_factors.db`）的自动入库有一条优劣判定：同一
+`combo_fp` 已存在时，只有「新的更好」才覆盖，否则以 `skipped_reason="duplicate_inferior"`
+跳过。修前判定就是一行：
+
+```python
+new_ic = abs(float((report.get("oos_ic_blended") or {}).get("ic_mean") or 0.0))
+existing_ic = abs(float((existing_metrics.get("oos_ic_blended") or {}).get("ic_mean") or 0.0))
+if auto_ingest and new_ic <= existing_ic: return {... "skipped_reason": "duplicate_inferior"}
+```
+
+两处病都在这一行里：
+
+1. **缺值回落 0.0**——「这次没算出 OOS IC」与「IC 恰好为零」在判定里完全等价，而 0 恒落在
+   「更差」那一侧（`0 <= existing`）⇒ 一个没测过的 run 被写成「比现有差」。`duplicate_inferior`
+   这个词报告了一次**从未发生的比较**。
+2. **`abs()` 吃掉符号**——组合分数是给 long-only top-N 用的：`ic_mean < 0` 意味着排序方向反了
+   （多头买到最差的那批）。对量取绝对值后，一个方向坏掉的模型只要 |IC| 够大，就会赢过所有
+   方向正确的条目。
+
+真实语料（97 份 `artifacts/alphaagent/stacking/*/report.json`）：
+
+| 量 | 读数 |
+|---|---|
+| `report.json` 份数 | **97** |
+| `oos_ic_blended.ic_mean` 缺失 | **0**（今天还没踩到，纯属运气） |
+| `ic_mean < 0` | **6（6.19%）** |
+| 库内条目 | **17** 条，`ic_mean` 全为正，最大 **+0.0887**、最小 **+0.0587** |
+| 最大量级的反向 run | `20260829_134634`，`ic_mean = −0.1305`（`|IC|` **0.1305**） |
+
+⇒ 按修前口径，`20260829_134634` 的 `|IC| = 0.1305` **大于库里全部 17 条正确方向条目**
+（最高 +0.0887）。只要它的因子集合与某条已在库条目撞上同一个 `combo_fp`，它就会被判「更好」
+并把那条**唯一正确方向的条目覆盖掉**，覆盖后 `skipped_reason` 都不会留一句。这不是假想：
+6 条负 IC 的 run 里 `−0.1305`、`−0.0278` 两条的量级都高于库内最小正条目 0.0587。
+
+缺值那一侧今天 0/97 命中，但它是结构性陷阱而不是运气问题：`report.get("oos_ic_blended")`
+在非 `ml` 方案（`equal`/`icir`/`hrp` 的历史 run）或门禁未跑到混合段时可以是 `None`，而
+「这次没跑出 IC」正是最不该被读成「比现有差」的那种情形。
+
+### 二 修法
+
+`backend/composite_factor_service.py` 新增两个纯函数 + 一个常量，判定只走它们：
+
+| 名字 | 语义 |
+|---|---|
+| `_ic_mean(block)` | 取 `oos_ic_blended.ic_mean`；块缺 / 键缺 / `None` / 非数值 / `NaN` / `inf` ⇒ **`None`**（**不回落 0**，真零照原样返回 `0.0`） |
+| `compare_composite_quality(new, existing)` | 三态比较，返回 `{new_ic_mean, existing_ic_mean, rule, decision, reason}` |
+| `_INGEST_RULE = "signed_ic_mean"` | 判据名，随条目落库（改名等于让历史证据与当前判据对不上） |
+
+决策表（`decision` 只有三档，**没有第四档「默认更差」**）：
+
+| `new_ic` | `existing_ic` | `decision` | `reason` |
+|---|---|---|---|
+| `None` | 任意 | `unknown` | `new_ic_missing` |
+| 有值 | `None` | `overwrite` | `existing_ic_missing` |
+| 有值 | 有值，`new > existing` | `overwrite` | `new_ic_higher` |
+| 有值 | 有值，`new <= existing` | `skip` | `duplicate_inferior` |
+
+`save_composite_factor` 的接线：
+
+- `auto_ingest=True` 且 `decision == "unknown"` ⇒ 返回 `skipped_reason="ic_missing"`（**不是**
+  `duplicate_inferior`）+ 一条 `logger.warning`（带 `existing_ic_mean`）；
+- `auto_ingest=False`（手工入库是显式动作）⇒ IC 缺失也照旧覆盖，只把 `comparison` 落库，
+  告警文案写明「按手工动作覆盖」；
+- 三条路径（跳过 / 覆盖 / 新增）的返回值都带 `comparison`；`metrics["ingest_comparison"]`
+  随条目写进 `metrics_json` —— 从此能回答「这条为什么被覆盖 / 为什么被跳过」，以及当时两端
+  各是多少。新增条目写 `decision="inserted"` / `reason="no_existing_entry"`。
+
+**唯一实现**：全仓 `grep duplicate_inferior|auto_ingest|oos_ic_blended` 只有这一处判定
+（`stacking_service.py` 的两处只是把 `ic_mean` 透传给前端，无比较；`train_ml_composite.py`
+只生产 `report["oos_ic_blended"]`）。没有第二份「谁更好」的实现。
+
+### 三 行为边界
+
+- 起始 **2026-12-12**。存量 17 条条目没有 `ingest_comparison`，**不回填**（判定当时两端取值
+  已不可复原）。
+- `duplicate_inferior` 的语义变了：从「`|IC|` 不大于」变成「**有读数且代数值不更高**」。
+  跨这一天之前的跳过记录不得再当作「实测更差」引用。
+- 覆盖行为变化只在两处：①反向 run（负 IC）不再能覆盖正向条目；②IC 缺失的自动入库不再覆盖
+  （此前是「按 0 比较」，若库里条目也是 0/缺值则行为相同，若条目有正值则从覆盖变成不覆盖）。
+- 只动入库判定与返回字段，引擎/训练/净值链一行未动 ⇒ §70.53 四窗基线不用重跑。
+
+### 四 纪律
+
+- **纪律 301**：凡「A 比 B 好才覆盖/才采纳」的判定，先答**两端各有值没有**；任一端没值必须
+  走第三态（`unknown`）并带自己的原因词，不许落到「更差」或「更好」那一侧。`or 0` / `.get(k,0)`
+  在这种判定里等于给每一端投一张假票（同族纪律 243）。
+- **纪律 302**：**择优/排序类比较不许对量取绝对值**——`abs()` 会把「方向错了」变成「更强」，
+  只在被比较的量本身没有方向语义时可用（如波动率、换手率）；有方向的量（IC、超额、动量）必须
+  带符号比。写 `abs()` 之前先问「这个量的符号是不是结论的一部分」。
+- **纪律 303**：判定结论必须与**判定依据**一起落库（`decision` + `reason` + 两端取值 + 判据名），
+  否则「这条为什么被覆盖」永远无法回答，而这类问题恰恰只在出错后才有人问（同族纪律 292）。
+
+### 五 复现与回归
+
+```powershell
+cd <worktree>
+$env:PYTHONUTF8='1'; $env:PYTHONIOENCODING='utf-8'; $env:PYTHONPATH=(Get-Location).Path
+# 语料普查（只读，不写库）
+& D:\Quant\quant_ui\.venv\Scripts\python.exe -c @"
+import sqlite3,json,glob,os
+con=sqlite3.connect(r'D:\Quant\quant_ui\artifacts\alphaagent\composite_factors.db'); con.row_factory=sqlite3.Row
+for r in con.execute('select name,metrics_json from composite_factors'):
+    m=json.loads(r['metrics_json'] or '{}')
+    print((m.get('oos_ic_blended') or {}).get('ic_mean'), r['name'][:24])
+for p in sorted(glob.glob(r'D:\Quant\quant_ui\artifacts\alphaagent\stacking\*\report.json')):
+    d=json.load(open(p,encoding='utf-8'))
+    v=(d.get('oos_ic_blended') or {}).get('ic_mean')
+    if v is not None and v<0: print('NEG', os.path.basename(os.path.dirname(p)), v)
+"@
+# 回归（24 项，全合成数据 + tmp SQLite，不碰真库）
+& D:\Quant\quant_ui\.venv\Scripts\python.exe -m pytest tests\test_composite_ingest_comparison.py -q -o addopts=""
+```
+
+`tests/test_composite_ingest_comparison.py`（24 项）里两组是**结构锁**而不是行为锁：
+`_ic_mean` 对 9 种缺值形态全部返回 `None`（含 `0.0` 必须原样返回的对照格），以及源码里
+`abs(float(` 与 `ic_mean") or 0.0` 两个指纹不得复活。
