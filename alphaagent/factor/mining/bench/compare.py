@@ -558,11 +558,33 @@ def format_one_page_report(
     lines.append("=" * 72)
 
     if not base_sc or not diff_res:
-        lines.append("\n[提示] 暂无对比基线，显示当前单 run 指标：")
+        # 缺陷 MV / §70.232：这个分支是 `bench score`（不带基线）的唯一出口，修前
+        # `if val is not None` 直接把没测到的指标**整行删掉**——27 栏的报告在中位上只印
+        # 23 栏，空母体（`n_eval == 0`）那 85 份只印 **10** 栏，而读者看到的是一个
+        # 「只有这么多栏」的完整报告，无从知道另外 17 栏是「没测到」。
+        # 同一个函数的对比分支早就在印 `N/A`（`item['base_val'] is None` 那两行），
+        # 于是同一件事在同一个函数里有两套渲染（纪律 239 的同族问题）。
+        mother_n, mother_src = run_eval_mother(curr_sc)
+        lines.append("\n[提示] 暂无对比基线，显示当前单 run 指标（`N/A` = 没测到，不是 0）：")
+        unmeasured: list[str] = []
         for key, spec in METRIC_SPECS.items():
+            head = f"  - [{spec['category']}] {spec['label']:<16}:"
             val = _extract_metric(curr_sc, key)
             if val is not None:
-                lines.append(f"  - [{spec['category']}] {spec['label']:<16}: {val:.4g}")
+                lines.append(f"{head} {val:.4g}")
+                continue
+            # 缺值必须可见（纪律 218），并且要分得清「母体为空」与「这条记录没这个键」
+            # （纪律 251：率的读数必须连母体一起给）。
+            if key in EVAL_SCOPED_METRICS and mother_n == 0:
+                lines.append(f"{head} N/A（母体为空，来源 {mother_src}）")
+            else:
+                lines.append(f"{head} N/A（未测）")
+            unmeasured.append(key)
+        if unmeasured:
+            lines.append(
+                f"  注: {len(unmeasured)}/{len(METRIC_SPECS)} 栏没测到（逐栏标在上面的 N/A）；"
+                "缺值不是零，不进任何均值与计数。"
+            )
         lines.append("=" * 72)
         return "\n".join(lines)
 
