@@ -230,7 +230,7 @@
             lift =
             {{ calSliceText(data.reviewer_calibration.calibration.approve_alive_rate, 'approve', data.reviewer_calibration.calibration.approve_n) }} −
             {{ calSliceText(data.reviewer_calibration.calibration.revise_alive_rate, 'revise', data.reviewer_calibration.calibration.revise_n) }} =
-            <b>{{ data.reviewer_calibration.calibration.lift ?? '-' }}</b>
+            <b>{{ calLiftText(data.reviewer_calibration.calibration.lift) }}</b>
             <span v-if="data.reviewer_calibration.calibration.lift == null" class="summary-facet-hint" style="margin-left:6px">
               {{ calLiftReasonText(data.reviewer_calibration.calibration) }}
             </span>
@@ -782,9 +782,24 @@ export default {
       return rate >= 0.5 ? 'rate-good' : rate >= 0.25 ? 'rate-mid' : 'rate-bad'
     },
     // 缺陷 MA：某一档没有样本时不许印成 0（「没有读数」≠「读数等于零」，纪律 218）。
+    // 量纲：`alive_rate` 与 `lift` 都是 `[0,1]` 的分数，而上方交叉表印的是百分数
+    // ⇒ 同一条式子里的两个减数也必须印百分数，差值印 pp，否则会出现
+    // 「25% − 0% = 0.3」这种读不出来的算式。
+    pctText(rate) {
+      if (rate == null) return '—'
+      const n = Number(rate)
+      return isNaN(n) ? String(rate) : (n * 100).toFixed(1) + '%'
+    },
     calSliceText(rate, label, n) {
       if (rate == null) return `${label}: —（n=${n == null ? 0 : n}）`
-      return `${this.fmt(rate)}（n=${n == null ? '-' : n}）`
+      return `${this.pctText(rate)}（n=${n == null ? '-' : n}）`
+    },
+    calLiftText(lift) {
+      if (lift == null) return '-'
+      const n = Number(lift)
+      if (isNaN(n)) return String(lift)
+      const pp = n * 100
+      return (pp > 0 ? '+' : '') + pp.toFixed(1) + 'pp'
     },
     calLiftReasonText(cal) {
       const reason = (cal || {}).lift_reason
