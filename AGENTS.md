@@ -251,14 +251,38 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **302 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **303 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.2k 行，§1–§70.261）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.3k 行，§1–§70.262）。
   **读之前先看索引**，别从第一行读。
+- **名义权重不是实际生效权重：一条腿在 12.6% 的样本外日子里权重归零（§70.262，缺陷 NW，2026-12-12 已修）**：
+  `split_fusion.py::blend_group_scores` 逐日做「有限值加权归一」（`num += z*w`、`den += w`），
+  某条腿当天分数全 NaN 时它的权重**根本不进分母**、剩下两腿被放大；而落盘的
+  `fold_weights[i]["weights"]` 是**名义配比**，从来不是当天真正起作用的份额。**真实语料**
+  （4 份带 `per_frequency` 的 `report.json`、10 个折权重行）名义键一个不缺，但各组样本外
+  **覆盖天数**不同：`20261212_014911` 融合 119 天而 20d 组只有 **104 天** ⇒ 该腿在 **15/119 =
+  12.6%** 的日子零贡献（`20261212_020929` 是 15/361 = 4.2%），而它在第二折的名义权重是
+  **0.5464**（独占过半）⇒ 那 15 天另两腿被 `1/0.4536 = 2.20` 倍放大：「报告说这段以 20d 为主，
+  实际有 12.6% 的日子完全不用 20d」。**三处静默**：`hist_rows<100` 直接 `continue`（一条记录
+  都不留）、`icirs[key]=0.0`（「没测到」与「测到非正」同形）、`total<=1e-12` 一律写
+  `all_icir_nonpositive`（**一条腿都没估出来时那个词是假读数**）。**处置**：每折新增
+  `effective_weights`（`den_by_leg[k].mean()/den.mean()`，和为 1）+ `dropped`（`hist_rows<100` /
+  `no_ic_days` / `zero_ic_dispersion` / `zero_weight` / `no_finite_score_in_fold`）+ `n_days`，
+  `fallback` 拆成 `all_icir_missing` / `all_icir_nonpositive`；`groups.py::blend_weights` 同病同修
+  （`icir_missing` + 同款拆词）。**融合值逐位不变**（`num`/`den` 表达式一行未改，结构锁钉住两处
+  累加各一次；回归钉「腿在但全 NaN」与「直接删腿」`atol=1e-6` 相同 = 旧行为的等价性证明）；
+  脚本每折打印接 `_blend_legs_note`（仅 `|名义−生效|>0.05` 或 `dropped` 非空时追加），
+  served model 的 `meta` 加 `blend_effective_weights`/`blend_dropped`。**未动**：部署吃的是名义
+  权重、报告读数是生效权重（要不要统一需单独 A/B）；`20261212_020929` 末折只有 1 个交易日
+  （折边界问题，同族 §70.256）。只加读数、不改权重 ⇒ §70.53 四窗基线不用重跑。
+  **纪律 335**：凡落盘「权重/占比/配比」必须说明它是**名义**还是**实际生效**，两者可能不等时
+  （重归一/跳缺失/上限截断/整手取整）要把差值与成因随读数落盘；**纪律 336**：回落原因词必须能
+  区分「没测到」与「测到但为零或负」，腿缺席不许写裸 `continue`（「我没记录」与「它不存在」
+  在报告里同形）。回归 `tests/test_stacking_blend_legs.py`（**12 项**）。
 - **保留比是两个不同长度窗口的均值之比，分母 1e-3 时放大成 109 倍（§70.261，缺陷 NV，2026-12-12 已修）**：
   `alphaagent/factor/stacking/dataset.py::decay_table` 的 `decay_ratio = ic_oos / ic_mining`
   两端窗口长度不同（mining 12 个月 ≈244 天 / OOS 是剩余全部），而**天数、截面宽度、均值的
