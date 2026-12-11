@@ -32696,3 +32696,111 @@ DSR 双读数（`N_eff` 侧必然更高、与直接填该 N 逐位相等、不�
 
 只动**判据模块的可选参数 + 一个 CLI 开关**，引擎、净值链、阈值一字未改
 ⇒ §70.62 四窗基线不用重跑；无存量回填（`scores.parquet` 不在 git 里，历史 DSR 一律标旧口径）。
+
+## §70.238 训练折只有 purge、没有 embargo：`--purge-days` 一个人扛了两个语义（缺陷 NB，2026-12-12 已修）
+
+**这一条来自与成熟库的差距盘点**（`docs/alphaagent_maturity_gap_vs_oss_20261212.md` 的 P0-3），
+不是从读数异常里发现的。原文一句话：`--purge-days 5` 只解决「标签跨边界」，
+`embargo` 解决「训练段末尾仍受测试段影响」，`mlfinlab` 的 `PurgedKFold(n_splits, embargo)` 两个都要。
+
+### 一 症状：全仓只有一处 `embargo`，而且是硬编码
+
+1. `alphaagent/` 与 `core/` 全目录 `embargo` **零命中**；唯一一处是
+   `scripts/full_period_sharpe.py:148` 的 `embargo = 20`（局部变量，不可配、不进 report、
+   不参与任何折生成之外的调用面）。
+2. `alphaagent/factor/stacking/model.py::walk_forward_splits` 的签名只有
+   `purge_days`：`train = trading_days[(trading_days >= start) & (trading_days < oos[0])]`
+   之后 `train = train[:-purge_days]`——**剔除量 = 一个参数**，而它背后是两件事：
+   - **标签窗口跨边界**：`label_days=5` 时训练段最后 5 天的标签已经伸进 OOS 段；
+   - **边界两侧样本近似重复**：expanding 窗口下，训练段最后几天的特征与 OOS 头几天
+     几乎同源（60 日均量、20 日波动这类长窗口特征在两侧都取到同一批价格），
+     模型对「OOS 第一天」其实见过近邻。
+   修复前这两件事由同一个数字承担 ⇒ 想多留一档间隔就必须谎称「标签更长」，
+   而 `purge_days` 同时被 `max(args.purge_days, args.label_days)` 和分频链的
+   `max(purge_days, 最慢组 label_days)` 两处读取 ⇒ 动它会顺带改掉「标签泄漏」的口径标注。
+3. **没有读数**：没有任何地方记录「train 末个交易日到 OOS 首日实际隔了几个交易日」。
+   配置了 `--purge-days 20` 与「20 天真生效了」在读侧完全等价（纪律 218 的同族现象：
+   参数存在 ≠ 效果被量到）。
+
+### 二 方向：把「要求」与「读数」拆开，embargo 独立成参数
+
+- **要求**（configuration）：`max(purge_days, embargo_days)` —— 两个需求取上界，
+  不是相加。purge 已经剔掉了「标签跨边界」的那几天，embargo 再要的是「边界带」，
+  两者作用在同一段训练尾部，相加会把间隔算成两份。
+- **读数**（measurement）：折上带 `gap_days`，按**交易日网格**量
+  （`pos(oos[0]) − pos(train[-1]) − 1`），不从「剔除了几条」反推——反推等于自己证明自己。
+- **mlfinlab 的可移植部分要说清楚**：它的 `embargo` 原义是「**测试段之后**的训练样本
+  仍受测试段影响」，本仓库是严格 forward-only（train 全在 OOS 之前、没有
+  combinatorial CV、没有「测试段之后又进训练」的行），所以那半个语义在这里**不存在**。
+  可移植的是「边界带」这半个：训练尾部与测试头部的近邻重复。原文不区分这两半，
+  照抄会得出「本仓库完全没有 embargo 需求」的错误结论。
+
+### 三 处置
+
+1. `alphaagent/factor/stacking/model.py`
+   - 新增 `EMBARGO_DAYS_DEFAULT = 0`（配置中心常量 + 说明：为什么是 0、调大/调小后果、
+     影响面仅折生成）；
+   - `walk_forward_splits(..., embargo_days=EMBARGO_DAYS_DEFAULT)`：`gap = max(purge, embargo)`，
+     `train = train[:-gap]`；负数直接 `ValueError`；
+   - `WalkForwardFold` 新增 `gap_days: int = 0`（frozen dataclass 带默认值 ⇒ 手工构造的
+     折与历史序列化产物不受影响），值按交易日网格算。
+2. `alphaagent/factor/stacking/split_fusion.py::build_frequency_folds(..., embargo_days=0)`
+   **独立透传**：不能并进它自己那个 `purge = max(purge_days, *group_label_days)`，
+   否则「最慢组 20 日标签期」会被当成 embargo 需求（两个语义又被焊在一起，就是本条要修的病）。
+3. `scripts/train_ml_composite.py`：新增 `--embargo-days`（缺省取模块常量）；
+   **四处折生成调用全部传参**（分频 / holdout / tuning / 多路径 ×2）；
+   折生成后算 `fold_gap` 并同时打印与落盘：
+   `required_days / purge_days_arg / label_days / embargo_days_arg / actual_gap_days /
+   actual_min_days / satisfied`；两个 report 字典（分频分支与非分频分支）都写 `report["fold_gap"]`。
+4. `alphaagent/factor/stacking/__init__.py` 导出 `EMBARGO_DAYS_DEFAULT`。
+
+### 四 实测：成本很小，但**默认仍是关**
+
+真实交易日历（`pd.bdate_range("2019-10-01","2026-11-30")`，`train_start=2022-12-31`、
+`train_months=12`、`step_months=6`、`purge_days=5`）：
+
+| embargo | 折数 | 逐折 `gap_days` | 逐折训练样本数 | OOS 覆盖 |
+|---|---|---|---|---|
+| 0（缺省） | 6 | `[5,5,5,5,5,5]` | `[255, 385, 516, 645, 777, 906]` | 2024-01-01 ~ 2026-11-30 |
+| 20 | 6 | `[20,20,20,20,20,20]` | `[240, 370, 501, 630, 762, 891]` | 同上（逐位相同） |
+| 60 | 6 | `[60,60,60,60,60,60]` | `[200, 330, 461, 590, 722, 851]` | 同上（逐位相同） |
+
+三条结论：
+- **折数与 OOS 窗口一位不变** ⇒ embargo 只削训练尾部，不动「量什么」；
+- **代价只有 −15 / −55 个训练样本**（第一折 255 行的 5.9% / 21.6%），
+  说明「想开就开」的 A/B 很便宜，不存在「开了就没样本」的问题；
+- **缺省 = 0**（`EMBARGO_DAYS_DEFAULT`）⇒ 不传参的历史 run **逐位不变**
+  （回归 `test_default_embargo_is_zero_and_bit_identical_to_legacy` 对 6 折逐日锁死）。
+  改默认值属于改口径，必须先跑 A/B（本条的交付是**能力 + 读数**，不是「已证明更好」）。
+
+### 五 纪律 280
+
+**「同一个参数承担两个语义」不能靠调大它来解决第二个需求。** 判据：一个数字被
+`max(...)` 读进两处不同语义的判定时（本例 `purge_days` 既表示「标签泄漏天数」又暗示
+「边界带宽度」），就必须拆成两个参数，且**两个都要进配置中心 + 各自落读数**。
+配套两条：
+- **「要求」与「读数」分开算**：`max(purge, embargo)` 是要求的间隔，
+  `gap_days` 是从交易日网格上量出来的实际间隔，**不许用「剔除了几条」反推实际间隔**
+  （反推只能证明实现与实现一致，纪律 257 的第二次命中）。
+- **新增能力默认关、且默认必须逐位等价**：`embargo_days=0` 时 6 折逐日与旧实现相同，
+  这样才能「能力落地而历史 run 仍可同表」；要开就显式传参并承担不可同表。
+
+### 六 回归
+
+`tests/test_stacking_walkforward_embargo.py`（**17 项**）：
+缺省与旧实现 6 折逐位相同 / `embargo <= purge` 是空操作 / 五种 `(purge, embargo)` 组合下
+逐折 `gap_days == max(...)` / 训练样本正好少 `embargo − purge` 行 / OOS 窗口不随 embargo 变 /
+`gap_days` 按交易日而非日历天（挖洞日历）/ 负数拒绝 / 手工折 `gap_days` 缺省 0 /
+分频折 embargo 独立透传（含「小于最慢组标签期时不把要求降下来」）/
+holdout 路径透传且仍守「OOS 晚于 `mining_end`」/
+脚本层 `--embargo-days` 有入口 / **所有折生成调用都传了 `embargo_days`**（防「只改默认值不传参」空转）/
+两个 report 字典都落 `fold_gap`。
+加上既有 `tests/test_walk_forward_shift.py`、`tests/test_stacking.py`、
+`tests/test_stacking_groups.py`、`tests/test_train_ml_defaults.py` 共 **78 项通过**。
+
+**影响面**：只动折生成与 report 字段，引擎/净值链/指标口径一字未改 ⇒
+§70.62 四窗基线**不用重跑**；缺省 0 ⇒ 历史 run 读数可继续同表；
+
+**未验证的部分（明写）**：embargo > 0 时 OOS IC / 折级 SE 会怎么变，**没有实测**；
+按本节四的表，A/B 的成本是「多削 15~55 行训练样本」，可直接用
+`--embargo-days 20` 与缺省各跑一次同命令对撞，成本约等于一次常规训练。

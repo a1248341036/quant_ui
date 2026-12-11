@@ -93,15 +93,25 @@
 
 ### P0-3 训练折缺 embargo（只有 purge）
 
-- **现状**：`--purge-days 5` 只把**标签窗口与训练段重叠**的样本剔除；`embargo` 这个概念
-  **只出现在 `scripts/full_period_sharpe.py:148`（硬编码 20 天）**，alphaagent / core 全目录零命中。
-  label_days=5 时 purge 与 embargo 数值上接近，但**语义不同**：purge 剔「标签跨边界」的样本，
-  embargo 剔「训练段末尾仍受测试段特征影响」的样本（特征本身有窗口，如 60 日均量）。
+- **现状（2026-12-12 已落地，§70.238）**：`--purge-days 5` 只把**标签窗口与训练段重叠**的样本剔除；
+  `embargo` 这个概念此前**只出现在 `scripts/full_period_sharpe.py:148`（硬编码 20 天）**，
+  alphaagent / core 全目录零命中。两者语义不同：purge 剔「标签跨边界」的样本，
+  embargo 剔「训练段末尾与测试段头部近似重复」的样本（60 日均量/20 日波动这类长窗口特征）。
+  **mlfinlab 的 embargo 原义是「测试段之后」的训练样本；本仓库是严格 forward-only，那半个语义不存在**
+  ——可移植的是「边界带」这半个，照抄原文会得出「本仓库没有 embargo 需求」的错误结论。
 - **成熟做法**：mlfinlab `PurgedKFold(n_splits, embargo)`，两个都要。
-- **落点**：`train_ml_composite.py` fold 生成处；`embargo_days` 进 config 中心（与 `purge_days` 同址）。
-- **验收判据**：每个 fold 满足 `val_start - train_end >= max(purge_days, embargo_days)`，回归锁；
-  并在报告里打印实际间隔天数。
-- **成本**：小。
+- **落点（已实现）**：`model.py::walk_forward_splits(embargo_days=…)` + `EMBARGO_DAYS_DEFAULT=0`
+  （配置中心常量）+ `WalkForwardFold.gap_days`（**实际**间隔，按交易日网格量）；
+  `split_fusion.build_frequency_folds(embargo_days=…)` **独立透传**（不并进「最慢组标签期」那个 purge）；
+  `scripts/train_ml_composite.py --embargo-days` + 四处折生成全传参 + `report["fold_gap"]`
+  （`required_days / actual_gap_days / actual_min_days / satisfied`）。
+- **验收判据（已兑现）**：每个 fold 满足 `val_start − train_end >= max(purge_days, embargo_days)`，
+  报告打印并落盘实际间隔；`embargo_days=0` 时与旧实现**逐折逐日相同**（6 折锁死）。
+  回归 `tests/test_stacking_walkforward_embargo.py`（17 项）。
+- **实测成本**：真实交易日历下 `embargo` 0→20→60 时**折数与 OOS 窗口一位不变**，训练样本只少
+  15 / 55 行（第一折 255 行的 5.9% / 21.6%）⇒ A/B 很便宜。
+- **缺省仍是 0**：`embargo > 0` 对 OOS IC / 折级 SE 的影响**未实测**，改默认属改口径，需单独 A/B。
+- **成本**：小（已交付）。
 
 ### P0-4 前向收益重叠 ⇒ 有效样本数被高估
 
