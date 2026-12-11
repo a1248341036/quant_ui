@@ -34442,3 +34442,95 @@ NaN / inf / ≤0 一律 `None`，有限正值原样返回），`signal_orders` �
 **不改任何默认口径**：有限值路径逐位不变（探针的对照臂 `末值=1.0749` 修前修后相同），
 引擎/训练/净值链一行未动 ⇒ §70.53 四窗基线不用重跑；行为边界 2026-12-12。
 
+## §70.255 成本率的分母是「初始资本」而不是「净值」：亏损窗低估、赚钱窗高估，融券费还把「没算」写成 0（缺陷 NP，2026-12-12 已修）
+
+**病根一句话**：`build_cost_report` 的年成本是 `费用 / 初始资本 / 年数`，而同一份报告里的
+`年化收益` / `超额年化` / 夏普全是**净值口径**；两个分母只在净值不涨不跌时相等 ⇒ 把「成本
+吃掉多少收益」直接拿这两列相减，减出来的差额里混着一项纯粹的**分母差**。同一个函数还有
+两处同族毛病：融券费在非融券支路恒为 `0.0`（「没这条腿」被写成「测到零」），换手分母在
+`nav_days=0` 时静默从「净值天数」变成「成交行数」。
+
+### 一、量级（修前实测，2026-12-12）
+
+**分母差的比例恰好是 `初始资本 / 平均净值`**（即 `nav_mean/capital` 的倒数）。本地落盘了
+`nav.parquet` 的 run 只有 **4 个**（`artifacts/alphaagent/stacking/{20261212_014911,
+20261212_020929, ab_embargo_E0, ab_embargo_E40}`），实测：
+
+| run | 净值均值/起点 | 历史列 vs 净值基 |
+|---|---|---|
+| `20261212_020929`（367 天） | **0.8722** | 历史列**低估** 1.147 倍 |
+| `20261212_014911` / `ab_embargo_E0`（125 天） | 1.0948 | 历史列**高估** 1.0948 倍 |
+| `ab_embargo_E40`（125 天） | **1.1351** | 历史列**高估** 1.1351 倍 |
+
+⇒ 同一句「年成本 9%」，在亏损窗口里意味着「成本拖累 10.3% 的净值」，在赚钱窗口里只意味着
+「7.9%」——**成本读数因此与业绩耦合**，跨窗口横向排名会被净值涨跌污染。
+
+**受污染的存量读数**：§70.53 四窗基线的「年成本」列（10.67% / 9.09% / 5.93% / 7.04%）是
+初始资本基，同表的年化/超额是净值基。那四个窗口**没有落盘 `nav_mean`** ⇒ **不能换算**，
+只能标注「不同基、不换算」（纪律 295）；同一口径的 §70.39（9.45%/6.93%）、§70.46
+（7.24%/6.78%）、§70.44 各表的成本列同此。
+
+**融券费的双重同形**：`core/engine/simulate.py` 无论有没有 `long_short` 都返回
+`borrow_fee_total=0.0`，装配层再写 `sim.get("borrow_fee_total") or 0.0` ⇒ 现金支路与事件支路
+（**根本没有融券腿**）与「有融券但这一窗没付钱」在读数上完全同形，`fee_annual_pct_incl_borrow`
+于是**恒等于** `fee_annual_pct`。读者看到两列相等，无法判断是「融券免费」还是「没算融券」
+（纪律 134/140/141 的家法：结构性缺失 ≠ 零）。
+
+**换手分母的静默换义**：`nav_days or int(len(_turn))`——`nav_days == 0`（净值序列缺失）时
+「日均换手」悄悄变成「每次成交的换手」，而本模块自己声明分母只有净值天数一个来源
+（纪律 140）。
+
+### 二、处置
+
+1. **一处实现出两个基，标签随读数走**（`core/cost_report.py`）：
+   `fee_annual_pct` 保持旧义（分母 = 初始资本，历史列语义**不变**，存量 run 不受影响）；
+   新增 `fee_annual_pct_nav`（分母 = **平均净值**，与 `metrics` 里的收益率同基）+
+   `nav_mean` + `fee_cost_basis="initial_capital"`。两列的比值就是 `初始资本/平均净值`，
+   读者不必知道公式也能自证。
+2. **融券费变三态**：`borrow_fee_total` / `borrow_available` / `fee_annual_pct_incl_borrow` /
+   `fee_annual_pct_incl_borrow_nav`。`None` = 这条支路没有融券腿（**不是 0**）；`0.0` =
+   算过且为零；非有限值（`NaN`/`inf`）也退回 `None`（它同样不是「测到的费用」）。
+   引擎侧新增 `borrow_charged` 标志，`simulate` 出口改成
+   `"borrow_fee_total": borrow_fee_total if borrow_charged else None`；两个装配点
+   （`core/engine/result.py`、`core/event_engine/runner.py`）都**不再 `or 0.0`**。
+3. **换手分母带来源标签**：`turnover_den_source ∈ {"nav_days", "trade_rows"}` +
+   `turnover_days`；退回 `trade_rows` 时打**一次** `logger.warning`（一次性标志，避免每份
+   报告刷屏）。这是纪律 295「读数必须携带来源」在成本段上的落地。
+4. **`nav_mean` 的单位是货币，不是倍数**——这条写进代码注释和测试里，因为**第一版就写错了**：
+   `core/engine/result.py` 里的 `nav_s` 是 `sim["nav"]`，**归一到 1.0 的倍数序列**，直接
+   `nav_mean=float(nav_s.mean())` 会让分母变成 ~1 元、成本率被放大 5 个数量级。两个装配点
+   都改成 `float(nav_s.mean()) * float(capital)`，并用「引擎真跑一遍、比值必须等于
+   `fee_total/平均净值/年数`」的测试钉死（`tests/test_cost_report_denominator.py::
+   test_engine_wires_nav_mean_in_currency`）。同族的旧伤见 BB/AX（量纲与分母必须先答再算）。
+5. **前端标签修正**（`static/src/views/Backtest.vue`）：修前那一格写着「年成本（占净值）」
+   却印 `fee_annual_pct`（初始资本基）——标签本身就错。现在两列都印：左「年成本（占初始
+   资本）」、右「年成本（占净值）」（`fee_annual_pct_nav` 有值才印）；`borrowShare` 改走
+   三态（`borrow_available === false` 直接返回 `null`），不再依赖 `Number(null) === 0` 的巧合。
+6. **归档/对比页同键下发**：run 记录与 `history` 行都加 `fee_annual_pct_nav` /
+   `nav_mean` / `fee_cost_basis` / `borrow_available`，QuantStats 标题印成
+   `年成本 X%(占初始资本) / Y%(占净值)`；`fee_basis` 那条「现金支路费用不含滑点」的说明原样保留。
+
+### 三、验证
+
+- 新增 `tests/test_cost_report_denominator.py`（23 项）：两个基的数值与比值、`nan` 年化不
+  造 0、`nav_mean` 五种缺值形态、融券费三态（缺值 / 测到零 / 正数 / 非有限）、换手分母两种
+  来源 + 告警一次、三条结构锁（不许再出现 `borrow_fee_total ... or 0.0`、
+  `simulate` 出口必须带 `borrow_charged`、`cost_report` 里不许复活
+  `nav_days or int(len(`）。
+- `tests/test_engine_cost_reporting.py` 的现金支路断言从 `borrow_fee_total == 0.0` 改为
+  三态（`is None` + `borrow_available is False` + `fee_annual_pct_incl_borrow is None`），
+  并补 `fee_annual_pct_nav > 0`——这条断言本身就是缺陷的「修前会红」证据。
+- 相关批量回归（cost / engine / event / router / paper / metric）全绿；全量套件仍为存量
+  14F/8E（环境缺数，与本节无关）。
+- **净值链一行未动**：只加读数键、只加标签 ⇒ §70.53 四窗基线**不用重跑**，行为边界
+  2026-12-12。凡在此前落盘的年成本列，一律标注「初始资本基、不含净值基换算」。
+
+### 四、纪律
+
+- **㉞ 年化率必须带分母标签，且只有同基才能相减**。看到「费用率」与「收益率」并排，先问
+  分母是初始资本还是平均净值；两者相差 `初始资本/平均净值`，亏钱窗口能差 1.15 倍以上。
+- **㉟ 「没有这条腿」与「测到零」必须分开**（延续 134/140/141/116）。三态不是洁癖：
+  两列恒相等这件事本身就是读数，它必须在「融券免费」和「没算融券」之间做出区分。
+- **㊰ 把归一净值当货币量是最容易犯的 5 个数量级错误**。任何 `nav` 进读数前先确认量纲
+  （倍数 / 货币），并且用「真跑一遍、比值自证」的测试钉住，而不是靠读代码相信。
+

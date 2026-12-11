@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **295 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **296 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.4k 行，§1–§70.254）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.4k 行，§1–§70.255）。
   **读之前先看索引**，别从第一行读。
 - **入库优劣判定的两端都可以是假值：`abs(IC)` 让反向模型最容易被判「更好」（§70.250，缺陷 NK，2026-12-12 已修）**：
   `backend/composite_factor_service.py::save_composite_factor` 修前用
@@ -389,6 +389,36 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **别 import `backend.main` 做这类测试**：它带访问门禁，补环境变量会把同会话其它测试一起打成 401
   （`test_json_out_guard` 的 NaN 真 app 用例实测被打红一次）；真 app 实测另存
   `testtmp/probe_no_realapp_422.py`。有限值路径逐位不变 ⇒ §70.53 四窗基线不用重跑。
+- **成本率的分母是「初始资本」而不是「净值」：亏损窗低估、赚钱窗高估，融券费还把「没算」写成 0（§70.255，缺陷 NP，2026-12-12 已修）**：
+  `core/cost_report.py::build_cost_report` 修前年成本 = `费用 / 初始资本 / 年数`，而同一份报告里的
+  `年化收益`/`超额年化`/夏普全是**净值口径** ⇒ 两列只在净值不涨不跌时相等，「成本吃掉多少收益」
+  直接相减会混进一项纯分母差。**量级**：本地落盘 `nav.parquet` 的 4 个 run，净值均值/起点 =
+  **0.8722 / 1.0948 / 1.0948 / 1.1351** ⇒ 亏损窗历史列**低估** 1.147 倍、赚钱窗**高估**最多 1.135 倍
+  （成本率因此与业绩耦合，跨窗口排名被净值涨跌污染）。**§70.53 四窗的年成本列
+  （10.67/9.09/5.93/7.04%）是初始资本基、同表年化是净值基，且四窗没落盘 `nav_mean` ⇒ 不能换算，
+  只能标「不同基、不换算」**（同族 §70.39/§70.46/§70.44 各成本列）。第二处病：`simulate` 恒返回
+  `borrow_fee_total=0.0` + 装配层 `sim.get(...) or 0.0` ⇒ 现金/事件支路（**根本没有融券腿**）与
+  「有融券但这一窗没付钱」同形，`fee_annual_pct_incl_borrow` **恒等于** `fee_annual_pct`
+  （两列相等看不出是「免费」还是「没算」）。第三处：`nav_days or int(len(_turn))` ⇒ 换手分母在
+  `nav_days=0` 时静默从「净值天数」变成「成交行数」。
+  **处置**：`fee_annual_pct` 保持旧义（历史列不动）+ 新增 `fee_annual_pct_nav`（分母 = **平均净值**，
+  与 `metrics` 收益率同基）+ `nav_mean` + `fee_cost_basis="initial_capital"`；融券费**三态**
+  （`borrow_fee_total`/`borrow_available`/`fee_annual_pct_incl_borrow[_nav]`，`None`=没这条腿、
+  `0.0`=算过且为零、非有限值也退回 `None`），引擎新增 `borrow_charged` 标志、两个装配点不再
+  `or 0.0`；换手加 `turnover_den_source ∈ {nav_days, trade_rows}` + `turnover_days` + 退回时
+  **一次**可见告警；前端那格修前写着「年成本（占净值）」却印初始资本基的数 ⇒ 改成两列都印、
+  「其中融券费」改走三态；run 记录与 `history` 行同键下发，QuantStats 标题印
+  `X%(占初始资本) / Y%(占净值)`。**最容易写错的一格**：`nav_s` 是 `sim["nav"]` 即
+  **归一到 1.0 的倍数序列**，第一版直接传 `float(nav_s.mean())` 会让分母变成 ~1 元、成本率放大
+  **5 个数量级** ⇒ 两个装配点都乘回 `capital`，并用「引擎真跑一遍、`fee_annual_pct_nav` 必须等于
+  `fee_total/平均净值/年数`」钉死。**净值链一行未动**（只加读数键与标签）⇒ §70.53 四窗基线
+  不用重跑，行为边界 2026-12-12。**纪律 314**：年化率必须带分母标签，且**只有同基才能相减**；
+  **纪律 315**：「没有这条腿」与「测到零」必须分开（两列恒相等本身就是读数，要能区分「免费」与
+  「没算」）；**纪律 316**：把归一净值当货币量是最容易犯的 5 个数量级错误——`nav` 进读数前先确认
+  量纲，并用真跑一遍的比值测试钉住。回归 `tests/test_cost_report_denominator.py`（**23 项**，含
+  「不许再出现 `borrow_fee_total ... or 0.0`」「`simulate` 出口必须带 `borrow_charged`」
+  「`cost_report` 里不许复活 `nav_days or int(len(`」三条结构锁）；
+  `tests/test_engine_cost_reporting.py` 的现金支路断言同步改三态。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
   但只落三个数 ⇒ 无法重采样/切块/喂 PBO·DSR，且它的正确性依赖两个**没人校验**的前提
