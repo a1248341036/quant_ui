@@ -204,6 +204,21 @@ WATCHLIST_LOT_BUDGET_YUAN: float = 700.0
 #   **不进回测、不进选股、不进任何交付门槛**，也不进 `defaults()`（那张表是引擎口径表）。
 PAPER_STALE_TRADING_DAYS: int = 5
 
+# ── 最低佣金（股票真源）──
+# 缺陷 MU（§70.231）：模拟盘新建**股票**账户的最低佣金一直是 `DEFAULT_RISK` 的 0.0，而引擎侧
+# `core/assets.STOCK_PROFILE.min_commission` 是 5.0 ⇒ `rebalance._run_one_factor` 把 risk 里的
+# 0.0 **显式**传下去，`prepare` 的「None 才回落 profile」判定不触发 ⇒ 最低佣金被静默关掉。
+# 这与 GI / HU / HV 是同一条病：「模拟盘 ≠ 回测」，只是这次漏的是成本项而不是选股项。
+#
+# 取值 5.0 = 券商单笔佣金下限。实测（data/db/quant.db，同本金 5 万）：
+#   · 账户 7（min_commission=5.0）422 笔成交里 **232 笔（55.0%）**恰好踩在 5.00 元，中位费用 5.0000；
+#   · 账户 8/9（=0.0）中位费用只有 **1.2291 / 3.2699** 元 —— 同一批单，成本差 4 倍。
+# 调小：小单成本被低估（5 万 / top20 每名约 2500 元，万2.5 = 0.625 元 << 5 元）；
+# 调大：10 万 / top5 每名 2 万时完全不触发，等于白设（盈亏平衡点是「每名 ≥ 2 万」）。
+# 真源位置：本常量。`core/assets.STOCK_PROFILE` 与 `core/paper.storage.BACKTEST_REFERENCE_CALIBER`
+# 都引用它（纪律 116：口径数字只活在配置中心，不许在各处重写 5.0）。
+MIN_COMMISSION: float = 5.0        # A 股单笔最低佣金（元）
+
 # ── ETF / 基金覆盖（当用户未显式指定时）──
 ETF_BUY_COST: float = 0.0003       # ETF 买入费率（万3）
 ETF_SELL_COST: float = 0.0003      # ETF 卖出费率（万3）
