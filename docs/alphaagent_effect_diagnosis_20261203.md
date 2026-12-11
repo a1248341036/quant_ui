@@ -34631,3 +34631,92 @@ json_out or three_state"`）全绿；`tests/test_cost_report_walkforward.py` 的
 （同族纪律 307 的 `or 0` 是「更好」那侧）。
 **纪律 319**：排序/择优前先比母体，`partial_measure` 之前不许比点估计——否则缺样本的
 组合总能靠「挑到的那一折」赢（同族纪律 285）。
+
+## §70.257 一年按几个交易日折算：前端 252、后端 244，基准与策略读数同屏不可相减（缺陷 NR，2026-12-12 已修）
+
+**症状**：`Backtest.vue` / `Dashboard.vue` / `Composite.vue` 三处把「基准年化 / 基准夏普」和
+「年化收益 / 夏普」印在一起，读的人自然相减当作超额。但这两个数**分母不同**：前端
+`store/index.js::calcSeriesMetrics` 用 **252** 天折年化（`years = (n-1)/252`、
+`sharpe = mean/sd*√252`），后端 `core/metrics.py::compute_metrics` 用 **244**
+（`periods_per_year=244`、`n = len(rets)`）。同一段日收益序列于是出来两个年化：
+指数比 `252/244 = 1.0328`，夏普只差 `√(252/244) = 1.0163`。
+
+### 一、量级
+
+（甲）§70.53 四窗的池等权列，按「恒定日收益」重建同形序列再各按两套分母折年化：
+
+| 窗口 | 天数 | 总收益 | 年化(244) | 年化(252) | Δ |
+|---|---|---|---|---|---|
+| 2024H2 | 125 | +70.50% | +185.74% | +195.75% | **+10.01pp** |
+| 2023-05~2025-04 | 484 | +0.46% | +0.23% | +0.24% | +0.01pp |
+| 2024-07~2026-06 | 467 | +31.17% | +15.27% | +15.80% | +0.54pp |
+| 2023-05~2026-06 | 748 | +8.43% | +2.68% | +2.77% | +0.09pp |
+
+⇒ **差多少全看窗口**：半年窗、高收益窗能差 10pp（这恰是短窗被记住的那些 `+213.7%` 那种数），
+3.1 年窗只剩 9bp。所以它不是常数偏移，**不能换算，只能重算**。
+
+（乙）真实落盘 `nav.parquet` 4 份当序列对撞（不是构造）：125 天两份 Δ **+3.14pp / +4.05pp**、
+367 天一份 Δ −0.17pp；**夏普差比逐份恒为 1.0163**（解析比值，与序列无关）。
+
+（丙）**第三个病在同一行**：`sd > 0 ? … : 0`。价格恒定的序列（长期停牌/一天一价）
+修前印夏普 **0.000**，与「夏普测出来就是零」同形；后端 `compute_metrics` 给 `NaN`。
+实测 60 点恒定序列：修前 `0.0`，修后「未测」（纪律 318 同族：三态在展示层不许塌成两态）。
+
+（丁）**后端自己也有两处 `/ 252.0`**：`core/engine/simulate.py:593` 与
+`core/event_engine/runner.py:379` 把年化融券费率按 252 分摊到每个交易日，而一年只有
+**244** 个交易日 ⇒ 实收 = 标称 × `244/252` = **96.83%**（8% 标称实收 7.746%）。
+今天零行为变化（现金/事件支路的 `borrow_charged=False`，见 §70.255），记「潜伏但可达」：
+一旦开了融券腿，融券费会系统性少收 3.17%，与同报表里 244 基的净值年化不一个基。
+
+### 二、处置
+
+1. **唯一真源**：`core/metrics.py` 新增 `TRADING_DAYS_PER_YEAR = 244`
+   （注释写明 A 股实际交易日、252 是欧美口径、混用的两个放大倍数），`compute_metrics`
+   缺省值改用它；`core/cost_report.py` 原来自己写了一份 `244.0`，改为**引用**这个常量
+   （纪律 309：同一语义两份实现，改一处就静默分叉）。
+2. **两处融券日费率**改 `/ TRADING_DAYS_PER_YEAR`（引擎 + 事件引擎），`runner` 的
+   docstring 同步改成 244。
+3. **前端只留一份公式**：`static/src/utils/format.js` 新增
+   `TRADING_DAYS_PER_YEAR = 244` 与 `seriesMetrics(points)`——年化用 `periods = len(rets)`
+   （和后端一样是 `len(rets)` 不是 `len(nav)`）、夏普 `mean*244/vol`、零方差与单点
+   （ddof=1 无定义）一律 `null`；`store/index.js::calcSeriesMetrics` 保留方法名（3 个页面在用）
+   改成**一行委托**，修前那份 252 天实现删掉。
+4. **展示层三态**：`null` 经既有 `fmt()`/`pct()` 印 `-`，不再印 `0`。
+
+**这次没动、记账的同类**（都在「换手/波动年化」而不是「净值读数」上，改它们要 A/B）：
+`core/portfolio.py::portfolio_vol(periods_per_year=252)`（σ_p 决定仓位缩放，动它等于改策略，
+`tests/test_vol_targeting.py` 也钉着 √252）、`alphaagent/factor/evaluation/plugins.py:322`
+的 `eff_annual = 252.0/hold`、`scripts/validate_increment_ml.py:112` 与
+`scripts/validate_walkforward.py:62` 的 `√252`（ICIR 年化，单因子层无裁决渠道）。
+
+### 三、验证
+
+- 回归 `tests/test_frontend_bench_annualization.py`（**12 项**）：
+  ①常量对账（Python 244 / `cost_report` 引用同值 / JS 侧 244）；
+  ②**真跑 JS 逐位对账**——把 `format.js` 拷成临时 `.mjs` 交给 `node`，6 组序列（2/3 点、
+  恒定、+70.5%、−25%、748 点）的 `total/annual/vol/sharpe/mdd` 与 `compute_metrics` 差
+  ≤1e-12（本机无 `node` 时该组自动跳过，不静默当通过）；
+  ③零方差序列前端必须是 `null` 而不是 `0`；
+  ④三条结构锁：前端**不许**再出现 `Math.sqrt(252)` / `/ 252`（注释与 `rgb(... 252 ...)` 颜色
+  字面量除外）、`core/**` 不许出现 `/ 252`、`store.calcSeriesMetrics` 只许一行委托；
+  ⑤量级锁：四窗 Δ 与本节表格逐格对上；⑥夏普比值锁 `√(252/244)`。
+- 关联回归同步：`tests/test_engine_cost_reporting.py::test_borrow_cost_is_reported_separately`
+  的「`fee_total` == 按日 `fee` 之和」从严格 `==` 改成 `approx(rel=1e-12)`——买入预算按当期
+  权益算，融券分母一改，现金在最后几位上变化，某几笔成交金额差 **1 ULP**（结构不变）。
+- 一起跑过且全绿：`test_cost_report_denominator` / `test_engine_cost_reporting` /
+  `test_vol_targeting` / `test_walkforward_fold_population` / `test_frontend_metric_format` /
+  `test_event_engine` / `test_event_leg_knobs` / `test_metrics_fastpaths`。
+- **净值链只有「融券腿」那一支被碰到，且当前默认口径没有融券腿** ⇒ §70.53 四窗基线不用重跑。
+  前端 `static/dist` 属于共享工作区，需在独立 worktree 重建后才在页面上生效（AGENTS.md 规则）。
+
+### 四、纪律
+
+- **纪律 320**：**「一年几天」是口径，不是常数**。年化分母必须收口成一份并被前后端共同引用；
+  展示层不许自己再算一遍指标（同族纪律 309：两份实现等于没修，漏的那份恰是人看的那份）。
+- **纪律 321**：**「日费率 × 天数 ＝ 年费率」必须能被累加复现**。写死 `/252` 的那天，
+  标称年费率就自证不了；凡是把年化量摊到日频的地方，分母与同报表的年化分母必须是同一个数，
+  否则「按标称费率收」这句话在净值里是假的。
+- **纪律 322**：**同一屏上可相减的两个数必须同基**。但凡页面把基准读数印在策略读数旁边，
+  它的分母就得和策略那个数出自同一处（同族纪律 314）；顺手写一句「不同基、不换算」只能救
+  已经落盘的旧列，救不了当场被相减的新列。
+

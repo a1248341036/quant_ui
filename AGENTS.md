@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **297 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **298 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.4k 行，§1–§70.256）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.7k 行，§1–§70.257）。
   **读之前先看索引**，别从第一行读。
 - **入库优劣判定的两端都可以是假值：`abs(IC)` 让反向模型最容易被判「更好」（§70.250，缺陷 NK，2026-12-12 已修）**：
   `backend/composite_factor_service.py::save_composite_factor` 修前用
@@ -445,6 +445,30 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   合并且方向恒为「更坏」；**纪律 319**：排序前先比母体，`partial_measure` 之前不许比点估计。
   回归 `tests/test_walkforward_fold_population.py`（**12 项**，含三条结构锁）；
   复现 `testtmp/probe_nq_win_rate.py`（构造 + 真实语料，不加载面板）。
+- **「一年几天」前后端不一致：基准与策略读数同屏却被两套分母折年化（§70.257，缺陷 NR，2026-12-12 已修）**：
+  前端 `store/index.js::calcSeriesMetrics` 用 **252** 折年化/夏普（`years=(n-1)/252`、
+  `mean/sd*√252`），后端 `core/metrics.py::compute_metrics` 用 **244**，而三个页面把「基准年化」
+  印在「年化收益」旁边等人相减 ⇒ 两个数不同基。**量级随窗口摆动**：§70.53 池等权列按两套分母，
+  2024H2（125 天 / +70.50%）差 **+10.01pp**、467 天差 +0.54pp、3.1 年窗只差 0.09pp；真实落盘
+  `nav.parquet` 4 份对撞 Δ +3.14/+4.05/−0.17pp，**夏普差比恒 `√(252/244)=1.0163`**（解析值）。
+  同一行第三个病：`sd > 0 ? … : 0` ⇒ 价格恒定序列印夏普 **0**（=「测出来就是零」），后端是 `NaN`。
+  后端自己还有两处 `/ 252.0`（引擎与事件引擎的融券日费率）⇒ 一年 244 个交易日只收标称年费率的
+  **96.83%**（8% 实收 7.746%）；今天零行为变化（无融券腿，§70.255 `borrow_charged=False`），
+  记「潜伏但可达」。**处置**：`core/metrics.py::TRADING_DAYS_PER_YEAR=244` 成唯一真源
+  （`compute_metrics` 缺省值 + `core/cost_report.py` 改为引用，原来它自写一份 `244.0`）+
+  融券两处改 `/ TRADING_DAYS_PER_YEAR` + 前端 `format.js::TRADING_DAYS_PER_YEAR` 与
+  `seriesMetrics(points)`（`periods=len(rets)`、零方差/单点 `null`），`store.calcSeriesMetrics`
+  保留方法名改成一行委托（3 个页面在用）。**没动、记账**：`core/portfolio.py::portfolio_vol(252)`
+  （σ_p 决定仓位缩放，动它等于改策略，`test_vol_targeting` 也钉着 √252）、`evaluation/plugins.py:322`
+  的 `252.0/hold`、两个 validate 脚本的 `√252`（ICIR 年化，单因子层无裁决渠道）。
+  回归 `tests/test_frontend_bench_annualization.py`（**12 项**，含**真跑 node 逐位对账** JS 与
+  `compute_metrics`（≤1e-12，无 node 自动跳过）+ 三条结构锁：前端不许 `Math.sqrt(252)`/`/ 252`、
+  `core/**` 不许 `/ 252`、store 只许一行委托）；`test_engine_cost_reporting` 的 `fee_total` 严格
+  `==` 改 `approx(rel=1e-12)`（买入预算按当期权益算 ⇒ 现金变 ⇒ 某几笔金额差 1 ULP）。
+  **纪律 320**：「一年几天」是口径不是常数，年化分母必须收口成一份被前后端共同引用，展示层不许
+  自己再算指标；**纪律 321**：「日费率 × 天数 ＝ 年费率」必须能被累加复现，写死 `/252` 那天就自证
+  不了；**纪律 322**：同一屏可相减的两个数必须同基（「不同基、不换算」只能救旧列，救不了当场被
+  相减的新列）。复现 `testtmp/probe_nr_annualization.py`（不加载面板）。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
   但只落三个数 ⇒ 无法重采样/切块/喂 PBO·DSR，且它的正确性依赖两个**没人校验**的前提
