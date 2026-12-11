@@ -123,12 +123,15 @@
         <div class="card sub">
           <h4>训练历史 <span class="muted">（详见 AlphaAgent → ML 组合面板）</span></h4>
           <table v-if="ops.trainings?.length">
-            <thead><tr><th>训练</th><th>方案</th><th>特征/折</th><th :title="'这条训练的 OOS IC / ICIR 是按几日的前向标签算的（`--label-days`）。不同持有周期的 IC 不是同一把尺子，不可同列比大小；读不出印「周期未知」，不回落 5 日'">持有周期</th><th>OOS IC</th><th>ICIR</th><th :title="'IC 有没有离开 0：只认重叠感知的 HAC z；带 * 的 iid z（= ICIR × √天数）是 iid 假设下的读数，label_days>1 时系统性偏大，不参与判读'">显著性</th><th :title="'保留比 = 样本外 IC / 挖掘段 IC。可读子集优先；带 * 的是旧口径全量均值（含分母近零的行，>100% 不代表增强）'">衰减保留</th><th>Gate</th><th>状态</th></tr></thead>
+            <thead><tr><th>训练</th><th>方案</th><th :title="'特征数 · 有效折数（OOS 真正用上的折）。切出折数含退化折（没有一条 OOS 预测），有效折数才是 OOS IC 的样本量；读不出印「有效未测」，不回落切出折数'">特征 · 折</th><th :title="'这条训练的 OOS IC / ICIR 是按几日的前向标签算的（`--label-days`）。不同持有周期的 IC 不是同一把尺子，不可同列比大小；读不出印「周期未知」，不回落 5 日'">持有周期</th><th>OOS IC</th><th>ICIR</th><th :title="'IC 有没有离开 0：只认重叠感知的 HAC z；带 * 的 iid z（= ICIR × √天数）是 iid 假设下的读数，label_days>1 时系统性偏大，不参与判读'">显著性</th><th :title="'保留比 = 样本外 IC / 挖掘段 IC。可读子集优先；带 * 的是旧口径全量均值（含分母近零的行，>100% 不代表增强）'">衰减保留</th><th>Gate</th><th>状态</th></tr></thead>
             <tbody>
               <tr v-for="t in ops.trainings" :key="t.train_id" :class="{ current: t.train_id === ops.score?.source_train_id }">
                 <td>{{ t.train_id }}</td>
                 <td>{{ t.scheme_label || t.scheme || '—' }}</td>
-                <td>{{ t.n_features ?? '—' }} / {{ t.n_folds ?? '—' }}</td>
+                <td
+                  :class="{ neg: foldCell(t).warn }"
+                  :title="foldCell(t).title"
+                >{{ t.n_features ?? '—' }} · {{ foldCell(t).text }}</td>
                 <td
                   :class="{ neg: horizonCell(t).warn }"
                   :title="horizonCell(t).title"
@@ -161,8 +164,8 @@
 <script>
 import { api } from '../../utils/api.js'
 import {
-  decayRetentionText, gateCell as gateCellOf, icSignificanceText, trainHorizonMixNote,
-  trainHorizonText, affordableLotCell, watchlistLotText, lowPriceFilterText,
+  decayRetentionText, foldCountsText, gateCell as gateCellOf, icSignificanceText,
+  trainHorizonMixNote, trainHorizonText, affordableLotCell, watchlistLotText, lowPriceFilterText,
 } from '../../utils/format.js'
 
 export default {
@@ -237,6 +240,14 @@ export default {
     /** 「持有周期」那一格走唯一实现（缺陷 OI / §70.274）。 */
     horizonCell(row) {
       return trainHorizonText(row)
+    },
+    /**
+     * 「特征 · 折」那一格走唯一实现（缺陷 OO / §70.279）。修前印 `n_features / n_folds`：
+     * 分母是**切出折数**，真语料 38/97 份高于有效折数（36 份 2→1、2 份 3→2），
+     * 且用 `/` 把两个不同母体的计数拼成比值形状。
+     */
+    foldCell(row) {
+      return foldCountsText(row)
     },
     /** 「Gate」那一格走唯一实现（未测 ≠ 未过）。 */
     gateCell(row) {

@@ -38,6 +38,7 @@ MODEL_PY = ROOT / "alphaagent" / "factor" / "stacking" / "model.py"
 STACKING_PY = ROOT / "backend" / "stacking_service.py"
 FORMAT_JS = ROOT / "static" / "src" / "utils" / "format.js"
 ML_PANEL = ROOT / "static" / "src" / "components" / "alphaagent" / "MlPanel.vue"
+OPS_PANEL = ROOT / "static" / "src" / "components" / "alphaagent" / "MlOpsPanel.vue"
 STACKING = Path(r"D:\Quant\quant_ui\artifacts\alphaagent\stacking")
 
 from alphaagent.core.fold_counts import (  # noqa: E402
@@ -297,6 +298,21 @@ def test_panel_no_longer_prints_generated_folds():
     fmt = FORMAT_JS.read_text(encoding="utf-8")
     assert "export function foldCountsText" in fmt
     assert "export function featureFoldText" in fmt
+
+
+def test_ops_panel_is_the_fifth_read_point():
+    """运营总览的「特征/折」列是同一个量的第 5 个读出点（纪律 372 的漏网点）。
+
+    修前它是 `{{ t.n_features ?? '—' }} / {{ t.n_folds ?? '—' }}`：分母同样是切出折数，
+    同样用 `/` 拼成比值形状。它是本轮唯一在 `MlPanel.vue` 之外的同量读出点，
+    所以锁两件事：①不再直接印 `n_folds`；②格子文案来自 `foldCountsText`。
+    """
+    ops = OPS_PANEL.read_text(encoding="utf-8")
+    assert "foldCountsText" in ops, "运营总览必须走唯一实现"
+    assert "foldCell(t).text" in ops, "格子文案必须来自 foldCountsText"
+    assert "foldCell(t).title" in ops, "读不出/退化折必须带「为什么」"
+    assert not re.search(r"t\.n_folds", ops), "运营总览不许直接印切出折数"
+    assert not re.search(r"n_features[^\n]*\n?[^\n]*\}\}\s*/\s*\{\{", ops), "不许用 / 把两个计数拼成比值"
 
 
 # ─────────────────── 第四层：真语料不变式 ───────────────────

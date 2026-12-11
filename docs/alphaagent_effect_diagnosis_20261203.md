@@ -37196,6 +37196,7 @@ affordable_700 = bool(pd.notna(c) and c * 100 <= 700)                # ③NaN �
 | 特征那一半 | 12 个特征除以 2 折 | 两个不同母体的计数用 `/` 拼成**比值形状**，12 除以 2 没有任何含义 |
 | 侧栏训练行 | `t.n_folds ?? '—'` 折 | 同一个错的第二个读点（纪律 372） |
 | 副标题 `paramSummary` | `` `${t.n_folds ?? '—'}折` `` | 第三个读点，同上 |
+| `MlOpsPanel` 训练历史「特征/折」列 | `n_features / n_folds` | 第四个读点（另一组件，同一错分母），第一版清点时漏掉，见二、补记 |
 
 **为什么「切出折数」在这里是有害的主语**：一条 fold 会退化的原因全是「数据右端 OOS 只剩 1 个
 交易日 / 标签未成熟 / 显式 `skipped`」，这些折**产不出 OOS 预测**，也就不该进 OOS IC 的分母。
@@ -37259,6 +37260,16 @@ affordable_700 = bool(pd.notna(c) and c * 100 <= 700)                # ③NaN �
   （扁平键优先，扁平调用点一个不改）。
 - `MlPanel.vue` 只搬运：headline 两张卡改 `reportGate` / `reportFold`，侧栏行改 `foldText(t)`，
   副标题 `paramSummary` 改 `foldCountsText(t).text`，四个旧写法全部消失。
+
+**补记：还有第 5 个读出点，第一版漏了**（纪律 372 在这轮自己身上又命中一次）。`MlOpsPanel.vue`
+「训练历史」的「特征/折」列修前是 `{{ t.n_features ?? '—' }} / {{ t.n_folds ?? '—' }}`——同一个
+错分母、同一个斜杠比值形状，只是住在另一个组件里。它不在被我列举的四处之内，因为那次清点按
+「headline 有几张卡」而不是按「谁印了这个量」做的。**处置**：同一实现接管——
+`foldCell(t)` → `foldCountsText(t)`，格子印 `12 · 有效 1 折（切出 2）`、`title` 给「为什么」，
+退化折标可见红；列头从「特征/折」改成「特征 · 折」并带口径说明。结构锁一并加上
+（`test_ops_panel_is_the_fifth_read_point`：不许再出现 `t.n_folds`、不许再用 `/` 拼两个计数）。
+⇒ 纪律 372 的正确执行方式是**按量搜全仓**（`grep -n 'n_folds' static/src` 一行就搜到），
+而不是按「我记得改过哪几处」清点。
 
 **口径收紧一处（有意）**：`_int_count` 拒绝负数 / `NaN` / `inf` / `bool`，而旧的
 `_folds_generated` 接受任何整数值浮点（`3.0 → 3` 仍收）。真语料 0 份受影响，是纪律 301/307 的统一。
