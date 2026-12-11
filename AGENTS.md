@@ -259,6 +259,10 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
 - `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.6k 行，§1–§70.236）。
   **读之前先看索引**，别从第一行读。
+- `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
+  alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`、embargo、样本重叠权重、
+  敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以
+  「对标」名义重开的方向**。补「新能力」之前先看这份。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
   强制 `novelty=medium`、命中即**不调 LLM**）、`agentscope_factor_reviewer`(+`_repaired`)（模型，

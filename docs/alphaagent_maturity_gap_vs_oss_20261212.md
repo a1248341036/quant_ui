@@ -1,0 +1,165 @@
+# 与成熟开源量化栈的能力差距盘点（2026-12-12）
+
+> 触发问题：「和市场上成熟项目对比还有哪些可以提升，或者逻辑上有没有逻辑错误导致结果错误」。
+>
+> **本文的口径声明**：对比对象的能力清单来自各自**公开文档 / API 表**，不是逐行读源码。
+> 本项目侧的每一条「现状」都写了可核对的落点（文件 / 函数 / 文档节号）；凡给数字的都是
+> 已在本仓库实测过的读数，不引外部基准数字。**本文不新增缺陷编号**——它盘点的是「缺能力」，
+> 不是「读错了数」；缺陷链见 `docs/alphaagent_defect_index.md`。
+>
+> 排序判据只有一条：**这一项补上，会不会让某个判读结论变**。会 → P0；不会（工程/效率）→ P1；
+> 已被本仓库实测否掉的 → 单列「不要再对标」，避免换一个库的名义重开已经证伪的方向。
+
+---
+
+## 一、对标对象与选取理由
+
+| 项目 | 取它做对照的理由 | 本文取用的能力面 |
+|---|---|---|
+| **qlib**（Microsoft） | 唯一与本项目形态最接近的「表达式因子 + 数据层 + 回测 + 滚动训练」全链路 | `Alpha158/360` handler、`DataHandlerLP` 处理管线、`RollingGen` 滚动窗、`qlib.backtest`（nested decision + `Exchange` 成本/涨跌停）、`qrun` 声明式工作流、`qlib.workflow.online`（`OnlineManager` 滚动推理）、`qlib.contrib.report` 报告 |
+| **mlfinlab**（López de Prado 体系） | 统计判据的正确形态全部在这里，且是本项目缺得最多的那一层 | `backtest_statistics`（PSR / DSR / MinTRL）、`backtest_overfitting.cscv`（PBO）、`cross_validation`（PurgedKFold + **embargo**）、`sample_weights.uniqueness`、`labeling`（meta-labeling / trend-scanning）、`features`（frac diff、CUSUM 结构断点）、`codependence`（denoise / detoning）、`portfolio_optimization`（HRP / NCO）、`feature_importance`（MDA/MDI/SFI） |
+| **vectorbt** | 参数网格与撮合层的工程形态，以及「敏感性矩阵」怎么当一等公民 | numba 向量化回测、参数广播、`rolling_split` / `split_kfold`、`from_signals` vs `from_orders` 两种撮合层、`stats(group_by=...)` |
+| **alphalens / empyrical / quantstats** | 单因子 tear sheet 与指标字典的行业默认形态 | `get_clean_factor_and_forward_returns`（分位分桶 + 前向收益对齐）、IC 分解 / 分位收益 / 换手 / 行业市值中性对齐、指标字典 |
+
+---
+
+## 二、能力矩阵
+
+图例：**●** 有且已在本仓库实测过；**○** 有但形态不同；**—** 没有。
+
+| 维度 | 本项目 | qlib | mlfinlab | vectorbt | 差距定性 |
+|---|---|---|---|---|---|
+| 因子表达式 DSL | ● `alphaagent/dsl/`（parser + operators + numba accel） | ● | — | — | 平手 |
+| 数据层 / panel 缓存 | ● `alphaagent/data/`，签名缓存 `panel_v11_*` | ● PIT DB | — | — | 平手（PIT 未审计，见 P1-3） |
+| 冻结 profile 评估引擎 | ● `alphaagent/factor/evaluation/` | ○ | — | — | **本项目更细** |
+| 向量化参数网格 | ○ `scripts/probe_gate_matrix.py`（10 臂，一次性） | ○ | — | ● `stats(group_by)` | P1-5 |
+| Walk-forward 切分 | ● `--train-months/--step-months/--purge-days` | ● `RollingGen` | ● `PurgedKFold` | ● `rolling_split` | 缺 embargo，P0-3 |
+| **样本重叠权重** | **—** | — | ● `uniqueness` | — | P0-4 |
+| **真样本外池（滚动训练后只在未见段打分）** | **—**（裁决窗口中位 0.50 年，§70.25） | ● `OnlineManager` | ○ | ○ | **P0-1** |
+| PBO（cscv） | ● `pbo.py`（真实数据跑过，§70.54/§70.55） | — | ● | — | **本项目已对齐，qlib 都没有** |
+| DSR / PSR / MinTRL | ● `significance.py`（`DSR_CONFIDENCE=0.95`） | — | ● | ○ `qs` 代理 | 缺 `N_eff`，P0-2 |
+| 单因子交付门 | ● `delivery_criteria` + 三门已降级为记录量（§70.21） | ○ | — | — | **本项目更保守** |
+| 否决器（底部剔除） | ● `stacking/veto.py`（方向有据，§70.24） | — | — | — | **本项目独有** |
+| 成本口径 | ● 事后分账 `trades_detail.fee`（§70.32）+ 零成本重跑分解 | ○ `Exchange` 费率 | — | ○ 费率 | **本项目更硬** |
+| 撮合层 | ○ 单一 `core/engine/simulate.py` | ● nested decision | — | ● signals/orders 双模式 | P1-2 |
+| 组合优化 | ○ `risk_parity` 已坏并静默退化等权 | ○ | ● HRP / NCO | ○ | 见「不要再对标」 |
+| 报告 / tear sheet | ○ 自研 `format_one_page_report` + 面板 | ● `contrib.report` | — | ● `stats` | P1-1 |
+| 声明式工作流 | — 长命令行 + `bench_meta.json` | ● `qrun` yaml | — | — | P1-4 |
+| 在线推理服务 | — 每周手工推分数 | ● `OnlineManager` | — | — | P1-6 |
+| 口径考古 / 缺陷纪律体系 | ● 280 条缺陷 + 27 条纪律（`alphaagent_defect_index.md`） | — | — | — | **本项目独有** |
+
+---
+
+## 三、P0：会改变判读结论的五项
+
+### P0-1 没有真样本外池（最贵的一项）
+
+- **现状**：`scripts/train_ml_composite.py` 的 walk-forward 只产出**折内**指标；`--eval-mode blind_test`
+  是「定稿后一次性消费」的终审通道（盲测段单次消费纪律），**不能当日常评估用**。
+  结果是 §70.25 的读数：86 个历史 run 的裁决窗口中位 **0.50 年**、`SE(年化超额)` 中位 **50.7pp**、
+  **84/86（98%）|z|<2**。所有「效果太差」的判断都建在这样一批读数上。
+- **成熟做法**：qlib `RollingGen` + `OnlineManager` 把「每一折只用折前数据训练、只在折后未见段打分」
+  固化成产品形态；结果是一条**跨折拼接**的净值/IC 序列，而不是折内指标的平均。
+- **落点**：`train_ml_composite.py` 的 fold 生成处 + 新增 `oos_pool.parquet`
+  （列：`date, code, score, fold_id, is_oos`），跨折合并成一条序列后再进 `resolution_stats` / `pbo`。
+- **验收判据**：①`oos_pool` 里每一行的 `date > 该 fold 的 train_end + embargo`；②跨折拼接序列长度
+  ≥ 3 年；③同一批超参下，拼接序列的 z 与「折内指标平均」的 z **不一样**（不一样才是修好了，
+  一样说明还在读折内）。
+- **成本**：一次性约 5 折 × 18 分钟训练 + 面板命中缓存（`keep_columns=("close","amount")` +
+  `include_fundamentals=True`，实测 5.3s / 峰值 2.27GB）。
+
+### P0-2 DSR 的试验次数没有去重（`N_eff`）
+
+- **现状**：`significance.py::deflated_sharpe` 的 `n_trials` 直接用 run 个数。
+  §70.55 实测：所谓「86 run」不是 86 次独立试验——逐位相同的 `scores.parquet` 去重后
+  A 簇 **32→26**、B 簇 **10→7**。把 `n_trials` 填成 raw 会**低估** `E[max SR]`，从而**高估** DSR。
+- **成熟做法**：mlfinlab 的 DSR 文档明确要求 `n_trials` 是有效独立试验数；多重比较的分母必须是
+  独立试验，不是「跑过几次脚本」。
+- **落点**：`alphaagent/factor/stacking/significance.py` 增加 `n_eff` 入参 +
+  新函数 `dedup_trials(scores_by_run) -> (n_raw, n_eff)`（按分数矩阵逐位哈希去重）。
+- **验收判据**：报告里同时出现 `n_trials_raw / n_eff / dsr_raw / dsr_eff` 四列，且 `n_eff <= n_raw`
+  恒成立；回归锁住「n_eff < n_raw 时 dsr_eff < dsr_raw」。
+- **成本**：小（半天内可完成，无需重训）。
+
+### P0-3 训练折缺 embargo（只有 purge）
+
+- **现状**：`--purge-days 5` 只把**标签窗口与训练段重叠**的样本剔除；`embargo` 这个概念
+  **只出现在 `scripts/full_period_sharpe.py:148`（硬编码 20 天）**，alphaagent / core 全目录零命中。
+  label_days=5 时 purge 与 embargo 数值上接近，但**语义不同**：purge 剔「标签跨边界」的样本，
+  embargo 剔「训练段末尾仍受测试段特征影响」的样本（特征本身有窗口，如 60 日均量）。
+- **成熟做法**：mlfinlab `PurgedKFold(n_splits, embargo)`，两个都要。
+- **落点**：`train_ml_composite.py` fold 生成处；`embargo_days` 进 config 中心（与 `purge_days` 同址）。
+- **验收判据**：每个 fold 满足 `val_start - train_end >= max(purge_days, embargo_days)`，回归锁；
+  并在报告里打印实际间隔天数。
+- **成本**：小。
+
+### P0-4 前向收益重叠 ⇒ 有效样本数被高估
+
+- **现状**：`--label-days 5` 的标签在相邻样本间**重叠 4/5**；`--sample-step-days` 缺省是日频全量。
+  于是「样本数 N」与「独立观测数」差一个 √5 量级的因子，IC 的 t 值、fold 的 SE 全部偏乐观。
+  本项目已经在别处吃过同类亏（§70.25「裁决窗口中位 0.50 年」/ 纪律㉞「分子分母必须同源」）。
+- **成熟做法**：mlfinlab `sample_weights.uniqueness` — 每个标签的**平均唯一性**当样本权重
+  （重叠越多权重越低），并在报告里给出 `n_samples_raw / n_eff_uniqueness`。
+- **落点**：`alphaagent/factor/stacking/model.py` 训练前构造 `sample_weight`，
+  Ridge/LGBM 两个分支都要传（LGBM 用 `sample_weight`，Ridge 用加权最小二乘或重采样）。
+- **验收判据**：①报告落 `n_samples_raw / n_eff_uniqueness`；②加上权重后 IC 的 HAC t **下降**
+  （下降方向对才算修好）；③权重全 1 时逐位退化为旧口径（回归锁）。
+- **成本**：中（要碰训练路径，必须跑一次 A/B）。
+
+### P0-5 超参敏感性没有一等输出
+
+- **现状**：`pbo.py` 已经吃 `(T, M)` 日收益矩阵，`scripts/probe_gate_matrix.py` 已经能做 10 臂，
+  但**这两件都是探针级**：`report.json` 里没有「参数 × 指标」的敏感性表，读者看不到
+  「换个 top_n 结论会怎样」。§70.30 的名数矩阵就是这样一次性的。
+- **成熟做法**：vectorbt 把参数广播做成语言特性，`stats(group_by=参数)` 直接出敏感性矩阵。
+- **落点**：`pbo.py` 已有矩阵入口，扩成 `sensitivity_table(perf_matrix, params) -> DataFrame`，
+  在 `train_ml_composite` 里落 `report["sensitivity"]`（至少 `top_n × band × label_days`）。
+- **验收判据**：任一报告能直接读出「最好臂 / 中位臂 / 最差臂」三行的超额与夏普，
+  且 `n_arms` 与 `PBO` 的 `M` 一致（同一个矩阵，不许两份口径）。
+- **成本**：中。
+
+---
+
+## 四、P1：不改结论，只改工程与可读性
+
+| 编号 | 差距 | 落点 | 说明 |
+|---|---|---|---|
+| P1-1 | 单因子 tear sheet（分位收益 / IC 分解 / 换手 / 行业市值对齐） | `bench/` 新渲染器 | alphalens 的形态；本项目有指标无逐因子分桶表 |
+| P1-2 | 撮合层可插拔（向量化 signals 模式） | `core/engine/` | 现在只有一条 `simulate.py`；注意 `§70.31` 买入预算已修，别把旧读数带回来 |
+| P1-3 | PIT（point-in-time）审计 | `alphaagent/data/` | 本项目有 `include_fundamentals` 面板，但**没有一份「财报实际可得日 vs 使用日」的对账**；对齐是最便宜的前视消除手段 |
+| P1-4 | 声明式工作流 | 新 yaml loader | 当前是长命令行 + `bench_meta.json` 部分落盘 |
+| P1-5 | 参数网格的官方入口 | 见 P0-5 | 与 P0-5 同一件事，工程侧 |
+| P1-6 | 在线/滚动推理服务 | `scripts/ml_weekly_ops.py` 延伸 | 现在每周手工推分数；qlib 有 `OnlineManager` |
+
+---
+
+## 五、已被本仓库实测否掉的方向：不要以「对标」的名义重开
+
+这四条都是这个仓库花真实算力证伪过的，换一个开源库的名字不改变证据。
+
+| 方向 | 结论与出处 |
+|---|---|
+| 组合内加权（HRP / NCO / risk parity 类） | §70 系列已证伪；`risk_parity` 在本仓库实现**已坏并静默退化为等权** ⇒ 引入 NCO 前必须先把「组合内加权」这条**整体**重新裁决，成本远高于收益 |
+| 择时门 / 止损止盈 / 动态触发调仓 | 36 条已全部实测证伪（`AGENTS.md` ens9 段）；共同病根是「收益来自风格、回撤来自 β」 |
+| 提高分散度 / 加腿 | §70.30 名数矩阵：名数 4.88→24.06 时 `SE(超额)` 只在 48~56pp 徘徊、无单调趋势 |
+| 缩池解锁容量 | §70.40 固定池对照一上就全塌（+9.19%→+3.94%、t=+0.03） |
+
+**反过来**：以下四项本项目**已经超过**对标对象，不要为了「对齐 qlib / vectorbt」而回退——
+① PBO 在真实数据上跑通过（qlib、vectorbt 都没有）；② 成本用 `trades_detail.fee` 事后分账，
+比费率近似硬；③ 单因子否决器（底部剔除，`p=0.0005`）成熟库都不做；④ 280 条缺陷 + 纪律体系的
+口径考古资产。
+
+---
+
+## 六、下一步排序（按「单位成本能改动的判读数」）
+
+1. **P0-2 `N_eff`**（小、无需重训、直接改 DSR 判读）——先做这个。
+2. **P0-3 embargo**（小、与 P0-1 同一处代码，顺手做）。
+3. **P0-1 真样本外池**（贵，但它决定其余所有读数的可信度；必须排在「再挖一批因子」之前）。
+4. **P0-4 样本重叠权重**（要 A/B，与 P0-1 的池子共用一次训练成本）。
+5. **P0-5 敏感性表**（P0-1 落地后自然产出）。
+
+**一句结论**：本项目的**统计判据层**已经不难看（PBO / DSR / MinTRL / 分辨率 z 都有），
+真正缺的是**「这些判据喂进去的样本是不是独立、是不是样本外」**——即 P0-1 到 P0-4 这四件事。
+换句话说：不是尺子不够多，是**被量的东西还没被量对**。这与 §70.55 结尾那句
+「下一件该做的是真样本外池，不是再挑一个 run」是同一个判断。
