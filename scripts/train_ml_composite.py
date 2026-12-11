@@ -45,9 +45,11 @@ from alphaagent.factor.cache import FactorValueCache  # noqa: E402
 from alphaagent.factor.stacking import (  # noqa: E402
     EMBARGO_DAYS_DEFAULT,
     OVERLAP_WEIGHT_MODES,
+    READABLE_CROSS_SECTION,
     build_stacking_dataset,
     collect_factor_entries,
     daily_spearman_ic,
+    daily_spearman_ic_with_width,
     decay_table,
     fit_predict_walkforward,
     ic_significance,
@@ -2493,11 +2495,14 @@ def _blended_oos_ic(
     mask = (pd.Series(dts) >= pd.Timestamp(first_oos)) & np.isfinite(stacked) & np.isfinite(label)
     if mask.sum() < 100:
         return None
-    ic = daily_spearman_ic(stacked[mask.to_numpy()], label[mask.to_numpy()], dts[mask.to_numpy()])
+    ic, width = daily_spearman_ic_with_width(
+        stacked[mask.to_numpy()], label[mask.to_numpy()], dts[mask.to_numpy()]
+    )
     if not len(ic):
         return None
-    sig = ic_significance(ic, horizon_days=horizon_days)
+    sig = ic_significance(ic, horizon_days=horizon_days, widths=width)
     _warn_z_straddle(sig, horizon_days)
+    _warn_narrow_ic(sig, "oos_ic_blended")
     return {
         "ic_mean": sig["ic_mean"],
         "ic_ir": sig["ic_ir"],
@@ -2510,30 +2515,58 @@ def _blended_oos_ic(
         "n_eff_overlap": sig["n_eff_overlap"],
         "autocorr_lag1": sig["autocorr_lag1"],
         "variance_inflation": sig["variance_inflation"],
+        # 截面宽度读数（缺陷 NU，§70.260）：只报不丢，判读时看这些天占多少
+        "width_min": sig["width_min"],
+        "width_median": sig["width_median"],
+        "n_below_readable": sig["n_below_readable"],
+        "readable_ratio": sig["readable_ratio"],
     }
 
 
+def _warn_narrow_ic(sig: dict, where: str) -> None:
+    """窄截面日存在时打一行可见告警（缺陷 NU，§70.260）。
+
+    「宽度只有个位数的一天」与「5000 只票的一天」在 `mean/std·√n` 里权重相同，
+    所以只要这种天存在，`z` 就该配着这行读数看——**不静默**（纪律 250 同族）。
+    """
+    n_bad = sig.get("n_below_readable")
+    if not n_bad:
+        return
+    print(
+        f"[窄截面告警] {where}：{int(n_bad)}/{sig.get('n_days')} 天的截面宽度 < "
+        f"{sig.get('readable_cross_section')}（最小 {sig.get('width_min')}、"
+        f"中位 {sig.get('width_median')}）⇒ 这些天的日 IC 噪声远大于信号，"
+        f"z 必须配 readable_ratio={sig.get('readable_ratio'):.3f} 一起读"
+    )
+
+
 def _pool_daily_ic(values: np.ndarray, label: np.ndarray, dts, mask: np.ndarray):
-    """一段掩码内的逐日截面 Spearman IC 序列（**唯一实现**，缺陷 NH 欠账，§70.245）。
+    """一段掩码内的逐日截面 Spearman IC 序列 + 当日截面宽度（**唯一实现**，§70.245/§70.260）。
 
     `_pool_ic` 与 `oos_pool_ic_frame` 都必须走这里：`z` 的分子、`z` 的 HAC 分母、落盘
     的审计序列是同一个对象，任何一处另写一遍 `daily_spearman_ic` 都会让「落盘的序列」
-    与「报出来的 z」各走一条路（纪律 258）。返回 Series（index=日期），无有效行时 `None`。
+    与「报出来的 z」各走一条路（纪律 258）。返回 `(ic, width)` 两个 Series（index=日期），
+    无有效行时 `(None, None)`。宽度来自 IC 的同一次计算（`daily_spearman_ic_with_width`），
+    因此它与 `ic` 逐日对齐、且已经剔掉宽度 < `MIN_CROSS_SECTION` 的那些天。
     """
     m = mask & np.isfinite(label)
     if m.sum() < 100:
-        return None
-    ic = daily_spearman_ic(values[m], label[m], dts[m])
-    return ic if len(ic) else None
+        return None, None
+    ic, width = daily_spearman_ic_with_width(values[m], label[m], dts[m])
+    if not len(ic):
+        return None, None
+    return ic, width
 
 
 def _pool_ic(values: np.ndarray, label: np.ndarray, dts, mask: np.ndarray,
              *, horizon_days: int = 1) -> dict | None:
-    """一段掩码内按日算截面 Spearman IC，返回 {ic_mean, ic_ir, n_days, z, ...}。"""
-    ic = _pool_daily_ic(values, label, dts, mask)
+    """一段掩码内按日算截面 Spearman IC，返回 {ic_mean, ic_ir, n_days, z, ..., 宽度读数}。"""
+    ic, width = _pool_daily_ic(values, label, dts, mask)
     if ic is None:
         return None
-    return ic_significance(ic, horizon_days=horizon_days)
+    sig = ic_significance(ic, horizon_days=horizon_days, widths=width)
+    _warn_narrow_ic(sig, "oos_pool.pooled_ic")
+    return sig
 
 
 def oos_pool_ic_frame(
@@ -2548,16 +2581,17 @@ def oos_pool_ic_frame(
     量。落序列等于把 `ic_significance` 的**输入**存下来：`z` 从此可以逐位重算，不需要
     面板、不需要重建折、不受成组门槛影响。
 
-    列：`date, fold_id, ic, n_codes`。`fold_id = -1` 是跨折池化那一行集合（与
+    列：`date, fold_id, ic, n_codes, n_used`。`fold_id = -1` 是跨折池化那一行集合（与
     `report["oos_pool"]["pooled_ic"]` 同源），其余取各自折的掩码（与
-    `report["oos_pool"]["folds"][i]` 同源）。`n_codes` 是该日参与相关的票数——它正是
+    `report["oos_pool"]["folds"][i]` 同源）。`n_codes` 是该日**有标签**的票数——它正是
     「361 vs 307」那类天数差异的来源，必须随序列走，否则读的人无法判断某天是被门槛
-    剔掉的还是本来就没有标签。
+    剔掉的还是本来就没有标签。`n_used`（缺陷 NU，§70.260）是该日**真正进了 IC** 的票数
+    （有限分数且有限标签），`n_codes` 是它的上界；两者不等说明当天分数有大片缺失。
     """
     if pool is None or mask is None or not len(pool):
         return None
 
-    def _rows(ic_series, fold_id: int, fmask: np.ndarray) -> list[dict]:
+    def _rows(ic_series, width_series, fold_id: int, fmask: np.ndarray) -> list[dict]:
         if ic_series is None:
             return []
         m = fmask & np.isfinite(label)
@@ -2570,14 +2604,17 @@ def oos_pool_ic_frame(
                 "fold_id": int(fold_id),
                 "ic": float(value),
                 "n_codes": int(counts.get(key, 0)),
+                "n_used": int(width_series.get(key, 0)),
             })
         return out
 
-    rows = _rows(_pool_daily_ic(values, label, dts, mask), -1, mask)
+    pooled_ic, pooled_w = _pool_daily_ic(values, label, dts, mask)
+    rows = _rows(pooled_ic, pooled_w, -1, mask)
     for fid, grp in pool.groupby("fold_id", sort=True):
         fmask = np.zeros(len(values), dtype=bool)
         fmask[grp["row_pos"].to_numpy()] = True
-        rows.extend(_rows(_pool_daily_ic(values, label, dts, fmask), int(fid), fmask))
+        f_ic, f_w = _pool_daily_ic(values, label, dts, fmask)
+        rows.extend(_rows(f_ic, f_w, int(fid), fmask))
     if not rows:
         return None
     return pd.DataFrame(rows)
@@ -2595,10 +2632,18 @@ def _write_oos_pool_ic(
     path = out_dir / "oos_pool_ic.parquet"
     frame.to_parquet(path, index=False)
     pooled = frame[frame["fold_id"] < 0]
+    width_note = ""
+    if len(pooled):
+        n_used = pooled["n_used"]
+        width_note = (
+            f"；截面宽度 最小 {int(n_used.min())} / 中位 {int(n_used.median())}"
+            f"（< {READABLE_CROSS_SECTION} 的天 {int((n_used < READABLE_CROSS_SECTION).sum())}）"
+        )
     print(
         f"逐日 IC 序列：{len(pooled)} 天（池化）+ "
         f"{int((frame['fold_id'] >= 0).sum())} 天（折内）/ "
         f"{int(frame['fold_id'].nunique()) - (1 if len(pooled) else 0)} 折 ⇒ {path.name}"
+        f"{width_note}"
     )
     return frame
 

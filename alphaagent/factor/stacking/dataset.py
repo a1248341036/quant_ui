@@ -433,21 +433,38 @@ def _welford_std_nb(vals: np.ndarray) -> float:
     return float(np.sqrt(m2 / (n - 1)))
 
 
+# ------------------------------------------------------------ 截面宽度口径（缺陷 NU）
+#: 逐日截面相关的**最小可测宽度**：``n = 2`` 时 Spearman 秩相关恒为 ±1（两个点只有
+#: 一个相对顺序、符号由那一对决定），是母体的确定性函数而不是测量值；``n < 2`` 时
+#: ``std(ddof=1)`` 为 NaN。低于此宽度的那一天**不开 IC**（§70.260）。
+MIN_CROSS_SECTION = 3
+
+#: 逐日截面相关的**可读宽度**：低于此值的日 IC 噪声远大于信号（零假设下 ``n = 3``
+#: 有 1/3 概率取到 ``|IC| = 1.0``）。这些天**不丢**，但必须随读数报出来
+#: （``ic_significance`` 的 ``n_below_readable`` / ``readable_ratio``）。
+READABLE_CROSS_SECTION = 10
+
+
 @njit(cache=True)
 def _spearman_daily_nb(
     p: np.ndarray,
     y: np.ndarray,
     b_start: np.ndarray,
     b_end: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """整段逐日 Spearman IC：rank + Welford std + Pearson（纯机器码）。
 
     与 ``daily_spearman_ic_pd`` 逐位一致（rank 同 average、协方差公式同
-    ddof=1、inf 过滤同 replace+dropna）。返回 (ic_values, day_indices)。
+    ddof=1、inf 过滤同 replace+dropna）。返回 (ic_values, day_indices, widths)：
+    ``widths[i]`` 是第 ``day_idx[i]`` 天**实际参与相关**的票数（有限 p 且有限 y）。
+
+    截面宽度是读数的一部分（缺陷 NU，§70.260）：``n = 2`` 时 Spearman 恒为 ±1，
+    这样的「IC」是母体的确定性函数、不是测量值，按 ``MIN_CROSS_SECTION`` 丢弃。
     """
     n_days = b_start.size
     ics = np.empty(n_days, dtype=np.float64)
     day_idx = np.empty(n_days, dtype=np.int64)
+    widths = np.empty(n_days, dtype=np.int64)
     n_out = 0
     for di in range(n_days):
         st = b_start[di]
@@ -457,8 +474,8 @@ def _spearman_daily_nb(
         for r in range(st, en):
             if np.isfinite(p[r]) and np.isfinite(y[r]):
                 nk += 1
-        if nk < 2:
-            # n<2：pandas 版 std(ddof=1)/cov 为 NaN/inf → dropna 剔除，等价丢弃
+        if nk < MIN_CROSS_SECTION:
+            # n<2 时 pandas 版 std(ddof=1)/cov 为 NaN/inf；n=2 时秩相关恒 ±1（零信息量）
             continue
         pv = np.empty(nk, dtype=np.float64)
         yv = np.empty(nk, dtype=np.float64)
@@ -489,8 +506,9 @@ def _spearman_daily_nb(
         if np.isfinite(ic):
             ics[n_out] = ic
             day_idx[n_out] = di
+            widths[n_out] = nk
             n_out += 1
-    return ics[:n_out], day_idx[:n_out]
+    return ics[:n_out], day_idx[:n_out], widths[:n_out]
 
 
 @njit(cache=True)
@@ -617,6 +635,78 @@ def _day_codes_and_bounds(dates) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return day_codes, bounds, bounds_end
 
 
+def _daily_ic_with_width_pd(
+    pred: np.ndarray,
+    label: np.ndarray,
+    dates: pd.DatetimeIndex | pd.Series,
+) -> tuple[pd.Series, pd.Series]:
+    """pandas 版逐日 IC + 当日实际参与票数（位级基准，缺陷 NU / §70.260）。"""
+    df = pd.DataFrame(
+        {
+            "p": pred.astype(np.float64),
+            "y": label.astype(np.float64),
+            "d": pd.Series(dates).to_numpy() if not isinstance(dates, pd.Series) else dates.to_numpy(),
+        }
+    ).dropna()
+    if df.empty:
+        return pd.Series(dtype=np.float64), pd.Series(dtype="int64")
+    df["pr"] = df.groupby("d")["p"].rank()
+    df["yr"] = df.groupby("d")["y"].rank()
+    d = df["d"]
+    n = df.groupby("d")["pr"].count().astype(np.float64)
+    e_pr = df.groupby("d")["pr"].mean()
+    e_yr = df.groupby("d")["yr"].mean()
+    e_xy = (df["pr"] * df["yr"]).groupby(d).mean()
+    sd_pr = df.groupby("d")["pr"].std()
+    sd_yr = df.groupby("d")["yr"].std()
+    # 样本协方差 = (E[xy] - Ex·Ey) · n/(n-1)，与 std 的 ddof=1 一致
+    cov = (e_xy - e_pr * e_yr) * n / (n - 1)
+    ic = cov / (sd_pr * sd_yr)
+    ic = ic.replace([np.inf, -np.inf], np.nan)
+    # 宽度守卫（与 njit 版同口径）：n=2 的秩相关恒 ±1，不进母体
+    ic = ic.where(n >= MIN_CROSS_SECTION).dropna()
+    width = n.reindex(ic.index).astype("int64")
+    return ic, width
+
+
+def _daily_ic_with_width(
+    pred: np.ndarray,
+    label: np.ndarray,
+    dates,
+    *,
+    bounds: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[pd.Series, pd.Series]:
+    """(逐日 IC, 当日参与票数)——快路径优先、条件不满足时回退 pandas 版。
+
+    两条路径的宽度口径相同：**有限 p 且有限 y 的行数**（``daily_spearman_ic_pd``
+    另外要求日期非空）。宽度低于 ``MIN_CROSS_SECTION`` 的天两条路径都不出 IC。
+    """
+    p = np.asarray(pred, dtype=np.float64)
+    y = np.asarray(label, dtype=np.float64)
+    darr = pd.Series(dates).to_numpy() if not isinstance(dates, pd.Series) else dates.to_numpy()
+    day_codes = None
+    if bounds is not None:
+        b_start, b_end = bounds
+    else:
+        day_codes, b_start, b_end = _day_codes_and_bounds(darr)
+    if len(b_start) == 0:
+        return pd.Series(dtype=np.float64), pd.Series(dtype="int64")
+    # 校验边界单调性（面板按日连续才可切片；乱序面板 searchsorted 边界会失真）
+    if not (np.all(np.diff(b_start) >= 0) and np.all(np.diff(b_end) >= 0)):
+        return _daily_ic_with_width_pd(p, y, pd.Series(darr))
+    if bounds is None and not np.all(np.diff(day_codes) >= 0):
+        return _daily_ic_with_width_pd(p, y, pd.Series(darr))
+    ic_vals, day_idx, widths = _spearman_daily_nb(
+        p, y, b_start.astype(np.int64), b_end.astype(np.int64)
+    )
+    ic_days = darr[b_start[day_idx]] if len(day_idx) else np.empty(0, dtype=object)
+    idx = pd.Index(ic_days)
+    return (
+        pd.Series(ic_vals, index=idx),
+        pd.Series(widths, index=idx, dtype="int64"),
+    )
+
+
 def daily_spearman_ic_np(
     pred: np.ndarray,
     label: np.ndarray,
@@ -630,24 +720,27 @@ def daily_spearman_ic_np(
     面板行序要求按日连续（已被 materialize/build 保证；乱序时调用方应回退，
     见 compute_quality_scores 的 day_codes 守卫）；不满足时回退
     ``daily_spearman_ic_pd``。
+
+    宽度低于 ``MIN_CROSS_SECTION``（=3）的天不出 IC；要读宽度用
+    ``daily_spearman_ic_with_width``。
     """
-    p = np.asarray(pred, dtype=np.float64)
-    y = np.asarray(label, dtype=np.float64)
-    darr = pd.Series(dates).to_numpy() if not isinstance(dates, pd.Series) else dates.to_numpy()
-    if bounds is not None:
-        b_start, b_end = bounds
-    else:
-        day_codes, b_start, b_end = _day_codes_and_bounds(darr)
-    if len(b_start) == 0:
-        return pd.Series(dtype=np.float64)
-    # 校验边界单调性（面板按日连续才可切片；乱序面板 searchsorted 边界会失真）
-    if not (np.all(np.diff(b_start) >= 0) and np.all(np.diff(b_end) >= 0)):
-        return daily_spearman_ic_pd(pred, label, dates)
-    if bounds is None and not np.all(np.diff(day_codes) >= 0):
-        return daily_spearman_ic_pd(pred, label, dates)
-    ic_vals, day_idx = _spearman_daily_nb(p, y, b_start.astype(np.int64), b_end.astype(np.int64))
-    ic_days = darr[b_start[day_idx]] if len(day_idx) else np.empty(0, dtype=object)
-    return pd.Series(ic_vals, index=pd.Index(ic_days))
+    return _daily_ic_with_width(pred, label, dates, bounds=bounds)[0]
+
+
+def daily_spearman_ic_with_width(
+    pred: np.ndarray,
+    label: np.ndarray,
+    dates,
+    *,
+    bounds: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[pd.Series, pd.Series]:
+    """逐日截面 IC **与当日截面宽度**（缺陷 NU，§70.260）。
+
+    返回 ``(ic, width)``：index 同日，``width`` 是该日实际参与相关的票数。存在这条
+    出口的理由是「宽度是读数的一部分」——只有 IC 序列时，``n = 3`` 的一天与
+    ``n = 5000`` 的一天在 ``mean/std·√n`` 里权重完全相同。
+    """
+    return _daily_ic_with_width(pred, label, dates, bounds=bounds)
 
 
 def daily_spearman_ic_pd(
@@ -656,29 +749,7 @@ def daily_spearman_ic_pd(
     dates: pd.DatetimeIndex | pd.Series,
 ) -> pd.Series:
     """逐日截面 Spearman IC（pandas 版，位级基准）。"""
-    df = pd.DataFrame(
-        {
-            "p": pred.astype(np.float64),
-            "y": label.astype(np.float64),
-            "d": pd.Series(dates).to_numpy() if not isinstance(dates, pd.Series) else dates.to_numpy(),
-        }
-    ).dropna()
-    if df.empty:
-        return pd.Series(dtype=np.float64)
-    df["pr"] = df.groupby("d")["p"].rank()
-    df["yr"] = df.groupby("d")["y"].rank()
-    d = df["d"]
-    n = df.groupby("d")["pr"].count().astype(np.float64)
-    e_pr = df.groupby("d")["pr"].mean()
-    e_yr = df.groupby("d")["yr"].mean()
-    e_xy = (df["pr"] * df["yr"]).groupby(d).mean()
-    sd_pr = df.groupby("d")["pr"].std()
-    sd_yr = df.groupby("d")["yr"].std()
-    # 样本协方差 = (E[xy] - Ex·Ey) · n/(n-1)，与 std 的 ddof=1 一致
-    cov = (e_xy - e_pr * e_yr) * n / (n - 1)
-    ic = cov / (sd_pr * sd_yr)
-    ic = ic.replace([np.inf, -np.inf], np.nan).dropna()
-    return ic
+    return _daily_ic_with_width_pd(pred, label, dates)[0]
 
 
 def daily_spearman_ic(
@@ -693,7 +764,33 @@ def daily_spearman_ic(
     return daily_spearman_ic_np(pred, label, dates)
 
 
-def ic_significance(ic: pd.Series, *, horizon_days: int = 1) -> dict:
+def _width_stats(ic: pd.Series, widths: pd.Series | None) -> dict:
+    """逐日 IC 的截面宽度读数（缺陷 NU，§70.260）。只报不丢，`None` = 没测到。"""
+    base = {
+        "width_measured": False, "width_min": None, "width_median": None,
+        "n_below_readable": None, "readable_ratio": None,
+        "readable_cross_section": READABLE_CROSS_SECTION,
+    }
+    if widths is None:
+        return base
+    days = pd.Series(ic, dtype="float64").dropna().index
+    w = pd.Series(widths, dtype="float64").reindex(days).dropna()
+    if not len(w):
+        return base
+    n_below = int((w < READABLE_CROSS_SECTION).sum())
+    return {
+        "width_measured": True,
+        "width_min": int(w.min()),
+        "width_median": float(w.median()),
+        "n_below_readable": n_below,
+        "readable_ratio": float(1.0 - n_below / len(w)),
+        "readable_cross_section": READABLE_CROSS_SECTION,
+    }
+
+
+def ic_significance(
+    ic: pd.Series, *, horizon_days: int = 1, widths: pd.Series | None = None
+) -> dict:
     """日频截面 IC 序列的显著性读数（§70.244 / 缺陷 NH，唯一实现）。
 
     **为什么不能只用 `mean/std/√n_days`**：`label_days` 日前向标签让相邻交易日的 IC
@@ -708,6 +805,12 @@ def ic_significance(ic: pd.Series, *, horizon_days: int = 1) -> dict:
     - ``z_iid``：旧写法 `mean/std·√n_days`，只留作与 §70.239 及历史 run 对账；
     - ``n_eff_overlap``：``n_days / horizon_days``，是**重叠上界**、不是加权后的样本量，
       与 `overlap_sample_weights` 的 `n_eff_kish` 不同名不可混读（§70.240）。
+
+    ``widths``（缺陷 NU，§70.260）：逐日截面宽度（index 同 ``ic``）。给进来就把宽度
+    读数一起下发——**只报不丢**：``n_below_readable`` 是宽度 < ``READABLE_CROSS_SECTION``
+    的天数，``readable_ratio`` 是可读天占比；``None`` 时这几个键为 ``None``（= 没测到，
+    与「测过且为 0」区分）。**z 不受影响**：宽度低于 ``MIN_CROSS_SECTION`` 的天在
+    ``daily_spearman_ic*`` 里已经不出 IC，这里再丢样本等于换母体。
     """
     x = pd.Series(ic, dtype="float64").dropna().to_numpy()
     n = int(x.size)
@@ -715,14 +818,17 @@ def ic_significance(ic: pd.Series, *, horizon_days: int = 1) -> dict:
         "ic_mean": None, "ic_std": None, "ic_ir": None, "n_days": n,
         "n_eff_overlap": None, "z": None, "z_iid": None, "z_lags": None,
         "z_method": None, "autocorr_lag1": None, "variance_inflation": None,
+        "width_measured": False, "width_min": None, "width_median": None,
+        "n_below_readable": None, "readable_ratio": None,
+        "readable_cross_section": READABLE_CROSS_SECTION,
     }
     if n < 2:
-        return empty
+        return {**empty, **_width_stats(ic, widths)}
     mean = float(x.mean())
     sd = float(x.std(ddof=1))
     lags = max(1, int(horizon_days) - 1)
     if not np.isfinite(sd) or sd <= 1e-12:
-        return {**empty, "ic_mean": mean}
+        return {**empty, **_width_stats(ic, widths), "ic_mean": mean}
     dev = x - mean
     # ddof=1：与历史 `mean/std·√n` 的 z_iid 逐位对齐（对账要求），HAC 侧同比例缩放
     var_iid = float(dev @ dev) / (n - 1)
@@ -749,6 +855,7 @@ def ic_significance(ic: pd.Series, *, horizon_days: int = 1) -> dict:
         "z_method": f"hac_bartlett(lags={lags})",
         "autocorr_lag1": ac1,
         "variance_inflation": (se_hac / se_iid) ** 2 if se_iid > 0 else None,
+        **_width_stats(ic, widths),
     }
 
 

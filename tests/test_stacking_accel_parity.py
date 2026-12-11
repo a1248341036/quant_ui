@@ -1,7 +1,8 @@
 """Stacking 加速路径位级一致性回归（njit 快路径 vs pandas 基准）。
 
 覆盖 OCR 审查修复点：
-1. daily_spearman_ic_np 与 pandas 版逐位一致（含每天仅 2 个有效样本的边界天）；
+1. daily_spearman_ic_np 与 pandas 版逐位一致（含每天仅 2 个有效样本的边界天：
+   n=2 的秩相关恒 ±1，两条路径都按 `MIN_CROSS_SECTION` 剔除，§70.260 / 缺陷 NU）；
 2. n=1 / 无有效样本天两边一致剔除；
 3. 乱序面板（instrument-major）下 compute_quality_scores 的 bounds 守卫
    传 None、回退 pandas 版且逐位一致；
@@ -22,12 +23,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from alphaagent.factor.stacking.dataset import (  # noqa: E402
+    MIN_CROSS_SECTION,
     _day_codes_and_bounds,
     _day_pairs_from_bounds,
     _day_row_slices,
     _sampled_corr,
     daily_spearman_ic_np,
     daily_spearman_ic_pd,
+    daily_spearman_ic_with_width,
     transform_factor_values,
 )
 
@@ -56,14 +59,15 @@ def test_daily_ic_np_equals_pd_regular_panel() -> None:
     assert daily_spearman_ic_np(v, y, dts).equals(daily_spearman_ic_pd(v, y, dts))
 
 
-def test_daily_ic_np_two_sample_day_boundary() -> None:
-    """每天仅 2 个有效样本：pandas 输出有限 ±1.0，np 版必须保留而非丢弃。"""
-    days = pd.date_range("2024-01-01", periods=3)
+def test_daily_ic_np_two_sample_day_dropped() -> None:
+    """n=2 的秩相关恒为 ±1（零信息量）：两条路径都必须剔除（缺陷 NU / §70.260）。"""
+    days = pd.date_range("2024-01-01", periods=4)
     rows = [
-        (days[0], 1.0, 0.5), (days[0], 2.0, 1.5),          # n=2 → ic=±1
+        (days[0], 1.0, 0.5), (days[0], 2.0, 1.5),          # n=2 → 剔除（旧口径给 ±1.0）
         (days[1], 5.0, 5.0),                                # n=1 → 剔除
-        (days[2], 3.0, 3.0), (days[2], 4.0, 4.0),           # n=2 + NaN 行
-        (days[2], np.nan, 1.0), (days[2], 1.0, np.nan),
+        (days[2], 1.0, 5.0), (days[2], 2.0, 3.0), (days[2], 3.0, 1.0),  # n=3 → 保留
+        (days[3], 3.0, 3.0), (days[3], 4.0, 4.0),           # n=2 + NaN 行 → 剔除
+        (days[3], np.nan, 1.0), (days[3], 1.0, np.nan),
     ]
     dts = pd.DatetimeIndex([r[0] for r in rows])
     p = np.array([r[1] for r in rows], dtype=np.float64)
@@ -71,10 +75,30 @@ def test_daily_ic_np_two_sample_day_boundary() -> None:
     ic_np = daily_spearman_ic_np(p, y, dts)
     ic_pd = daily_spearman_ic_pd(p, y, dts)
     assert ic_np.equals(ic_pd)
-    # n=2 天被保留且为 ±1.0（有限值），n=1 天被剔除
-    assert days[0] in ic_np.index and days[2] in ic_np.index
-    assert days[1] not in ic_np.index
-    assert np.all(np.isclose(np.abs(ic_np.to_numpy()), 1.0))  # ±1（浮点尾差）
+    # 只有 n=3 那天出读数；两条 n=2 的天（含 NaN 行那天）与 n=1 的天都不进母体
+    assert list(ic_np.index) == [days[2]]
+    assert np.isclose(float(ic_np.iloc[0]), -1.0)  # n=3 也能量到 |IC|=1，但那是可读性问题
+
+
+def test_daily_ic_with_width_reports_cross_section() -> None:
+    """宽度读数与 IC 同日对齐，且低于 MIN_CROSS_SECTION 的天不出现（缺陷 NU）。"""
+    days = pd.date_range("2024-01-01", periods=3)
+    rows = [
+        (days[0], 1.0, 1.0), (days[0], 2.0, 2.0),                       # n=2 → 剔除
+        (days[1], 1.0, 2.0), (days[1], 2.0, 1.0), (days[1], 3.0, 3.0),  # n=3
+    ]
+    rows += [(days[2], float(i), float((i * 7) % 5)) for i in range(12)]  # n=12
+    dts = pd.DatetimeIndex([r[0] for r in rows])
+    p = np.array([r[1] for r in rows], dtype=np.float64)
+    y = np.array([r[2] for r in rows], dtype=np.float64)
+    ic, width = daily_spearman_ic_with_width(p, y, dts)
+    assert list(ic.index) == [days[1], days[2]]
+    assert list(width.index) == list(ic.index)
+    assert width.tolist() == [3, 12]
+    assert width.dtype == np.int64
+    assert MIN_CROSS_SECTION == 3  # 结构锁：n=2 是数学退化，下界就钉在 3
+    # 与裸 IC 出口逐位一致（宽度不改变 IC 本身）
+    assert ic.equals(daily_spearman_ic_np(p, y, dts))
 
 
 def test_daily_ic_np_degenerate_zero_sd_day() -> None:
@@ -82,9 +106,9 @@ def test_daily_ic_np_degenerate_zero_sd_day() -> None:
     剔除，np 版必须同样剔除而非抛 ZeroDivisionError（numba 标量除法 0/0 会抛）。"""
     days = pd.date_range("2024-01-01", periods=3)
     rows = [
-        (days[0], 1.0, 0.5), (days[0], 2.0, 1.5),          # 正常 n=2
+        (days[0], 1.0, 0.5), (days[0], 2.0, 1.5), (days[0], 3.0, 2.5),  # 正常 n=3
         (days[1], 7.0, 0.2), (days[1], 7.0, 0.4), (days[1], 7.0, 0.6),  # pred 全等 → 剔除
-        (days[2], 3.0, 3.0), (days[2], 4.0, 4.0),           # 正常 n=2
+        (days[2], 3.0, 3.0), (days[2], 4.0, 4.0), (days[2], 5.0, 1.0),  # 正常 n=3
     ]
     dts = pd.DatetimeIndex([r[0] for r in rows])
     p = np.array([r[1] for r in rows], dtype=np.float64)

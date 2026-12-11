@@ -8,6 +8,8 @@ groups 子模块：面感知分组与组合（候选因子按数据源组分层�
 不按组名写死行为；N=1/N=2 退化为单组/双组方案）。
 """
 from .dataset import (
+    MIN_CROSS_SECTION,
+    READABLE_CROSS_SECTION,
     FactorEntry,
     StackingDataset,
     build_dataset_from_values,
@@ -15,6 +17,7 @@ from .dataset import (
     compute_quality_scores,
     collect_factor_entries,
     daily_spearman_ic,
+    daily_spearman_ic_with_width,
     decay_table,
     forward_return_label,
     ic_significance,
@@ -74,6 +77,9 @@ __all__ = [
     "compute_quality_scores",
     "collect_factor_entries",
     "daily_spearman_ic",
+    "daily_spearman_ic_with_width",
+    "MIN_CROSS_SECTION",
+    "READABLE_CROSS_SECTION",
     "decay_table",
     "ic_significance",
     "forward_return_label",

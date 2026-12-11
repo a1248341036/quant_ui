@@ -159,8 +159,11 @@ def test_write_creates_parquet_with_expected_columns(tmc, tmp_path, capsys) -> N
     path = tmp_path / "oos_pool_ic.parquet"
     assert path.exists()
     back = pd.read_parquet(path)
-    assert list(back.columns) == ["date", "fold_id", "ic", "n_codes"]
+    assert list(back.columns) == ["date", "fold_id", "ic", "n_codes", "n_used"]
     assert len(back) == len(frame)
+    # `n_used`（缺陷 NU / §70.260）是真正参与 IC 的票数，`n_codes` 是它的上界
+    assert (back["n_used"] <= back["n_codes"]).all()
+    assert (back["n_used"] >= 3).all()
     out = capsys.readouterr().out
     assert "逐日 IC 序列" in out and "oos_pool_ic.parquet" in out
 
@@ -248,12 +251,21 @@ def test_cli_all_summary_exit_code(recalc, tmc, tmp_path, monkeypatch, capsys) -
 
 def test_single_definition_of_daily_ic_series() -> None:
     src = _TMC_PATH.read_text(encoding="utf-8")
-    # `daily_spearman_ic` 三处：`_pool_daily_ic`（唯一实现）、`_blended_oos_ic`、fused 预览
-    assert src.count("daily_spearman_ic(") == 3
+    # 逐日 IC 只有两个出口：`_pool_daily_ic`（唯一实现）+ fused 预览（不走 OOS 池）
+    # `daily_spearman_ic_with_width`（缺陷 NU / §70.260）替掉 `daily_spearman_ic`，
+    # 因为它同时给出当日截面宽度——宽度与 IC 必须出自同一次计算，否则又变成两份口径
+    assert src.count("daily_spearman_ic_with_width(") == 2
+    assert src.count("daily_spearman_ic(") == 1  # 只剩 fused 预览那一处
+    assert "daily_spearman_ic_with_width(" in src.split("def _pool_daily_ic(", 1)[1].split("\ndef ", 1)[0]
+    # `_blended_oos_ic` 同样必须走带宽度出口（宽度读数要能随 oos_ic_blended 一起落盘）
+    blended = src.split("def _blended_oos_ic(", 1)[1].split("\ndef ", 1)[0]
+    assert "daily_spearman_ic_with_width(" in blended
+    assert "widths=width" in blended
     # `_pool_ic` 必须委托、不许自己再算一遍序列
     body = src.split("def _pool_ic(", 1)[1].split("\ndef ", 1)[0]
     assert "daily_spearman_ic(" not in body
     assert "_pool_daily_ic(" in body
+    assert "widths=width" in body
     # 落盘入口一处在库函数、两处在两个 report 分支
     assert src.count("_write_oos_pool_ic(") == 3
     assert src.count("oos_pool_ic_frame(") == 2

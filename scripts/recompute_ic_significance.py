@@ -79,7 +79,7 @@ def audit(run_dir: Path) -> dict:
     if not isinstance(recorded, dict):
         return {"run": run, "status": "caliber_unknown", "reason": "report 无 oos_pool.pooled_ic"}
 
-    frame = pd.read_parquet(ic_path, columns=["date", "fold_id", "ic"])
+    frame = pd.read_parquet(ic_path)
     pooled = frame[frame["fold_id"] < 0]
     if not len(pooled):
         return {"run": run, "status": "caliber_unknown", "reason": "落盘序列无池化行（fold_id<0）"}
@@ -87,7 +87,15 @@ def audit(run_dir: Path) -> dict:
         pooled["ic"].to_numpy(dtype=float),
         index=pd.DatetimeIndex(pd.to_datetime(pooled["date"])),
     ).sort_index()
-    recomputed = ic_significance(series, horizon_days=horizon)
+    # 截面宽度（缺陷 NU，§70.260）：`n_used` 只在 2026-12-12 之后的 run 里有，
+    # 老文件缺列 ⇒ widths=None（宽度读数记「没测到」，不参与对账、也不编一个值）
+    widths = None
+    if "n_used" in pooled.columns:
+        widths = pd.Series(
+            pooled["n_used"].to_numpy(dtype=float),
+            index=pd.DatetimeIndex(pd.to_datetime(pooled["date"])),
+        ).sort_index()
+    recomputed = ic_significance(series, horizon_days=horizon, widths=widths)
 
     diffs: dict[str, tuple[float, float]] = {}
     for key in _COMPARE_KEYS:
@@ -109,6 +117,10 @@ def audit(run_dir: Path) -> dict:
         "z_hac": recomputed["z"],
         "z_iid": recomputed["z_iid"],
         "vif": recomputed["variance_inflation"],
+        "width_min": recomputed["width_min"],
+        "width_median": recomputed["width_median"],
+        "n_below_readable": recomputed["n_below_readable"],
+        "readable_ratio": recomputed["readable_ratio"],
         "diffs": diffs,
     }
 
@@ -133,6 +145,12 @@ def _print_one(res: dict) -> None:
         f"  z={_fmt(res['z_hac'])}  z_iid={_fmt(res['z_iid'])}  VIF={_fmt(res['vif'])}"
     )
     print(head)
+    if res.get("n_below_readable") is not None:
+        print(
+            f"    截面宽度：最小 {res['width_min']} / 中位 {res['width_median']}"
+            f"  窄于可读线的天 {res['n_below_readable']}"
+            f"（readable_ratio={res['readable_ratio']:.3f}）"
+        )
     for key, (a, b) in (res.get("diffs") or {}).items():
         print(f"    不一致 {key}: 回算 {a!r} vs 落盘 {b!r}")
 
