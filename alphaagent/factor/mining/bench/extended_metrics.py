@@ -183,9 +183,15 @@ def _extract_time_meta(run_dir: Path, events: list[dict]) -> dict[str, Any]:
             created_at_s = datetime.utcnow().isoformat()
 
     ended_at_s = good_ts[-1].isoformat() if good_ts else created_at_s
-    wall_min = 0.0
-    if len(good_ts) >= 2:
-        wall_min = round((good_ts[-1] - good_ts[0]).total_seconds() / 60.0, 1)
+    # 缺陷 NF（§70.242）：`time_meta.wall_minutes` 是 ledger / trend 的唯一上游。
+    # 修前缺省 0.0 ⇒ 「带时间戳的事件不足 2 条」在 scorecard 里就落成「耗时 0 分钟」，
+    # 下游 ledger `or 0.0`、trend `or 0.0` 再接力把这个零固化（纪律 254/264）。
+    # 两个事件同 ts（跨度真为 0）仍如实给 0.0。
+    wall_min = (
+        round((good_ts[-1] - good_ts[0]).total_seconds() / 60.0, 1)
+        if len(good_ts) >= 2
+        else None
+    )
 
     # 提取模型与配置信息
     model = None

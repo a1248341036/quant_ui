@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from alphaagent.factor.mining.run_metrics import compute_run_metrics  # noqa: E402,F401
+from alphaagent.factor.mining.run_metrics import wall_totals  # noqa: E402
 
 LOG_ROOT = ROOT / "logs" / "factor_mining" / "ui"
 
@@ -104,18 +105,19 @@ def main() -> None:
     _print_table(rows)
 
     delivered = [m for m in rows if (m["stored_production"] + m["stored_candidate"]) > 0]
+    # 缺陷 NF（§70.242）：墙钟是三态，汇总走唯一实现 `wall_totals`（纪律 258）。
+    _wall = wall_totals(rows, delivered)
     summary = {
         "n_runs": len(rows),
-        "total_wall_minutes": round(sum(m["wall_minutes"] for m in rows), 1),
+        "total_wall_minutes": _wall["total_wall_minutes"],
         "total_input_k_tokens": round(sum(m["input_k_tokens"] for m in rows), 1),
         "total_output_k_tokens": round(sum(m["output_k_tokens"] for m in rows), 1),
         "total_thinking_k_chars": round(sum(m["thinking_k_chars"] for m in rows), 1),
         "total_stored_candidate": sum(m["stored_candidate"] for m in rows),
         "total_stored_production": sum(m["stored_production"] for m in rows),
-        "mean_minutes_per_delivered": (
-            round(sum(m["wall_minutes"] for m in delivered) /
-                  sum(m["stored_production"] + m["stored_candidate"] for m in delivered), 1)
-            if delivered else None),
+        "mean_minutes_per_delivered": _wall["mean_minutes_per_delivered"],
+        "n_wall_measured": _wall["n_wall_measured"],
+        "n_wall_unmeasured": _wall["n_wall_unmeasured"],
     }
     print("\n汇总:", json.dumps(summary, ensure_ascii=False))
 

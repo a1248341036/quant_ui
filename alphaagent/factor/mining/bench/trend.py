@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from alphaagent.factor.mining.run_metrics import is_measured
+
 from alphaagent.factor.mining.bench.compare import (
     _DEFAULT_ABS_TOL_PP,
     _DEFAULT_REL_TOL,
@@ -96,7 +98,9 @@ def get_metric_trend(
             "run_id": sc.get("run_id") or d.name,
             "created_at": created_at,
             "ended_at": t_meta.get("ended_at"),
-            "wall_minutes": t_meta.get("wall_minutes") or 0.0,
+            # 缺陷 NF（§70.242）：原样透传，缺值就是缺值（`or 0.0` 把「没有可测墙钟」
+            # 印成「0 分钟」；下方格式化另有守卫接住 None）。
+            "wall_minutes": t_meta.get("wall_minutes"),
             "commit": (t_meta.get("bench_commit") or "")[:8],
             "note": t_meta.get("bench_note") or "",
             "config_hash": cfg_hash,
@@ -177,7 +181,9 @@ def format_trend_table(metric_key: str, trend_items: list[dict[str, Any]]) -> st
         last_cfg = cfg
 
         c_ts = (r["created_at"] or "")[5:16].replace("T", " ")
-        wall = f"{r['wall_minutes']:.0f}m"
+        # 缺陷 NF（§70.242）：缺值印 `—`（原写法 `f"{None:.0f}m"` 直接抛 TypeError）。
+        _wall_v = r.get("wall_minutes")
+        wall = f"{_wall_v:.0f}m" if is_measured(_wall_v) else "—"
         if r["value"] is not None:
             v_str = f"{r['value']:.4g}"
         elif r.get("not_measured"):

@@ -56,7 +56,9 @@ def record_eval(
     c_meta = curr_sc.get("time_meta") or {}
     created_at = c_meta.get("created_at") or utc_now_iso()
     ended_at = c_meta.get("ended_at") or created_at
-    wall_min = c_meta.get("wall_minutes") or 0.0
+    # 缺陷 NF（§70.242）：`or 0.0` 会把「本次没有可测的墙钟跨度」（读侧给 None）
+    # 变回「耗时 0 分钟」——CSV 空单元格才表示缺值（纪律 254/264）。
+    wall_min = c_meta.get("wall_minutes")
     run_id = curr_sc.get("run_id", "unknown")
     cfg_hash = c_meta.get("config_hash") or ""
 
@@ -111,7 +113,9 @@ def record_eval(
         "unsubmitted_passing_rate": hl.get("unsubmitted_passing_rate"),
         "verdict": verdict,
         "exit_code": exit_code,
-        "total_tokens": sm.get("total_tokens", 0),
+        # 缺陷 NF（§70.242）：缺 `total_tokens` 时留空，不写 0 —— `.get(k, 0)` 是
+        # 「没测过」被印成「一个 token 都没用」的另一种写法（纪律 243）。
+        "total_tokens": sm.get("total_tokens"),
     }
 
     file_exists = LEDGER_CSV.is_file()

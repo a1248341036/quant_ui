@@ -144,12 +144,54 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
     return stage, gate_fails, stage_one_fails
 
 
+def is_measured(v: Any) -> bool:
+    """三态守卫：这个量**有没有读数**（不是「读数是不是零」）。
+
+    缺陷 NF（§70.242）的教训：修「假零」时最容易在两个方向各写一份——
+    写侧 `or 0.0` 把缺值印成 0，读侧 `sum(m[k] for m in rows)` 又在混入 `None` 后
+    直接抛 TypeError。`bool` 是 `int` 的子类，必须单独排除（`True` 不是读数）。
+    """
+
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def wall_totals(rows: list[dict], delivered: list[dict] | None = None) -> dict:
+    """跨 run 的墙钟汇总：只累加**有读数**的行，`None` 不当 0、也不让 sum 抛。
+
+    缺陷 NF（§70.242）：`wall_minutes` 是三态（分钟数 / `None`=没测到）。
+    原实现（`scripts/alphaagent_metrics.py` 与 `backend/routers/alphaagent.py` 各一份）
+    写 `sum(m["wall_minutes"] for m in rows)` ⇒ 混入一个 `None` 就 TypeError；
+    写成 `or 0` 又会把「没测到」算成 0 分钟。两份重复实现统一到这里（纪律 258）。
+    均值只对**既有墙钟又有交付量**的行取，分母是那批行的交付数——分子分母同源（纪律㉞）。
+    """
+
+    walls = [m["wall_minutes"] for m in rows if is_measured(m.get("wall_minutes"))]
+    deliv = [m for m in (delivered if delivered is not None else [])
+             if is_measured(m.get("wall_minutes"))
+             and is_measured(m.get("stored_production"))
+             and is_measured(m.get("stored_candidate"))
+             and (m["stored_production"] + m["stored_candidate"]) > 0]
+    denom = sum(m["stored_production"] + m["stored_candidate"] for m in deliv)
+    return {
+        "total_wall_minutes": round(sum(walls), 1) if walls else None,
+        "mean_minutes_per_delivered": (
+            round(sum(m["wall_minutes"] for m in deliv) / denom, 1) if denom else None
+        ),
+        "n_wall_measured": len(walls),
+        "n_wall_unmeasured": sum(1 for m in rows if m.get("wall_minutes") is None),
+    }
+
+
 def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     ev = _iter_run_events(run_dir)
     m: dict = {"run_id": run_id}
     stamps = [_parse_ts(e.get("ts") or "") for e in ev]
     good = [t for t in stamps if t]
-    m["wall_minutes"] = round((good[-1] - good[0]).total_seconds() / 60, 1) if len(good) >= 2 else 0.0
+    # 缺陷 NF（§70.242）：事件不足 2 条 ⇒ **没测到墙钟跨度**，不是「耗时 0 分钟」。
+    # 修前是 `else 0.0`，于是「轨迹里带时间戳的事件少于 2 条」的 run 落盘 0.0；
+    # 读侧再 `or 0.0` / `or 0.1` 加工成两种假读数（§70.222 只修了写侧的一半，纪律 264）。
+    # 两个事件同 ts（跨度真为 0）仍如实给 0.0——「可测且为零」与「测不到」不能一起抹掉。
+    m["wall_minutes"] = round((good[-1] - good[0]).total_seconds() / 60, 1) if len(good) >= 2 else None
 
     tot = next((e for e in reversed(ev) if e.get("event") == "usage_total"), None) or {}
     m["llm_calls"] = int(tot.get("calls") or 0)
@@ -304,7 +346,13 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     )
 
     delivered = stored + candidate_stored
-    m["minutes_per_delivered"] = round(m["wall_minutes"] / delivered, 1) if delivered else None
+    # 缺陷 NF（§70.242）：墙钟为 None（没测到）时不许参与除法——`None / n` 直接抛，
+    # 用 0 顶替又会印出「每个候选用时 0 分钟」。
+    m["minutes_per_delivered"] = (
+        round(m["wall_minutes"] / delivered, 1)
+        if delivered and is_measured(m.get("wall_minutes"))
+        else None
+    )
     m["output_tokens_per_delivered_k"] = round(m["output_k_tokens"] / delivered, 1) if delivered else None
 
     m["prediction_verdicts"] = pred_verdicts
