@@ -35072,3 +35072,105 @@ win = float((rets > 0).mean()) if len(rets) else np.nan
   `groupby(date).count()`，就会与 IC 在「剔除零方差天、剔除 NaN 天」上产生错位，
   于是「这一天的宽度」配到「那一天的 IC」。`daily_spearman_ic_with_width` 一次算两个
   返回值就是为了掐死这种错位（与纪律 292「落盘对象按消费者取形」同一动机）。
+
+## §70.261 保留比是两个不同长度窗口的均值之比：分母 1e-3 时放大成 109 倍，天数与宽度从未落盘（缺陷 NV，2026-12-12 已修）
+
+#### 一、量级
+
+**这不是「衰减」的一部分，这是分母的性质。** `decay_table` 的 `decay_ratio` 是
+`ic_oos / ic_mining`，两个均值来自**两个长度不同的窗口**（默认 mining 12 个月 ≈ 244 个交易日、
+OOS 是 `mining_end` 之后的全部剩余），而两个窗口各自的**天数、截面宽度、均值的标准误都没落盘**。
+分母 `ic_mining` 一旦落在 1e-3 量级，比值就把分母的噪声放大 `1/|ic_mining|` 倍——读出来的
+「保留比 109.83」与「保留比 1.10」在旧口径里长得一模一样。
+
+**真实语料实测（97 份 `stacking/*/report.json`，95 份带 `decay_table`，共 3435 行）**：
+
+| 项 | 读数 |
+|---|---|
+| `decay_ratio` 分位 | p05 **0.548** / p25 0.815 / 中位 **0.942** / p75 1.102 / p95 **1.584** / **最大 109.827** |
+| `|ratio| > 5 / > 10 / > 50` | **65 / 42 / 11** 行 |
+| `|ic_mining|` | 最小 **0.00028** / 中位 0.05371 / 最大 0.14933；**< 0.01 的有 110 行** |
+| 负比值 | **0 行**（`ic_mining` 与 `ic_oos` 同号的 0 个例外） |
+
+单行污染有多狠，用**下游真正在用的那个数**来量（`composite_factor_service` 的
+`decay_retention_mean` = 逐行比值的等权平均）：
+
+- `ml_update_blind_20261108_171954`（76 行）：均值 **2.5449**；唯一一行 `|ratio| > 10` 是
+  `t3_cold_trend80_mix_illiq60`，`ic_mining = 6.56e-4`、`ratio = 109.83`，它**一条就占掉整条均值
+  幅度的 56.8%**；剔掉它是 **1.1145**。
+- `20261128_102434`（74 行）：均值 **1.6373** → 剔掉 `b2h_holder_avg_value_ind`
+  （`ic_mining = −8.0e-4`，`ratio = 59.12`）后 **0.8498**，占比 **48.8%**。这一条更难看：
+  **分母是负数**，比值 59.12 之所以是正数，是因为两个窗口都微微为负——「保留 59 倍」连符号
+  含义都不存在。
+
+95 个 run 的均值：均值的均值 **0.867**、中位 **0.983**；全行池化均值 0.9834 / 中位 0.9332。
+⇒ **中位数稳稳在 1 附近，而个别 run 的均值能走到 2.5 倍**——差的不是因子质量，是那几行分母。
+
+#### 二、处置
+
+三件事，全部是「加读数」，**比值本身一位没动**（老的三列逐位相同，回归锁住）。
+
+1. **原语层**：`decay_table` 改走 `daily_spearman_ic_with_width`（取第 0 个返回值当 IC、第 1 个
+   当宽度），`ic_significance(ic, horizon_days=..., widths=...)` 一次拿到 `n_days` / `z`（HAC）/
+   `width_median`。**`horizon_days` 由调用方按该因子所用标签的节拍给**（分频路径 `gr.label_days`、
+   非分频 `args.label_days`）——重叠标签不打通，均值噪声会被当成独立观测（§70.244）。
+2. **三态标记**：新增 `decay_usable`（`None` = 比值没算出来 / `False` = 算出来但不可读 /
+   `True` = 可读）+ `decay_note`（原因串）。判据两条，都写进模块常量：
+   - `MIN_DECAY_DAYS = 20`：默认 mining 窗 12 个月 ≈ 244 个交易日，20 是它的 **8%**；低于它的窗
+     里「日均 IC」只是十几天（甚至个位数）的均值。
+   - `|mining_t| < MIN_ABS_Z`（复用 `resolution.MIN_ABS_Z = 2.0`，不另写一个 2.0，纪律 309）：
+     分母与 0 不可区分 ⇒ 比值只是把分母的噪声放大。**这条是自归一化的**，没有对 `ic_mining`
+     拍一个「≥ 0.01 才算数」的人为阈值。
+   两种降级都**只标记、不删行**：`decay_ratio` 照原样给，`n_mining_days` / `n_oos_days` /
+   `mining_t` / `oos_t` / `width_mining_median` / `width_oos_median` 一并落盘。
+3. **汇总层**：新增唯一实现 `decay_retention_summary(rows)` → `retention_all_mean`（**旧口径**，
+   跨版本可比）/ `retention_usable_mean`（只平均 `decay_usable is True` 的行）/ `n_total` /
+   `n_usable` / `n_unreadable` / `n_not_measured`。两个后端消费点
+   （`composite_factor_service.save_composite_factor`、`stacking_service` 的历史列表）
+   改走它：旧键 `decay_retention_mean` / `decay_retention` **名字与语义都不动**（前端零改动），
+   新增 `decay_retention_usable_mean` / `decay_retention_usable_n` / `decay_retention_n`。
+   打印侧（`train_ml_composite` 两处）在保留比后面接 `_decay_note(row)`，降级行直接印
+   `[41/19 天]（保留比不可读：mining_t=+0.40）`；**可读行一个字符都不多印**。
+
+`n_not_measured` 是这次唯一「存量怎么办」的答案：**2026-12-12 之前落盘的 run 没有可读性读数**，
+它们既不算可读也不算不可读，**不参与任何一个均值** ⇒ 那 95 个 run 的 `retention_usable_mean`
+全是 `None`。这是诚实的读数，不是缺失。
+
+#### 三、验证
+
+- `tests/test_stacking_decay_table.py`（**11 项**）：老三列与裸 `daily_spearman_ic` 逐位相等
+  （`rel=0, abs=0`）；三个态各自的触发条件（含 `zero_mining_ic`、`mining_t=None`、两个原因同时
+  成立时都要报出）；窄截面天不计入 `n_*_days`（41 天里 21 天宽度 2 ⇒ 只剩 20 天）；`MIN_DECAY_DAYS == 20`；
+  `decay_retention_summary` 的三个母体计数与两个均值；`inf`/`nan` 不进任何均值；
+  三条结构锁（`daily_spearman_ic_with_width(` 恰好 2 次、正文里不许再出现裸 `daily_spearman_ic(raw[`、
+  两个 `horizon_days=` 与两处 `_decay_note(row)`）。
+- 关联回归 82 项全绿（`test_stacking_ic_width` / `test_stacking_ic_significance` /
+  `test_stacking_accel_parity` / `test_oos_pool_ic_series` / `test_composite_ingest_comparison`）。
+- **存量读数逐位不变**：对 `ml_update_blind_20261108_171954` 的 76 行直接跑新实现，
+  `retention_all_mean = 2.5449`（与旧 `decay_retention_mean` 一致），
+  `n_total = 76 / n_usable = 0 / n_unreadable = 0 / n_not_measured = 76`。
+- 只加读数、不改净值链与训练链 ⇒ §70.53 四窗基线不用重跑。
+
+#### 四、顺带否证
+
+- **「`decay_ratio` 没有决策消费者」是错的。** 修前以为它只进 `report["decay_table"]` 和
+  `diff_run_caliber` 的键名单，实测有**两个**消费点把逐行比值压成一个数并下发给前端
+  （`decay_retention_mean` / `decay_retention`）⇒ 这条比值的缺陷是**可达的**，不是纯诊断字段。
+- **「负比值是符号 bug」不成立。** 3435 行里负比值 **0 行**，`ic_mining` 与 `ic_oos` 全部同号；
+  唯一接近符号问题的是 `ic_mining` 本身就是负数（`b2h_holder_avg_value_ind = −8e-4`），
+  那是分母质量问题，不是符号写反。
+- **本轮没有动 icir 那一簇的三态**（`groups.blend_weights` 里 `icir[g] = 0.0`、
+  `split_fusion.blend_group_scores` 的静默丢腿）：复核 46 折权重行，**0 行缺键、0 个零权重**
+  ⇒ 潜伏但可达，记作下一轮候选，不在本节顺手改（一次只改一个口子）。
+
+#### 五、纪律
+
+- **纪律 333**：**比值类的读数必须自带分母的可区分性检验，且两端的天数与宽度必须随比值落盘。**
+  两个不同长度的窗口相比，短的那端要自己证明撑得起这个比——`ratio = mean_oos / mean_mining`
+  在 `mean_mining ~ 1e-3` 时等于「把噪声乘以 1000」，而这个数看起来与「真的衰减」同形。
+  可用的判据只有一条：**分母与 0 可不可区分**（本仓库就是 `|z| ≥ MIN_ABS_Z`），
+  而不是给分子或分母拍一个人为阈值。
+- **纪律 334**：**汇总一个「比值」列之前先问母体同质不同质。** `mean(ratio)` 本身不是稳健量，
+  一行分母近零就能占掉整条均值的一半（实测 56.8% / 48.8%）⇒ 比值型汇总必须**同时给
+  「可读子集均值」与「全量均值」两格并各带 `n`**（纪律 318 的三态在汇总层的直接推论；
+  只给全量均值等于让分母噪声投票，只给可读均值则与历史列不可比）。

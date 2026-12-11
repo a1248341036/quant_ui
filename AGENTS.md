@@ -251,14 +251,42 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **301 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **302 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.9k 行，§1–§70.260）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.2k 行，§1–§70.261）。
   **读之前先看索引**，别从第一行读。
+- **保留比是两个不同长度窗口的均值之比，分母 1e-3 时放大成 109 倍（§70.261，缺陷 NV，2026-12-12 已修）**：
+  `alphaagent/factor/stacking/dataset.py::decay_table` 的 `decay_ratio = ic_oos / ic_mining`
+  两端窗口长度不同（mining 12 个月 ≈244 天 / OOS 是剩余全部），而**天数、截面宽度、均值的
+  标准误从未落盘** ⇒ 分母落在 1e-3 量级时比值只是把噪声放大 1/|ic_mining| 倍。**真实语料**
+  （97 份 `stacking/*/report.json`，95 份带衰减表，**3435 行**）：`decay_ratio` 中位 0.942 /
+  p95 1.584 / **最大 109.827**，`|ratio|>5/10/50` = **65/42/11** 行，`|ic_mining|<0.01` 的
+  **110 行**，负比值 0 行。**下游真在用的那个数**（`composite_factor_service` 的
+  `decay_retention_mean` = 逐行等权平均）被单行打穿：`ml_update_blind_20261108_171954`
+  均值 **2.5449**，其中 `t3_cold_trend80_mix_illiq60`（`ic_mining=6.56e-4`、`ratio=109.83`）
+  **一条占掉 56.8%**，剔掉是 1.1145；`20261128_102434` 1.6373 → 0.8498，那一行
+  `b2h_holder_avg_value_ind` 的 `ic_mining = −8.0e-4`（**分母为负**，比值 59.12 连符号含义都没有）。
+  **处置**：`daily_spearman_ic_with_width` + `ic_significance(horizon_days=该因子的标签节拍)` 一次
+  拿到 `n_days`/`z`(HAC)/`width_median`；新增三态 `decay_usable`（`None`=比值没算出 /
+  `False`=算出但不可读 / `True`=可读）+ `decay_note`，两条判据都是模块常量——
+  `MIN_DECAY_DAYS = 20`（12 个月 ≈244 交易日的 8%）与 `|mining_t| < resolution.MIN_ABS_Z`
+  （复用 2.0，不另拍阈值；**自归一化**，没有「`|ic_mining|≥0.01` 才算数」这种人为线）；
+  **降级只标记、不删行**，`decay_ratio` 逐位不变。汇总层新增唯一实现
+  `decay_retention_summary(rows)` → `retention_all_mean`（旧口径）/ `retention_usable_mean` /
+  `n_total` / `n_usable` / `n_unreadable` / `n_not_measured`，两个后端消费点改走它
+  （旧键名字与语义不动 ⇒ 前端零改动），打印侧接 `_decay_note(row)`。
+  **存量 95 个 run 的 `retention_usable_mean` 全是 `None`**（那天之前没有可读性读数，
+  既不进「可读」也不进「不可读」母体）——这是诚实读数，不是缺失。只加读数、净值链与训练链
+  一行未动 ⇒ §70.53 四窗基线不用重跑。**纪律 333**：比值类读数必须自带分母的可区分性检验，
+  且两端天数与宽度随比值落盘（「保留比 109.83」与「1.10」在旧口径里同形）；
+  **纪律 334**：比值型汇总必须同时给「可读子集均值」与「全量均值」两格并各带 `n`
+  （一行分母近零能占掉整条均值一半，只给全量均值等于让分母噪声投票）。
+  回归 `tests/test_stacking_decay_table.py`（**11 项**，含老三列与裸 `daily_spearman_ic`
+  逐位相等 `rel=0,abs=0`、三条结构锁）。
 - **入库优劣判定的两端都可以是假值：`abs(IC)` 让反向模型最容易被判「更好」（§70.250，缺陷 NK，2026-12-12 已修）**：
   `backend/composite_factor_service.py::save_composite_factor` 修前用
   `abs(float(...oos_ic_blended.ic_mean... or 0.0))` 比大小，两处病：①**缺值回落 0** ⇒「这次没
