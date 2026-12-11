@@ -581,7 +581,7 @@
                 <td>{{ c.scheme_label }}</td>
                 <td :class="icClass(c.oos_ic)">{{ fmtNum(c.oos_ic) }}</td>
                 <td :class="{ 'mlv-warn': compositeIc(c).warn }" :title="compositeIc(c).title">{{ compositeIc(c).text }}</td>
-                <td>{{ c.gate_passed ? '通过' : '未过' }}</td>
+                <td :title="gateCell(c).title">{{ gateCell(c).text }}</td>
                 <td>
                   <span class="ml-safe-badge" style="font-size:9px; padding:1px 5px">
                     {{ c.eval_mode === 'tuning' ? '研发态 (≤2024)' : '终审盲测' }}
@@ -628,7 +628,7 @@ import { api } from '../../utils/api.js'
 import { chart } from '../../utils/charts.js'
 // 读侧口径唯一实现（缺陷 OF / §70.271、缺陷 OG / §70.272）：衰减 Top20 的挑行、曲线峰值、
 // 「多样性增益」的口径判据都写在 format.js，组件只搬，不再自己 abs()/reduce()/Math.max() 重算。
-import { compositeIcText, diversityGainText, numOrNull, pickDecayRows, subsetPeakText } from '../../utils/format.js'
+import { compositeIcText, diversityGainText, gateCell as gateCellOf, numOrNull, pickDecayRows, subsetPeakText, trainHorizonText } from '../../utils/format.js'
 
 const AXIS_LABEL = { color: '#8494b5', fontSize: 10 }
 const SEG_LABELS = [
@@ -859,7 +859,9 @@ export default {
       const p = t.params || {}
       const parts = []
       parts.push(({ ml: 'ML学习加权', equal: '等权1/N', icir: 'ICIR', hrp: 'HRP' })[t.scheme || 'ml'] || 'ML')
-      parts.push(`持有${t.label_days ?? 5}d`)
+      // 持有周期走唯一实现（缺陷 OI / §70.274）：修前 `t.label_days ?? 5` 把「读不出」
+      // 印成「持有5d」，把口径未知伪装成已知（纪律 212）。
+      parts.push(`持有${trainHorizonText(t).text}`)
       parts.push(`${t.n_folds ?? '—'}折`)
       return parts.join(' · ')
     },
@@ -884,6 +886,10 @@ export default {
     // （缺陷 OH / §70.273）。判据只在 format.js 写一次，组件只搬运结果。
     compositeIc(row) {
       return compositeIcText(row)
+    },
+    // Gate 那一格：修前 `c.gate_passed ? '通过' : '未过'` 把「门没跑」印成「未过」（§70.274）。
+    gateCell(row) {
+      return gateCellOf(row)
     },
     selectTrain(trainId) {
       this.ml.selected = trainId

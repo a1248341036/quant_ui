@@ -19,6 +19,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from alphaagent.core.label_horizon import horizon_of, horizon_token
+
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "artifacts" / "alphaagent" / "composite_factors.db"
 
@@ -112,29 +114,17 @@ _HORIZON_KEY = "label_days"
 
 
 def _horizon_token(value: Any) -> str:
-    """Ingredient 用：``label_days`` → 指纹里的字符串。读不出就留空（不猜）。"""
-    if isinstance(value, bool):
-        return ""
-    if isinstance(value, (int, float)):
-        val = float(value)
-        return str(int(val)) if math.isfinite(val) else ""
-    return ""
+    """Ingredient 用：``label_days`` → 指纹里的字符串。读不出就留空（不猜）。
+
+    实现只有一份，在 ``alphaagent.factor.stacking.caliber``（训练列表展示侧也读同一个数，
+    缺陷 OI / §70.274）；这里只是本模块的老名字别名，避免两处判据各自漂移。
+    """
+    return horizon_token(value)
 
 
 def _horizon_of(caliber: dict[str, Any] | None) -> int | None:
-    """口径块里的持有周期：读不出/非有限 ⇒ ``None``（第三态，**不是** 0）。"""
-    if not isinstance(caliber, dict):
-        return None
-    raw = caliber.get(_HORIZON_KEY)
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(val) or val <= 0:
-        return None
-    return int(val)
+    """口径块里的持有周期：读不出/非有限/非正 ⇒ ``None``（第三态，**不是** 0、不是 5）。"""
+    return horizon_of(caliber)
 
 
 def _caliber_from_report(report: Any) -> dict[str, Any]:

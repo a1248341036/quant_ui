@@ -97,24 +97,30 @@
         <div class="card sub">
           <h4>训练历史 <span class="muted">（详见 AlphaAgent → ML 组合面板）</span></h4>
           <table v-if="ops.trainings?.length">
-            <thead><tr><th>训练</th><th>方案</th><th>特征/折</th><th>OOS IC</th><th>ICIR</th><th :title="'保留比 = 样本外 IC / 挖掘段 IC。可读子集优先；带 * 的是旧口径全量均值（含分母近零的行，>100% 不代表增强）'">衰减保留</th><th>Gate</th><th>状态</th></tr></thead>
+            <thead><tr><th>训练</th><th>方案</th><th>特征/折</th><th :title="'这条训练的 OOS IC / ICIR 是按几日的前向标签算的（`--label-days`）。不同持有周期的 IC 不是同一把尺子，不可同列比大小；读不出印「周期未知」，不回落 5 日'">持有周期</th><th>OOS IC</th><th>ICIR</th><th :title="'保留比 = 样本外 IC / 挖掘段 IC。可读子集优先；带 * 的是旧口径全量均值（含分母近零的行，>100% 不代表增强）'">衰减保留</th><th>Gate</th><th>状态</th></tr></thead>
             <tbody>
               <tr v-for="t in ops.trainings" :key="t.train_id" :class="{ current: t.train_id === ops.score?.source_train_id }">
                 <td>{{ t.train_id }}</td>
                 <td>{{ t.scheme_label || t.scheme || '—' }}</td>
                 <td>{{ t.n_features ?? '—' }} / {{ t.n_folds ?? '—' }}</td>
+                <td
+                  :class="{ neg: horizonCell(t).warn }"
+                  :title="horizonCell(t).title"
+                >{{ horizonCell(t).text }}</td>
                 <td>{{ num(t.oos_ic_mean) }}</td>
                 <td>{{ num(t.oos_ic_ir) }}</td>
                 <td
                   :class="{ neg: decayRetention(t).warn }"
                   :title="decayRetention(t).title"
                 >{{ decayRetention(t).text }}</td>
-                <td><span :class="t.gate_passed ? 'badge ok' : 'badge'">{{ t.gate_passed ? '通过' : '未过' }}</span></td>
+                <td><span :class="gateCell(t).state === 'passed' ? 'badge ok' : 'badge'" :title="gateCell(t).title">{{ gateCell(t).text }}</span></td>
                 <td>{{ t.status }}</td>
               </tr>
             </tbody>
           </table>
-          <p v-else class="muted">暂无训练记录</p>
+          <p v-if="horizonMix.text" class="muted warn-line">{{ horizonMix.text }}</p>
+          <p v-else-if="!ops.trainings?.length" class="muted">暂无训练记录</p>
+          <p v-else class="muted">训练记录按落盘时间倒序；同一持有周期才可横向比 IC。</p>
         </div>
       </template>
     </div>
@@ -123,12 +129,20 @@
 
 <script>
 import { api } from '../../utils/api.js'
-import { decayRetentionText } from '../../utils/format.js'
+import {
+  decayRetentionText, gateCell as gateCellOf, trainHorizonMixNote, trainHorizonText,
+} from '../../utils/format.js'
 
 export default {
   name: 'MlOpsPanel',
   data() {
     return { ops: null, loading: false, error: '' }
+  },
+  computed: {
+    /** 表里混了几种持有周期的提示（缺陷 OI / §70.274；纪律 357 的读侧落地）。 */
+    horizonMix() {
+      return trainHorizonMixNote(this.ops?.trainings || [])
+    },
   },
   mounted() { this.load() },
   methods: {
@@ -153,6 +167,14 @@ export default {
     decayRetention(row) {
       return decayRetentionText(row)
     },
+    /** 「持有周期」那一格走唯一实现（缺陷 OI / §70.274）。 */
+    horizonCell(row) {
+      return trainHorizonText(row)
+    },
+    /** 「Gate」那一格走唯一实现（未测 ≠ 未过）。 */
+    gateCell(row) {
+      return gateCellOf(row)
+    },
   },
 }
 </script>
@@ -171,4 +193,6 @@ export default {
 .ml-ops .pos { color: #047857; }
 .ml-ops .neg { color: #b91c1c; }
 .ml-ops .left { text-align: left; }
+/* 混口径提示行：不是错误，但比正文更重要（§70.274）。 */
+.ml-ops .warn-line { color: #b45309; margin: 6px 0 0; font-size: 12px; }
 </style>

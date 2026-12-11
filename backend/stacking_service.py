@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from alphaagent.core.label_horizon import HORIZON_KEY, horizon_of
 from alphaagent.factor.mining.memory.constants import LEGACY_ENGINE_TURNOVER_KEY
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -159,6 +160,21 @@ from backend.report_io import read_report_json
 _read_report_json = read_report_json
 
 
+def _train_horizon(report: dict[str, Any]) -> int | None:
+    """这条训练的持有周期：``report["args"]``（§70.264 起随 run 落盘）优先，顶层读数兜底。
+
+    读不出 ⇒ ``None``。**不许回落 5**：`--label-days` 明写默认 5 只说明「不传时那个脚本会
+    用 5」，不说明这条老 run 当年用的是 5（缺陷 OI，§70.274；纪律 212）。
+    """
+    args = report.get("args")
+    blocks = (args if isinstance(args, dict) else {}, report)
+    for block in blocks:
+        days = horizon_of(block.get(HORIZON_KEY))
+        if days is not None:
+            return days
+    return None
+
+
 def list_trainings(limit: int = 30) -> list[dict[str, Any]]:
     """列出历史训练：磁盘上所有 stacking 输出目录 + 当前运行状态。"""
     status, cur = _proc_status()
@@ -192,7 +208,15 @@ def list_trainings(limit: int = 30) -> list[dict[str, Any]]:
                     item["n_features"] = len(report.get("feature_names") or [])
                     item["gate_passed"] = gate.get("passed")
                     item["time_isolation"] = report.get("time_isolation")
-                    item["label_days"] = report.get("label_days")
+                    # 持有周期（缺陷 OI，§70.274）：这是「OOS IC 按几日标签算的」，也就是
+                    # 两个 IC 能不能同列比的前提。旧版把 report 里的原值直接透传，页面
+                    # 再 `t.label_days ?? 5` ⇒ 读不出时印「持有5d」（伪装成已知）。
+                    # 归一化只有一份实现（alphaagent.core.label_horizon），args 优先。
+                    item["label_days"] = _train_horizon(report)
+                    item["oos_ic_label_days"] = item["label_days"]
+                    item["oos_ic_caliber"] = (
+                        "label_days" if item["label_days"] is not None else "unknown"
+                    )
                     item["mining_end"] = report.get("mining_end")
                     item["model"] = "/".join((report.get("fold_metrics") or {}).keys()) or None
                     # ── 详细历史指标（跨训练对比）：gate 四项 + 分模型 IC + 最差折 + 衰减保留 ──

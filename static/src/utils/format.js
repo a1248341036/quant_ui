@@ -558,6 +558,28 @@ export function diversityGainText(report) {
 export const COMPOSITE_LIB_CALIBER_RULE = 'same_horizon';
 
 /**
+ * 持有周期那一格的**唯一判据**（缺陷 OH §70.273 / OI §70.274 共用）。
+ *
+ * 两个页面读的是同一个概念：`label_days` 决定「这个 IC 是按几日标签算的」，也就是两个 IC
+ * 能不能同列比大小。三态：读得出且是正整数 ⇒ 印 `20d`；读不出（缺键 / `null` / 非数值 /
+ * `NaN` / `inf` / 0 / 负数）⇒ 印 `周期未知` 且带告警，**不回落 5 日、不印 0**
+ * （纪律 307/349）。文案由调用方给，判据只写这一份（纪律 309/350）。
+ *
+ * @param {*} raw `label_days` 原值
+ * @param {{unknown: string, known: (h: number) => string}} spec 两种状态的标题文案
+ * @returns {{ text: string, horizon: number|null, title: string, warn: boolean }}
+ */
+function horizonCell(raw, spec) {
+  // `Number(true) === 1` ⇒ 布尔必须先挡掉，否则 `label_days: true` 会被读成「1 日」
+  // （Python 侧 `horizon_token` 同样把 bool 判成未知，两侧口径必须一致）。
+  const horizon = typeof raw === 'boolean' ? null : numOrNull(raw);
+  if (horizon === null || !Number.isInteger(horizon) || horizon <= 0) {
+    return { text: '周期未知', horizon: null, warn: true, title: spec.unknown };
+  }
+  return { text: `${horizon}d`, horizon, warn: false, title: spec.known(horizon) };
+}
+
+/**
  * 「组合因子库」那一列的 OOS IC（缺陷 OH / §70.273）。
  *
  * 修前 `MlPanel.vue` 的库表把 `c.oos_ic` 直接印在 `OOS IC` 一列里，而这一列里躺着**不同
@@ -576,29 +598,120 @@ export function compositeIcText(row) {
   const raw = r.label_days !== undefined && r.label_days !== null
     ? r.label_days
     : (r.caliber && r.caliber.label_days);
-  const horizon = numOrNull(raw);
   const ic = numOrNull(r.oos_ic);
   const smooth = numOrNull(r.caliber && r.caliber.score_smooth);
-  if (horizon === null || !Number.isInteger(horizon) || horizon <= 0) {
-    return {
-      text: '周期未知',
-      horizon: null,
-      warn: true,
-      title: '这条入库记录没有可用的持有周期读数（`label_days`）'
-        + '⇒ 这个 OOS IC 与别的条目可能不是同一把尺子，不能并排比大小'
-        + '（存量条目的 `metrics_json` 里没有口径块；口径键写于 §70.273 之后）'
-        + (ic === null ? '；该条目本身也没有 OOS IC 读数（未测 ≠ 0）' : ''),
-    };
-  }
-  return {
-    text: `${horizon}d`,
-    horizon,
-    warn: false,
-    title: `持有 ${horizon} 日标签上的 OOS 混合池化 IC 均值`
+  const cell = horizonCell(raw, {
+    unknown: '这条入库记录没有可用的持有周期读数（`label_days`）'
+      + '⇒ 这个 OOS IC 与别的条目可能不是同一把尺子，不能并排比大小'
+      + '（存量条目的 `metrics_json` 里没有口径块；口径键写于 §70.273 之后）'
+      + (ic === null ? '；该条目本身也没有 OOS IC 读数（未测 ≠ 0）' : ''),
+    known: h => `持有 ${h} 日标签上的 OOS 混合池化 IC 均值`
       + (ic === null ? '（该条目没有 IC 读数，未测 ≠ 0）' : '')
       + '；与不同 `label_days` 的条目不可比（融合窗口重叠度与横截面分散度都不同，'
       + `口径 ${COMPOSITE_LIB_CALIBER_RULE}）`
-      + (smooth !== null && smooth !== horizon ? `；分数平滑窗口 ${smooth} 日` : ''),
+      + (smooth !== null && smooth !== h ? `；分数平滑窗口 ${smooth} 日` : ''),
+  });
+  return cell;
+}
+
+export const TRAIN_HORIZON_RULE = 'same_horizon';
+
+/**
+ * 「训练历史」那一格的持有周期（缺陷 OI / §70.274）。
+ *
+ * `MlOpsPanel.vue` 的训练历史表把每次训练的 `oos_ic_mean` / `oos_ic_ir` 平铺在一列，而
+ * `--label-days` 是逐 run 的入参：真实语料（`stacking/` 97 份 report）里 90 份是 5 日、
+ * 4 份 20 日、各 1 份 1/3/10 日。页面修前连一列周期都没有，`MlPanel.vue` 的
+ * `paramSummary` 更直接 `t.label_days ?? 5` ⇒ 老 run 读不出时**印成「持有5d」**（把
+ * 「不知道」伪装成已知，纪律 212）。判据只在 `horizonCell` 写一次，本函数只给文案。
+ *
+ * @returns {{ text: string, horizon: number|null, title: string, warn: boolean }}
+ */
+export function trainHorizonText(row) {
+  const r = row || {};
+  const raw = r.label_days !== undefined && r.label_days !== null
+    ? r.label_days
+    : r.oos_ic_label_days;
+  const ic = numOrNull(r.oos_ic_mean);
+  return horizonCell(raw, {
+    unknown: '这条训练没有可用的持有周期读数（`report.args.label_days` 与顶层 '
+      + '`label_days` 都读不出）⇒ 它的 OOS IC 与别的行可能不是同一把尺子，不能并排比大小'
+      + '。不回落 5 日：脚本默认值不等于这条老 run 当年的入参（§70.264 之前不落 args）'
+      + (ic === null ? '；该行也没有 OOS IC 读数（未测 ≠ 0）' : ''),
+    known: h => `这条训练的 OOS IC / ICIR 按 ${h} 日前向标签计算`
+      + (ic === null ? '（该行没有 IC 读数，未测 ≠ 0）' : '')
+      + `；与不同 label_days 的行不可同列比大小（口径 ${TRAIN_HORIZON_RULE}）`,
+  });
+}
+
+/**
+ * 训练历史表的「混口径」提示（纪律 357：凡「挑出最好的那个」的读数，页面必须同屏给出
+ * 母体与口径）。全表同一口径时返回空串，由调用方决定不渲染。
+ *
+ * @returns {{ text: string, warn: boolean, horizons: number[], n_unknown: number, n_rows: number }}
+ */
+export function trainHorizonMixNote(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const seen = new Set();
+  let unknown = 0;
+  for (const r of list) {
+    const cell = trainHorizonText(r);
+    if (cell.horizon === null) unknown += 1;
+    else seen.add(cell.horizon);
+  }
+  const horizons = [...seen].sort((a, b) => a - b);
+  if (horizons.length === 0 && unknown === 0) {
+    return { text: '', warn: false, horizons, n_unknown: 0, n_rows: list.length };
+  }
+  if (horizons.length === 0) {
+    // 全表都读不出周期：不是「一种口径」，是「一处口径都没有」。
+    return {
+      text: `表内 ${list.length} 行的持有周期全部读不出`
+        + ` ⇒ OOS IC / ICIR 无法横向比较（口径 ${TRAIN_HORIZON_RULE}）`,
+      warn: true,
+      horizons,
+      n_unknown: unknown,
+      n_rows: list.length,
+    };
+  }
+  if (horizons.length === 1 && unknown === 0) {
+    return { text: '', warn: false, horizons, n_unknown: 0, n_rows: list.length };
+  }
+  const names = horizons.map(h => `${h}d`);
+  if (unknown > 0) names.push(`未知×${unknown}`);
+  return {
+    text: `表内混有 ${horizons.length + (unknown > 0 ? 1 : 0)} 种持有周期（${names.join(' / ')}）`
+      + ` ⇒ OOS IC / ICIR 不可同列比大小（口径 ${TRAIN_HORIZON_RULE}）`,
+    warn: true,
+    horizons,
+    n_unknown: unknown,
+    n_rows: list.length,
+  };
+}
+
+/**
+ * 「Gate」那一格的三态（缺陷 OI 的次生病 / §70.274）。
+ *
+ * 两个面板修前都是 `t.gate_passed ? '通过' : '未过'`：门**根本没跑**（`report["gate"]` 缺失，
+ * 真实语料 97 份里 2 份）印成「未过」，把「没测」读成「没通过」（纪律 307/349）。
+ * 唯一实现，两处都搬这一份。
+ *
+ * @returns {{ text: string, state: 'passed'|'failed'|'missing', title: string, warn: boolean }}
+ */
+export function gateCell(row) {
+  const r = row || {};
+  const raw = r.gate_passed;
+  if (raw === true || raw === false) {
+    return raw
+      ? { text: '通过', state: 'passed', warn: false, title: '样本外门禁已跑，通过' }
+      : { text: '未过', state: 'failed', warn: false, title: '样本外门禁已跑，未通过' };
+  }
+  return {
+    text: '未测',
+    state: 'missing',
+    warn: true,
+    title: '这条训练没有门禁读数（`report["gate"]` 缺失或没有 `passed` 键）'
+      + '⇒ 是「没跑过门禁」，不是「没通过」（未测 ≠ 未过）',
   };
 }
 
