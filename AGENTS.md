@@ -251,14 +251,42 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **318 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **319 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.1k 行，§1–§70.277）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.2k 行，§1–§70.278）。
   **读之前先看索引**，别从第一行读。
+- **IC 的尺子换了两轮，读侧一格都没搬：页面唯一能读的显著性还是作废的 iid 版（§70.278，缺陷 ON，2026-12-12 已修）**：
+  §70.244（NH）已把「IC 是否离开 0」从 `ic_ir·√n` 换成重叠感知的 HAC `z`，`_blended_oos_ic` 也把
+  `z`/`z_iid`/`z_method`/`z_lags`/`n_eff_overlap`/`variance_inflation` 一起落了盘，**但三个消费点一个键都没搬**：
+  `list_trainings` 只取 `ic_mean`/`ic_ir`（`n_days` 在库表那侧才有）、`get_training` 原样回块、
+  `list_composite_factors` 多取一个 `n_days`，`format.js` 与两个面板连「显著性」这一列都没有
+  ⇒ 读者唯一能自己算的量就是 `ic_ir·√n_days`，**正是被作废的那把 iid 尺子**。同语料两遍重算逐日截面 IC
+  的四个持有周期：`z_iid`/`z_hac` = **10.05/9.13（ld1，1.21×）/ 12.42/8.33（ld3，2.22×）/
+  15.32/5.96（ld10，6.62×）/ 9.86/2.63（ld20，14.09×）**，有效天数掉到 **7.2**；`√(n/h)` 那种代理
+  **低估**真实膨胀（ld20 代理 2.67× vs 真实 14.09×）⇒ 「心算打个折」不是出路。存量 **0/97** 份 report 带 `z`
+  ⇒ 修后首屏 97 行全落 `iid_only`，而修前排最前的几条是 `z_iid = 20.51 / 17.89 / 16.83`（ld5）。
+  **处置**：唯一实现 `backend/ic_significance_view.py::ic_significance_readout`（键形状恒定；缺 `z_iid`
+  才按 `ic_ir·√n_days` 反解并置 `z_iid_derived`；`n_days<=0` 不许反解；`bool`/`nan`/`inf` 都不是读数；
+  `IC_MIN_ABS_Z=2.0` 同 `resolution.MIN_ABS_Z` 但**故意不 import** 以免 numba/pandas 进热路径；
+  `verdict ∈ {significant, judged_flat, iid_only, unmeasured}` + `judged` + `note`），三个消费点全走它
+  （**只新增 `oos_ic_sig` 键，原块逐位不改**）；读侧唯一实现 `format.js::icSignificanceText`
+  （`z +5.96` / `z +1.70 判不动` / `iid z +7.60*` / `未测`，title 写明 HAC lags、有效天数、膨胀倍数与
+  「`ICIR × √天数` 不可用于判读」），`MlOpsPanel` 加「显著性」列 + `icSigMix` 提示行（混态与全表未测各一句），
+  `MlPanel` 加 headline 卡与库表列，组件只搬运。**数值一个没动、判定链一个没动** ⇒ §70.53 四窗基线不用重跑；
+  存量 97 份 report 与 17 条库记录不回填（`z` 不可反推，只能重跑）。回归
+  `tests/test_ic_significance_readside.py`（**17 项**，真跑 node 对账 + 三条结构锁 + 真语料不变式
+  「带 `z` 的不许判成 `iid_only`」），相关组全绿；复现 `testtmp/probe_on_readout.py`、`probe_on_js.mjs`。
+  **顺带修绿一条既有红测试**：`test_ml_blind_test_isolation` 的入库去重用例三份 report 都没带
+  `label_days`，而 §70.273 之后「周期读不出」一律走 `caliber_unknown`（不覆盖）⇒ 它等
+  `duplicate_inferior` 恒红，修法是补同口径 `label_days: 5`（恢复它的本意），不加断言绕过。
+  **纪律 372**：尺子换掉之后必须清点**每一个读出这个量的地方**——产出侧换了、读侧没换，旧尺子就还在
+  台面上，而且比修之前更危险（页面上只看得见作废的那个数）；**纪律 373**：第三态文案必须带「为什么
+  不可判读」，一个光秃秃的 `*` 会被当脚注跳过；**纪律 374**：反解出来的量必须自报来源
+  （`z_iid_derived`），否则下一个人分不清「落盘读数」与「现算近似」。
 - **「低价过滤」那一格在真实语料上从未给出过读数，阈值还是写死的 10 元（§70.277，缺陷 OM，2026-12-12 已修）**：
   `stacking_ops_service._score_overview` 的低价过滤块与 §70.276 同源同写法：①`load_panel_from_cne(start=end=分数日)`
   + `p.xs(last)` ⇒ 面板只要比 pred 晚一天就整份取空，`KeyError` 被 `except` 吞成「不可判定」——

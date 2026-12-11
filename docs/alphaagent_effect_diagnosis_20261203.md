@@ -37067,3 +37067,117 @@ affordable_700 = bool(pd.notna(c) and c * 100 <= 700)                # ③NaN �
 `filter_low_price_share=0.999` 是同一件事的两句话，只印前者会把「2 只越界」写成
 「池子没过滤」；凡是 `all()/any()` 产出的布尔读数，产出方必须同时给分子与分母（365 的
 布尔版）。
+
+## §70.278 IC 的尺子算好了却没接到任何一格：页面上唯一能读的显著性还是作废的 iid 版（缺陷 ON，2026-12-12 已修）
+
+### 一、量级
+
+§70.244（缺陷 NH）已经把「IC 是否离开 0」的尺子从 `ic_ir·√n` 换成重叠感知的 HAC `z`，
+`alphaagent/factor/stacking/dataset.py::ic_significance` 用 Bartlett 核、`lags = horizon_days - 1`
+算，`scripts/train_ml_composite.py::_blended_oos_ic` 把它连同 `z_iid` / `z_method` / `z_lags` /
+`n_eff_overlap` / `variance_inflation` 一起写进 `report["oos_ic_blended"]`。**但读侧一个键都没搬**：
+
+| 消费点 | 修前搬了什么 | 缺什么 |
+|---|---|---|
+| `stacking_service.list_trainings` | `ic_mean` / `ic_ir` / `n_days` | `z`、`z_iid`、`variance_inflation`、`n_eff_overlap` |
+| `stacking_service.get_training` | 原样回 `post_report` | 任何归一化块（前端只有 `oos_ic_blended` 可读） |
+| `composite_factor_service.list_composite_factors` | `oos_ic` / `n_days` / `caliber` | 同上 |
+| `format.js` / `MlOpsPanel.vue` / `MlPanel.vue` | 只有 IC / ICIR 两列数字 | 显著性一格 |
+
+⇒ 页面把 IC 与 ICIR 平铺在列里，读者唯一能自己算出来的显著性量就是 `ic_ir·√n_days`，
+**正是被 §70.244 作废的那把 iid 尺子**。这不是「少印一列」，是把一把已经判死的尺子留在台面上。
+
+同一语料两遍重算逐日截面 IC（`scores.parquet` + 面板 `adj_close`，四个持有周期）：
+
+| `label_days` | 存盘 `ic_mean`/`ic_ir`/`n` | 重算 `ic_mean`/`ic_ir`/`n`、`ac1` | `z_iid` | **`z_hac`** | 膨胀 | 有效天数 |
+|---|---|---|---|---|---|---|
+| 1 | 0.05363 / 0.42096 / 468 | 0.06035 / 0.4645 / 468、0.211 | 10.05 | **9.13** | 1.21× | 468.0 |
+| 3 | 0.07192 / 0.53881 / 466 | 0.07773 / 0.5751 / 466、0.721 | 12.42 | **8.33** | 2.22× | 155.3 |
+| 10 | 0.09583 / 0.67547 / 459 | 0.10217 / 0.7151 / 459、0.921 | 15.32 | **5.96** | 6.62× | 45.9 |
+| 20 | 0.08870 / 0.68228 / 124 | 0.10444 / 0.8245 / 143、0.965 | 9.86 | **2.63** | 14.09× | 7.2 |
+
+三点读数：①膨胀随重叠期单调上升，`ld=20` 时 iid 版高 **14.09 倍**；②`√(n/h)` 那种「按重叠期
+打折」的代理**低估**真实膨胀（ld=20 时代理 2.67× vs 真实 14.09×），所以「自己心算一下打个折」
+不是出路；③过不过 2 会翻转——`ld=20` 那条 iid 说 9.86（远超门槛）、真值 2.63（刚过线），
+`ld=10` 那条 iid 说 15.32、真值 5.96，`ld=1` 那条两者都在线上但差 10%。
+
+存量语料只有第三态：97 份可读 `report.json` 里带 `z` 的 **0/97**（全部早于 §70.244），
+所以修后**第一屏 97 行全部落在 `iid_only`**。修前页面上排在最前的几条正是最危险的那类：
+`20261011_vd_tuning_r3`（`ld=5`，`z_iid = 20.51`，`n=542`）、`split_models_ops_20261030_162908`
+（17.89）、`20261008_203807`（16.83）——这些数字看起来像「铁证显著」，实际一把 iid 尺子量出来的。
+
+### 二、处置
+
+**归一化只有一份实现**：新增 `backend/ic_significance_view.py::ic_significance_readout(blended)`，
+返回**键形状恒定**的 dict：
+
+- 透传族：`ic_mean` / `ic_ir` / `n_days` / `z` / `z_iid` / `z_method` / `z_lags` /
+  `n_eff_overlap` / `variance_inflation` / `readable_ratio` / `horizon_days`；
+- 三态：`verdict ∈ {significant, judged_flat, iid_only, unmeasured}` + `judged` + `note`
+  （`hac_z_available` / `overlap_not_corrected` / `no_ic_significance_keys`）；
+- 反解：缺 `z_iid` 但有 `ic_ir` 与 `n_days` 时按 `ic_ir·√n_days` 现算并把 `z_iid_derived`
+  置 `True`（**落盘值优先**，读侧据此说清来源）；`n_days<=0` 不许反解（`√0=0` 会伪造
+  「z=0 = 完全不显著」这条结论）；
+- 门槛 `IC_MIN_ABS_Z = 2.0`，取值与语义同 `resolution.MIN_ABS_Z`，**故意不 import**
+  （`resolution` 会把 numba/pandas 拖进 FastAPI 热路径）；
+- `_finite()` 先挡 `bool`（`float(True)==1.0`）、再 `float()`、再 `math.isfinite`
+  ——`nan`/`inf` 都不是读数（纪律 345 的读侧版）。
+
+三个消费点全部改走它：`list_trainings` 每项下发 `oos_ic_sig`、`get_training` 在
+`out["report"]` 前把 `report["oos_ic_sig"]` 挂上、`list_composite_factors` 每行下发
+`oos_ic_sig`。**只新增键，原块逐位不改**（测试里钉住 `oos_ic_blended.z`/`ic_mean` 不动）。
+
+**读侧唯一实现** `static/src/utils/format.js::icSignificanceText(row)` →
+`{ text, verdict, judged, warn, title }`：
+
+| `verdict` | `text` | `warn` | 依据 |
+|---|---|---|---|
+| `significant` | `z +5.96` | 否 | 有 HAC `z` 且 `\|z\|>=2` |
+| `judged_flat` | `z +1.70 判不动` | 是 | 有 HAC `z` 但 `\|z\|<2` |
+| `iid_only` | `iid z +7.60*` | 是 | 只有 iid 量，`*` = 不参与任何判断 |
+| `unmeasured` | `未测` | 是 | 一个读数都没有 |
+
+`title` 里写明 HAC/Bartlett、`lags`、有效样本天数、膨胀倍数，以及「`ICIR × √天数` 不可用于
+判读」；`iid_only` 的 title 额外点名「这条记录没有重叠感知的 z（§70.244 之前落的盘）」与
+实测膨胀区间（同一语料真值只有 iid 的 1/1.1 ~ 1/3.8）。组件只搬运：`MlOpsPanel.vue` 训练历史
+加「显著性」列 + `icSigMix` 提示行（混态说「有 k 行只有 iid 尺子」、全表未测另说一句，
+纪律 362），`MlPanel.vue` headline 加第四张卡 + 库表加「显著性」列。
+
+**改的只是「能不能读」**：数值一个没动、判定链一个没动、`--label-days` 一个没动 ⇒
+§70.53 四窗基线不用重跑；存量 97 份 report 与 17 条库记录不回填（`z` 不可反推，只能重跑）。
+
+### 三、验证
+
+- 新增 `tests/test_ic_significance_readside.py`（**17 项**）：四层各钉一遍——归一化三态
+  （透传、`judged_flat`、`|z|=2.0` 与 `1.999` 的边界、反解逐位等于 `ic_ir·√n`、
+  落盘 `z_iid` 优先、空块恒键形状、`bool`/`nan`/`inf`/`n_days=0` 拒绝反解）；
+  两个 list 服务的 fixture 下发（含 `get_training` 详情挂块且不改原块）；
+  真语料不变式「带 `z` 的报告不许判成 `iid_only`、反之不许判成 `significant`」；
+  真跑 node 对账四态文案 + 三条结构锁（`format.js` 是唯一实现、`MlOpsPanel`/`MlPanel`
+  不许出现 `Math.sqrt(...n_days)`、服务里不许自己写 `ic_ir * math.sqrt`）。
+- 真语料全量跑一遍 `ic_significance_readout`：**97/97 `iid_only`**、反解 `z_iid` 与
+  `ic_ir·√n_days` **逐位相符（0 处偏差）**，最大那条 `z_iid = 20.51`。
+- 真跑 node 四态：`z +5.96` / `z +1.70 判不动` / `iid z +7.60*` / `未测`，`warn` 与
+  `judged` 逐态正确。
+- 相关回归组（`ops`/`stacking`/`composite`/`horizon`/`format`/`mlpanel`/`ic_sig`，
+  排除 `panel_fundamental` 与已知红的 `compare_route`）**全绿 0 失败**。
+
+### 四、顺带否证与未动
+
+- **顺带修绿一条既有红测试**：`tests/test_ml_blind_test_isolation.py::test_save_composite_factor_auto_ingest_and_dedup`
+  三份 report 都不带 `label_days`，而 §70.273（缺陷 OH）之后「周期读不出」的比较一律走
+  第三态 `caliber_unknown`（不覆盖）⇒ 它等的是 `duplicate_inferior`，拿到的却是
+  `caliber_unknown`，**恒红**。修法是给三份 fixture 补同口径 `label_days: 5`，让它真正测
+  「同周期下弱的不覆盖」（它的本意），不加断言绕过。
+- **未动**：`ic_significance` 的 HAC 实现与 `lags` 口径；`MIN_ABS_Z`（与 `resolution`
+  保持一致，改它就是改口径）；`_blended_oos_ic` 的产出；存量 report/库记录；页面排序。
+- **记一条结构缺口**：`list_trainings` 目前仍按 mtime 倒序（时间序不是质量序，
+  §70.274 已记），本轮只补显著性一格，不重排、不过滤、不重新打分。
+
+### 五、纪律
+
+**纪律 372**：尺子换掉之后必须清点**每一个读出这个量的地方**——产出侧换了、读侧没换，
+旧尺子就还在台面上，而且比修之前更危险（页面上只看得见作废的那个数）。
+**纪律 373**：第三态（`iid_only` / `unmeasured`）必须在文案里带**为什么不可判读**，
+一个光秃秃的 `*` 会被当成脚注跳过；**纪律 374**：反解出来的量必须自报来源
+（`z_iid_derived`），否则下一个人分不清「落盘的读数」与「现算的近似」。
