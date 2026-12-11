@@ -23,6 +23,7 @@ import pytest
 
 from alphaagent.factor.mining.bench.compare import (
     METRIC_SPECS,
+    RATE_DOMAIN_METRICS,
     _extract_metric,
     _group_names,
     compare_scorecards,
@@ -44,9 +45,14 @@ def test_registered_metric_readable_from_cognition_block(key):
 
 @pytest.mark.parametrize("key", list(METRIC_SPECS))
 def test_registered_metric_readable_from_unknown_future_block(key):
-    """未来新增的块也必须可读——白名单按定义会漏（纪律 208）。"""
-    sc = {"run_id": "r", "some_future_block": {key: 3.5}}
-    assert _extract_metric(sc, key) == pytest.approx(3.5)
+    """未来新增的块也必须可读——白名单按定义会漏（纪律 208）。
+
+    值取**域内**的：率栏的越界值现在会被读侧闸门判成「读数不可用」（缺陷 MZ / §70.236），
+    那属于值域纪律，与本条要锁的「块名不在白名单里也读得到」是两件事。
+    """
+    val = 0.5 if key in RATE_DOMAIN_METRICS else 3.5
+    sc = {"run_id": "r", "some_future_block": {key: val}}
+    assert _extract_metric(sc, key) == pytest.approx(val)
 
 
 def test_headline_wins_over_detail_block():

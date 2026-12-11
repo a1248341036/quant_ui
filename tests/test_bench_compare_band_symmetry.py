@@ -79,6 +79,9 @@ def test_rel_delta_denominator_is_symmetric() -> None:
 # ── 2. 反对称性（本次修复的核心不变量） ────────────────────────────────
 
 _VALUES = (0.0, 1e-12, 1e-4, 0.02, 0.05, 0.2, 0.5, 1.0, 2.0, 10.0, 100.0, -0.3)
+# 率栏的值域由构造保证在 `[0,1]`（纪律 252）：越界的一侧读侧直接判「读数不可用」
+# （缺陷 MZ / §70.236），两侧都不可比 ⇒ 这里只在域内谈反对称性。
+_VALUES_RATE = tuple(v for v in _VALUES if 0.0 <= v <= 1.0)
 
 
 @pytest.mark.parametrize("key", ["dup_dead_end_rate", "facet_coverage", "stage_one_yield_pct", "eval_latency_p50_s"])
@@ -86,7 +89,8 @@ def test_comparison_is_antisymmetric(key: str) -> None:
     """同两个值不论谁当基线，判定必须互为镜像、相对幅度绝对值相等。"""
     spec = C.METRIC_SPECS[key]
     blk = "funnel" if spec["is_pp"] else "cognition"
-    for a, b in itertools.combinations(_VALUES, 2):
+    values = _VALUES_RATE if key in C.RATE_DOMAIN_METRICS else _VALUES
+    for a, b in itertools.combinations(values, 2):
         fwd = C.compare_scorecards(_sc(blk, key, a, "a"), _sc(blk, key, b, "b"))
         bwd = C.compare_scorecards(_sc(blk, key, b, "b"), _sc(blk, key, a, "a"))
         it_f, it_b = _item(fwd, key), _item(bwd, key)
@@ -129,10 +133,10 @@ def test_pp_metric_keeps_absolute_band() -> None:
 
 def test_non_pp_band_scales_with_larger_side() -> None:
     """非 pp 栏：10% 相对带按**较大一侧**取尺度，两侧判定一致。"""
-    # 1.0 -> 1.05：|Δ|/max = 0.0476 < 0.10 ⇒ 带内
+    # 0.5 -> 0.55：|Δ|/max = 0.0909 < 0.10 ⇒ 带内（两个值都在率的值域内，§70.236）
     res = C.compare_scorecards(
-        _sc("cognition", "dup_dead_end_rate", 1.05, "curr"),
-        _sc("cognition", "dup_dead_end_rate", 1.0, "base"),
+        _sc("cognition", "dup_dead_end_rate", 0.55, "curr"),
+        _sc("cognition", "dup_dead_end_rate", 0.5, "base"),
     )
     assert _item(res, "dup_dead_end_rate")["verdict"] == "[=]"
     # 0 -> 0.05：|Δ|/max = 1.0 > 0.10 ⇒ 出带（对称性的必然代价，写进文档）

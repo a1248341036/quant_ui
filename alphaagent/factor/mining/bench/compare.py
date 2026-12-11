@@ -153,6 +153,19 @@ def _mother_blocks(sc: dict[str, Any], key: str) -> bool:
     return mother == 0
 
 
+def metric_gate_reason_for(sc: dict[str, Any], key: str) -> str | None:
+    """某个键在这份 scorecard 上**为什么读不到**：`None` = 有可读读数（或压根没这个键）。
+
+    只给渲染层用（`format_one_page_report` 要能区分「母体为空」「读数越界」「没这个键」），
+    判据与取值仍然只来自 `metric_gate_reason` / `_extract_metric`（纪律 258：不复制判据）。
+    """
+    val = _lookup_metric(sc, key)
+    if val is None:
+        return None
+    mother = run_eval_mother(sc)[0] if key in EVAL_SCOPED_METRICS else None
+    return metric_gate_reason(key, val, mother)
+
+
 # 值域由**构造**保证在 `[0, 1]` 的「率」。显式声明，不许从观测范围反推（纪律 274）：
 # 观测范围随语料走，「看起来都在 0~1 之间」不等于「定义域是 0~1」。
 # 刻意**不含** `min_gap`（`|actual−expected|/|expected|` 的差距率可以 >1）、
@@ -169,6 +182,29 @@ RATE_DOMAIN_METRICS: frozenset[str] = frozenset({
 # 闸门给出的原因词表（读侧可分辨「为什么这一格没有了」）。
 GATE_MOTHER_EMPTY = "mother_empty"
 GATE_OUT_OF_DOMAIN = "out_of_domain"
+
+
+def metric_gate_reason(key: str, val: Any, mother: int | None) -> str | None:
+    """这一格读数**可不可能成立**：不可能就返回原因词，可能就返回 `None`。
+
+    读侧有四个出口读同一批指标——逐 run 指标块（面板，走 `gate_metric_blocks`）与
+    对比表 / 趋势表 / 单 run 报告（都走 `_extract_metric`）。缺陷 MZ（§70.236）：修前
+    **母体闸门只在 `_extract_metric`、率域闸门只在面板**，于是同一个破界率两处不同答案——
+    实测 `bc0090d8255b` 的 `advisory_follow_rate = -14.4444`：面板印 `-`，
+    `bench score` 的人话报告印 `死路提示遵循率: -14.44`（纪律 269 的两个出口必须同答案）。
+    判据收敛成本函数，两个出口都调它，回归里锁两边恒等。
+
+    `mother` 由调用方按需算（母体判据只对 `EVAL_SCOPED_METRICS` 有意义）；
+    `None` = 母体未知 ⇒ 当作「不知道」放行（纪律 240：未知不是空）。
+    """
+    if key in EVAL_SCOPED_METRICS and mother == 0:
+        return GATE_MOTHER_EMPTY
+    if key in RATE_DOMAIN_METRICS:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        if val < 0.0 or val > 1.0:
+            return GATE_OUT_OF_DOMAIN
+    return None
 
 
 def gate_metric_blocks(
@@ -188,6 +224,8 @@ def gate_metric_blocks(
       · `out_of_domain` —— §70.220（纪律 252）：`rate` 的值域由构造保证，越界即分子分母
         来自两条序列，是**可证伪**的坏值，不是数据脏。
 
+    判据本体是 `metric_gate_reason`——**同一个函数也给 `_extract_metric` 用**，
+    否则面板与 CLI/趋势表会对同一格给出相反答案（缺陷 MZ / §70.236，纪律 269）。
     就地改 `blocks` 里的块（调用方保证块是本次请求私有的浅拷贝），不改 `sc`。
     """
     reasons: dict[str, str] = {}
@@ -198,16 +236,10 @@ def gate_metric_blocks(
         for key, val in list(block.items()):
             if val is None:
                 continue
-            if key in EVAL_SCOPED_METRICS and mother == 0:
+            reason = metric_gate_reason(key, val, mother)
+            if reason is not None:
                 block[key] = None
-                reasons[key] = GATE_MOTHER_EMPTY
-                continue
-            if key in RATE_DOMAIN_METRICS:
-                if isinstance(val, bool) or not isinstance(val, (int, float)):
-                    continue
-                if val < 0.0 or val > 1.0:
-                    block[key] = None
-                    reasons[key] = GATE_OUT_OF_DOMAIN
+                reasons[key] = reason
     return reasons
 
 
@@ -240,11 +272,17 @@ def _extract_metric(sc: dict[str, Any], key: str) -> float | None:
     ——那些 0.0 / 1.0 是写侧 `max(1, 分母)` 造出来的假值，而写侧改 `None` 只对**新**记录
     生效，历史 84 份的假值还在文件里（纪律 264：假零有写侧与读侧两个家）。
     判据见 `run_eval_mother` / `EVAL_SCOPED_METRICS`。
+
+    缺陷 MZ（§70.236）：**率域闸门此前只装在面板那个出口**，于是破界率在面板印 `-`、
+    在这里印 `-14.44`（实测 `bc0090d8255b` 的 `advisory_follow_rate`）。两处现在同调
+    `metric_gate_reason`（纪律 269）；母体只在键属于 `EVAL_SCOPED_METRICS` 时才算，
+    与修前一样不做无谓的整份扫描。
     """
     val = _lookup_metric(sc, key)
     if val is None:
         return None
-    if _mother_blocks(sc, key):
+    mother = run_eval_mother(sc)[0] if key in EVAL_SCOPED_METRICS else None
+    if metric_gate_reason(key, val, mother) is not None:
         return None
     return val
 
@@ -635,6 +673,10 @@ def format_one_page_report(
             # （纪律 251：率的读数必须连母体一起给）。
             if key in EVAL_SCOPED_METRICS and mother_n == 0:
                 lines.append(f"{head} N/A（母体为空，来源 {mother_src}）")
+            elif metric_gate_reason_for(curr_sc, key) == GATE_OUT_OF_DOMAIN:
+                # 缺陷 MZ / §70.236：越界与「没测到」是两个病因，字形必须分开——
+                # 修前这一格印的是实测值（`-14.44`），读者会当成真实读数。
+                lines.append(f"{head} N/A（读数越界，值域 [0,1] 被破）")
             else:
                 lines.append(f"{head} N/A（未测）")
             unmeasured.append(key)
