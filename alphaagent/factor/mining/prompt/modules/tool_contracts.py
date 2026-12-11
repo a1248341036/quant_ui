@@ -32,7 +32,7 @@ def render(ctx) -> str:  # noqa: ANN001
 
 **`screen_factors` 参数**：`factor_names`（可选，要筛选的因子名列表，为空则用正式库全部）、`signal_date`（可选，信号日 YYYY-MM-DD，为空则用 val 段最后一天）。
 
-**`screen_factors` 返回字段**：`result.regime`（当前市场制度）、`result.selected`（选中因子列表）、`result.weights`（归一化权重）、`result.directions`（方向：买高/买低）、`result.factor_ic`（各因子近期 IC）、`result.rejected`（被拒因子及原因）、`result.regime_dist`（regime 分布统计）。
+**`screen_factors` 返回字段**：`result.regime`（当前市场制度；值为「未测到」时表示该信号日落在 MA(60)/ADX(14) 暖机期或指标无定义，**不代表震荡市**）、`result.regime_measured`（该信号日 regime 是否测到）、`result.selected`（选中因子列表）、`result.weights`（归一化权重）、`result.directions`（方向：买高/买低）、`result.factor_ic`（各因子近期 IC）、`result.rejected`（被拒因子及原因）、`result.regime_dist`（regime 分布统计：`trend_up_pct`/`range_pct`/`trend_down_pct` 以**已测到行**为分母，`n_measured`/`n_unmeasured`/`unmeasured_pct` 随行下发，没测到时三项为 `null`）。
 
 **工具返回 JSON 字段：**
 

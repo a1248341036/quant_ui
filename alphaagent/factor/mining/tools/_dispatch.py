@@ -1536,6 +1536,7 @@ class _DispatchMixin:
             "result": {
                 "signal_date": str(result.signal_date.date()),
                 "regime": result.regime_label,
+                "regime_measured": result.regime_measured,
                 "selected": result.selected,
                 "factor_ic": {k: round(v, 4) for k, v in result.factor_ic.items()},
                 "factor_scores": {k: round(v, 4) for k, v in result.factor_scores.items()},

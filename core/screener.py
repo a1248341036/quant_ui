@@ -22,9 +22,10 @@ import numpy as np
 import pandas as pd
 
 from .regime import (
-    detect_regime_series,
+    detect_regime_series_masked,
     regime_summary,
     REGIME_LABELS,
+    REGIME_UNKNOWN_LABEL,
     TREND_UP,
     RANGE,
     TREND_DOWN,
@@ -148,8 +149,9 @@ class ScreenerConfig:
 class ScreenerResult:
     """Screener 在某个信号日的输出。"""
     signal_date: pd.Timestamp
-    regime: int
+    regime: int | None                  # None = 该信号日 regime 没测到（暖机/指标无定义）
     regime_label: str
+    regime_measured: bool
     factor_ic: dict[str, float]         # 各因子原始 lookback IC
     factor_scores: dict[str, float]     # boost 后的得分
     weights: dict[str, float]           # 归一化权重
@@ -239,7 +241,7 @@ def screen_factors(
         dates = all_dates
     else:
         dates = close.index
-    regime = detect_regime_series(
+    regime, regime_measured = detect_regime_series_masked(
         index_close, index_high, index_low,
         adx_threshold=config.adx_threshold,
         ma_period=config.ma_period,
@@ -247,8 +249,18 @@ def screen_factors(
     # 截止信号日的 regime
     sig_date = dates[signal_idx]
     regime_up_to = regime.loc[:sig_date]
-    current_regime = int(regime_up_to.iloc[-1]) if len(regime_up_to) else RANGE
-    regime_dist = regime_summary(regime_up_to)
+    mask_up_to = regime_measured.loc[:sig_date]
+    # 第三态：信号日落在暖机期（MA(60)+ADX(14) ⇒ 头 59 个交易日）时 regime 没测到，
+    # 修前这里取 `regime_up_to.iloc[-1]` 得到 0 ⇒ 一路当成"震荡市"：
+    # ①`FACTOR_FAMILY_BOOST[RANGE]` 改掉因子得分（momentum −33.3%、reversal +50%，
+    # 见 §70.258 探针）；②`regime_label="震荡"` 被写进轨迹与 LLM 提示词。
+    # 现在没测到就是 None，boost 一律中性（1.0），标签印"未测到"。
+    if len(regime_up_to) and bool(mask_up_to.iloc[-1]):
+        current_regime: int | None = int(regime_up_to.iloc[-1])
+    else:
+        current_regime = None
+    regime_measured_now = current_regime is not None
+    regime_dist = regime_summary(regime_up_to, measured=mask_up_to)
 
     # ── 2. 计算各因子近期 Rank IC ──────────────────────────
     # IC 窗口：信号日往前 lookback 天的截面 IC
@@ -265,6 +277,8 @@ def screen_factors(
             factor_ic[fname] = float(ic)
 
     # ── 3. 阈值过滤 + 族偏好 boost ─────────────────────────
+    # 没测到（current_regime is None）时 boost_map 为空 ⇒ 所有族 boost=1.0。
+    # 「没测到」不许落到任何一个偏好映射上：那等于凭空给某一族加权（§70.258）。
     boost_map = FACTOR_FAMILY_BOOST.get(current_regime, {}) if config.use_family_boost else {}
     factor_scores: dict[str, float] = {}
     rejected: dict[str, str] = {}
@@ -282,7 +296,8 @@ def screen_factors(
         return ScreenerResult(
             signal_date=sig_date,
             regime=current_regime,
-            regime_label=REGIME_LABELS.get(current_regime, "未知"),
+            regime_label=REGIME_LABELS.get(current_regime, REGIME_UNKNOWN_LABEL),
+            regime_measured=regime_measured_now,
             factor_ic=factor_ic,
             factor_scores={},
             weights={},
@@ -346,7 +361,8 @@ def screen_factors(
     return ScreenerResult(
         signal_date=sig_date,
         regime=current_regime,
-        regime_label=REGIME_LABELS.get(current_regime, "未知"),
+        regime_label=REGIME_LABELS.get(current_regime, REGIME_UNKNOWN_LABEL),
+        regime_measured=regime_measured_now,
         factor_ic=factor_ic,
         factor_scores=selected_scores,
         weights=weights,

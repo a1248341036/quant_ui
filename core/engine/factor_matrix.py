@@ -132,6 +132,7 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
                 screener_log.append({
                     "date": str(result.signal_date.date()),
                     "regime": result.regime_label,
+                    "regime_measured": result.regime_measured,
                     "selected": [],
                     "rejected": dict(list(result.rejected.items())[:5]),
                     "weights": {},
@@ -150,6 +151,7 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
             screener_log.append({
                 "date": str(result.signal_date.date()),
                 "regime": result.regime_label,
+                "regime_measured": result.regime_measured,
                 "selected": result.selected,
                 "factor_ic": {k: round(v, 4) for k, v in result.factor_ic.items()},
                 "weights": {k: round(v, 4) for k, v in result.weights.items()},
