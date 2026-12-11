@@ -251,14 +251,50 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **320 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **321 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.3k 行，§1–§70.279）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.5k 行，§1–§70.280）。
   **读之前先看索引**，别从第一行读。
+- **交付门的「val 保留比」读错了量纲：空窗第三态写了却从不可达（§70.280，缺陷 OP，2026-12-12 已修）**：
+  `StageOneValRetention.run` 开头 `val_metrics.get("n_days") or val_metrics.get("n_instruments")` 用 `or`
+  串了两个不同量纲的键：`n_days` 是去重叠后的**有效样本天数**（真实候选库 152 条：min 30 / p50 60 /
+  max 1212），`n_instruments` 是**截面标的数**（24 条 evidence summary：4985 / **5388** / 5729），两者
+  **同时出现在同一个 summary dict 里**（`funda_oqual_x_lhbuy_gate_t90` val 段 `n_days=484` +
+  `n_instruments=5481`，11.3 倍；中位比值 **89.8 倍**）⇒ docstring 写的「val 空窗跳过」**两条死路**：
+  ①量纲错配使 `int(...) == 0` 恒假；②`0` 是 falsy，`0 or n_instruments` 把判空窗用的读数自己丢掉。
+  修前 `{"n_days": 0}` 与 `{"n_days": 0, "n_instruments": 5388}` 都落到 `fail=[val_ic_missing]`（空窗被
+  当「缺 IC」拒，理由还指错地方）。第二病：那行裸 `int(n_days_val)` 遇 `NaN` 抛 `ValueError` 打断判定链、
+  不给 `StageResult`。第三病：日志自带第二把尺子 `abs(val_ic or 0)/(train_ic or 1e-12)` —— val IC 缺失印
+  `0.0`（「没测到」写成「保留比为 0」）、train IC 为 0 印 1e10 量级。**语料实测**：245 个 run 目录
+  **100 条** `submit.val_retention`、失败 4（3×`val_abs_ic`、1×`val_retention`=0.445）、
+  `val_ic_missing`/`val_sign_flip`/跳过 **0/0/0**；`retention` min 0.445 / p25 0.748 / p50 **0.815** /
+  max 1.322、>1.0 的 8/100、`0.0` 0 条、>10 0 条 ⇒ 两个 `or` 分支**在语料里一次都没触发**，记
+  **潜伏但可达**（`metrics.n_days` NaN 0/152、0 天 0/152 同此）。**同族第二处**：`_abs_ic` 修前
+  `abs(float(v))` + `except (TypeError, ValueError)`，而 `float("nan")` 正常返回、`NaN` 与阈值比较恒
+  `False` ⇒ **`NaN` 的 IC/ICIR/coverage/`max_abs_corr` 会静默通过该门**（语料非有限值 0/152、0/39）。
+  **处置**：`VAL_DAY_KEYS=("n_days",)` + `day_count_of`（`bool`/`NaN`/`inf`/负数/不可解析/缺键 ⇒ `None`，
+  `0` 如实返回）+ `val_retention_ratio`（`|v|/|t|`，近零分母 ⇒ `None`，不返回 0/天文数字）+
+  `_finite_float`/`_abs_finite`/`_abs_ic` 三层（`bool` 先拒）覆盖 `StageOneStats` 的 IC/ICIR/coverage 与
+  `StageTwoStats` 的 IC/ICIR/`val_long_excess`/`winsorized_abs_ic_decay`/`max_abs_corr`；
+  `StageOneValRetention.run` 空窗返回 `passed=True` + `extra={"val_n_days":0,"skipped":"val_window_empty"}`
+  （跳过要说出理由）、比值/阈值/天数同落 `extra`（纪律 347）、近零分母落
+  `val_retention_unusable="train_ic_near_zero"`；`StageTwoStats.min_eval_days` 复用同一助手；`submit.py`
+  三处（日志 + 盲测 `ic_retention` + 入库 `val_ic_retention`）收敛到同一助手，**可读输入上逐位不变**。
+  **空窗不放行**：`stage_two` 自己的 `val_ic` 绝对下限仍在（新测试钉住）。**未动**：
+  `similarity.get("max_abs_corr", 0.0)` 的缺键当 0（纪律 342 残留，牵动 §70.28 双档定调）、
+  `factor_reviewer.py` 的第三份实现（自带 `1e-9` 近零守卫，与助手 `1e-12` 只差一个空档）、
+  `BlindTestStage`、存量 152 条 `val_ic_retention` 不回填（只动判定与日志 ⇒ §70.53 四窗基线不用重跑）。
+  回归 `tests/test_delivery_val_retention_days.py`（**37 项**：18 格真值表 / 保留比三态 13 / 空窗跳过 /
+  `NaN` 不崩 / 八种 reason 语义 / `extra` 三键 / 近零分母 / stage_two 仍拦 / 两条源码结构锁 /
+  真语料不变式「`max < 2000`」），等价性对照把 `{"n_days": 0}` 按「有意分歧」移出并写明两条死路，
+  相关组 **11 文件 151 项**全绿；复现 `testtmp/_probe_op_submitlog.py`、`_probe_op_registry.py`、
+  `_probe_op_ev2.py`。**纪律 377**：读值链不许用 `or` 做回落（`0`/`""` 是合法读数却被当缺失，且
+  fallback 常是另一个量纲/另一个键）；**纪律 378**：注释里写的第三态必须有一条测试让它可达——判据
+  不是「代码里有 `if n == 0`」，而是「喂进空窗输入能拿到那个 `StageResult`」。
 - **IC 的尺子换了两轮，读侧一格都没搬：页面唯一能读的显著性还是作废的 iid 版（§70.278，缺陷 ON，2026-12-12 已修）**：
   §70.244（NH）已把「IC 是否离开 0」从 `ic_ir·√n` 换成重叠感知的 HAC `z`，`_blended_oos_ic` 也把
   `z`/`z_iid`/`z_method`/`z_lags`/`n_eff_overlap`/`variance_inflation` 一起落了盘，**但三个消费点一个键都没搬**：

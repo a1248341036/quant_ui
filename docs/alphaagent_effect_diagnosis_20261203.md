@@ -37322,3 +37322,135 @@ affordable_700 = bool(pd.notna(c) and c * 100 <= 700)                # ③NaN �
 **纪律 376**：解读数前先答「这个数的分母是切出来的还是真的用过的」——退化折是「生成了但没产出」，
 与「产出为 0」不是一回事，把前者当后者会让样本外读数虚高。
 
+## §70.280 交付门的「val 保留比」读错了量纲：空窗第三态写了却从不可达，日志还自带第二把尺子（缺陷 OP，2026-12-12 已修）
+
+`alphaagent/factor/mining/delivery/delivery_checker.py` 的 `StageOneValRetention.run` 开头三行：
+
+```python
+n_days_val = val_metrics.get("n_days") or val_metrics.get("n_instruments")
+if n_days_val is not None and int(n_days_val) == 0:
+    return StageResult(passed=True, fail_reasons=[])   # 「val 窗口无数据 ⇒ 跳过」
+```
+
+docstring 与 class 注释都写着「val 窗口无数据时跳过本阶段」，**这一步在生产里一次都没执行过**，
+而它旁边的 IC 判定还在拿两种不同量纲的东西互相顶替。
+
+### 一、量级
+
+**1. 两个键不是同一个量，差 90 倍。** `n_days` 是 `cs_ic_summary` 按持有期**去重叠后**的有效
+样本数，`n_instruments` 是**截面标的数**。真实语料（`candidate_main/mining_candidate_registry.json`，
+152 条记录）：
+
+| 量 | n | min | p25 | 中位 | max |
+|---|---|---|---|---|---|
+| `metrics.n_days`（天） | 152 | 30 | 60 | **60** | 1212 |
+| `evaluation_evidence.*.summary.n_instruments`（只） | 24 | 4985 | — | **5388** | 5729 |
+
+两者**同时出现在同一个 summary dict 里**（实例 `funda_oqual_x_lhbuy_gate_t90` 的 val 段：
+`n_days=484`、`n_instruments=5481`）⇒ `or` 一旦生效，替代物是 **11.3 倍**（该例）/ **89.8 倍**
+（中位比值 5388÷60）的数字。
+
+**2. 空窗分支有两条互相独立的死路，任一条都足以让它不可达。**
+
+- 路一（量纲）：`n_days` 缺失/空 → 读到 5388 级数字 → `int(...) == 0` 恒假；
+- 路二（falsy）：`n_days` **真的是 0** 时，`0 or n_instruments` 抛出自己 —— 判空窗用的那个读数
+  被自己的 `or` 丢掉，随后同样 `== 0` 恒假。
+
+⇒ 修前 `{"n_days": 0}`、`{"n_days": 0, "n_instruments": 5388}` 两种输入**都**得
+`fail=[val_ic_missing]`：空窗因子被当成「val IC 缺失」**拒掉**，而不是「跳过 + 说出理由」。
+第三态不仅没落在读侧，它在产出侧就是死的（纪律 349/350/368 的合集）。
+
+**3. `int()` 把可恢复的三态变成崩溃。** 那一行是无保护的 `int(n_days_val)`，`n_days` 为 `NaN`
+时抛 `ValueError: cannot convert float NaN to integer` —— 不是 `StageResult`，整条判定链被
+异常打断，上层只能看见一个异常而不是「这个因子为什么没过」。语料实测 `metrics.n_days`
+**NaN 0/152、非 int 0/152、0 天 0/152** ⇒ 这一条与第 2 条的空窗一样，是**潜伏但可达**，
+不是已发生的事故。
+
+**4. 日志自带第二把尺子。** `submit.py` 的 `submit.val_retention` 步：
+`abs(val_ic or 0) / (train_ic or 1e-12)`。两个 `or` 各自吃掉一个第三态：val IC 缺失时把
+「没测到」印成 `0.0`（读起来是「保留比为 0，衰减到底」），train IC 恰为 0 时分母换成 `1e-12`，
+印出 1e10 量级的「保留比」。实测 245 个 run 目录里 **100 条** `submit.val_retention`：
+
+| 项 | 读数 |
+|---|---|
+| 失败条数 | 4（`val_abs_ic` 3、`val_retention` 1，后者 `oi_vc_vwap_diff_int3ord` = 0.445） |
+| `val_ic_missing` / `val_sign_flip` / 跳过 | **0 / 0 / 0** |
+| 印出的 `retention` | min 0.445、p25 0.748、中位 0.815、max 1.322；>1.0 的 8/100；`0.0` 0 条；>10 0 条 |
+| `val_ic` 为空的条数 | 0 |
+
+⇒ 两个 `or` 的分支在语料里**一次都没触发**（没有 0.0、没有 1e10、没有空 val IC），
+但「没触发」不等于「没写错」：`retention` 的分布里 8/100 > 1.0 说明 val 段确实会出现比 train
+更"强"的读数，一旦某条记录的 train IC 掉到 0 附近，那行日志就会印出天文数字而**没有任何报错**。
+
+### 二、处置
+
+`delivery_checker.py` 新增三个模块级对象（唯一真源，三个消费面共用）：
+
+- `VAL_DAY_KEYS = ("n_days",)` —— 天数的键只有这一个，注释写明 `n_instruments` 是截面量纲、
+  不许互换；
+- `day_count_of(metrics) -> int | None` —— 三态读值：`bool`/`NaN`/`inf`/负数/不可解析/非 dict/
+  缺键一律 `None`，`0` 如实返回 `0`（「测过且为零」），字符串走 `float()` 解析；
+- `val_retention_ratio(train_ic, val_ic) -> float | None` —— `abs(v)/abs(t)`，`bool`/非有限/
+  不可解析/`|t| <= 1e-12` 一律 `None`（不返回 0、不返回天文数字）。
+
+同族修掉的另一处缺值洞：`_abs_ic` 修前是 `abs(float(v))` + `except (TypeError, ValueError)`，
+而 `float("nan")` **正常返回**、`NaN` 与任何阈值比较恒 `False` ⇒ **一个 `NaN` 的 IC 会静默
+通过这道门**。改为 `_finite_float` / `_abs_finite` / `_abs_ic` 三层（`bool` 先拒），并让
+`StageOneStats` 的 IC/ICIR/coverage、`StageTwoStats` 的 IC/ICIR/`val_long_excess`/
+`winsorized_abs_ic_decay`/`max_abs_corr` 全部走它。语料实测 `metrics.ic/icir/coverage` 与
+39 份 evidence summary 的非有限值 **0/152、0/39** ⇒ 同样是潜伏但可达。
+
+`StageOneValRetention.run` 重写：`n_days_val = day_count_of(val_metrics)` → `== 0` 返回
+`passed=True` + `extra={"val_n_days": 0, "skipped": "val_window_empty"}`（**跳过要说出理由**，
+纪律 373）；随后 `val_ic` 缺失/非有限 → `val_ic_missing`；符号翻面 → `val_sign_flip`；
+`abs(val_ic) < min_abs_ic` → `val_abs_ic`；`ratio < min_ratio` → `val_retention`，并把
+`val_retention` / `min_val_ic_retention` / `val_n_days` 一起写进 `extra`（纪律 347：比值必须
+带着自己的分母与阈值出现）；`ratio is None` ⇒ 放行但落 `val_retention_unusable`
+= `"train_ic_near_zero"`（「算不出」必须与「算出来是 0」分开）。`StageTwoStats` 的
+`min_eval_days` 也换成同一个助手。
+
+`submit.py` 三处收敛到同一个助手：`submit.val_retention` 日志（并新增 `val_n_days=` 字段）、
+盲测段的 `test_report["ic_retention"]`、入库字段 `reported["val_ic_retention"]`。修前后两者在
+**可读输入上逐位相同**（都是 `abs` + `1e-12` 守卫），差别只在不可读时：修前写 `NaN`/天文数字，
+修后不写该键。
+
+### 三、验证
+
+- 新增 `tests/test_delivery_val_retention_days.py`（**37 项**）：`day_count_of` 18 格真值表
+  （含 `{"n_instruments": 5388}` → `None`、`0` → `0`、`True` → `None`、`"60.7"` → `60`）、
+  保留比三态 13 项、空窗跳过、`n_days=NaN` 不崩、八种 reason 语义逐条不变、
+  `extra` 三键同现、近零分母落 `val_retention_unusable`、`stage_two` 空窗仍被 `val_ic` 拦下
+  （⇒ 本轮的「跳过」不会把空窗因子放行到正式库）、源码级结构锁 2 项、真语料不变式 1 项
+  （152 条 `n_days` 全为天数、`max < 2000` ⇒ 若回落到标的数立刻失败）。
+- 等价性对照更新：`tests/test_delivery_checker.py::test_stage_one_val_retention_parity` 的参照
+  实现 `_old_stage_one_val_retention` **故意不修**（它复刻的是历史语义），`{"n_days": 0}` 这一格
+  按「新旧有意分歧」移出对照表并在注释里写明两条死路，非空窗 6 格仍逐位一致；另加一条
+  `n_instruments=0` 不构成空窗的断言。
+- 相关回归组 **11 个测试文件、151 项全绿**（`delivery_checker` / `delivery_depth_gate` /
+  `delivery_val_retention_days` / `engine_gate_delivery_entry` / `pending_delivery_ledger` /
+  `blind_ledger` / `blind_segment_isolation` / `blind_test` / `dispatch_blind_isolation` /
+  `ml_blind_test_isolation` / `decay_retention_display`）。
+
+### 四、顺带否证与未动
+
+- **否证「空窗跳过在生产里生效过」**：100 条日志 0 次跳过、0 次 `val_ic_missing`；152 条库记录
+  0 个 0 天。这条分支从写下的那天起就没被执行过 —— 与 §70.279 的「未测」同族：**文档承诺的
+  第三态必须有一条测试把它踩出来**，否则它只是注释。
+- **否证「`n_instruments` 可以当 `n_days` 的替身」**：11.3 倍（单例）/ 89.8 倍（中位）量纲差，
+  且两者在同一个 dict 里并存 ⇒ `or` 不会报错，只会安静地换成另一个量。
+- **未动**：`StageTwoStats` 里 `similarity.get("max_abs_corr", 0.0)` 仍把「没有相似度报告」
+  当 0.0（= 最宽松，纪律 342 的残留，改动会牵动 §70.28 的 0.40/0.50 双档定调，留待单独一轮）；
+  `agent/factor_reviewer.py` 的第三份实现保留（它有自己的近零守卫，阈值 `1e-9` 与助手
+  `1e-12` 不同档，只在 `|train_ic| ∈ [1e-12, 1e-9)` 这个空档里读数不同，本轮不动它以免改
+  复核侧语义）；`BlindTestStage` 的入参未变；存量 152 条 `val_ic_retention` 不回填。
+- **诚实边界**：本轮全程只读 `steps.log` / `candidate_main.mining_candidate_registry.json`，
+  **没有加载面板**（缓存版本与全量重建红线），没有重跑任何因子或训练 ⇒ §70.53 四窗基线不用重跑。
+
+### 五、纪律
+
+**纪律 377**：**读值链不许用 `or` 做回落**。`x or fallback` 在 `x` 是**测量值**时同时犯两个错：
+①`0`/`""` 是合法读数却被当缺失（空窗读数被自己丢掉）；②若 fallback 是另一个键，就等于**跨量纲
+顶替**且不报错。缺值判定一律 `is None`，并让每个量有自己的键名常量（`VAL_DAY_KEYS`）。
+**纪律 378**：**注释里写的第三态，必须有一条测试让它可达**。判据不是「代码里写了
+`if n == 0`」，而是「喂进一个空窗输入，能拿到那个 `StageResult`」——修前这一步的 docstring
+写着跳过，100 次运行 0 次触发，说明它从来没被走到过。
