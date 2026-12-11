@@ -33200,3 +33200,89 @@ O(n × 组数)，在 582 万行 × 5,304 组上是分钟级；一律 `factorize`
 交叉表印百分数（`25% − 0% = 0.3` 读不出来）⇒ `pctText()` / `calLiftText()`（差值印 `pp`）；
 `min_gap` 的标签补「(相对门槛)」——该量是 `|实际−门槛|/|门槛|`，按构造可 >1（本语料 177 份
 最大 0.3247，故未出现 `>100%` 的显示），也不在 `RATE_DOMAIN_METRICS` 里。
+
+## §70.243 缺陷 NG：折间隔读数的「要求」不含折上生效的 purge，`--embargo-days` 因此可以静默空转，2026-12-12 已修
+
+### 一、原状
+
+§70.238（缺陷 NB）给折上补了 `fold_gap` 读数，形状是「**要求** `required_days` vs **实际**
+`actual_gap_days`」，判据 `satisfied = min(actual) >= required`。三个量各自出自哪里：
+
+| 量 | 来源 | 取什么 |
+|---|---|---|
+| `required_days` | **参数** | `max(purge_days, label_days, embargo_days)` |
+| `actual_gap_days` | **实现** | `fold.gap_days`，而 `walk_forward_splits` 里 `gap = max(purge_days, embargo_days)`；分频折由 `build_frequency_folds` 先把 `purge` 放宽到 `max(purge_days, 最慢组标签期)` |
+| `satisfied` | 两者相比 | 修前恒为真（见二） |
+
+问题就在第一行：**「要求」只认命令行参数，而分频模式在参数之外还加了一条更宽的约束**
+（最慢组标签期，本仓库 `group_label_days` 实测最大 **20 日**）。于是读数系统性地把真的要求
+报小，`satisfied` 这面旗子也就永远立着。
+
+### 二、实测
+
+**（1）真实 run 上「要求 5、实际 20」**：`artifacts/alphaagent/stacking/` 下带 `fold_gap` 的
+两个 run（该字段 2026-12-12 才落地）都是这个形状——
+
+| run | `required_days` | `actual_gap_days` | `embargo_days_arg` | `satisfied` |
+|---|---|---|---|---|
+| `20261212_014911` | 5 | `[20, 20]` | 0 | True |
+| `20261212_020929` | 5 | `[20, 20, 20, 20]` | 0 | True |
+
+两层都错在同一处：报的 5 是 `max(purge 5, label 5, embargo 0)`，而折上真正生效的间隔是 20
+（20 日组的标签期）。
+
+**（2）`satisfied` 修前是构造恒真量**（不是「这次刚好满足」）：两条分支都能证明。
+
+- 非分频分支：传入的 `purge_days = max(purge_days, label_days)`，而 `required` 三项取最大、
+  且 `gap = max(purge, embargo)` ⇒ **`gap` 与 `required` 逐位相等**。同一批参数扫
+  `embargo ∈ {0,3,5,20,40}`（`train_months=18`、`step_months=6`、`purge_days=5`）：
+  `required` = **5/5/5/20/40**，`gaps` = **{5}/{5}/{5}/{20}/{40}**，`satisfied` **5/5 全 True**。
+- 分频分支：`required = 5` 而 `gap = 20` ⇒ 更宽的间隔，恒真更明显。
+
+一个恒真的旗子抓不到任何误配——它把「embargo 配错了」这类事故的表达能力整个抵掉。
+
+**（3）`--embargo-days 20` 与不传 embargo 的训练集逐位相同**：分频模式 `purge` 已被放宽到
+20，`max(20, 20) = 20`，`walk_forward_splits` 削掉的训练尾巴一天不差。已写成回归锁
+（`group_label_days=[5,20]`、两臂 `embargo_days=0` vs `20`：`train_dates` / `oos_dates` /
+`gap_days` **逐折相同**）。⇒ 拿这样的两臂去做「embargo 的 A/B」会得到「embargo 完全没影响」，
+而真相是**这个参数没被用上**。
+
+### 三、处置
+
+- 唯一实现 `stacking/model.py::fold_gap_report(folds, *, purge_days, label_days, embargo_days,
+  effective_purge_days=None)`：`required_days = max(生效 purge, embargo)`，并随读数返回
+  `effective_purge_days`（折上真生效的 purge）、`embargo_extra_days`
+  （`max(0, embargo − 生效 purge)`，真的多削了几天）、`embargo_noop`
+  （`embargo > 0` 且 `extra == 0`）。`effective_purge_days` 不传时回落
+  `max(purge_days, label_days)`，与非分频分支的真实口径一致。
+- `scripts/train_ml_composite.py` 在分支**之前**先算 `effective_purge_days`
+  （分频分支里取 `max_purge = max(purge_days, *group_label_days)`），内联的那段读数代码整段删除、
+  改为调用上面这个函数（纪律 258：重复实现要删掉、不要对齐）。
+- 空转打**可见告警**：「`--embargo-days E <= 折上生效 purge P` ⇒ 训练集与不传 embargo 时逐位
+  相同，本次读数不能当作 embargo 的效果」。人话行同时印「生效 purge」这一栏。
+- 只动读数与告警，**不改训练集**：`walk_forward_splits` / `build_frequency_folds` 一行未动，
+  `embargo_days=0` 的历史 run 重跑逐位相同 ⇒ §70.53 四窗基线不用重跑。
+
+### 四、纪律
+
+**纪律 288**：**「要求」与「实际」必须出自同一条构造链**——`required` 由参数算、`actual` 由
+实现算时，必须把「实现在参数之外另加的东西」（组标签期放宽、`floor(band·top_n)` 阶梯、整手
+取整、`max(1, ·)`）计入 `required`；否则这个比较在结构上恒真（本次两个分支全恒真），
+`required/actual/satisfied` 三件套变成纯装饰（纪律 284 的读数版：先证明两臂不同，再谈效应）。
+
+**纪律 289**：**参数被更宽的既有约束吃掉时必须报「空转」**——`embargo <= 生效 purge`、
+`band` 落在同一阶梯、`top_n` 小于已持名数，都属于「配置写了、路径没变」。读数里要带
+`*_extra_days`（真的多做了什么）与 `*_noop` 标志，并在人话行打一条可见告警；
+「我配了这个参数」不等于「这个参数生效了」（纪律 250 的同族）。
+
+### 五、回归
+
+`tests/test_stacking_walkforward_embargo.py`（**25 项**，其中新增 8 项）：要求含生效 purge
+（修前 5 / 修后 20）、`embargo == 生效 purge` ⇒ `noop=True`、`embargo > 生效 purge` ⇒
+`extra_days` 与 `required` 同步、`embargo == 0` 永不算空转、`effective_purge_days` 缺省回落、
+实际不足要求时 `satisfied=False`（旗子仍可倒）、空折不做 `satisfied` 断言（`None`）、
+分频折在 `embargo <= 最慢组标签期` 时**训练集逐位相同**。另把「脚本里 `fold_gap` 是本地字典」
+那条结构锁改成「委托 `fold_gap_report`」（`fold_gap = {` 不得再出现）。行为边界
+2026-12-12：`required_days` / `satisfied` 两列的语义跨此改变（数值变大、旗子仍为真但不再是
+同义反复），存量 2 个 run 的 `fold_gap` 不回填（生效 purge 可由 `actual_gap_days` 反推，
+但重算不如重跑）。

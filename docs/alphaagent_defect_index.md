@@ -5,7 +5,7 @@
 > 机械抽取生成，不要手改。** 文档改了重跑脚本即可，索引永不失同步
 > （这是缺陷 CQ「注释表与实现差 2 个值」的直接对策）。
 
-当前收录：**286 个缺陷编号**、**24 条复核问**。
+当前收录：**287 个缺陷编号**、**24 条复核问**。
 
 ## 怎么用这张表
 
@@ -286,27 +286,28 @@
 | **MI** | 门控消融「一次都没跑过」：契约规范化把 base_expr 丢了，读侧再把它印成 0 与 100% | 2026-12-10 已修 | [:L30667](alphaagent_effect_diagnosis_20261203.md#L30667) |
 | **MJ** | 三个「率」把「没发生」印成读数，另两个的分子分母根本不是同一母体 | 2026-12-10 已修 | [:L30763](alphaagent_effect_diagnosis_20261203.md#L30763) |
 | **MK** | 同一句「海选过线率」三个数：落盘那把量的是另一个母体，还自带一个造出来的分母 | 2026-12-10 已修 | [:L30868](alphaagent_effect_diagnosis_20261203.md#L30868) |
-| **ML** | summary 四个「率」：母体为空时印 1.0 / 0.0 / 0.1，真值大于 1 时被夹成 1.0 | 2026-12-11 已修 | [:L30981](alphaagent_effect_diagnosis_20261203.md#L30981) |
-| **MM** | submit 回执的终局裁决从来不是一等字段：92.2% 的确定性拒收被记成「评估未产出」 | 2026-12-11 已修 | [:L31091](alphaagent_effect_diagnosis_20261203.md#L31091) |
-| **MN** | bench 对比的「相对容差」不是对称的：零基线把「变了」读成「没变」，交换基线还会翻面 | 2026-12-11 已修 | [:L31218](alphaagent_effect_diagnosis_20261203.md#L31218) |
-| **MO** | 容差带的量纲配错了：0~1 的「率」套上 1.5 个百分点的带，两栏永远「无变化」 | 2026-12-11 已修 | [:L31344](alphaagent_effect_diagnosis_20261203.md#L31344) |
-| **MP** | 一次评估都没发生的 run 也在报「100% 重复」：写侧用 max(1, 母体) 造分母 | 2026-12-11 已修 | [:L31481](alphaagent_effect_diagnosis_20261203.md#L31481) |
-| **MQ** | 台账是 CSV：bench ls 把每一行都印成缺值 | 2026-12-11 已修 | [:L31612](alphaagent_effect_diagnosis_20261203.md#L31612) |
-| **MR** | 面板的六格聚合把「一次都没测」平均成了「测出来是零」 | 2026-12-11 已修 | [:L31664](alphaagent_effect_diagnosis_20261203.md#L31664) |
-| **MS** | 对比表与趋势表仍在读那 84 份「假零」：母体判据在 scorecard 里根本不存在 | 2026-12-11 已修 | [:L31738](alphaagent_effect_diagnosis_20261203.md#L31738) |
-| **MT** | 趋势表的 Δ 判定带是死的，而且是「这条读数算不算变了」的第二份判据 | 2026-12-11 已修 | [:L31846](alphaagent_effect_diagnosis_20261203.md#L31846) |
-| **MU** | 消融汇总表把「没测到」印成 0，还让整只 arm 从大表里静默消失 | 2026-12-11 已修 | [:L32000](alphaagent_effect_diagnosis_20261203.md#L32000) |
-| **MV** | bench score 的单 run 报告把「没测到」的指标整行删掉 | 2026-12-11 已修 | [:L32098](alphaagent_effect_diagnosis_20261203.md#L32098) |
-| **MW** | 同一个 IC 有三份读法，其中两份把「没测到」写成 0.0：mean_abs_ic 被稀释、曲线首段造假零 | 2026-12-11 已修 | [:L32180](alphaagent_effect_diagnosis_20261203.md#L32180) |
-| **MX** | 前端指标卡的 Δ 判据是第三份实现，而且那条容差带一次也没生效过 | 2026-12-11 已修 | [:L32282](alphaagent_effect_diagnosis_20261203.md#L32282) |
-| **MY** | 逐 run 行是母体闸门的第四个出口：空母体假零与破界率一直印在面板卡片上 | 2026-12-11 已修 | [:L32387](alphaagent_effect_diagnosis_20261203.md#L32387) |
-| **MZ** | 率域闸门只装在面板一个出口：同一格面板印 -、bench score 印 -14.44 | 2026-12-12 已修 | [:L32493](alphaagent_effect_diagnosis_20261203.md#L32493) |
-| **NA** | 多重比较的试验数只有「跑了几次」一种填法：N_eff 无处可填，DSR 被过头惩罚 | 2026-12-12 已修 | [:L32591](alphaagent_effect_diagnosis_20261203.md#L32591) |
-| **NB** | 训练折只有 purge、没有 embargo：--purge-days 一个人扛了两个语义 | 2026-12-12 已修 | [:L32701](alphaagent_effect_diagnosis_20261203.md#L32701) |
-| **NC** | 样本外读数没有可审计的池对象（2026-12-12，已修） | — | [:L32809](alphaagent_effect_diagnosis_20261203.md#L32809) |
-| **ND** | —— 训练样本按行等权：重叠标签被当成独立观测，且这件事此前没有任何读数，2026-12-12 已修 | — | [:L32919](alphaagent_effect_diagnosis_20261203.md#L32919) |
-| **NE** | —— 超参敏感性表根本不存在，「最好参数」是脚本手算出来的单点，2026-12-12 已修 | — | [:L33036](alphaagent_effect_diagnosis_20261203.md#L33036) |
-| **NF** | 墙钟「没测到」被读成「耗时 0 分钟」 | — | [:L33123](alphaagent_effect_diagnosis_20261203.md#L33123) |
+| **ML** | summary 四个「率」：母体为空时印 1.0 / 0.0 / 0.1，真值大于 1 时被夹成 1.0 | 2026-12-11 已修 | [:L30990](alphaagent_effect_diagnosis_20261203.md#L30990) |
+| **MM** | submit 回执的终局裁决从来不是一等字段：92.2% 的确定性拒收被记成「评估未产出」 | 2026-12-11 已修 | [:L31100](alphaagent_effect_diagnosis_20261203.md#L31100) |
+| **MN** | bench 对比的「相对容差」不是对称的：零基线把「变了」读成「没变」，交换基线还会翻面 | 2026-12-11 已修 | [:L31227](alphaagent_effect_diagnosis_20261203.md#L31227) |
+| **MO** | 容差带的量纲配错了：0~1 的「率」套上 1.5 个百分点的带，两栏永远「无变化」 | 2026-12-11 已修 | [:L31353](alphaagent_effect_diagnosis_20261203.md#L31353) |
+| **MP** | 一次评估都没发生的 run 也在报「100% 重复」：写侧用 max(1, 母体) 造分母 | 2026-12-11 已修 | [:L31490](alphaagent_effect_diagnosis_20261203.md#L31490) |
+| **MQ** | 台账是 CSV：bench ls 把每一行都印成缺值 | 2026-12-11 已修 | [:L31621](alphaagent_effect_diagnosis_20261203.md#L31621) |
+| **MR** | 面板的六格聚合把「一次都没测」平均成了「测出来是零」 | 2026-12-11 已修 | [:L31673](alphaagent_effect_diagnosis_20261203.md#L31673) |
+| **MS** | 对比表与趋势表仍在读那 84 份「假零」：母体判据在 scorecard 里根本不存在 | 2026-12-11 已修 | [:L31747](alphaagent_effect_diagnosis_20261203.md#L31747) |
+| **MT** | 趋势表的 Δ 判定带是死的，而且是「这条读数算不算变了」的第二份判据 | 2026-12-11 已修 | [:L31855](alphaagent_effect_diagnosis_20261203.md#L31855) |
+| **MU** | 消融汇总表把「没测到」印成 0，还让整只 arm 从大表里静默消失 | 2026-12-11 已修 | [:L32009](alphaagent_effect_diagnosis_20261203.md#L32009) |
+| **MV** | bench score 的单 run 报告把「没测到」的指标整行删掉 | 2026-12-11 已修 | [:L32107](alphaagent_effect_diagnosis_20261203.md#L32107) |
+| **MW** | 同一个 IC 有三份读法，其中两份把「没测到」写成 0.0：mean_abs_ic 被稀释、曲线首段造假零 | 2026-12-11 已修 | [:L32189](alphaagent_effect_diagnosis_20261203.md#L32189) |
+| **MX** | 前端指标卡的 Δ 判据是第三份实现，而且那条容差带一次也没生效过 | 2026-12-11 已修 | [:L32291](alphaagent_effect_diagnosis_20261203.md#L32291) |
+| **MY** | 逐 run 行是母体闸门的第四个出口：空母体假零与破界率一直印在面板卡片上 | 2026-12-11 已修 | [:L32396](alphaagent_effect_diagnosis_20261203.md#L32396) |
+| **MZ** | 率域闸门只装在面板一个出口：同一格面板印 -、bench score 印 -14.44 | 2026-12-12 已修 | [:L32502](alphaagent_effect_diagnosis_20261203.md#L32502) |
+| **NA** | 多重比较的试验数只有「跑了几次」一种填法：N_eff 无处可填，DSR 被过头惩罚 | 2026-12-12 已修 | [:L32600](alphaagent_effect_diagnosis_20261203.md#L32600) |
+| **NB** | 训练折只有 purge、没有 embargo：--purge-days 一个人扛了两个语义 | 2026-12-12 已修 | [:L32710](alphaagent_effect_diagnosis_20261203.md#L32710) |
+| **NC** | 样本外读数没有可审计的池对象（2026-12-12，已修） | — | [:L32818](alphaagent_effect_diagnosis_20261203.md#L32818) |
+| **ND** | —— 训练样本按行等权：重叠标签被当成独立观测，且这件事此前没有任何读数，2026-12-12 已修 | — | [:L32928](alphaagent_effect_diagnosis_20261203.md#L32928) |
+| **NE** | —— 超参敏感性表根本不存在，「最好参数」是脚本手算出来的单点，2026-12-12 已修 | — | [:L33045](alphaagent_effect_diagnosis_20261203.md#L33045) |
+| **NF** | 墙钟「没测到」被读成「耗时 0 分钟」 | — | [:L33132](alphaagent_effect_diagnosis_20261203.md#L33132) |
+| **NG** | 折间隔读数的「要求」不含折上生效的 purge，--embargo-days 因此可以静默空转，2026-12-12 已修 | — | [:L33205](alphaagent_effect_diagnosis_20261203.md#L33205) |
 
 ## 复核清单（§36.7）
 

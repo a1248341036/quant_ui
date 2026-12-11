@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **286 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **287 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.2k 行，§1–§70.242）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.3k 行，§1–§70.243）。
   **读之前先看索引**，别从第一行读。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
@@ -345,6 +345,24 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `f"{None:.0f}"` 是同一族五个出口）；**纪律 287**：汇总函数按值判可测性，不许按真值判
   （`sum(x for x in xs if x)` 会丢掉真零、`sum(xs)` 会因一个 `None` 崩），并把「几条没测到」
   随结果返回。回归 `tests/test_wall_clock_unmeasured.py`（**16 项**）。
+- **折间隔读数的「要求」不含折上生效的 purge，`--embargo-days` 可静默空转（§70.243，缺陷 NG）**：
+  `fold_gap.required_days` 修前只取 `max(purge_days, label_days, embargo_days)`，而分频模式的折上
+  实际 purge 是「最慢组标签期」（本仓库实测 **20 日**）⇒ ①读数把真要求 20 报成 **5**
+  （`artifacts/alphaagent/stacking/` 两个带 `fold_gap` 的 run 都是 `required 5 / actual [20,20,…]`）；
+  ②`satisfied` 是**构造恒真量**（非分频分支 `gap` 与 `required` 逐位相等，扫
+  `embargo ∈ {0,3,5,20,40}` 五个值全 True）⇒ 这面旗子抓不到任何误配；③`--embargo-days 20`
+  与 20 日组共存时 `max(20,20)=20` ⇒ **训练集逐折逐位相同**（已写成回归锁），拿这种两臂做
+  「embargo 的 A/B」会得到「embargo 无影响」的假结论。**处置**：唯一实现
+  `stacking/model.py::fold_gap_report`（`required = max(生效 purge, embargo)`，随读数返回
+  `effective_purge_days` / `embargo_extra_days` / `embargo_noop`），脚本在分支前先算生效 purge
+  （分频 = `max(purge_days, *group_label_days)`）并删掉内联重复；空转打可见告警、人话行印
+  「生效 purge」。**训练集一行未动**（`walk_forward_splits`/`build_frequency_folds` 未改）
+  ⇒ §70.53 四窗基线不用重跑；`required_days`/`satisfied` 语义跨 2026-12-12 改变，存量 2 run 不回填。
+  **纪律 288**：「要求」与「实际」必须出自同一条构造链——实现于参数之外另加的东西（组标签期
+  放宽 / `floor(band·top_n)` 阶梯 / 整手取整 / `max(1,·)`）必须计入 `required`，否则比较恒真；
+  **纪律 289**：参数被更宽的既有约束吃掉时必须报「空转」（带 `*_noop` + `*_extra_*` 与可见告警）
+  ——「我配了这个参数」≠「这个参数生效了」（纪律 250 同族）。
+  回归 `tests/test_stacking_walkforward_embargo.py`（**25 项**，新增 8 项）。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
   alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重（已落码）、
   敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以
