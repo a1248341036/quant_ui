@@ -43,7 +43,11 @@ from alphaagent.factor.mining.registry_io import (
 )
 from alphaagent.factor.mining.submit_verdict import finalize_submit_payload
 from alphaagent.factor.mining.delivery_criteria import DeliveryCriteria
-from alphaagent.factor.mining.delivery_checker import DeliveryChecker
+from alphaagent.factor.mining.delivery_checker import (
+    DeliveryChecker,
+    day_count_of,
+    val_retention_ratio,
+)
 from alphaagent.factor.mining.runlog import log_step
 from core import factor_categories
 
@@ -1012,8 +1016,10 @@ class FactorSubmitService:
                 t_sign = 1 if float(t_ic) >= 0 else -1
                 s_sign = 1 if float(s_ic) >= 0 else -1
                 test_report["sign_consistent"] = (t_sign == s_sign)
-                if abs(float(t_ic)) > 1e-12:
-                    test_report["ic_retention"] = round(abs(float(s_ic) / float(t_ic)), 4)
+                # 保留比与 val 段共用同一个助手（三态；近零分母 ⇒ None 不是天文数字）
+                _t_ret = val_retention_ratio(t_ic, s_ic)
+                if _t_ret is not None:
+                    test_report["ic_retention"] = round(_t_ret, 4)
         except Exception:
             test_report = {"error": "test_evaluation_failed"}
             test_metrics = {}
@@ -1068,12 +1074,19 @@ class FactorSubmitService:
                 metrics_train, val_metrics
             ).fail_reasons
             gate_reasons += retention_reasons
+            # 保留比走与判定同一个助手（`|val_ic|/|train_ic|`，三态）：
+            # 修前这里是 `abs(val_ic or 0) / (train_ic or 1e-12)`，train IC 为 0
+            # 时印 1e10 量级的「保留比」、val IC 缺失时印 0.0（defect OP，§70.280）。
+            retention = val_retention_ratio(
+                metrics_train.get("ic"), val_metrics.get("ic")
+            )
             log_step(
                 "submit.val_retention",
                 name,
                 val_ic=val_metrics.get("ic"),
                 val_icir=val_metrics.get("icir"),
-                retention=round(abs(float(val_metrics.get("ic") or 0) / float(metrics_train.get("ic") or 1e-12)), 4),
+                retention=round(retention, 4) if retention is not None else None,
+                val_n_days=day_count_of(val_metrics),
                 fail=retention_reasons or None,
                 ms=_stage_ms(),
             )
@@ -1167,8 +1180,10 @@ class FactorSubmitService:
                 if v is not None and np.isfinite(float(v)):
                     reported[f"{prefix}_{key}"] = round(float(v), 6)
         t_ic, v_ic = metrics_train.get("ic"), val_metrics.get("ic")
-        if t_ic is not None and v_ic is not None and abs(float(t_ic)) > 1e-12:
-            reported["val_ic_retention"] = round(abs(float(v_ic) / float(t_ic)), 4)
+        # 入库字段与判定同源（`|val|/|train|`；近零分母 ⇒ 不写该键，而不是写 NaN/天文数字）
+        _v_ret = val_retention_ratio(t_ic, v_ic)
+        if _v_ret is not None:
+            reported["val_ic_retention"] = round(_v_ret, 4)
         vle = val_metrics.get("val_long_excess")
         if vle is not None and np.isfinite(float(vle)):
             reported["val_long_excess"] = round(float(vle), 6)

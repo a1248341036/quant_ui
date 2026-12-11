@@ -46,11 +46,30 @@ class DeliveryStage(Protocol):
         ...
 
 
-def _abs_ic(v: Any) -> float | None:
+def _finite_float(v: Any) -> float | None:
+    """三态读值：`bool`/`NaN`/`inf`/不可解析 ⇒ `None`（**不是**读数）。
+
+    修前判定只 `try: float(v) except (TypeError, ValueError)`，而 `float("nan")`
+    正常返回、`NaN` 与任何阈值比较恒 `False` ⇒ 一个 `NaN` 的 IC/ICIR/coverage
+    会**静默通过**该门的 `<` 判定（缺陷 OP，docs §70.280；纪律 345 同族）。
+    """
+    if isinstance(v, bool):
+        return None
     try:
-        return abs(float(v))
+        f = float(v)
     except (TypeError, ValueError):
         return None
+    return f if np.isfinite(f) else None
+
+
+def _abs_finite(v: Any) -> float | None:
+    """`_finite_float` 的绝对值版（IC/ICIR 这类只关心量级、方向另判的量）。"""
+    f = _finite_float(v)
+    return None if f is None else abs(f)
+
+
+def _abs_ic(v: Any) -> float | None:
+    return _abs_finite(v)
 
 
 def _nested_get(d: Any, *keys: str) -> Any:
@@ -82,17 +101,11 @@ class StageOneStats:
         if ic is None or ic < self.c.min_abs_ic:
             reasons.append("ic")
         icir = metrics.get("icir")
-        try:
-            icir_v = abs(float(icir))
-        except (TypeError, ValueError):
-            icir_v = None
+        icir_v = _abs_finite(icir)
         if icir_v is None or icir_v < self.c.min_icir:
             reasons.append("icir")
         cov = metrics.get("coverage") or metrics.get("factor_coverage")
-        try:
-            cov_v = float(cov)
-        except (TypeError, ValueError):
-            cov_v = None
+        cov_v = _finite_float(cov)
         if cov_v is None or cov_v <= self.c.min_coverage:
             reasons.append("coverage")
 
@@ -181,10 +194,79 @@ class StageOneTurnover:
         return StageResult(passed=True, fail_reasons=[])
 
 
+VAL_DAY_KEYS: tuple[str, ...] = ("n_days",)
+"""「有效样本天数」的合法键（缺陷 OP，docs §70.280，2026-12-12）。
+
+`metrics["n_days"]` 是 `cs_ic_summary`（`factor/metrics/ic.py`）按持有期
+**去重叠后**的有效样本数（`daily_ic.iloc[::hold]`），**不是原始交易日数**；
+`n_instruments` 是截面标的数（本语料 4985~5729）。两者量纲不同，
+`n_days` 不可读时**不许**用 `n_instruments` 顶替——修前那句
+`val_metrics.get("n_days") or val_metrics.get("n_instruments")` 让
+「val 空窗跳过」分支在真实语料里**不可达**（空窗时读到的是 5000 级标的数）。
+"""
+
+
+def day_count_of(metrics: Any) -> int | None:
+    """读「有效样本天数」，三态：`None` = 读不出，`0` = 明确为空窗。
+
+    - 只认 :data:`VAL_DAY_KEYS`，绝不跨量纲回落到 `n_instruments`；
+    - `bool`/`NaN`/`inf`/负数/不可解析字符串一律 `None`（纪律 345：缺值检测
+      不许靠 `isinstance((int, float))`；`True` 是 `int` 的实例、`NaN` 是
+      `float` 的实例，都会混过去）；
+    - 修前调用点直接 `int(metrics.get("n_days"))`，`n_days` 为 `NaN` 时抛
+      `ValueError: cannot convert float NaN to integer`，把整条判定链打断
+      而不是给出一个 `StageResult`。
+    """
+    if not isinstance(metrics, dict):
+        return None
+    for key in VAL_DAY_KEYS:
+        if key not in metrics:
+            continue
+        raw = metrics[key]
+        if isinstance(raw, bool):
+            return None
+        if isinstance(raw, str):
+            try:
+                raw = float(raw.strip())
+            except (TypeError, ValueError):
+                return None
+        if isinstance(raw, (int, float)):
+            v = float(raw)
+            if not np.isfinite(v) or v < 0:
+                return None
+            return int(v)
+        return None
+    return None
+
+
+def val_retention_ratio(train_ic: Any, val_ic: Any) -> float | None:
+    """保留比 `|val_ic| / |train_ic|`——**判定与日志共用这一把尺子**。
+
+    三态：任一端读不出/非有限，或 `|train_ic|` 落进近零区间（`1e-12`）⇒
+    `None`（不可算），**不返回 0、也不返回一个天文数字**。修前
+    `submit.py` 的 step 日志写的是 ``abs(val_ic or 0) / (train_ic or 1e-12)``
+    ⇒ train IC 恰为 0 时印出 1e10 量级的「保留比」，val IC 缺失时印
+    `0.0`（把「没测到」写成「保留比为 0」）。
+    """
+    try:
+        t = float(train_ic)
+        v = float(val_ic)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(train_ic, bool) or isinstance(val_ic, bool):
+        return None
+    if not np.isfinite(t) or not np.isfinite(v):
+        return None
+    if abs(t) <= 1e-12:
+        return None
+    return abs(v) / abs(t)
+
+
 class StageOneValRetention:
     """样本外门槛：val 绝对下限 + |val_ic|/|train_ic| 保留比 + 方向不反转。
 
-    val 窗口无数据时跳过（train-only 会话）。
+    val 窗口无数据时跳过（train-only 会话），跳过理由落 `extra["skipped"]`
+    （§70.280：此前这一步读错了量纲，空窗在真实语料里根本走不到这里）。
     阈值由调用方注入（候选池用 candidate.min_val_ic_retention=0.5 +
     candidate.min_val_abs_ic=0.015；正式库精筛用 production 的对应值——
     两阶段阈值本就不同）。保留比只卡相对衰减、不卡绝对水平，故补
@@ -201,23 +283,36 @@ class StageOneValRetention:
         train_metrics = evidence.get("train_metrics") or {}
         val_metrics = evidence.get("val_metrics") or {}
 
-        n_days_val = val_metrics.get("n_days") or val_metrics.get("n_instruments")
-        if n_days_val is not None and int(n_days_val) == 0:
-            return StageResult(passed=True, fail_reasons=[])
+        # 有效样本天数（去重叠口径）：`0` ⇒ 空窗跳过；`None` ⇒ 读不出，按 IC 判。
+        # 修前这里用 `or` 串了一个截面量纲的兄弟键（标的数），让空窗分支不可达（§70.280）。
+        n_days_val = day_count_of(val_metrics)
+        extra: dict[str, Any] = {"val_n_days": n_days_val}
+        if n_days_val == 0:
+            extra["skipped"] = "val_window_empty"
+            return StageResult(passed=True, fail_reasons=[], extra=extra)
         t_ic = train_metrics.get("ic")
         v_ic = val_metrics.get("ic")
         if t_ic is None or v_ic is None:
-            return StageResult(passed=False, fail_reasons=["val_ic_missing"])
-        t, v = float(t_ic), float(v_ic)
+            return StageResult(passed=False, fail_reasons=["val_ic_missing"], extra=extra)
+        try:
+            t, v = float(t_ic), float(v_ic)
+        except (TypeError, ValueError):
+            return StageResult(passed=False, fail_reasons=["val_ic_missing"], extra=extra)
         if not np.isfinite(t) or not np.isfinite(v):
-            return StageResult(passed=False, fail_reasons=["val_ic_missing"])
+            return StageResult(passed=False, fail_reasons=["val_ic_missing"], extra=extra)
         if t * v < 0:
-            return StageResult(passed=False, fail_reasons=["val_sign_flip"])
+            return StageResult(passed=False, fail_reasons=["val_sign_flip"], extra=extra)
         if abs(v) < self.min_abs_ic:
-            return StageResult(passed=False, fail_reasons=["val_abs_ic"])
-        if abs(t) > 1e-12 and abs(v) / abs(t) < self.min_ratio:
-            return StageResult(passed=False, fail_reasons=["val_retention"])
-        return StageResult(passed=True, fail_reasons=[])
+            return StageResult(passed=False, fail_reasons=["val_abs_ic"], extra=extra)
+        ratio = val_retention_ratio(t, v)
+        extra["val_retention"] = ratio
+        extra["min_val_ic_retention"] = self.min_ratio
+        if ratio is not None and ratio < self.min_ratio:
+            return StageResult(passed=False, fail_reasons=["val_retention"], extra=extra)
+        if ratio is None:
+            # `|train_ic|` 近零：保留比没有分母，本层不裁决也不当通过（纪律 347）。
+            extra["val_retention_unusable"] = "train_ic_near_zero"
+        return StageResult(passed=True, fail_reasons=[], extra=extra)
 
 
 class StageOneCorrelation:
@@ -276,10 +371,7 @@ class StageTwoStats:
         if ic is None or ic < float(self.p.min_train_abs_ic):
             reasons.append("train_ic")
         icir = train_metrics.get("icir")
-        try:
-            icir_v = abs(float(icir))
-        except (TypeError, ValueError):
-            icir_v = None
+        icir_v = _abs_finite(icir)
         if icir_v is None or icir_v < float(self.p.min_train_icir):
             reasons.append("train_icir")
 
@@ -300,26 +392,17 @@ class StageTwoStats:
         thr_vle = self.p.min_val_long_excess
         if thr_vle is not None:
             vle = val_metrics.get("val_long_excess")
-            try:
-                vle_v = float(vle)
-            except (TypeError, ValueError):
-                vle_v = None
-            if vle_v is None or not np.isfinite(vle_v) or vle_v < float(thr_vle):
+            vle_v = _finite_float(vle)
+            if vle_v is None or vle_v < float(thr_vle):
                 reasons.append("val_long_excess")
 
         winsor_decay = train_metrics.get("winsorized_abs_ic_decay")
-        try:
-            wd_v = float(winsor_decay)
-        except (TypeError, ValueError):
-            wd_v = None
+        wd_v = _finite_float(winsor_decay)
         if wd_v is None or wd_v > float(self.p.max_winsorized_abs_ic_decay):
             reasons.append("winsorized_abs_ic_decay")
 
         corr = similarity.get("max_abs_corr", 0.0)
-        try:
-            corr_v = float(corr)
-        except (TypeError, ValueError):
-            corr_v = None
+        corr_v = _finite_float(corr)
         if corr_v is None or corr_v >= float(self.p.max_abs_corr):
             reasons.append("max_cs_corr")
 
@@ -363,10 +446,7 @@ class StageTwoStats:
         # 与双尺子同一策略；跳过记入 extra。
         min_days = self.p.min_eval_days
         if min_days is not None:
-            try:
-                n_days_v = int(train_metrics.get("n_days"))
-            except (TypeError, ValueError):
-                n_days_v = None
+            n_days_v = day_count_of(train_metrics)
             if n_days_v is None:
                 skipped.append("n_days")
             elif n_days_v < int(min_days):

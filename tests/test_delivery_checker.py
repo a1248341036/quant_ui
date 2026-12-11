@@ -231,6 +231,13 @@ def test_stage_two_high_corr(checker):
 
 
 def test_stage_one_val_retention_parity(checker):
+    # 2026-12-12（缺陷 OP，docs §70.280）：参照实现 `_old_stage_one_val_retention`
+    # **故意不修**——它要复刻的是历史语义。历史语义里「val 空窗跳过」分支
+    # 被两条独立的写法同时废掉：①`n_days or n_instruments` 串了截面量纲；
+    # ②`0` 是 falsy，`0 or n_instruments` 连自己的空窗读数都丢掉。
+    # 因此 `{"n_days": 0}` 这个格子在旧实现里恒得 `val_ic_missing`，
+    # 已被移出本对照表，新语义由 `test_empty_val_window_skips_not_fails` 覆盖。
+    # ⇒ 本表只对照「非空窗」的判定链，那部分必须逐位不变。
     cases = [
         (GOOD_STAGE2_TRAIN, GOOD_STAGE2_VAL),
         (GOOD_STAGE2_TRAIN, {"ic": -0.03, "n_days": 100}),  # 方向反转
@@ -238,13 +245,16 @@ def test_stage_one_val_retention_parity(checker):
         (GOOD_STAGE2_TRAIN, {"ic": 0.015, "n_days": 100}),  # 保留比 0.375 < 0.5
         (GOOD_STAGE2_TRAIN, {"ic": 0.011, "n_days": 100}),  # val 绝对下限未达（0.011 < 0.012）
         (GOOD_STAGE2_TRAIN, {"ic": None, "n_days": 100}),   # val IC 缺失
-        (GOOD_STAGE2_TRAIN, {"n_days": 0}),                 # val 空窗跳过
     ]
     for train, val in cases:
         result = checker.stage_one_val_retention(train, val)
         old = _old_stage_one_val_retention(train, val)
         assert result.passed == (len(old) == 0), (train, val, result, old)
         assert sorted(result.fail_reasons) == sorted(old), (train, val, result, old)
+
+    # 截面标的数不是天数读数：`n_instruments=0` 既不构成空窗也不改变判定
+    r = checker.stage_one_val_retention(GOOD_STAGE2_TRAIN, {"ic": 0.03, "n_instruments": 0})
+    assert r.passed is True and "skipped" not in r.extra
 
 
 @pytest.mark.parametrize("corr", [0.1, 0.5, 0.6, None, 0.0])
