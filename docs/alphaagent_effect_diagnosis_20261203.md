@@ -35640,3 +35640,92 @@ card 与新 card 不可比），存量 4 份 card 与历史 pred **不回填**�
 含义不同时，要么改名，要么在**部署那一次**重算，不许用评估口径的值去描述上线口径的对象。
 **344**：凡「逐日重归一」的权重，部署侧的读数只能由**部署那一次**算出；拿训练窗口的份额替代
 推理窗口的份额，与拿名义权重替代生效权重是同一个错误的两面（同族 335 / 340）。
+
+## §70.267 DT 否决的切点是点估计排出来的：`nan` 通过门槛、并列由行序定，同一批数字给出不同名单（缺陷 OB，2026-12-12 已修）
+
+§70.24（缺陷 DT）落地时把「按 val 侧分位数剔掉周频底部」写成了唯一一行
+`sorted(rows, key=lambda r: float(r[field]))[:n_cut]`，并给了两条承诺：
+**「缺该字段的行直接跳过（缺失 ≠ 差）」**与**「排序稳定，并列值不会因输入顺序改动而换人」**。
+两条承诺在修前**都不成立**——而且不是理论上的不成立，是同一个池子跑两遍就换人。
+
+### 一、量级
+
+**① 门槛认的是「形状像数」，不是「有读数」。** 门是
+`isinstance(r.get(field), (int, float)) and r.get("factor")`。实测该表达式对
+`0.12 / 0.0 / True / nan / inf / -inf` **6/6 全部为真**：`True` 是 `int` 的实例
+（会被当成 **+100%** 排到最好那一档、永不淘汰），`nan`/`inf` 是 `float` 的实例
+（进 `sorted` 后与任何值比较恒 `False`）。⇒ 只有 `None` 那一路真的被「缺失 ≠ 差」救下来。
+
+**② `nan` 进了 `sorted` 就等于把切点交给输入顺序。** 构造取证（12 行 = 10 个真读数
+`+0.30 … −0.20` + 2 个 `nan`，`keep_quantile=0.20` ⇒ `n_cut=2`）：
+**只打乱输入顺序，20 次得到 10 个不同的剔除集合**，其中包含
+`{'nanA', 'ok2'}`（剔掉 +0.20 的中上等）、`{'ok1', 'ok7'}`（剔掉**最好之一 +0.25**）
+而**放过最差的 −0.20**。这正是本模块 docstring 里「宁可漏剔，不可错剔」的反面，
+也是「同一批因子、同一批数字，两次训练进模特征不同」的直接来源。
+
+**③ 并列没有 tie-break。** `sorted` 是**稳定**排序，稳定 ≠ 可复现：`n_cut` 切开处的并列值
+由**输入顺序**决定，而池子是 `engine_gate_full_pool.py` 并发跑出来的（每完成一个 `append` 一次），
+行序不承载任何语义。docstring 把「稳定」当成了「可复现」。
+
+**可达性说实话**：本机 **0 份**池产物（`artifacts/**/*pool*.json` 数 0）⇒ 记为
+**潜伏但可达**，不得写成「历史 ML 组合被剔错了 N 个因子」。上游**真的会**给出 `nan`：
+`core/metrics.py::compute_excess_metrics` 在净值与基准对齐点 < 2 时返回 **`np.nan`（不是 `None`）**，
+`engine_gate_full_pool.py:290` 原样透传 `m.get("excess_annual")`，`json.dump` 默认允许 `NaN`
+⇒ 池子 JSON 里可以躺着 `NaN`，读回来就是 `float('nan')`。旁证读数（真语料）：
+14 份 registry / **134 条**带 `excess_annual` 的记录里非有限 **0**、`None` **0** ——
+今天一次都没踩到，纯属还没跑到那一档。
+
+### 二、处置
+
+- `veto._sortable_value`：三态读值，**唯一读值入口**。`bool` 先于 `(int, float)`
+  判掉（否则 `True` 变 +1.0），`math.isfinite` 判掉 `nan`/`±inf`，真 `0.0` 原样返回。
+- `veto.veto_diagnostics`：**唯一实现**，一次遍历同时产出判定与依据——
+  `n_rows` / `n_freq` / `n_usable` / `n_missing` / `missing_factors` / `keep_quantile` /
+  `n_cut` / `cut_value` / `tie_at_cut` / `vetoed` / `rule`。`n` 用的是**有读数**的行数
+  （缺值行不占名次），切点并列行数 `tie_at_cut` 随判定落盘。
+- 排序键改 `(读数, 因子名)`：并列由因子名定，名次不再看行序。
+- `build_veto_set` 变成 `veto_diagnostics` 的一行委托（结构锁钉住它内部不许再
+  `sorted` 一遍，避免两份实现分叉——纪律 309）。
+- `train_ml_composite` 的 DT 块改用 `veto_diagnostics`，打印「池行 → 同频 → 有读数
+  （无读数跳过 N）；切点值 / 切点并列 M 行」，有缺值时额外打一行点名告警，
+  并把整份 diag 落 `report["veto"]`（split 与非 split 两条写盘路径同键）。
+- **口径一个都没动**：`VETO_KEEP_QUANTILE=0.20`、`VETO_FREQ="weekly"`、
+  `VETO_FIELD="excess_annual"`、`int(n*q)` 向下取整、`n*q<1` 至少剔 1 个、
+  `q>=1` 全剔、`apply_veto` 未知名保留，全部保持原义。有限值池上**剔除集合逐位相同**
+  （回归里用 `sorted(...)[:3]` 的旧算法内联对撞）。
+
+### 三、验证
+
+- 回归 `tests/test_stacking_veto_quantile.py`（**23 项**）：`_sortable_value` 12 组取值、
+  缺值不占名次（13 行含 `nan`/`inf`/`True` ⇒ `n_usable=10`、切点仍是 `ok8`/`ok9`）、
+  20 次打乱顺序**只给出 1 个集合**、5 个同值 `q=0.40` ⇒ 剔 `t0`/`t1` 且 `tie_at_cut=5`、
+  既有口径四条（`n*q<1`、`q>=1`、`q=0/None`、`freq` 过滤与无名行）、`apply_veto`
+  保留未知名、**有限值池上新旧算法等价**，以及三条结构锁
+  （不许复活裸 `isinstance(...(int, float))` 门槛 / `build_veto_set` 必须委托且不许自己
+  `sorted` / 训练脚本两处 `report` 必须带 `"veto": _veto_diag` 且不许再调 `build_veto_set`）。
+- 相关组（`test_stacking_veto` / `test_stacking_decay_table` / `test_stacking_blend_legs` /
+  `test_stacking_oos_pool` / `test_stacking_resolution` / `test_stacking_overlap_weights`）
+  **103 项全绿**。
+- 复现 `testtmp/probe_ob_veto.py`（不加载面板，纯构造 + 真语料旁证）：修前
+  「打乱 20 次 → 10 个集合、结果 ≠ 真读数最差两名」，修后「1 个集合、结果 = 真读数最差两名」。
+
+### 四、顺带否证与未动
+
+- **否证**：`veto` 的 `n*q<1 至少剔 1 个` 不是缺陷——它是「规则不许在小池上静默失效」的
+  正确处置，且在 `n_usable` 口径下更该保留。
+- **否证**：`apply_veto` 的严格名字相等不是缺陷。「名字对不上的一律保留」是宁可漏剔的方向，
+  加大小写/空白归一反而会在池子与因子库不同步时扩大误剔面。
+- **未动**：`engine_gate_full_pool.py` 的 `excess_annual` 仍原样透传（`nan` 出口在
+  `compute_excess_metrics`，改它属于出口守卫，另案）；存量池产物与 134 条 registry 记录不回填；
+  ML 组合的净值链一行未动 ⇒ §70.53 四窗基线不用重跑。
+
+### 五、纪律
+
+**345**：缺值检测不许靠 `isinstance(value, (int, float))`——`nan`/`±inf` 是 `float` 的实例、
+`bool` 是 `int` 的实例，这个门认的是「形状像数」。读值入口必须是三态助手（有限数 / 缺失 /
+非数值），并让**缺失那一侧有名字**（`missing_factors`），否则「缺失 ≠ 差」只是注释里的一句愿望
+（同族 307 / 318）。
+**346**：`sorted` 是**稳定**排序，「稳定」只保证**同输入同输出**，不保证**可复现**——
+并列值在切点附近时，名次由**输入顺序**决定，而池子/报表的行序通常来自并发 append。
+凡「按值取前 k / 后 k」的判定必须带确定性 tie-break（值 + 唯一名），并把切点处的并列行数
+随判定落盘（同族 317 / 319）。

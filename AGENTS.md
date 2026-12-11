@@ -251,14 +251,31 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **307 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **308 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.6k 行，§1–§70.266）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.7k 行，§1–§70.267）。
   **读之前先看索引**，别从第一行读。
+- **DT 否决的切点：`nan` 通过 `isinstance((int,float))` 门槛、并列由行序定（§70.267，缺陷 OB，2026-12-12 已修）**：
+  修前 `veto.build_veto_set` 的门是 `isinstance(r.get(field),(int,float))`，而 `nan`/`inf` 是
+  `float` 的实例、`True` 是 `int` 的实例 ⇒ 6/6 全通过，只有 `None` 被「缺失 ≠ 差」救下；
+  `nan` 进 `sorted` 后比较恒 `False` ⇒ 切点交给输入顺序（构造 12 行含 2 个 `nan`、
+  `q=0.20`：**打乱 20 次得 10 个不同剔除集合**，含「剔掉最好 +0.25、放过最差 −0.20」）；
+  并列无 tie-break ⇒ docstring 的「可复现」实为「稳定」（稳定只保证同输入同输出）。
+  上游真会给 `nan`（`compute_excess_metrics` 对齐点 <2 返回 `np.nan`、`engine_gate_full_pool.py:290`
+  原样透传、`json.dump` 允许 `NaN`），但本机 **0 份池产物**、134 条 registry 非有限 **0**
+  ⇒ 记**潜伏但可达**，不得写成「剔错了 N 个因子」。**处置**：`_sortable_value` 三态读值
+  （`bool` 先判、`math.isfinite` 后判、真 `0.0` 保留）+ `veto_diagnostics`（唯一实现，
+  一次产出 `n_rows/n_freq/n_usable/n_missing/missing_factors/n_cut/cut_value/tie_at_cut/vetoed/rule`）
+  + 排序键 `(读数, 因子名)`；`train_ml_composite` 打印判定依据并把整份 diag 落
+  `report["veto"]`（split/非 split 两处同键）。口径一个没动（`0.20`/`weekly`/`excess_annual`/
+  向下取整/`n*q<1` 至少 1 个），有限值池上剔除集合与旧算法**逐位相同**。回归
+  `tests/test_stacking_veto_quantile.py`（**23 项**）+ 相关组 **103 项**全绿；复现
+  `testtmp/probe_ob_veto.py`。**纪律 345**：缺值检测不许靠 `isinstance((int,float))`；
+  **纪律 346**：`sorted` 稳定 ≠ 可复现，取前/后 k 必须带确定性 tie-break 并落盘切点并列数。
 - **部署对象的融合权重一次都没算过：card 里那份来自训练折（§70.266，缺陷 OA，2026-12-12 已修）**：
   §70.262 把「名义 ≠ 生效」补在**训练侧**（每折 `effective_weights`/`dropped`），但
   ①`meta["blend_effective_weights"]` 取的是 `fw_rows[-1]`，即**最后一折 OOS 窗口**的份额，
