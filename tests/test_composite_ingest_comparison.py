@@ -33,11 +33,18 @@ from backend import composite_factor_service as cfs  # noqa: E402
 
 # ───────────────────────────── 夹具 ─────────────────────────────
 
-def _metrics(ic_mean, *, label="oos_ic_blended"):
-    """造 report/metrics 里那一块。``ic_mean=None`` 表示键在但没值。"""
+def _metrics(ic_mean, *, label="oos_ic_blended", label_days=5):
+    """造 report/metrics 里那一块。``ic_mean=None`` 表示键在但没值。
+
+    ``label_days`` 默认给 5：§70.273 起比较要求两端**同持有周期**才能判优劣（三态），
+    缺这个键会走 ``caliber_unknown``。专门测「周期未知」的用例显式传 ``label_days=None``。
+    """
     if ic_mean is _MISSING:
         return {}
-    return {label: {"ic_mean": ic_mean, "n_days": 120, "ic_ir": 0.4}}
+    block = {label: {"ic_mean": ic_mean, "n_days": 120, "ic_ir": 0.4}}
+    if label_days is not None:
+        block["label_days"] = label_days
+    return block
 
 
 _MISSING = object()
@@ -145,7 +152,7 @@ def test_compare_is_signed_not_absolute():
     res = cfs.compare_composite_quality(_metrics(-0.1305), _metrics(0.0887))
     assert res["decision"] == "skip"
     assert res["reason"] == "duplicate_inferior"
-    assert res["rule"] == "signed_ic_mean"
+    assert res["rule"] == cfs._INGEST_RULE
 
 
 def test_compare_negative_vs_negative_is_arithmetic():
@@ -157,8 +164,13 @@ def test_compare_negative_vs_negative_is_arithmetic():
 
 
 def test_compare_rule_label_is_stable():
-    """`rule` 会随条目落库，改名等于让历史证据与当前判据对不上。"""
-    assert cfs._INGEST_RULE == "signed_ic_mean"
+    """`rule` 会随条目落库，改名等于让历史证据与当前判据对不上。
+
+    §70.273 起判据多了「同持有周期」这一条 ⇒ 名字改成 ``signed_ic_mean_same_horizon``。
+    **跨 2026-12-12 的 `ingest_comparison.rule` 因此不能与之后的同表比较语义**（旧名字
+    只承诺了符号，没承诺节拍）。
+    """
+    assert cfs._INGEST_RULE == "signed_ic_mean_same_horizon"
     assert cfs.compare_composite_quality(_metrics(0.1), _metrics(0.1))["rule"] == cfs._INGEST_RULE
 
 

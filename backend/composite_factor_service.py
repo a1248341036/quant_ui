@@ -73,7 +73,105 @@ def _find_score_file(out_dir: Path) -> str | None:
     return None
 
 
-_INGEST_RULE = "signed_ic_mean"
+_INGEST_RULE = "signed_ic_mean_same_horizon"
+
+
+# ── 口径块与「持有周期」判据（缺陷 OH，§70.273，2026-12-12）────────────────────
+# 为什么需要这一层：``oos_ic_blended.ic_mean`` 是「某一份预测标签的截面 Spearman 均值」，
+# 而**标签由 `--label-days` 决定**。5 日标签与 20 日标签的 IC 不是同一个量——20 日的
+# 前向收益窗口彼此重叠 4/5、噪声结构与横截面分散度都不同（§70.272 已实测同一批因子
+# 在两套节拍上差 0.0255~0.0522）。修前本模块拿它当**同一条标尺**用：
+#   ①`compute_combo_fingerprint` 只哈希 `scheme|features|mining_end`，**不含持有周期**
+#     ⇒ 同特征、同挖掘终点、只改 `--label-days` 的两次 run 被视为「同一个条目」；
+#   ②`compare_composite_quality` 裸比 `ic_mean` ⇒ 一旦撞上，长周期与短周期的 run 互相覆盖，
+#     写下的原因词还是 `new_ic_higher` / `duplicate_inferior`（=「实测更差」）；
+#   ③条目本身不落口径块 ⇒ 事后无法回答「这条和那条是在同一个预测窗口上比的吗」。
+# 处置：指纹收进 `label_days`（`_FP_VERSION=2`，旧指纹保留作存量查找），条目落 `caliber`，
+# 比较加第三态（周期未知/周期不同 ⇒ `unknown`，不许落到「更差」那侧）。
+_FP_VERSION = 2
+
+# 影响「这个 IC 是什么意思」的运行身份键：标签节拍、平滑窗口（跟随节拍）、方案与模型、
+# 训练/切分口径。只用于**落盘与展示**，比较只认 `_HORIZON_KEY`（其余键今天没有解耦的
+# 实验证据，凭它们拒绝比较会把库锁死；纪律 356 只要求「相减的两个数同尺」）。
+_CALIBER_KEYS: tuple[str, ...] = (
+    "label_days",
+    "score_smooth",
+    "scheme",
+    "eval_mode",
+    "isolation",
+    "blend_weight",
+    "split_models",
+    "modes",
+    "model",
+    "train_months",
+    "step_months",
+    "purge_days",
+    "max_corr",
+)
+_HORIZON_KEY = "label_days"
+
+
+def _horizon_token(value: Any) -> str:
+    """Ingredient 用：``label_days`` → 指纹里的字符串。读不出就留空（不猜）。"""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        val = float(value)
+        return str(int(val)) if math.isfinite(val) else ""
+    return ""
+
+
+def _horizon_of(caliber: dict[str, Any] | None) -> int | None:
+    """口径块里的持有周期：读不出/非有限 ⇒ ``None``（第三态，**不是** 0）。"""
+    if not isinstance(caliber, dict):
+        return None
+    raw = caliber.get(_HORIZON_KEY)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return int(val)
+
+
+def _caliber_from_report(report: Any) -> dict[str, Any]:
+    """从一份 report 取口径块：``report["args"]``（§70.264 起随 run 落盘）优先，顶层读数兜底。
+
+    两者都缺的键留 ``None``（「不知道」），绝不填默认值——默认值会把一次 20 日标签的 run
+    写成 5 日（纪律 339：能复现的证据必须随产物落盘）。
+    """
+    out: dict[str, Any] = {}
+    if not isinstance(report, dict):
+        return dict.fromkeys(_CALIBER_KEYS)
+    args = report.get("args") if isinstance(report.get("args"), dict) else {}
+    for key in _CALIBER_KEYS:
+        out[key] = args.get(key, report.get(key))
+    return out
+
+
+def _caliber_from_stored(metrics: Any, provenance: Any = None) -> dict[str, Any]:
+    """从**库里那条记录**取口径块：新条目读 ``metrics["caliber"]``，存量条目读 provenance。
+
+    存量 17 条里 metrics_json **一条口径都没有**（键集只有 oos_ic/decay/gate 那几样），
+    但 provenance_json 有 `label_days`/`score_smooth` ⇒ 回落到它，别把「没记在新位置」
+    读成「不知道」（§70.269 同族：存量条目的口径读得出来就必须读）。
+    """
+    out: dict[str, Any] = dict.fromkeys(_CALIBER_KEYS)
+    # 三个来源按可信度排：条目自己的口径块 → 入库时的 provenance → 传入 dict 的顶层键
+    # （顶层键只在单测/临时 dict 里出现，库里那条 metrics_json 的口径不会摊在顶层）。
+    sources = [metrics.get("caliber") if isinstance(metrics, dict) else None,
+               provenance,
+               metrics]
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in _CALIBER_KEYS:
+            if out.get(key) is None and src.get(key) is not None:
+                out[key] = src.get(key)
+    return out
 
 
 def _ic_mean(block: Any) -> float | None:
@@ -98,9 +196,13 @@ def _ic_mean(block: Any) -> float | None:
 
 
 def compare_composite_quality(
-    new_metrics: Any, existing_metrics: Any
+    new_metrics: Any,
+    existing_metrics: Any,
+    *,
+    new_caliber: dict[str, Any] | None = None,
+    existing_caliber: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """判定「新 run 是否值得覆盖同指纹的已有条目」——三态比较，缺失 ≠ 零，且**带符号**。
+    """判定「新 run 是否值得覆盖同指纹的已有条目」——三态比较，缺失 ≠ 零，带符号，**且同口径**。
 
     为什么不用 ``abs(ic_mean)``（修前写法）
         组合分数是给 long-only top-N 用的：``ic_mean < 0`` 意味着排序方向反了（多头买到最差的
@@ -108,24 +210,43 @@ def compare_composite_quality(
         （实测库里 17 条 ``ic_mean`` 最大只有 ``+0.0887``）⇒ **方向坏掉的模型反而最容易被
         判定为「更好」并覆盖掉它能找到的第一条正确条目**。这里改为带符号直接比较。
 
-    三态语义
-        · ``new_ic is None`` ⇒ ``decision="unknown"``（**不许**当成「比现有差」，只在
-          ``auto_ingest`` 的自动路径上保守跳过，并把原因写成 ``ic_missing``）；
-        · ``existing_ic is None`` ⇒ ``decision="overwrite"``，``reason="existing_ic_missing"``
-          （新的是有读数的那个，旧的没有证据）；
-        · 两者都有 ⇒ 严格 ``new > existing`` 才覆盖，否则 ``skipped_reason="duplicate_inferior"``。
+    为什么还要比「持有周期」（缺陷 OH，§70.273）
+        ``ic_mean`` 的标签由 ``--label-days`` 决定，5 日与 20 日是两把尺子（§70.272 实测同一批
+        因子两套节拍差 0.0255~0.0522）。只比大小等于「拿 20 日标签的组合 IC 去赢 5 日标签的
+        条目」，而落库的原因词会写成「实测更差」——报告一次没有发生过的比较（纪律 301/356）。
 
-    返回的 ``rule`` / ``decision`` / ``reason`` 三个键会随入库结果一起落库，供事后回答
+    三态语义
+        · ``new_ic is None`` ⇒ ``decision="unknown"``（``reason="new_ic_missing"``）；
+        · ``existing_ic is None`` ⇒ ``decision="overwrite"``（``reason="existing_ic_missing"``，
+          旧条目没有证据，覆盖不丢可读读数）；
+        · 两端周期有一个读不出 ⇒ ``unknown`` + ``reason="caliber_unknown"``（**不许**落到
+          「更差」那侧：库里存量条目的 `metrics_json` 没有口径块，能读出来就靠 provenance）；
+        · 两端周期不同 ⇒ ``unknown`` + ``reason="horizon_mismatch"``，两个周期值随结果下发；
+        · 两端同周期 ⇒ 严格 ``new > existing`` 才覆盖，否则 ``duplicate_inferior``。
+
+    返回的 ``rule`` / ``decision`` / ``reason`` / ``caliber_match`` 会随入库结果落库，供事后回答
     「这条为什么被覆盖 / 为什么被跳过」。
     """
+    if new_caliber is None:
+        new_caliber = _caliber_from_report(new_metrics)
+    if existing_caliber is None:
+        existing_caliber = _caliber_from_stored(existing_metrics)
     new_ic = _ic_mean(new_metrics)
     old_ic = _ic_mean(existing_metrics)
+    new_ld = _horizon_of(new_caliber)
+    old_ld = _horizon_of(existing_caliber)
     res: dict[str, Any] = {
         "new_ic_mean": new_ic,
         "existing_ic_mean": old_ic,
         "rule": _INGEST_RULE,
         "decision": "unknown",
         "reason": "",
+        "new_label_days": new_ld,
+        "existing_label_days": old_ld,
+        # 三态：True=同口径 / False=明确不同 / None=有一端读不出
+        "caliber_match": (
+            None if (new_ld is None or old_ld is None) else (new_ld == old_ld)
+        ),
     }
     if new_ic is None:
         res["reason"] = "new_ic_missing"
@@ -133,6 +254,12 @@ def compare_composite_quality(
     if old_ic is None:
         res["decision"] = "overwrite"
         res["reason"] = "existing_ic_missing"
+        return res
+    if new_ld is None or old_ld is None:
+        res["reason"] = "caliber_unknown"
+        return res
+    if new_ld != old_ld:
+        res["reason"] = "horizon_mismatch"
         return res
     if new_ic > old_ic:
         res["decision"] = "overwrite"
@@ -272,8 +399,27 @@ def _repro_gaps(report: dict[str, Any], out_dir: Path) -> list[str]:
     return _repro_plan(report, out_dir)[1]
 
 
-def compute_combo_fingerprint(scheme: str, features: list[str], mining_end: str | None) -> str:
-    """计算因子组合特征与方案指纹，用于防重复入库。"""
+def compute_combo_fingerprint(
+    scheme: str, features: list[str], mining_end: str | None,
+    label_days: Any = None,
+) -> str:
+    """计算因子组合指纹（去重身份），用于防重复入库。
+
+    **`label_days` 是身份的一部分**（缺陷 OH，§70.273）：同特征、同挖掘终点、只把持有周期从
+    5 日改成 20 日的两次 run 预测的**不是同一个东西**，修前它们在指纹里同形（真实语料：
+    96 份可读 report 折成 48 个指纹，其中 2 个指纹横跨 1/3/5/10/20 五种周期）。
+    版本前缀让新旧指纹互不相等；存量查找走 :func:`legacy_combo_fingerprint`。
+    """
+    feat_str = ",".join(sorted(features))
+    raw = (f"v{_FP_VERSION}|{scheme}|{feat_str}|{mining_end or ''}"
+           f"|ld={_horizon_token(label_days)}")
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def legacy_combo_fingerprint(
+    scheme: str, features: list[str], mining_end: str | None
+) -> str:
+    """修前指纹（不含持有周期）——**只用于在库里找回存量条目**，不再用于新条目身份。"""
     feat_str = ",".join(sorted(features))
     raw = f"{scheme}|{feat_str}|{mining_end or ''}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -307,7 +453,13 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
         "feature_names": report.get("feature_names") or [],
         "dropped": report.get("dropped") or [],
     }
-    combo_fp = compute_combo_fingerprint(scheme, features["feature_names"], report.get("mining_end"))
+    # 口径块（缺陷 OH，§70.273）：随条目落库，事后才能回答「这两个 IC 是不是同一把尺子」。
+    caliber = _caliber_from_report(report)
+    new_ld = _horizon_of(caliber)
+    combo_fp = compute_combo_fingerprint(
+        scheme, features["feature_names"], report.get("mining_end"), label_days=new_ld)
+    legacy_fp = legacy_combo_fingerprint(
+        scheme, features["feature_names"], report.get("mining_end"))
 
     eval_mode = report.get("eval_mode", "tuning")
     blind_isolated = report.get("blind_test_isolated", True)
@@ -344,6 +496,9 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
             "start": (gate.get("window") or {}).get("start"),
             "end": (gate.get("window") or {}).get("end"),
         },
+        # 口径块（缺陷 OH，§70.273）：修前这里一格口径都没有（存量 17 条 metrics_json 里
+        # label_days/score_smooth/scheme 全缺），"这个 IC 是几日标签上算的"只能去猜。
+        "caliber": caliber,
     }
     provenance = {
         "scheme": scheme,
@@ -355,8 +510,9 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
         "time_isolation": report.get("time_isolation"),
         "panel_start": report.get("panel_start"),
         "panel_end": report.get("panel_end"),
-        "label_days": report.get("label_days"),
-        "score_smooth": report.get("score_smooth"),
+        # 口径块优先（`report["args"]` 是运行身份真源，§70.264）；顶层读数只作兜底
+        "label_days": caliber.get("label_days"),
+        "score_smooth": caliber.get("score_smooth"),
         "folds": report.get("folds"),
         # 分数 parquet 命名演进：(scores.parquet 新 self-contained 命名) / (hrp_scores.parquet 历史命名)
         "score_path": _find_score_file(out_dir),
@@ -366,32 +522,71 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
         "repro_unknown": _repro_gaps(report, out_dir),
         "saved_from_train_id": out_dir.name,
         "combo_fp": combo_fp,
+        # 修前指纹（不含持有周期）：存量条目按它查找，见下方指纹去重段
+        "combo_fp_legacy": legacy_fp,
+        "combo_fp_version": _FP_VERSION,
     }
 
     with _connect() as con:
         # ── 指纹去重：防止自动入库导致重复堆叠 ──
-        existing = con.execute(
-            "SELECT id, name, metrics_json FROM composite_factors WHERE combo_fp = ?",
-            (combo_fp,)
-        ).fetchone()
+        # 缺陷 OH（§70.273）：修前只查一个不含持有周期的指纹 ⇒ 5 日与 20 日的 run 会命中同一条
+        # 并互相覆盖。现在新指纹带 `label_days`，同时按旧指纹把**存量条目**找回来（否则存量库
+        # 里那 14 条老指纹永远匹配不上 = 去重彻底失效）。命中的候选还要过「持有周期一致」：
+        # 周期读不出（存量口径缺失）视为可比较，周期明确不同的一律**不是重复条目**。
+        candidates = con.execute(
+            "SELECT id, name, metrics_json, provenance_json FROM composite_factors "
+            "WHERE combo_fp = ? OR combo_fp = ?",
+            (combo_fp, legacy_fp),
+        ).fetchall()
+        existing = None
+        horizon_conflicts: list[int] = []
+        for row in candidates:
+            stored_cal = _caliber_from_stored(
+                json.loads(row["metrics_json"] or "{}"),
+                json.loads(row["provenance_json"] or "{}"),
+            )
+            stored_ld = _horizon_of(stored_cal)
+            if stored_ld is None or new_ld is None or stored_ld == new_ld:
+                existing = row
+                break
+            horizon_conflicts.append(stored_ld)
+        if existing is None and horizon_conflicts:
+            logger.info(
+                "composite ingest: 同指纹条目都属别的持有周期（existing=%s / new=%s 日）"
+                "⇒ 按不同预测目标另建条目，不覆盖",
+                horizon_conflicts,
+                new_ld,
+            )
 
         if existing:
             existing_id = existing["id"]
             existing_name = existing["name"]
             existing_metrics = json.loads(existing["metrics_json"] or "{}")
-            comparison = compare_composite_quality(report, existing_metrics)
+            existing_caliber = _caliber_from_stored(
+                existing_metrics, json.loads(existing["provenance_json"] or "{}"))
+            comparison = compare_composite_quality(
+                report, existing_metrics,
+                new_caliber=caliber, existing_caliber=existing_caliber,
+            )
             # 判定结果随条目落库：事后能回答「这条为什么被覆盖 / 为什么被跳过」
             metrics["ingest_comparison"] = comparison
 
             if comparison["decision"] == "unknown":
-                # 新 run 没算出 OOS IC ⇒ 无法判优劣。**自动路径**按保守口径不覆盖，
-                # 但**不许**把它写成「比现有差」（修前 `or 0.0` 就是这么写的）；
-                # 手工入库（auto_ingest=False）是显式动作，照旧覆盖，只把 comparison 落库。
+                # 判不出优劣的三种情形：新 run 没算出 OOS IC / 两端持有周期读不出 / 周期不同。
+                # **自动路径**按保守口径不覆盖，但**不许**把它写成「比现有差」（修前 `or 0.0`
+                # 就是这么写的）；手工入库（auto_ingest=False）是显式动作，照旧覆盖，
+                # 只把 comparison 落库。
+                skip_reason = (
+                    "ic_missing" if comparison["reason"] == "new_ic_missing"
+                    else "caliber_unknown"
+                )
                 logger.warning(
-                    "composite ingest: 新 run 的 oos_ic_blended.ic_mean 缺失"
-                    "（existing_ic_mean=%s），无法判优劣 ⇒ %s（原因 ic_missing，"
-                    "不是 duplicate_inferior）",
+                    "composite ingest: 无法判优劣（reason=%s，existing_ic_mean=%s，"
+                    "label_days 新=%s/旧=%s）⇒ %s",
+                    comparison["reason"],
                     comparison.get("existing_ic_mean"),
+                    comparison.get("new_label_days"),
+                    comparison.get("existing_label_days"),
                     "不覆盖" if auto_ingest else "按手工动作覆盖",
                 )
                 if auto_ingest:
@@ -399,7 +594,7 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
                         "ok": True,
                         "id": existing_id,
                         "name": existing_name,
-                        "skipped_reason": "ic_missing",
+                        "skipped_reason": skip_reason,
                         "comparison": comparison,
                     }
 
@@ -449,7 +644,13 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
             "rule": _INGEST_RULE,
             "decision": "inserted",
             "reason": "no_existing_entry",
+            "new_label_days": new_ld,
+            "existing_label_days": None,
+            "caliber_match": None,
         }
+        # id 是秒级时间戳 ⇒ 同一秒内落两条（不同持有周期现在会各自成条）会撞 UNIQUE；
+        # 撞了就在后面接序号，不覆盖也不丢条目（纪律 311 的反面：别让唯一键变成丢数据的理由）。
+        cf_id = _unique_entry_id(con, cf_id)
         con.execute(
             """
             INSERT INTO composite_factors
@@ -476,6 +677,17 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
     return {"ok": True, "id": cf_id, "name": entry_name}
 
 
+def _unique_entry_id(con: sqlite3.Connection, base: str) -> str:
+    """秒级时间戳 id 的去撞号（同一秒内多次入库）。"""
+    cand, n = base, 1
+    while con.execute(
+        "SELECT 1 FROM composite_factors WHERE id = ?", (cand,)
+    ).fetchone():
+        n += 1
+        cand = f"{base}_{n}"
+    return cand
+
+
 def list_composite_factors(limit: int = 50) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     with _connect() as con:
@@ -488,6 +700,7 @@ def list_composite_factors(limit: int = 50) -> list[dict[str, Any]]:
         provenance = json.loads(row["provenance_json"] or "{}")
         features = json.loads(row["features_json"] or "{}")
         blended = metrics.get("oos_ic_blended") or {}
+        caliber = _caliber_from_stored(metrics, provenance)
         out.append({
             "id": row["id"],
             "name": row["name"],
@@ -502,6 +715,11 @@ def list_composite_factors(limit: int = 50) -> list[dict[str, Any]]:
             "feature_count": len(features.get("feature_names") or []),
             "mining_end": provenance.get("mining_end"),
             "eval_mode": provenance.get("eval_mode", "tuning"),
+            # 口径（缺陷 OH，§70.273）：`oos_ic` 是哪套标签节拍上算的，必须随读数下发——
+            # 修前整条链路一格都没有，页面只能把 5 日与 20 日的 IC 并排当同一个数。
+            # `label_days=None` 是**第三态**（存量条目读不出），不是 0。
+            "label_days": _horizon_of(caliber),
+            "caliber": caliber,
             "note": row["note"],
         })
     return out

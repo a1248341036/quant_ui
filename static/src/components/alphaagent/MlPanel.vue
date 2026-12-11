@@ -573,13 +573,14 @@
         <div class="ml-drawer-body">
           <table class="lib-table">
             <thead>
-              <tr><th>名称</th><th>方案</th><th>OOS IC</th><th>gate</th><th>资产属性</th></tr>
+              <tr><th>名称</th><th>方案</th><th>OOS IC</th><th>持有周期</th><th>gate</th><th>资产属性</th></tr>
             </thead>
             <tbody>
               <tr v-for="c in compositeList" :key="c.id" :class="{ active: compositeSelected === c.id }" @click="viewComposite(c.id)">
                 <td><strong>{{ c.name }}</strong></td>
                 <td>{{ c.scheme_label }}</td>
                 <td :class="icClass(c.oos_ic)">{{ fmtNum(c.oos_ic) }}</td>
+                <td :class="{ 'mlv-warn': compositeIc(c).warn }" :title="compositeIc(c).title">{{ compositeIc(c).text }}</td>
                 <td>{{ c.gate_passed ? '通过' : '未过' }}</td>
                 <td>
                   <span class="ml-safe-badge" style="font-size:9px; padding:1px 5px">
@@ -627,7 +628,7 @@ import { api } from '../../utils/api.js'
 import { chart } from '../../utils/charts.js'
 // 读侧口径唯一实现（缺陷 OF / §70.271、缺陷 OG / §70.272）：衰减 Top20 的挑行、曲线峰值、
 // 「多样性增益」的口径判据都写在 format.js，组件只搬，不再自己 abs()/reduce()/Math.max() 重算。
-import { diversityGainText, numOrNull, pickDecayRows, subsetPeakText } from '../../utils/format.js'
+import { compositeIcText, diversityGainText, numOrNull, pickDecayRows, subsetPeakText } from '../../utils/format.js'
 
 const AXIS_LABEL = { color: '#8494b5', fontSize: 10 }
 const SEG_LABELS = [
@@ -878,6 +879,11 @@ export default {
       const n = Number(v)
       if (!Number.isFinite(n)) return ''
       return n >= 0 ? 'ic-pos' : 'ic-neg'
+    },
+    // 库表那一列：`oos_ic` 的标签节拍由 `--label-days` 决定，5 日与 20 日不是同一把尺子
+    // （缺陷 OH / §70.273）。判据只在 format.js 写一次，组件只搬运结果。
+    compositeIc(row) {
+      return compositeIcText(row)
     },
     selectTrain(trainId) {
       this.ml.selected = trainId

@@ -555,6 +555,53 @@ export function diversityGainText(report) {
   };
 }
 
+export const COMPOSITE_LIB_CALIBER_RULE = 'same_horizon';
+
+/**
+ * 「组合因子库」那一列的 OOS IC（缺陷 OH / §70.273）。
+ *
+ * 修前 `MlPanel.vue` 的库表把 `c.oos_ic` 直接印在 `OOS IC` 一列里，而这一列里躺着**不同
+ * 预测周期的读数**：`oos_ic_blended.ic_mean` 的标签由 `--label-days` 决定，5 日与 20 日不是
+ * 同一把尺子（§70.272 实测同一批因子差 0.0255~0.0522）。真实库（17 条）里恰好
+ * **1 条 `label_days=20`（IC 0.0887，全库最高）** 与 16 条 5 日条目（最高 0.08485）并排
+ * ⇒ 看上去「库里最好的组合是那条 0.0887」，而它预测的是 20 日前向收益。
+ *
+ * 本函数是唯一实现：周期读得出就印 `持有 5d`，读不出印 `周期未知` 且带告警（第三态，
+ * 不是「5 日」也不是 0，纪律 307/349）；IC 本身仍用调用方的 `fmtNum` 印，避免第二份格式化。
+ *
+ * @returns {{ text: string, horizon: number|null, title: string, warn: boolean }}
+ */
+export function compositeIcText(row) {
+  const r = row || {};
+  const raw = r.label_days !== undefined && r.label_days !== null
+    ? r.label_days
+    : (r.caliber && r.caliber.label_days);
+  const horizon = numOrNull(raw);
+  const ic = numOrNull(r.oos_ic);
+  const smooth = numOrNull(r.caliber && r.caliber.score_smooth);
+  if (horizon === null || !Number.isInteger(horizon) || horizon <= 0) {
+    return {
+      text: '周期未知',
+      horizon: null,
+      warn: true,
+      title: '这条入库记录没有可用的持有周期读数（`label_days`）'
+        + '⇒ 这个 OOS IC 与别的条目可能不是同一把尺子，不能并排比大小'
+        + '（存量条目的 `metrics_json` 里没有口径块；口径键写于 §70.273 之后）'
+        + (ic === null ? '；该条目本身也没有 OOS IC 读数（未测 ≠ 0）' : ''),
+    };
+  }
+  return {
+    text: `${horizon}d`,
+    horizon,
+    warn: false,
+    title: `持有 ${horizon} 日标签上的 OOS 混合池化 IC 均值`
+      + (ic === null ? '（该条目没有 IC 读数，未测 ≠ 0）' : '')
+      + '；与不同 `label_days` 的条目不可比（融合窗口重叠度与横截面分散度都不同，'
+      + `口径 ${COMPOSITE_LIB_CALIBER_RULE}）`
+      + (smooth !== null && smooth !== horizon ? `；分数平滑窗口 ${smooth} 日` : ''),
+  };
+}
+
 export function sortCompare(x, y, dir) {
   const nx = numOrNull(x), ny = numOrNull(y);
   if (nx !== null && ny !== null) return (nx - ny) * dir;
