@@ -1218,6 +1218,25 @@ def main() -> None:
         print("组合分数平滑：关闭（--score-smooth 1）")
     score_smooth_used = smooth_n
 
+    # ⑤c 真样本外池（差距盘点 P0-1 / docs §70.239）：把各折 OOS 分数**拼成一条序列**。
+    # 修前 `report` 只有折内指标（`fold_metrics[*].ic_mean`），而「折内指标的平均」与
+    # 「跨折拼接后的读数」不是同一个量：折长不等时前者等权、后者按天加权；更重要的是
+    # 折内平均让每折的 IC 先各自算完再平均，噪声小、天数多的折贡献被压掉。
+    # 这里只负责**产出池子并守住合法性**（每行必须晚于本折 train_end），读数在
+    # `oos_pool_summary` 里算；不改变任何折生成与训练路径 ⇒ 历史 run 逐位不变。
+    oos_pool_df, oos_pool_mask = build_oos_pool(stacked, panel, folds)
+    if oos_pool_df is not None and len(oos_pool_df):
+        _pool_path = out_dir / "oos_pool.parquet"
+        oos_pool_df.to_parquet(_pool_path, index=False)
+        print(
+            f"真样本外池：{len(oos_pool_df)} 行 / {oos_pool_df['date'].nunique()} 天 / "
+            f"{int(oos_pool_df['fold_id'].nunique())} 折（切出 {len(folds)} 折）/ "
+            f"区间 {oos_pool_df['date'].min().date()}~"
+            f"{oos_pool_df['date'].max().date()} ⇒ {_pool_path.name}"
+        )
+    else:
+        print("真样本外池：无有效 OOS 行（所有折都被跳过）")
+
     # ⑤b-2 有效折数（缺陷 LE，docs §70.202）：切出来的折不等于出过读数的折。
     # `walk_forward_splits` 在数据右端会切出退化折——面板终点正落折边界时最后
     # 一折 OOS 只有 1 个交易日（实例：oos_start == oos_end == 2024-12-31），而那
@@ -1711,6 +1730,8 @@ def main() -> None:
             "per_frequency": split_state["per_frequency"],
             "feature_names": split_feature_names,
             "dropped": split_dropped,
+            # 真样本外池读数（P0-1，§70.239）：跨折拼接 ≠ 折内平均，判读用这一格
+            "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, blended_label, dts),
             "fold_metrics": None,  # 逐组折指标在 report.per_frequency.groups.<k>.fold_metrics
             "feature_weights": None,
             "feature_contribution": None,
@@ -1750,6 +1771,8 @@ def main() -> None:
             "scheme_label": SCHEME_LABELS[args.scheme],
             "feature_names": dataset.feature_names,
             "dropped": dataset.dropped,
+            # 真样本外池读数（P0-1，§70.239）：跨折拼接 ≠ 折内平均，判读用这一格
+            "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, dataset.label, dts),
             "fold_metrics": fold_reports,
             "feature_weights": feature_weights,
             "feature_contribution": feature_contribution,
@@ -2119,6 +2142,94 @@ def _scores_scope(
     return scope
 
 
+def build_oos_pool(
+    values: np.ndarray, panel: pd.DataFrame, folds: list,
+) -> tuple[pd.DataFrame | None, np.ndarray | None]:
+    """把各折 OOS 预测拼成一个长表（差距盘点 P0-1，docs §70.239）。
+
+    列：`date, code, score, fold_id, is_oos, train_end, gap_days`。
+    `code` 口径与 `write_pred_parquet` 一致（6 位裸码）——两份口径会让池子与 pred
+    对不上，而这是同一批分数。
+
+    **合法性由本函数守**：池子里每一行都必须满足「`date` 晚于本折 `train_end`」，
+    且交易日间隔 ≥ 1。这条不是形式检查——折生成本身用 `max(purge, embargo)` 削过
+    训练尾部（§70.238），池子若不核对，一旦折生成被改错，OOS 读数会静默地把
+    in-sample 行算进来，而报告上看不出任何异常（纪律 218 同族）。
+    违背就抛 `ValueError`：宁可让 run 失败，也不产出一条掺了样本内的「OOS」读数。
+    """
+    if values is None or folds is None:
+        return None, None
+    valid = np.isfinite(values)
+    if not valid.any():
+        return None, None
+
+    # 面板索引的日期层叫 `datetime`（`load_panel_from_cne` 的产物），不是 `date`
+    # ——`write_pred_parquet` 里那句 `.rename_axis("date")` 是它自己换的名。这里两处都认，
+    # 拿错就是 `KeyError: Level date not found`，而那一刻训练已经跑完（白等 20 分钟）。
+    level_names = list(panel.index.names) if isinstance(panel.index, pd.MultiIndex) else []
+    date_key: object = next((k for k in ("date", "datetime") if k in level_names), 0)
+    inst_key: object = "instrument" if "instrument" in level_names else 1
+    date_series = pd.Series(panel.index.get_level_values(date_key), index=panel.index)
+    inst_series = pd.Series(panel.index.get_level_values(inst_key), index=panel.index)
+    trading_days = pd.DatetimeIndex(sorted(date_series.unique()))
+    pos = pd.Series(np.arange(len(trading_days)), index=trading_days)
+
+    oos_to_fold: dict[pd.Timestamp, int] = {}
+    for fid, fold in enumerate(folds):
+        for d in pd.DatetimeIndex(fold.oos_dates):
+            d = pd.Timestamp(d)
+            if d in oos_to_fold:
+                raise ValueError(
+                    f"折 {oos_to_fold[d]} 与折 {fid} 的 OOS 段重叠于 {d.date()}——"
+                    "池子无法给出唯一 fold_id，先修折生成"
+                )
+            oos_to_fold[d] = fid
+
+    fold_by_id = {i: f for i, f in enumerate(folds)}
+    dates = date_series.to_numpy()
+    keep = np.zeros(len(panel), dtype=bool)
+    fold_ids = np.full(len(panel), -1, dtype=np.int32)
+    train_end_out: list[pd.Timestamp | None] = [None] * len(panel)
+    gap_out = np.full(len(panel), -1, dtype=np.int32)
+
+    for d, fid in oos_to_fold.items():
+        hit = (dates == np.datetime64(d)) & valid
+        if not hit.any():
+            continue
+        fold = fold_by_id[fid]
+        train_end = pd.Timestamp(fold.train_dates.max())
+        gap = int(pos[d]) - int(pos[train_end]) - 1
+        if gap < 1:
+            raise ValueError(
+                f"折 {fid} 的 OOS 首日 {d.date()} 与 train_end {train_end.date()} "
+                f"只隔 {gap} 个交易日（要求 ≥1）——purge/embargo 没生效，池子拒绝写"
+            )
+        keep |= hit
+        fold_ids[hit] = fid
+        gap_out[hit] = gap
+        for idx in np.flatnonzero(hit):
+            train_end_out[idx] = train_end
+
+    if not keep.any():
+        return None, None
+    df = pd.DataFrame({
+        "date": date_series.to_numpy()[keep],
+        "code": [
+            (re.search(r"(\d{6})", str(c)).group(1) if re.search(r"(\d{6})", str(c)) else str(c)).zfill(6)
+            for c in inst_series.to_numpy()[keep]
+        ],
+        "score": values[keep].astype(np.float64),
+        "fold_id": fold_ids[keep],
+        "is_oos": True,
+        "train_end": [t for t, k in zip(train_end_out, keep) if k],
+        "gap_days": gap_out[keep],
+        # 原始面板行号：`oos_pool_summary` 要按折回切同一条 `values/label` 数组，
+        # 缺了它就只能拿重排后的 0..n 去索引整条面板（指向第一批行，读数是错的）
+        "row_pos": np.flatnonzero(keep).astype(np.int64),
+    })
+    return df.reset_index(drop=True), keep
+
+
 def write_pred_parquet(values: np.ndarray, panel: pd.DataFrame, path: Path) -> None:
     """组合分数 → date,code,score 长表（core.data.load_pred_scores 的读取格式）。
 
@@ -2156,6 +2267,90 @@ def _blended_oos_ic(stacked: np.ndarray, label: np.ndarray, dts, first_oos) -> d
         return None
     return {"ic_mean": float(ic.mean()), "ic_ir": float(ic.mean() / ic.std()) if ic.std() > 1e-12 else None,
             "n_days": int(len(ic))}
+
+
+def _pool_ic(values: np.ndarray, label: np.ndarray, dts, mask: np.ndarray) -> dict | None:
+    """一段掩码内按日算截面 Spearman IC，返回 {ic_mean, ic_ir, n_days, z}。"""
+    m = mask & np.isfinite(label)
+    if m.sum() < 100:
+        return None
+    ic = daily_spearman_ic(values[m], label[m], dts[m])
+    if not len(ic) or ic.std() < 1e-12:
+        return {"ic_mean": float(ic.mean()) if len(ic) else None, "ic_ir": None,
+                "n_days": int(len(ic)), "z": None}
+    n = int(len(ic))
+    return {
+        "ic_mean": float(ic.mean()),
+        "ic_ir": float(ic.mean() / ic.std()),
+        "n_days": n,
+        "z": float(ic.mean() / ic.std() * np.sqrt(n)),
+    }
+
+
+def oos_pool_summary(
+    pool: pd.DataFrame | None, mask: np.ndarray | None, values: np.ndarray,
+    label: np.ndarray, dts,
+) -> dict | None:
+    """真样本外池的读数（差距盘点 P0-1，docs §70.239）。
+
+    **为什么不能拿折内指标平均代替它**：两者算的不是同一个量——
+    `fold_metrics[*].ic_mean` 是「先按折算均值、再对折等权平均」，折长不等时等权；
+    池子是「把所有 OOS 行拼起来、逐日算 IC、再按天平均」。折短噪声大时前者会给出
+    与后者不同（通常更悲观或更乐观，取决于折长分布）的读数，而**判读结论只该建在
+    池子上**：它对应「这套超参在连续时间上一直这样跑」这件事。
+    所以本函数同时给两套读数 + 一个 `pooled_differs_from_fold_avg` 标志：
+    两者相同反而说明还在读折内（验收判据 ③）。
+    """
+    if pool is None or mask is None or not len(pool):
+        return None
+    dates = pd.DatetimeIndex(pool["date"])
+    span_years = float((dates.max() - dates.min()).days / 365.25)
+    pooled = _pool_ic(values, label, dts, mask)
+
+    fold_rows: list[dict] = []
+    for fid, grp in pool.groupby("fold_id", sort=True):
+        fmask = np.zeros(len(values), dtype=bool)
+        fmask[grp["row_pos"].to_numpy()] = True  # 用原始面板行号，不是重排后的 0..n
+        fread = _pool_ic(values, label, dts, fmask)
+        fold_rows.append({
+            "fold_id": int(fid),
+            "oos_start": str(pd.Timestamp(grp["date"].min()).date()),
+            "oos_end": str(pd.Timestamp(grp["date"].max()).date()),
+            "n_rows": int(len(grp)),
+            "n_days": int(grp["date"].nunique()),
+            "min_gap_days": int(grp["gap_days"].min()),
+            "ic_mean": None if fread is None else fread["ic_mean"],
+            "z": None if fread is None else fread["z"],
+        })
+    fold_ics = [r["ic_mean"] for r in fold_rows if r["ic_mean"] is not None]
+    fold_zs = [r["z"] for r in fold_rows if r["z"] is not None]
+    fold_ic_avg = float(np.mean(fold_ics)) if fold_ics else None
+    fold_z_avg = float(np.mean(fold_zs)) if fold_zs else None
+
+    differs = None
+    if pooled and fold_ic_avg is not None:
+        d_ic = abs(pooled["ic_mean"] - fold_ic_avg)
+        d_z = (abs(pooled["z"] - fold_z_avg)
+               if (pooled["z"] is not None and fold_z_avg is not None) else 0.0)
+        differs = bool(d_ic > 1e-6 or d_z > 1e-6)
+
+    return {
+        "n_rows": int(len(pool)),
+        "n_days": int(dates.nunique()),
+        "date_min": str(dates.min().date()),
+        "date_max": str(dates.max().date()),
+        "span_years": round(span_years, 3),
+        # 验收判据 ②：跨折拼接序列必须够长，否则池子的 z 与折内平均一样没分辨力
+        "meets_3y": bool(span_years >= 3.0),
+        "n_folds": len(fold_rows),
+        "min_gap_days": int(pool["gap_days"].min()),
+        "pooled_ic": pooled,
+        "folds": fold_rows,
+        "fold_ic_mean_of_means": fold_ic_avg,
+        "fold_z_mean": fold_z_avg,
+        # 验收判据 ③：两条读数相同 = 池子没起作用（还在读折内）
+        "pooled_differs_from_fold_avg": differs,
+    }
 
 
 def _fmt(v) -> str:
