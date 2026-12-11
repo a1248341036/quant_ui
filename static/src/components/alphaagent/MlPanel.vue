@@ -397,12 +397,13 @@
           <div v-if="weightKinds.length" class="mlv-block">
             <div class="mlv-block-head">
               <h5>特征权重 Top15（跨折归一平均）</h5>
-              <span class="mlv-sub">
-                组合 OOS IC {{ fmtNum(blendedIc) }} vs 最强单因子 {{ fmtNum(bestSingleIc) }}
-                <b :class="diversificationGain >= 0 ? 'ic-pos' : 'ic-neg'">
-                  {{ diversificationGain == null ? '' : (diversificationGain >= 0 ? '+' : '') + fmtNum(diversificationGain) }}
-                </b>
-                （多样性增益）
+              <span class="mlv-sub" :class="{ 'mlv-warn': diversityPick.warn }"
+                    :title="diversityPick.title">
+                组合 OOS IC {{ fmtNum(diversityPick.blended) }} vs 最强单因子 {{ fmtNum(diversityPick.best) }}
+                <b v-if="diversityPick.gain !== null"
+                   :class="diversityPick.gain >= 0 ? 'ic-pos' : 'ic-neg'">{{ diversityPick.text }}</b>
+                <b v-else>未测</b>
+                （多样性增益{{ diversityPick.note }}）
               </span>
             </div>
             <div class="mlv-grid2">
@@ -624,9 +625,9 @@
 <script>
 import { api } from '../../utils/api.js'
 import { chart } from '../../utils/charts.js'
-// 读侧口径唯一实现（缺陷 OF / §70.271）：衰减 Top20 的挑行与曲线峰值的口径判据
-// 都写在 format.js，组件只搬，不再自己 abs()/reduce() 重算。
-import { numOrNull, pickDecayRows, subsetPeakText } from '../../utils/format.js'
+// 读侧口径唯一实现（缺陷 OF / §70.271、缺陷 OG / §70.272）：衰减 Top20 的挑行、曲线峰值、
+// 「多样性增益」的口径判据都写在 format.js，组件只搬，不再自己 abs()/reduce()/Math.max() 重算。
+import { diversityGainText, numOrNull, pickDecayRows, subsetPeakText } from '../../utils/format.js'
 
 const AXIS_LABEL = { color: '#8494b5', fontSize: 10 }
 const SEG_LABELS = [
@@ -773,17 +774,12 @@ export default {
     decayChartRows() {
       return [...this.decayRows, ...this.decayNegativeRows]
     },
-    blendedIc() {
-      return this.activeReport?.oos_ic_blended?.ic_mean ?? null
-    },
-    bestSingleIc() {
-      const rows = this.activeReport?.decay_table || []
-      const ics = rows.map(r => r.ic_oos).filter(v => Number.isFinite(Number(v)))
-      return ics.length ? Math.max(...ics.map(Number)) : null
-    },
-    diversificationGain() {
-      if (this.blendedIc == null || this.bestSingleIc == null) return null
-      return this.blendedIc - this.bestSingleIc
+    // 「多样性增益」这格（缺陷 OG / §70.272）：唯一实现在 format.js::diversityGainText ——
+    // 「最强单因子」只在**与本 run 同 label 节拍**的行里取最大（--split-models 下每组按自己的
+    // 节拍算 IC，跨节拍取 max 等于用 20 日标签的 IC 减 5 日标签的组合 IC），
+    // 并随读数给出候选母体与 OOS 天数；算不出走第三态（不印 0、不标红）。
+    diversityPick() {
+      return diversityGainText(this.activeReport)
     },
     contribMetrics: () => [
       { key: 'ic_drop', label: 'IC 口径' },

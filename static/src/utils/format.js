@@ -425,6 +425,136 @@ export function subsetPeakText(report) {
   };
 }
 
+export const GAIN_CALIBER_RULE = 'same_horizon';
+
+/**
+ * 「多样性增益」这一格（缺陷 OG / §70.272）。
+ *
+ * 修前组件写 `Math.max(...rows.map(r => r.ic_oos))` 当「最强单因子」，再减去
+ * `oos_ic_blended.ic_mean` 当「组合比最强单因子多赚了多少」。三个病：
+ *  1. **跨 label 节拍混排**（纪律 352）：`--split-models` 下 `decay_table` 的每一行是
+ *     **按它所属频段自己的 label 节拍**算的（`horizon_days=gr.label_days`），而
+ *     `oos_ic_blended` 是**融合后统一节拍**（`forward_return_label(panel, label_days)`）
+ *     ⇒ 拿 20 日标签的单因子 IC 去减 5 日标签的组合 IC。真实语料（97 份 report、
+ *     95 份带衰减表、3435 行）：**21/95 份**是混节拍表，其中 **16/95 份**的 argmax 落在
+ *     非本 run 节拍（全部是 20d），差距 **+0.0255 ~ +0.0522**（如
+ *     `split_models_ops_20261030_162908` label_days=5，20d 行 +0.1230 vs 5d 行 +0.0708）
+ *     ⇒ 增益被系统性地多减掉 2.5~5.2pp；限定同节拍后 **21 份里 12 份符号翻转**、
+ *     负占比从 **90.5%（95 份）降到 38.1%**（中位 −0.0136 → +0.0006）。
+ *  2. **母体不落**（纪律 351）：「最强」是 N 个点估计里挑出来的最大，N 随 run 从 8 到 51
+ *     不等，而页面一个字都不说；单行能拿到几天也一样不说（`n_oos_days` 本语料
+ *     **0/3435 行**有，属 §70.261 之后才落的新键）。
+ *  3. **缺值被画成「负增益」**：`diversificationGain >= 0 ? 'ic-pos' : 'ic-neg'` 对 `null`
+ *     恒为 `false` ⇒ 算不出时印一个空白 + 红色。
+ *
+ * 本函数是唯一实现：节拍按 `frequency` 对齐本 run 的 `label_days`（无 `frequency` 键 =
+ * 非 split run，全部行本来就同节拍）；缺读数不进候选但计入母体；并列按因子名 tie-break
+ * （纪律 346）；算不出走第三态（`gain: null` + `text: '未测'`），**不落成 0、也不标红**。
+ */
+export function diversityGainText(report) {
+  const rep = report || {};
+  const rows = Array.isArray(rep.decay_table) ? rep.decay_table : [];
+  const blended = numOrNull(rep.oos_ic_blended && rep.oos_ic_blended.ic_mean);
+  const labelDays = numOrNull(rep.label_days);
+  const cand = rows
+    .map(r => ({
+      name: String((r && r.name) || ''),
+      ic: numOrNull(r && r.ic_oos),
+      freq: r && typeof r.frequency === 'string' ? r.frequency : null,
+      nDays: numOrNull(r && r.n_oos_days),
+    }))
+    .filter(x => x.ic !== null);
+  const empty = {
+    blended, best: null, bestName: '', gain: null, text: '', note: '',
+    title: '', warn: false, caliber: GAIN_CALIBER_RULE, n_candidates: 0,
+    n_days: null, n_rows: rows.length, n_usable: cand.length, n_dropped: 0,
+  };
+  if (!cand.length) {
+    return {
+      ...empty,
+      text: rows.length ? '未测' : '',
+      caliber: 'no_reading',
+      title: rows.length
+        ? `衰减表 ${rows.length} 行没有一行的 ic_oos 是有限数（未测 ≠ 0，纪律 307）`
+        : '这份 report 没有衰减表，最强单因子无从比较',
+    };
+  }
+  const withFreq = cand.filter(x => x.freq !== null);
+  let pool = cand;
+  let sameKey = null;
+  let dropped = 0;
+  let caliber = 'single_horizon';
+  if (withFreq.length) {
+    if (labelDays === null || !Number.isInteger(labelDays)) {
+      return {
+        ...empty,
+        caliber: 'unknown_horizon',
+        text: '未测',
+        warn: true,
+        title: `衰减表按频段分节拍（${[...new Set(withFreq.map(x => x.freq))].join('/')}），`
+          + `但这份 report 没有可用的整数 label_days ⇒ 无法判断哪一档与组合同节拍，不给读数`,
+      };
+    }
+    sameKey = `${labelDays}d`;
+    pool = cand.filter(x => x.freq === sameKey);
+    dropped = cand.length - pool.length;
+    caliber = pool.length ? GAIN_CALIBER_RULE : 'no_same_horizon';
+    if (!pool.length) {
+      const bands = {};
+      for (const x of cand) bands[x.freq] = (bands[x.freq] || 0) + 1;
+      return {
+        ...empty,
+        caliber: 'no_same_horizon',
+        n_dropped: dropped,
+        text: '未测',
+        warn: true,
+        title: `衰减表 ${cand.length} 行分属 ${Object.keys(bands).join('/')} 三档节拍，`
+          + `没有一行与组合的 ${sameKey} 同节拍 ⇒ 「最强单因子」不成立，不给读数`,
+      };
+    }
+  }
+  pool.sort((a, b) => (b.ic - a.ic) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const best = pool[0];
+  const gain = blended === null ? null : blended - best.ic;
+  const tail = [];
+  if (dropped) {
+    const bands = {};
+    for (const x of cand) if (x.freq !== sameKey) bands[x.freq] = (bands[x.freq] || 0) + 1;
+    tail.push(`已排除 ${dropped} 条异节拍读数（${Object.keys(bands).map(k => `${k}×${bands[k]}`).join('/')}）`);
+  }
+  const note = `；${pool.length} 个${sameKey ? `同节拍 ${sameKey} ` : ''}候选中的最大者`
+    + (best.nDays === null ? '；该行天数未测' : `；该行 ${best.nDays} 天`)
+    + (tail.length ? `；${tail.join('；')}` : '');
+  const title = [
+    sameKey
+      ? `口径 ${GAIN_CALIBER_RULE}：只比 ${sameKey} 节拍的单因子（融合口径 = 统一节拍 ${sameKey}）`
+      : '口径 ' + caliber + '：这份 report 的衰减表没有 frequency 键（非 --split-models），'
+        + '全部行与本 run 同一节拍',
+    `母体 ${pool.length} 个候选（衰减表 ${rows.length} 行，其中 ${cand.length} 行有 ic_oos 读数）`,
+    best.nDays === null
+      ? '该行 OOS 天数未落盘（§70.261 之前的老 run），分辨力不可判'
+      : `该行 OOS 有效 ${best.nDays} 天`,
+    best.name ? `最大者：${best.name}` : '',
+    '「最强单因子」是 N 个点估计里挑出来的最大，期望随 N 上升 ⇒ 这个差值是带母体的读数，不是无偏的 alpha 份额',
+  ].filter(Boolean);
+  return {
+    blended,
+    best: best.ic,
+    bestName: best.name,
+    gain,
+    text: gain === null ? '未测' : `${gain >= 0 ? '+' : ''}${gain.toFixed(4)}`,
+    note,
+    title: title.join('；'),
+    warn: gain === null || dropped > 0,
+    caliber,
+    n_candidates: pool.length,
+    n_days: best.nDays,
+    n_rows: rows.length,
+    n_usable: cand.length,
+    n_dropped: dropped,
+  };
+}
+
 export function sortCompare(x, y, dir) {
   const nx = numOrNull(x), ny = numOrNull(y);
   if (nx !== null && ny !== null) return (nx - ny) * dir;
