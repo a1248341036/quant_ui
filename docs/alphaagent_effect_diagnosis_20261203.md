@@ -34974,3 +34974,101 @@ win = float((rets > 0).mean()) if len(rets) else np.nan
 - **纪律 329**：**先量「理论应该有多大」，再决定要不要改**。再平衡溢价这条猜想有解析
   公式撑着，看着最像真缺陷，实测却是均值 +0.49pp 且符号翻面——**改动之前先做一次
   固定母体的两臂对撞，比任何论证都便宜**（同族 281 第一问）。
+
+### §70.260 逐日截面 IC 把「2 只票的一天」算成 |IC|=1.0，且整个读数层没有截面宽度（缺陷 NU，2026-12-12 已修）
+
+#### 一、量级
+
+**数学退化，不是实现错误。** Spearman 秩相关是 `ρ = 1 − 6Σd² / (n(n²−1))`；`n = 2` 时
+秩差 `d` 只能取 `0` 或 `±1`，`Σd²` 只能取 0 或 2，`6·2/(2·3) = 2` ⇒ `ρ` 恒等于 `±1.0`。
+**这天没有「测得 1」这回事，只有「样本只有两个」这一个几何事实。** 一节 3 只票同样可疑：
+零假设下 6 种排列里有 2 种完全单调 ⇒ `P(|ρ| = 1) = 1/3`，即 `n = 3` 的一天有三分之一概率
+报出满分行情的读数。
+
+而修前 `_spearman_daily_nb` 与 `daily_spearman_ic_pd` 两条实现**都只守 `n < 2`**（剔除 0/1），
+`n = 2` 一律放行；同时整条读数链（`daily_spearman_ic*` → `ic_significance` → `oos_pool.parquet`）
+**没有任何一个字段记录「这天有几只票」**。后果是 `mean/std·√n` 里「3 只票的一天」与
+「5000 只票的一天」权重完全相同——`z` 的噪声底由最窄的那些天决定，而读的人看不见它们是哪些天。
+
+**真实语料实测（存量读数逐位不变）。** `artifacts/alphaagent/stacking/ab_embargo_E40/oos_pool_ic.parquet`
+（238 行 / 119 个池化交易日）逐日 `n_codes`：最小 **5028**、均值 **5042.69**、最大 **5058**；
+`n_codes ≤ 2 / 3 / 5 / 10 / 20 / 50` 的天数在各阈值下**全部为 0**。修后从同一份 parquet
+回算（`scripts/recompute_ic_significance.py ab_embargo_E40`）仍是
+`n_days=119 / z=+4.6568 / z_iid=+8.4204 / VIF=+3.2696`，与 §70.245 记的数值逐位一致
+⇒ **这次修的不是读数，是可判读性**。所以本节不写「污染了 N 个 run」：**潜伏但可达**。
+
+**可达入口只有一个，且它的宽度没有落盘。** `dataset.py` 的因子覆盖度分支
+（`daily_spearman_ic(raw[m_mask], label[m_mask], dts[m_mask]) if m_mask.sum() >= 20`）里，
+那个 `>= 20` 量的是**总行数**，不是逐日票数：一只只在 20 个 (票,日) 上有值的因子，逐日宽度
+可以低到 1~2 ⇒ 该分支在数学上能产出 `±1.0` 的一天。`groups.py::_group_ic` 走的是逐日**全截面**，
+不是窄化来源。由于该分支的逐日宽度从未落盘，**存量不可量化**——按口径规则记「形状可达」，
+不编数字。
+
+#### 二、处置
+
+三层，缺一层这条缺陷就还在：
+
+1. **硬退化在数学层剔除**：`dataset.py` 新增 `MIN_CROSS_SECTION = 3`（模块常量，带
+   「`n = 2` ⇒ `ρ ≡ ±1` ⇒ 零信息」的注释），`_spearman_daily_nb` 的守卫从 `n < 2` 改成
+   `nk < MIN_CROSS_SECTION`，pandas 版同步 `ic.where(n >= MIN_CROSS_SECTION).dropna()`。
+   两条实现同一条下界，位级一致（回归锁）。**这一步会改变参与天数**，所以它是「口径变更」
+   而不是「加读数」，必须与存量 run 划清边界（本语料 0 天受影响）。
+2. **宽度成为读数的一部分**：新增 `daily_spearman_ic_with_width(pred, label, dates, *, bounds=None)`
+   —— 逐日 IC 与当日宽度出自**同一次计算**，返回 `(ic, width)` 两个按日期对齐的 Series；
+   `daily_spearman_ic*` 退化成取第 0 个返回值的薄壳。落盘侧 `oos_pool_ic_frame` 增列
+   **`n_used`**（该日真正进了 IC 的票数，`n_codes` 是它的上界、语义不变）；
+   `scripts/recompute_ic_significance.py` 有该列就传、没有就 `widths=None`（老 run 不编值）。
+3. **只报不丢**：`READABLE_CROSS_SECTION = 10` 是**判断线不是过滤器**——
+   `ic_significance(..., widths=...)` 增 `width_measured / width_min / width_median /
+   n_below_readable / readable_ratio / readable_cross_section` 六个键，**`z` / `z_iid` /
+   `ic_mean` 一个字节都不动**（已写成回归锁）。三个返回分支（`n<2` / 零方差 / 正常）
+   带同一组键，读侧不用分支。`train_ml_composite` 两条读数路径（`oos_ic_blended` /
+   `oos_pool.pooled_ic`）都穿 `widths`，并在有窄截面日时打一行可见告警
+   `_warn_narrow_ic`（「不静默」与纪律 250 同族）。
+
+**为什么门槛取 3 而不是取 20**：`n = 2` 是**恒等式**，剔除它不丢信息；`n = 3~19` 只是
+**噪声大**，剔除它会改母体、改天数、改 `z`——那是「为了读数好看而选择样本」。前者可以写进
+原语，后者只能报告（纪律 331）。
+
+#### 三、验证
+
+- `tests/test_stacking_accel_parity.py`（8 项）：把原来「`n = 2` 必须保留 ±1.0」的断言
+  **反向改写**（`test_daily_ic_np_two_sample_day_dropped`），并新增
+  `test_daily_ic_with_width_reports_cross_section`（宽度按日期对齐、`dtype=int64`、
+  `widths = [3, 12]`、与裸 IC 出口逐位一致）。
+- 新增 `tests/test_stacking_ic_width.py`（**9 项**）：常量锁（`MIN = 3` / `READABLE = 10`）、
+  两条路径同下界、`widths=None` ⇒ `width_measured=False` 且四个读数为 `None`（不是 0）、
+  **窄截面日报而不动 `z`**、宽度按 index 对齐（正序/逆序同结果，防 §70.34 式错配）、
+  三个出口键集相同、宽度全对不上 ⇒ 退回「没测到」、`_width_stats` 忽略 `NaN` 宽度、
+  脚本侧结构锁（`widths=width` 两处、`_warn_narrow_ic(` 三处、`n_used`/`n_codes` 两列）。
+- `tests/test_oos_pool_ic_series.py` 两条结构锁跟着改：列清单加 `n_used` +
+  `n_used <= n_codes` 且 `n_used >= 3`；`daily_spearman_ic(` 计数由 3 改 1
+  （只剩 fused 预览那处），新增 `daily_spearman_ic_with_width(` 计数 2 与
+  「`_blended_oos_ic` / `_pool_ic` 都必须带 `widths=width`」两条断言。
+- 相关五模块合计 **60 项全绿**；真实 run 回算 `1e-9` 对账通过（见一）。
+
+#### 四、顺带否证
+
+- **「把可读线 10 也做成过滤器」被否掉**：那样会按读数大小丢样本，`n_days` 与 `z` 一起变，
+  而 `z` 的变化**没有可归因的对象**（不知道是信号变了还是母体变了）。同族纪律 250/289：
+  参数被吃掉要报「空转」，反过来「我看不顺眼的样本」不许直接删。
+- **「`n_codes` 改名成 `n_used`」被否掉**：`n_codes` 是「该日有标签的票数」（口径未变，
+  存量 parquet 还在读它），新列必须是**加法**而不是改义——否则跨这天的两份 parquet
+  列名相同而含义不同，比缺列更坏（纪律 293 同族）。
+- **「`labels` 侧的窄天靠 `>= 20` 总行数门槛兜住」是错觉**：那个门槛量的是行数不是票数，
+  20 行可以散在 20 个不同的日子上，每天 1 只。
+
+#### 五、纪律
+
+- **纪律 330**：**「这个样本能不能算出数」有两种不同的不行**——**恒等式退化**（`n = 2`
+  的秩相关、单点的标准差、零方差的夏普）必须在**原语层**剔除，因为它不含信息；
+  **噪声过大**（`n = 3` 的一天、只有一折的 `std`）只能**报告**，剔除就是换母体。
+  两者混为一谈，修完的读数既不可回算也不可比较。
+- **纪律 331**：**凡统计量对样本量敏感，样本量必须与统计量同时出现**。`mean/std·√n` 把
+  每一天当等权观测，而窄截面日的方差天然更大 ⇒ 没有宽度列的 IC/z 无法判断它被谁撑起来。
+  与纪律 317（汇总表要报母体）同族，这里加一句递进：**母体不只要报个数，还要报分布**
+  （`width_min` / `width_median` / 窄于可读线的比例）。
+- **纪律 332**：**给一个量加读数时，先确认它与原量出自同一次计算**。宽度若另起一遍
+  `groupby(date).count()`，就会与 IC 在「剔除零方差天、剔除 NaN 天」上产生错位，
+  于是「这一天的宽度」配到「那一天的 IC」。`daily_spearman_ic_with_width` 一次算两个
+  返回值就是为了掐死这种错位（与纪律 292「落盘对象按消费者取形」同一动机）。
