@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **273 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **274 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.8k 行，§1–§70.229）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（31.8k 行，§1–§70.230）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -595,6 +595,33 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   该不该被平均」；写侧改 `None` 不会追溯修好历史假零（纪律 264 的第二次命中：假零有写侧与
   读侧两个家）。只动读侧聚合 ⇒ §70.62 四窗基线不用重跑。复现 `testtmp/mr6b_panel_agg_caliber.py`
   / `mr7_n_eval_vs_ute.py`；回归 `tests/test_backend_v4_aggregate_mother_population.py`（**8 项**）。
+- **趋势表的 Δ 判定带是死的，而且是「这条读数算不算变了」的第二份判据（§70.230，缺陷 MT）**：
+  `trend.get_metric_trend` 修前是 `delta = round(curr-prev, 4)` 再判 `abs(delta) < 1e-4`
+  ⇒ `round` 之后 `|Δ|` 只能是 `0` 或 `≥1e-4`，**那条带结构上一次也没生效过**
+  （`0.5 → 0.5001` 直接印 `[+]`）；同时它是对比表判据的第二份实现（纪律 239）——
+  对比表按对称相对 10% 判、趋势表按绝对 `1e-4` 判 ⇒ 同一对读数两张表给相反答案：
+  263 份 scorecard 里 `effective_novelty_rate` 的 177 个相邻 Δ 有 **160** 个改判、
+  `operator_entropy` 152、`prediction_coverage` 128、`structure_variety` 113。
+  **处置**：`compare.py` 新增公开 `classify_delta(spec, base_v, curr_v, *, rel_tol, abs_tol_pp)`
+  作为**唯一实现**（返回 `{"verdict","delta","rel_delta","in_band"}`，**先用原始差值判带、
+  再四舍五入用于显示**，任一侧缺值 ⇒ `verdict="-"`/`in_band=None`），`compare_scorecards`
+  与 `trend.get_metric_trend` 都改成调它；趋势表删掉 `higher_good` 局部变量、
+  表尾印出它用的带（`对称相对 10%` / `1.5 个百分点`）并写明「带内印 `[=]`（≠ 数值相同）」。
+  **带宽与定义一字未改**（10%/1.5pp 是 §70.224/§70.225 定的，这不是调阈值）；
+  全指标相邻 Δ 判定分布 `[=]` 2,073 → **3,054**、改判 **981 格（19.3%）**，两个方向都有
+  （多数是把 0.01%~9% 抖动收回 `[=]`，少数是把小于显示精度的真实变化救出来）。
+  **接受的一个后果**：整数计数（`family_coverage 16→15`，rel −6.25%）现在也落 `[=]`
+  ——与对比表早就一致，原始 Δ 仍印在列里；要改灵敏度属于改口径，需单独 A/B。
+  **订正 §70.224 的一句**：那里写「`trend.py` 的 Δ 用绝对阈值 `1e-4`（天然对称，不动）」
+  只论证了**对称性**（纪律 259 那一维），漏了「带是死的」（262 那一维）与「第二份判据」
+  （239 那一维）——同一份判据的三个维度要分别验。**行为边界 2026-12-11**：趋势表判定列
+  跨此不可同表（对比表判定逻辑本身没变）；趋势表仍未拿到 `n_eval`，§70.228 留的
+  「假零参与 Δ」口子**依然存在**（由母体闸门 `_mother_blocks` 兜，不靠本表）。
+  只动读侧报表层 ⇒ §70.62 四窗基线不用重跑。**纪律 268**：**「先判带、再舍入」是顺序纪律**
+  ——判据不许建在显示精度上，凡「舍入 + 阈值」相邻出现就要问「阈值是否大于舍入步长」；
+  **纪律 269**：收敛重复判据时**必须让两个出口都调同一个函数并在回归里锁「两边恒等」**
+  （端到端用例，不只是源码级防腐）。复现 `testtmp/mt1_probe_trend_band.py` /
+  `mt2_probe_postfix.py`；回归 `tests/test_bench_trend_delta_band.py`（**26 项**）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。
