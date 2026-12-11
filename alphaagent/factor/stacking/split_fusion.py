@@ -114,12 +114,18 @@ def build_frequency_folds(
     train_months: int,
     step_months: int,
     purge_days: int,
+    embargo_days: int = 0,
 ) -> list[WalkForwardFold]:
     """折生成（strict/holdout 与主链同构），purge 放宽覆盖最慢组前向标签。
 
     purge = max(purge_days, 组 label_days 最大值)：20d 组的向前标签跨折泄漏
     需要至少 20 个交易日的 purge gap；统一大 purge 保证各组 OOS 行集完全一致
     （融合逐行对齐的前提）。
+
+    ``embargo_days``（§70.238）**独立透传、不与组标签期合并**：它的语义是
+    「训练段末尾的特征窗口仍受测试段影响」，与 label horizon 无关；实际剔除量由
+    ``walk_forward_splits`` 取 ``max(purge, embargo)``。若把它并进上面那个
+    ``purge = max(...)``，就会把「最慢组 20 日标签期」误当成 embargo 需求。
     """
     wf_train_start = panel_start if isolation == "holdout" else mining_end
     base_months = max(3, int((mining_end - panel_start).days / 30.44))
@@ -129,7 +135,7 @@ def build_frequency_folds(
         for bump in (0, 1, 2, 3):
             folds = walk_forward_splits(
                 dts, train_start=wf_train_start, train_months=base_months + bump,
-                step_months=step_months, purge_days=purge,
+                step_months=step_months, purge_days=purge, embargo_days=embargo_days,
             )
             if folds and pd.Timestamp(folds[0].oos_dates.min()) >= mining_end:
                 break
@@ -140,7 +146,7 @@ def build_frequency_folds(
     else:
         folds = walk_forward_splits(
             dts, train_start=mining_end, train_months=train_months,
-            step_months=step_months, purge_days=purge,
+            step_months=step_months, purge_days=purge, embargo_days=embargo_days,
         )
     return folds
 

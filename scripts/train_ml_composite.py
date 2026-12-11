@@ -43,6 +43,7 @@ except (AttributeError, ValueError):  # 非交互 stdout（重定向对象无 re
 from alphaagent.data.adapters.cnequity import load_panel_from_cne  # noqa: E402
 from alphaagent.factor.cache import FactorValueCache  # noqa: E402
 from alphaagent.factor.stacking import (  # noqa: E402
+    EMBARGO_DAYS_DEFAULT,
     build_stacking_dataset,
     collect_factor_entries,
     daily_spearman_ic,
@@ -163,6 +164,13 @@ def _parse_args() -> argparse.Namespace:
     )
     ap.add_argument("--step-months", type=int, default=6, help="OOS 折长")
     ap.add_argument("--purge-days", type=int, default=5, help="train/OOS 之间 purge gap 交易日数")
+    ap.add_argument(
+        "--embargo-days", type=int, default=EMBARGO_DAYS_DEFAULT,
+        help="train 尾部 embargo 交易日数（§70.238，缺省 "
+             f"{EMBARGO_DAYS_DEFAULT}=关闭）。与 --purge-days 语义不同：purge 剔「标签窗口跨"
+             "边界」的样本，embargo 剔「长窗口特征仍受测试段影响」的样本（60 日均量/20 日波动）。"
+             "实际间隔 = max(purge, embargo)；调大 ⇒ 折间与历史 run 不可同表",
+    )
     ap.add_argument("--warmup-days", type=int, default=250, help="panel 起点提前量（因子窗口预热）")
     ap.add_argument("--max-corr", type=float, default=0.6, help="跨库因子冗余剔除阈值（默认 0.6，与候选池去重口径一致；相关 0.8 的 20 个因子 ≈ 2-3 个独立信号，放进来只会稀释权重、放大过拟合面）")
     ap.add_argument("--size-neutral/--no-size-neutral", dest="size_neutral", default=True)
@@ -903,6 +911,7 @@ def main() -> None:
             train_months=args.train_months,
             step_months=args.step_months,
             purge_days=args.purge_days,
+            embargo_days=args.embargo_days,
         )
         if folds:
             # 分频模式单向 purge：统一放宽覆盖最慢组标签期，消除慢周期前向
@@ -923,6 +932,7 @@ def main() -> None:
                 train_months=base_months + bump,
                 step_months=args.step_months,
                 purge_days=max(args.purge_days, args.label_days),
+                embargo_days=args.embargo_days,
             )
             first_oos = pd.Timestamp(folds[0].oos_dates.min()) if folds else None
             if first_oos is not None and first_oos >= mining_end:
@@ -945,8 +955,31 @@ def main() -> None:
             train_months=args.train_months,
             step_months=args.step_months,
             purge_days=max(args.purge_days, args.label_days),
+            embargo_days=args.embargo_days,
         )
     print(f"walk-forward 折数：{len(folds)}")
+    # ── train/OOS 间隔读数（§70.238，缺陷 NB）────────────────────────────────────
+    # `max(purge_days, embargo_days)` 是**要求**的间隔，`fold.gap_days` 是**实际**间隔。
+    # 只打印要求不看实际，等于把「配置了 embargo」当成「embargo 生效了」——所以这里
+    # 逐折取实际值，并把 (要求, 实际最小值) 一起落盘到 report["fold_gap"]。
+    fold_gap_req = max(int(args.purge_days), int(args.label_days), int(args.embargo_days))
+    fold_gap_days = [int(f.gap_days) for f in folds]
+    fold_gap = {
+        "required_days": fold_gap_req,
+        "purge_days_arg": int(args.purge_days),
+        "label_days": int(args.label_days),
+        "embargo_days_arg": int(args.embargo_days),
+        "actual_gap_days": fold_gap_days,
+        "actual_min_days": min(fold_gap_days) if fold_gap_days else None,
+        "satisfied": (min(fold_gap_days) >= fold_gap_req) if fold_gap_days else None,
+    }
+    if fold_gap_days:
+        print(
+            f"train/OOS 间隔：要求 >= {fold_gap_req} 交易日"
+            f"（purge {args.purge_days} / label {args.label_days} / embargo {args.embargo_days}），"
+            f"实际 {min(fold_gap_days)}~{max(fold_gap_days)}"
+            f"（逐折 {fold_gap_days}）⇒ {'OK' if fold_gap['satisfied'] else '不满足！'}"
+        )
     # ── OOS 覆盖窗口体检（docs §40.9/§40.10，缺陷 AY）──────────────────────────
     # 设计与默认参数在这里互相矛盾：tuning 模式把 mining_end 对齐
     # DEFAULT_TRAIN_END 以「留出 2023~2024 作为安全 OOS 验证段」（24 个月），
@@ -1562,6 +1595,7 @@ def main() -> None:
                     pfolds = walk_forward_splits(
                         dts, train_start=wf_train_start, train_months=base_months + bump,
                         step_months=args.step_months, purge_days=max(args.purge_days, args.label_days),
+                        embargo_days=args.embargo_days,
                         shift_months=shift,
                     )
                     p0 = pd.Timestamp(pfolds[0].oos_dates.min()) if pfolds else None
@@ -1573,6 +1607,7 @@ def main() -> None:
                 pfolds = walk_forward_splits(
                     dts, train_start=mining_end, train_months=args.train_months,
                     step_months=args.step_months, purge_days=max(args.purge_days, args.label_days),
+                        embargo_days=args.embargo_days,
                     shift_months=shift,
                 )
             if not pfolds:
@@ -1667,6 +1702,8 @@ def main() -> None:
             # （gate 的 `n_folds` / `min_folds` 用它）。读准入前必须看后者。
             "folds_effective": fold_diag["effective"],
             "fold_diag": fold_diag,
+            # train/OOS 实际间隔（§70.238）：required vs actual，判读折的诚实性先看它
+            "fold_gap": fold_gap,
             "scheme": args.scheme,
             "scheme_label": SCHEME_LABELS[args.scheme],
             "split_models": True,
@@ -1707,6 +1744,8 @@ def main() -> None:
             "folds": len(folds),
             "folds_effective": fold_diag["effective"],
             "fold_diag": fold_diag,
+            # train/OOS 实际间隔（§70.238）：required vs actual，判读折的诚实性先看它
+            "fold_gap": fold_gap,
             "scheme": args.scheme,
             "scheme_label": SCHEME_LABELS[args.scheme],
             "feature_names": dataset.feature_names,

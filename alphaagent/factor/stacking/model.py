@@ -2,7 +2,10 @@
 
 时间隔离：所有 fold 的训练样本起点严格晚于 ``mining_end``；每折 train 与
 OOS 之间留 ``purge_days`` 个交易日的 purge gap（≥ 标签期），消除前向标签
-跨折泄漏。OOS 预测拼接后即组合分数（不用 in-sample 拟合值出分）。
+跨折泄漏。**2026-12-12 起增加独立的 ``embargo_days``（§70.238）**：purge 剔的是
+「标签窗口跨边界」的样本，embargo 剔的是「训练段末尾的特征窗口仍受测试段影响」
+的样本（如 60 日均量、20 日波动等长窗口特征）——两者语义不同，实际剔除
+``max(purge_days, embargo_days)`` 个交易日，折上带 ``gap_days`` 记录真实间隔。
 """
 from __future__ import annotations
 
@@ -17,6 +20,19 @@ from .dataset import daily_spearman_ic
 ModelKind = Literal["ridge", "lgbm"]
 
 _MODEL_KINDS = ("ridge", "lgbm")
+
+EMBARGO_DAYS_DEFAULT = 0
+"""训练段尾部 embargo 的缺省值（交易日）。
+
+**为什么默认 0**：embargo 会缩短每一折的训练样本；本项目现有面板的特征以
+日频短窗口为主（≤60 日），而 label_days=5 时 `max(purge, embargo)` 已由 purge 承担
+跨边界标签泄漏，再加 embargo 是「保险」，代价是样本更少、折间不可比。
+**调大的后果**：训练样本每折少 N 个交易日（expanding 窗口，绝对量不大），
+OOS 读数会轻微变化 ⇒ 与未开 embargo 的 run **不可同表**。
+**调小的后果**：长窗口特征（60 日均量/20 日波动）的最后几天仍含 OOS 段信息，
+存在少量前视；量级远小于 purge 处理的那一类。
+仅影响 walk-forward 折生成，不影响引擎与净值链。
+"""
 
 RIDGE_MIN_FEATURE_COVERAGE = 0.80
 """ridge 腿的缺失填充门槛（2026-12-06）。
@@ -137,6 +153,13 @@ def make_model(kind: ModelKind, n_seeds: int = 1):
 class WalkForwardFold:
     train_dates: pd.DatetimeIndex
     oos_dates: pd.DatetimeIndex
+    gap_days: int = 0
+    """train 末个交易日与 OOS 首日之间的**交易日**个数（不含两端）。
+
+    这是「间隔」的唯一读数（§70.238）：训练集里最后一个样本的日期到 OOS 第一天
+    之间还剩几个交易日。`max(purge_days, embargo_days)` 是**要求的**间隔，
+    `gap_days` 是**实际**间隔，两者必须 >= 关系，回归里锁。
+    """
 
 
 def walk_forward_splits(
@@ -146,19 +169,29 @@ def walk_forward_splits(
     train_months: int = 18,
     step_months: int = 6,
     purge_days: int = 5,
+    embargo_days: int = EMBARGO_DAYS_DEFAULT,
     shift_months: int = 0,
 ) -> list[WalkForwardFold]:
     """expanding 窗口 walk-forward 折。
 
     训练样本仅取 ``>= train_start``（时间隔离边界）；第 i 折 OOS 为
     ``[train_start + (train_months + i*step_months + shift_months), +step_months)``，
-    train 侧剔除 OOS 前最后 ``purge_days`` 个交易日（前向标签跨折泄漏）。
+    train 侧剔除 OOS 前最后 ``max(purge_days, embargo_days)`` 个交易日——purge 消除
+    前向标签跨折泄漏，embargo 消除长窗口特征在边界处的信息渗透（§70.238）。
     OOS 不足一个交易日的不成折。
+
+    ``embargo_days <= purge_days``（缺省 0）时行为与旧口径**逐位相同**：
+    实际剔除量 = ``max(purge_days, embargo_days)``，旧口径就是 ``purge_days``，
+    所以不传 embargo 的历史 run 不受影响。
 
     ``shift_months``：把整条折边界后移（多路径评估用）——同一段干净历史可
     切出边界不同的多条 OOS 路径，单条路径的表现可能只是该切法的运气。
     """
+    if purge_days < 0 or embargo_days < 0:
+        raise ValueError("purge_days / embargo_days 必须 >= 0")
+    gap = max(int(purge_days), int(embargo_days))
     trading_days = dates.unique().sort_values()
+    pos = pd.Series(np.arange(len(trading_days)), index=trading_days)
     start = pd.Timestamp(train_start)
     folds: list[WalkForwardFold] = []
     i = 0
@@ -169,10 +202,19 @@ def walk_forward_splits(
         if oos.empty:
             break
         train = trading_days[(trading_days >= start) & (trading_days < oos[0])]
-        if purge_days > 0 and len(train) > purge_days:
-            train = train[:-purge_days]
+        if gap > 0 and len(train) > gap:
+            train = train[:-gap]
+        # 实际间隔按**交易日网格**量（不是按剔除条数反推）：剔除条数只是要求，
+        # 间隔是读数，两者分开算才能在回归里锁「实际 >= 要求」。
+        gap_days = int(pos[oos[0]]) - int(pos[train[-1]]) - 1 if len(train) else 0
         if len(train) >= 20:
-            folds.append(WalkForwardFold(train_dates=pd.DatetimeIndex(train), oos_dates=pd.DatetimeIndex(oos)))
+            folds.append(
+                WalkForwardFold(
+                    train_dates=pd.DatetimeIndex(train),
+                    oos_dates=pd.DatetimeIndex(oos),
+                    gap_days=gap_days,
+                )
+            )
         i += 1
     return folds
 

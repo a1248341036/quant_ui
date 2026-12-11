@@ -34,6 +34,7 @@ from .groups import (
     parse_label_days,
 )
 from .model import (
+    EMBARGO_DAYS_DEFAULT,
     make_model,
     fit_predict_walkforward,
     walk_forward_splits,
@@ -86,6 +87,7 @@ __all__ = [
     "make_model",
     "fit_predict_walkforward",
     "walk_forward_splits",
+    "EMBARGO_DAYS_DEFAULT",
     "FrequencyGroupResult",
     "blend_group_scores",
     "build_frequency_folds",
