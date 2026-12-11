@@ -19,6 +19,7 @@ from agentscope.workspace import LocalWorkspace
 
 from alphaagent.factor.mining.cli_stream import MiningStreamObserver, stream_to_cli
 from alphaagent.factor.mining.config import MiningConfig
+from alphaagent.factor.mining.eval_evidence import eval_metric_view
 from alphaagent.factor.mining.runlog import log_step
 
 
@@ -261,23 +262,15 @@ class FactorReviewer:
 
     @staticmethod
     def _precheck_summary(entry: dict[str, Any]) -> dict[str, Any]:
-        """取证据条目里的指标摘要——与 `_extract_eval_metrics` 同一把尺。
+        """取证据条目里的指标摘要——唯一实现在 `eval_evidence.eval_metric_view`。
 
         旧写法只认 `entry["summary"]`，而真实评估结果有 `summary` 为空、指标落在
         `metrics.cross_sectional_core` 的形状（实测 421 条 `evaluate_factor` 如此）
         ⇒ 每个量都读成「缺失」，再被 `or 0` 说成未达标。**证据缺位不该由读侧自负**。
+        规则自 §70.233 起收口到 `alphaagent.factor.mining.eval_evidence`（同一把尺，
+        不再各处手抄）；此处保留薄委托，回归里锁「两边恒等」。
         """
-        summary = entry.get("summary")
-        if not isinstance(summary, dict) or not summary:
-            summary = entry.get("metrics")
-        if not isinstance(summary, dict):
-            return {}
-        core = summary.get("cross_sectional_core")
-        if isinstance(core, dict):
-            merged = dict(core)
-            merged.update({k: v for k, v in summary.items() if k != "cross_sectional_core"})
-            return merged
-        return summary
+        return eval_metric_view(entry)
 
     def _metric_precheck(self, expr: str, *, stage: str = "validation") -> dict[str, Any] | None:
         if stage != "validation":

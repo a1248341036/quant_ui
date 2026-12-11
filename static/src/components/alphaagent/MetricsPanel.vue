@@ -568,8 +568,14 @@ export default {
         return Number(v4.quality.library_novelty[key])
       }
       if (v4.dynamics?.long_horizon_decay) {
-        if (key === 'early_mean_abs_ic') return Number(v4.dynamics.long_horizon_decay.early?.mean_abs_ic)
-        if (key === 'late_mean_abs_ic') return Number(v4.dynamics.long_horizon_decay.late?.mean_abs_ic)
+        // 缺陷 MW / §70.233：`mean_abs_ic` 在「这一段一份 IC 都没测到」时是 `None`，
+        // 而 `Number(null) === 0` 会把「没测到」印成「测出来是 0」——先判缺值再转型。
+        const lhd = v4.dynamics.long_horizon_decay
+        const decKey = key === 'early_mean_abs_ic' ? 'early' : (key === 'late_mean_abs_ic' ? 'late' : null)
+        if (decKey) {
+          const v = lhd[decKey]?.mean_abs_ic
+          return v == null ? null : Number(v)
+        }
       }
       if (r[key] != null) return Number(r[key])
       if (r.funnel && r.funnel[key] != null) return Number(r.funnel[key])

@@ -18,6 +18,7 @@ from typing import Any
 from alphaagent.core.stats import percentile
 from alphaagent.dsl.core.ast import structure_fingerprint
 from alphaagent.factor.facets import FACET_DEFS
+from alphaagent.factor.mining.eval_evidence import eval_metric_num, eval_metric_view
 from alphaagent.factor.mining.infra.audit import canonical_hash
 from alphaagent.factor.mining.memory.constants import TRAIN_PASS_VERDICTS
 from alphaagent.factor.mining.memory.expressions import classify_family_ex, expression_ops
@@ -447,9 +448,6 @@ def compute_extended_metrics(
 
                     # 检查是否成功
                     is_ok = bool(res.get("ok", True))
-                    summ = res.get("summary") if isinstance(res.get("summary"), dict) else {}
-                    if not summ and isinstance(res.get("metrics"), dict):
-                        summ = res["metrics"]
 
                     # 提取解析信息
                     fam, facs, ops, fp = _get_expr_info(expr_str, factor_name)
@@ -605,14 +603,22 @@ def compute_extended_metrics(
                     # ⇒ 40 run / 47 次提交实测 0 命中，`max_corr_median` 长期是 `—`。
                     _collect_novelty_corr(res.get("similar_existing"), "eval_similar_existing")
 
+                    # `ic` / `rank_ic` 走唯一读侧（缺陷 MW / §70.233）：修前是
+                    # `abs(float(summ.get("ic") or 0.0))`——①不展开 `cross_sectional_core`
+                    # ⇒ core 里的 IC 读成「缺失」，②`or 0.0` 再把「缺失」变成 0，
+                    # ③这个 0 会进 `mean_abs_ic` 的均值与 `max_abs_ic` 的累积最大值
+                    # （真语料 41,256 条评估里 1,139 条缺 `ic`：342 条藏在 core、
+                    # 797 条真缺；受影响 run 151/185，平均 |IC| 最大被压 21.6%）。
+                    _ic_raw = eval_metric_num(res, "ic")
+                    _ric_raw = eval_metric_num(res, "rank_ic")
                     eval_attempts.append({
                         "turn": current_turn,
                         "expr": expr_str,
                         "fingerprint": fp,
                         "family": fam,
                         "facets": list(facs),
-                        "ic": abs(float(summ.get("ic") or 0.0)),
-                        "rank_ic": abs(float(summ.get("rank_ic") or 0.0)),
+                        "ic": None if _ic_raw is None else abs(_ic_raw),
+                        "rank_ic": None if _ric_raw is None else abs(_ric_raw),
                         "passed": rules_all_passed,
                         "has_prediction": ("prediction" in args_obj),
                         "prediction_verdict": p_verdict,
@@ -732,7 +738,10 @@ def compute_extended_metrics(
 
     best_so_far_curve: list[dict[str, Any]] = []
     marginal_yield_per_turn: list[dict[str, Any]] = []
-    curr_max_ic = 0.0
+    # 缺陷 MW / §70.233：修前 `curr_max_ic = 0.0` ⇒ 一次 IC 都没测到的 run 也会印出
+    # 「最大 |IC| = 0.0」，读起来像「测过，全是零」。起点改成 `None`（＝没测到），
+    # 曲线上的 `max_abs_ic` 逐点跟随：还没测到就印 `None`（纪律 254 的反向应用）。
+    curr_max_ic: float | None = None
     cum_passing = 0
     cum_candidates = 0
     cum_production = 0
@@ -759,15 +768,16 @@ def compute_extended_metrics(
     for t in turns_seen:
         t_evals = evals_by_turn[t]
         for a in t_evals:
-            if a["ic"] > curr_max_ic:
-                curr_max_ic = a["ic"]
+            _ic = a["ic"]
+            if _ic is not None and (curr_max_ic is None or _ic > curr_max_ic):
+                curr_max_ic = _ic
         cum_passing += passing_by_turn[t]
         cum_candidates += cands_by_turn[t]
         cum_production += prods_by_turn[t]
 
         best_so_far_curve.append({
             "turn": t,
-            "max_abs_ic": round(curr_max_ic, 4),
+            "max_abs_ic": None if curr_max_ic is None else round(curr_max_ic, 4),
             "cum_passing": cum_passing,
             "cum_candidates": cum_candidates,
             "cum_production": cum_production,
@@ -779,6 +789,8 @@ def compute_extended_metrics(
         })
 
     # 计算 saturation_turn: max_abs_ic 在连续 >= 2 轮中增量 < 0.001 且之后不再突破
+    # 曲线上的 `max_abs_ic` 可能是 `None`（那一轮之前一次 IC 都没测到）⇒ 逐点判空，
+    # 拿 `None` 去减会直接抛（缺陷 MW / §70.233）。
     sat_turn: int | None = None
     if len(best_so_far_curve) >= 3:
         for idx in range(len(best_so_far_curve) - 2):
@@ -786,6 +798,8 @@ def compute_extended_metrics(
             ic_next = best_so_far_curve[idx + 1]["max_abs_ic"]
             ic_next2 = best_so_far_curve[idx + 2]["max_abs_ic"]
             ic_final = best_so_far_curve[-1]["max_abs_ic"]
+            if None in (ic_now, ic_next, ic_next2, ic_final):
+                continue
             if (ic_next - ic_now) < 0.001 and (ic_next2 - ic_now) < 0.001 and (ic_final - ic_now) < 0.002:
                 sat_turn = best_so_far_curve[idx]["turn"]
                 break
@@ -814,22 +828,35 @@ def compute_extended_metrics(
         # 「这一段一次都没过线」，而它真正的意思是「这一段一次都没评估过」。
         # `n_evals` 随读数一起输出，让「母体是几」可读（纪律 222）。
         if not subset:
-            return {"pass_rate": None, "repeat_rate": None, "mean_abs_ic": None, "n_evals": 0}
+            return {
+                "pass_rate": None, "repeat_rate": None, "mean_abs_ic": None,
+                "n_evals": 0, "n_ic_measured": 0,
+            }
         n = len(subset)
         passed_cnt = sum(1 for a in subset if a["passed"])
         expr_set = {a["expr"] for a in subset}
-        mean_ic = sum(a["ic"] for a in subset) / n
+        # 缺陷 MW / §70.233：`ic` 修前恒为数值（缺失被写成 0.0）⇒ `mean_abs_ic` 把
+        # 「没测到」当 0 平均进去（纪律 243）。现在只对**真有 IC** 的那几份求均值，
+        # 母体 `n_ic_measured` 随读数走；一份都没有就是 `None`，不是 0。
+        ics = [a["ic"] for a in subset if a["ic"] is not None]
+        mean_ic = (sum(ics) / len(ics)) if ics else None
         return {
             "pass_rate": round(passed_cnt / n, 4),
             "repeat_rate": round(1.0 - len(expr_set) / n, 4),
-            "mean_abs_ic": round(mean_ic, 4),
+            "mean_abs_ic": None if mean_ic is None else round(mean_ic, 4),
             "n_evals": n,
+            "n_ic_measured": len(ics),
         }
 
     dynamics_block = {
         "best_so_far_curve": best_so_far_curve,
         "saturation_turn": sat_turn,
         "late_gain_share": late_gain,
+        # 母体：曲线与 `mean_abs_ic` 的 IC 样本数（`None` 与 0 的区别靠它读）
+        "ic_measured_n": {
+            "eval_attempts": len(eval_attempts),
+            "ic_measured": sum(1 for a in eval_attempts if a["ic"] is not None),
+        },
         "late_gain_share_n": {
             "late_passing_unique": len(late_passing_exprs),
             "passing_unique": len(passing_exprs_all),
