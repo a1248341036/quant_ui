@@ -251,14 +251,52 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **315 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **316 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.0k 行，§1–§70.274）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（36.8k 行，§1–§70.275）。
   **读之前先看索引**，别从第一行读。
+- **运营总览的「来源训练」按 mtime 猜、行数比拿两个母体相除（§70.275，缺陷 OJ，2026-12-12 已修）**：
+  `stacking_ops_service._score_source_run()` 修前拿 `scores.parquet` 的 **mtime 最新**当「这份
+  `pred_demo` 是哪个 run 推的」，再拿它的行数当 `rows_ratio` 分母。真实语料（pred 1,043,479 行 /
+  586 天 / 2024-07-01~2026-11-27；`stacking/` 下 **51 份** `scores.parquet`）：mtime 最新的
+  `20261211_200005` 自己的分数只到 **2024-12-23（236 天）**，与 pred 只重叠 **119/586 天
+  （20.3%）**、(日期,代码) 对覆盖 **0.2473**、逐日超集 **0/119** —— 而页面印的 `0.896`
+  = `1043479/1164403` 是两个不相交母体相除，看起来完全像「10% 被低价过滤掉」；同一处假
+  provenance 还让训练历史把那个 2024 年的 run 高亮成 `current`。**两个元数据信号都不可用**：
+  mtime 不可用（见上）；行数也只能排除不能确认（**34/51 行数小于 pred**，中位 608,377，
+  但 `20261211_200005` 行数比 pred 还多仍然只覆盖 20.3% 的日期）。**最接近的那份也不是来源**：
+  `20260914_123346` 对覆盖 0.8957 / 超集天数 0.2585（530/586），即 **74.1% 的共同天数里 pred
+  含有它没打分的代码**、**10.43%（≈108,835 行）落在它从没产出的 (日期,代码) 对上** ⇒
+  `pred_demo` 是**多源袋**，「来源训练」没有主语。**处置**：判据改实测两遍读 + 懒升级——
+  第一遍只读 51 份 `date` 列（1.8 s）粗筛，第二遍才读 `code` 列（最大 4.6 M 行 ≈3.8 s/份），
+  **一命中就停**（`PRED_SOURCE_CODE_TRIES=2`）；常量 `PRED_SOURCE_MIN_DATE_COV=0.5` /
+  `MIN_PAIR_COV=0.95` / `MIN_SUBSET_FRAC=0.95` / `MAX_CANDIDATES=3`；新增 `_scores_files` /
+  `_day_code_sets(path,want_code)` / `_pred_day_sets` / `_source_ok` / `_pred_source` +
+  md5 缓存 `_score_source_run`（全量扫描 **7.75 s → 缓存 0.029 s**）。`_score_overview` 只在
+  `source_rule=='single_source'` 时才给 `source_train_id`/`source_rows`/`rows_ratio`，且
+  **行数比分母改成「同一批日期内的行数」**（`source_rows_in_range`），否则一律 `None`；
+  `source_rule`/`source_note`/`source_candidates`/`source_n_scores_files` 三态下发。
+  **同函数第二病**：低价过滤 `bool((low <= 10.0).all())` 在有价子集上算、却按 pred 侧只数说
+  「全部 ≤10 元」⇒ 新增 `latest_day_priced`/`filter_low_price_coverage`/`filter_low_price_priced`，
+  覆盖率 <`PRED_PRICE_MIN_COVERAGE=0.99` 时 `filter_low_price=None`（未知）并留
+  `filter_check_error`。前端 `MlOpsPanel` 改三态 + 「为什么不可判定」行 + 「最接近的 run」行，
+  股票数印「其中 k 只有收盘价」、低价过滤印有价子集读数；`source_train_id` 为空时**不点亮任何
+  行**（修前会点亮那个 2024 年的 run）。回归 `tests/test_ops_pred_source.py`（**12 项**：真值表 /
+  常量锁 / 无文件 / 窗口不相交 / 单一来源 / **分母只数同期行数** / **mtime 不是证据** / 部分覆盖 /
+  懒升级 / 缓存 / 低价源码锁 / 真语料不变式），相关组 **109 项**全绿；复现
+  `testtmp/probe_op_pred_source_final.py`、`probe_op_rows_floor.py`。
+  **纪律 364**：判定「哪次 run 产生了这份产物」必须读数据本身（日期窗口/代码集合/行数分布），
+  mtime/size/目录名只能当提示，**元数据永远不能成为主语**；**纪律 365**：比值必须有同母体的
+  分母，母体不确定时**不给数**——一个可信的分母错位（`0.896`）比一个空值危害大得多；
+  **纪律 366**：「不可判定」是一等结论，必须在 UI 占位（徽章 + 为什么 + 最接近的候选），
+  不许用裸 `—` 混过去。**未动**：不过滤/不重排训练历史、`pred_demo` 一行未改、存量 51 份
+  `scores.parquet` 与 97 份 report 不回填、只动读侧 ⇒ §70.53 四窗基线不用重跑；
+  **低价过滤那半今天仍不可实测**（要说清取到价格的只数必须加载面板，属重型操作）⇒ 记结构缺口；
+  `_latest_watchlist` 的 `total_lot_amount = fillna(0).sum()` 仍在，留作下一轮。
 - **训练历史把 1/3/5/10/20 日的 OOS IC 并排成一列，读不出的还印成「持有5d」（§70.274，缺陷 OI，2026-12-12 已修）**：
   §70.273 修的是**库**那侧的跨周期比较（`overwrite` 判定 + 指纹），同一根骨头在 `MlOpsPanel`
   的「训练历史」上还在：它读的 `oos_ic_mean`/`oos_ic_ir` 同样由 `--label-days` 决定口径，

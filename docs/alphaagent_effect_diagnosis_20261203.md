@@ -36643,3 +36643,175 @@ label_days=5)` 仍是 `1397d62d59469f2b`，legacy 仍是 `1ea89f7b7ec19aca`）�
 **363**：同一判据出现在两种语言、两个消费层时，只能有一份逻辑源，另一侧要么是薄包装
 （Python 的 `_horizon_*` 别名）、要么只搬结果（Vue 组件）；两侧各判一次的文字对齐必然漂开
 （纪律 304/309 的跨语言版）。
+
+## §70.275 运营总览的「来源训练」是猜的：最新写入的那份分数被当成主体，行数比是两个母体相除（缺陷 OJ，2026-12-12 已修）
+
+`backend/stacking_ops_service.py::_score_source_run()` 修前只有五行：
+
+```python
+for d in STACKING_ROOT.iterdir():
+    sp = d / "scores.parquet"
+    if sp.is_file():
+        mt = sp.stat().st_mtime
+        if best is None or mt > best["mtime"]:
+            best = {"train_id": d.name, "mtime": mt, "source_rows": _parquet_rows(sp)}
+```
+
+它把 **`scores.parquet` 的 mtime**（文件写入时间）当成「这份 `pred_demo.parquet` 是哪个 run 推出来的」。
+mtime 是文件系统元数据：重训、补跑、A/B 臂、甚至手工 `touch` 都会刷新它，最新写的那个 run 与
+真正推分的那一次毫无关系。`_score_overview` 又拿它的行数当分母印 `rows_ratio`：
+
+```python
+out["source_train_id"] = src["train_id"]
+out["rows_ratio"] = round(len(df) / src["source_rows"], 3)
+```
+
+### 一、量级
+
+真实语料（共享 `D:\Quant\quant_ui` 下的 `data/stock/pred_demo.parquet` 与
+`artifacts/alphaagent/stacking/`，51 个目录带 `scores.parquet`）：
+
+| 项 | 读数 |
+|---|---|
+| pred_demo 行数 / 交易日 | 1,043,479 行 / 586 天（2024-07-01 ~ 2026-11-27） |
+| scores.parquet 份数 | 51（元数据行数全部可读，未读出 0 份） |
+| mtime 最新的一份 | `20261211_200005`（1,164,403 行，mtime 2026-12-11 12:24） |
+| 该 run 自己的分数日期 | 2024-01-02 ~ 2024-12-23，**236 天** |
+| 与 pred 的日期交集 | **119/586 天（20.3%）** |
+| (日期,代码) 对覆盖率 | **0.2473** |
+| 逐日代码集合为超集的天数 | **0/119** |
+
+也就是说，页面修前印的是
+
+> 来源训练 `20261211_200005`（1,164,403 行全池分数）… 行数比 **0.896**
+
+而 `0.896 = 1,043,479 / 1,164,403` 的分子来自一份**跨 586 天、截至 2026-11-27** 的分数，
+分母来自一份**跨 236 天、截至 2024-12-23** 的分数。这个数字**看起来完全可信**（像「89.6% 的行
+被低价过滤掉了」），实际是拿两个不相交的母体相除。它比「显示 `—`」更坏：`—` 会让人去查，
+`0.896` 会被当成结论写进复盘。
+
+**第二处后果在训练历史表**：`MlOpsPanel.vue` 用 `t.train_id === ops.score?.source_train_id`
+给行打 `current` 样式 ⇒ 那个 2024-01~2024-12 val 窗口的 run 被高亮成「当前生效的那次训练」，
+操作员读到的结论是「线上分数出自 20261211_200005」。一处假 provenance 同时污染两个读数。
+
+**两个都不可靠的元数据信号**（顺带量出来，免得下次又拿它们当判据）：
+
+- **mtime 不可用**：最新写入的 `20261211_200005` 的分数只到 2024-12-23，而 pred 到 2026-11-27
+  ⇒ 它在时间上根本不可能解释 pred 的后两年。
+- **行数也不可用**：51 份里 **34 份（67%）行数小于 pred 的 1,043,479**（rows 中位 608,377）
+  ⇒ 这些结构上不可能当来源；但反过来，行数够多的也不等于对——`20261211_200005` 有 1,164,403 行，
+  比 pred 还多，覆盖率却只有 20.3% 的日期。**两个信号各自都能排除，谁都不能确认。**
+
+**最接近的那份也解释不了 pred**：按 (日期,代码) 对覆盖率实测，最好的是 `20260914_123346`
+（日期覆盖 0.9044、对覆盖 **0.8957**、逐日超集 **0.2585**、530/586 天）。它仍然不是来源：
+
+- 有 **10.43%（约 108,835 行）**的 pred 行落在它从未产出过的 (日期,代码) 对上；
+- 有 **56/586 天**在它的分数窗口之外；
+- 在 530 个共同日期里，**74.1% 的天数**（530−137）pred 的代码集合**包含它没有的代码**
+  ⇒ 那些行不可能出自它。
+
+后续候选同样解释不了：`split_models_ops_20261030_162908`（日期 0.7184 / 对 0.6620 / 超集 0.4014 /
+421 天）、`ml_update_blind_holdout_20261108_20261108_173221`（日期 0.6911 / 405 天）。
+
+⇒ `pred_demo.parquet` 是**多次 run 的分数拼出来的**（多源袋），「来源训练」这个词今天**没有主语**，
+行数比**没有分母**。正确结论不是挑一个最像的，是 `no_single_source`。
+
+### 二、处置
+
+判据改成实测，mtime 彻底退出判定（只作为候选明细里的展示字段保留）：
+
+| 常量 | 值 | 含义 |
+|---|---|---|
+| `PRED_SOURCE_MIN_DATE_COV` | 0.5 | 第一遍只读 date 列，低于此的 run 不进候选（省 code 列的 IO） |
+| `PRED_SOURCE_MIN_PAIR_COV` | 0.95 | (日期,代码) 对覆盖率下限：低于此不是同一次推分 |
+| `PRED_SOURCE_MIN_SUBSET_FRAC` | 0.95 | pred 逐日代码集合落在候选内的天数占比下限 |
+| `PRED_SOURCE_MAX_CANDIDATES` | 3 | 明细最多回几行（不可判定时给操作员看现实） |
+| `PRED_SOURCE_CODE_TRIES` | 2 | 最多读几份 code 列（懒升级，一命中就停） |
+| `PRED_PRICE_MIN_COVERAGE` | 0.99 | 低价过滤判定的价格覆盖率下限（见下） |
+
+新增 `_scores_files()`（元数据行数 + mtime）、`_day_code_sets(path, want_code)`（只读
+`date`/`code` 两列，不解压分数）、`_pred_day_sets(score_df)`、`_source_ok(cand)`（两条下限都要过，
+缺读数一律不算过）、`_pred_source(pred_days)`（唯一判定实现）与带缓存的
+`_score_source_run(pred_days)`（键 = md5(scores 文件清单 + pred 日期/行数版本)，只留最近 4 份）。
+
+**两遍读 + 懒升级**：第一遍只读 51 份的 `date` 列（1.8 s）按日期窗口粗筛；第二遍才读 `code` 列
+（最大那份 4.6 M 行 ≈3.8 s/份），**一旦某个候选同时过两条下限就立刻停**，不为了填明细把后面读完。
+本机实测全量扫描 **7.75 s**，命中缓存后 **0.029 s**。
+
+`_score_overview` 的返回形状改成三态，`source_train_id` / `source_rows` / `rows_ratio`
+**只在 `single_source` 时才有值**，否则一律 `None`：
+
+```python
+out["source_rule"] = src["rule"]            # single_source / no_single_source / no_scores_files
+out["source_note"] = src["note"]            # 一句话说清依据或为什么不可判定
+out["source_candidates"] = src["candidates"]  # 最接近的几份，带 date_cov/pair/subset/days
+out["source_n_scores_files"] = src["n_scores_files"]
+```
+
+单一来源成立时，行数比的分母也换成**同一批日期内**的行数（`source_rows_in_range`，只读 date 列算），
+而不是文件全行数——否则「同一次训练」这个前提下分子分母仍是两个窗口。
+
+**同族第二病（同一函数、同一天修）**：低价过滤判定
+
+```python
+low = merged["close"].dropna()
+out["filter_low_price"] = bool((low <= 10.0).all())
+```
+
+`low` 是**有价**子集，而同一行的 `latest_day_codes` 是 pred 侧的只数 ⇒「全部 ≤10 元」这半句的
+母体是捏在一起的：取到 3 只价、2 只 ≤10 元，页面就敢说「已启用低价过滤」。现在把母体一起下发
+（`latest_day_priced` / `filter_low_price_coverage` / `filter_low_price_priced`），覆盖率不到
+`PRED_PRICE_MIN_COVERAGE`（99%）时 `filter_low_price` 置 `None`（未知），有价子集读数单独给，
+并在 `filter_check_error` 里写明「只有 k/n 只取到收盘价」。
+
+前端（`MlOpsPanel.vue`）：「来源训练」行改三态——`single_source` 印名字 + 同期行数 + 行数比；
+否则印 `不可判定` 橙色徽章 + 份数，下面**多一行**「为什么不可判定」把 `source_note` 原样印出来，
+再多一行「最接近的 run」列出其余候选的对覆盖率；「股票数」行补「其中 k 只有收盘价」；低价过滤行
+在未知但已有价子集读数时印「有价子集读数：… 但只覆盖 x% 的只数，不下结论」。新增
+`.badge.warn` / `.warn-text` 两个样式。
+
+### 三、验证
+
+- `tests/test_ops_pred_source.py`（**12 项**）：`_source_ok` 六形态真值表、下限必须是模块常量、
+  无 `scores.parquet`、日期窗口全不重叠、单一来源成立、**分母只数同期行数**（窗口外行数放大 10 倍
+  行数比不变）、**mtime 不是证据**（最新写入但窗口无关的那份不许被选中）、部分覆盖判不可判定、
+  **懒升级**（命中后不许再读第二份 code 列）、缓存同判据、低价过滤源码锁、
+  真语料不变式（`no_single_source` 时 `source_train_id` / `rows_ratio` 必须为 `None`）。
+- 相关组 `tests/test_stacking_ops.py`、`test_ops_watchlist_masks.py`、`test_boards.py`、
+  `test_pred_board_caliber.py`、`test_training_horizon_caliber.py` 共 **109 项**全绿。
+- `MlOpsPanel.vue` 过 `@vue/compiler-sfc` 编译（parse + compileScript + compileTemplate 无错）。
+- 复现：`testtmp/probe_op_pred_source_final.py`（§70.275 一 的全部数字）、
+  `testtmp/probe_op_rows_floor.py`（34/51 行数排除）。
+
+### 四、顺带否证与未动
+
+**否证**（三条都已实测，不要再当假设重跑）：
+
+1. **mtime 不是任何东西的代理**：最新写入的 run 分数只到 2024-12-23，比 pred 的终点早两年。
+2. **行数不是判据**：34/51 行数低于 pred（结构上不可能），但行数高于 pred 的那份覆盖率只有
+   20.3% 的日期 ⇒ 只能排除，不能确认。
+3. **「大多数 run 都是 5 日标签」不能当来源线索**：候选的差别在**日期窗口与代码集合**，
+   与标签节拍无关，这一轮没有动任何节拍口径。
+
+**未动**：
+
+- **不过滤、不重排、不重打分**训练历史（`list_trainings` 仍是 mtime 倒序 = 时间序）。这是读侧缺陷，
+  处置只在「怎么印」与「印不印」。
+- `pred_demo.parquet` 本身一行没动；本轮只判定它的来源，不重算、不回填。
+- 存量的 51 个 `scores.parquet` 与 97 份 `report.json` 不回填（mtime 不可反推）。
+- 只动读侧 ⇒ §70.53 的四窗对账基线不用重跑。
+- **低价过滤那半今天仍不可实测**：要说清「有多少只取到了价」必须加载当日面板（属重型操作），
+  本轮给出的是**结构缺口**而不是一个已知错数；下次页面加载会把 `latest_day_priced` 一起印出来，
+  届时才有分母。
+- `_latest_watchlist` 的 `total_lot_amount = float(top["lot_amount"].fillna(0).sum())` 仍然在
+  （NaN 价按 0 计入一手金额、没有分母）——同族第三处，留作下一轮。
+
+### 五、纪律
+
+**纪律 364**：判定「哪个 run / 哪次训练产生了这份产物」必须读**数据本身**（日期窗口、代码集合、
+行数分布），文件系统元数据（mtime、size、目录名时间戳）只能当次要提示；**元数据永远不能成为
+主语**——它描述的是「文件什么时候被写」，不是「数是什么时候被算出来的」。
+**纪律 365**：比值必须有**同母体**的分母。母体不确定时必须**不给数**，不能给一个像真的比率：
+一个可信的分母错位（`0.896`）比一个空值（`—`）危害大得多，因为前者会被写进复盘。
+**纪律 366**：「不可判定」是一等结论，必须在 UI 上**占位**（徽章 + 一句为什么 + 最接近的候选），
+不许用裸 `—` 混过去——读者分不清「没算」与「算了但没有唯一答案」。
