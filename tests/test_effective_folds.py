@@ -170,10 +170,20 @@ def test_report_carries_effective_folds_in_both_branches(train_src: str):
 
 
 def test_fold_diag_computed_before_gate(train_src: str):
-    """折数诊断必须在 gate 调用之前算出来（顺序错则拿到未定义变量）。"""
-    assert train_src.index("fold_diag = count_effective_folds") < train_src.index(
+    """折数诊断必须在 gate 调用之前算出来（顺序错则拿到未定义变量）。
+
+    只在 `main()` 体内比位置：`run_sensitivity_grid` 定义在 `main()` **之前**，它的
+    `n_folds=fold_diag["effective"]` 用的是自己的形参（§70.241），拿全文首个匹配比
+    位置会恒假。
+    """
+    body = train_src.split("def main()", 1)[1]
+    assert body.index("fold_diag = count_effective_folds") < body.index(
         'n_folds=fold_diag["effective"]'
     )
+    # 敏感性臂的 fold_diag 必须是形参传入，不许在函数体里另算一份
+    sig = train_src.split("def run_sensitivity_grid", 1)[1].split(") -> dict:", 1)[0]
+    assert "fold_diag" in sig
+
 
 
 def test_scores_scope_carries_effective_folds():

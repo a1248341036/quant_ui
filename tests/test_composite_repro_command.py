@@ -223,3 +223,145 @@ def test_structure_lock_gaps_are_stored():
     """锁：入库路径必须把 gaps 一起落库，否则「能不能真复现」永远只能靠猜。"""
     src = Path("backend/composite_factor_service.py").read_text(encoding="utf-8")
     assert '"repro_unknown": _repro_gaps(report, out_dir)' in src
+
+
+# ── 五、report["args"]：run 自带参数（§70.264 / 缺陷 NY）──────────────────────
+# 修前 101 份 report.json 里 **0 份**记过入参 ⇒ 复现只能靠外部 params.json（142 个 run
+# 目录里仅 15 个有）。train_ml_composite 现在把 `_report_args(args)` 落进 report["args"]。
+_ARGS_REPORT = {
+    "args": {
+        "modes": ["technical", "fundamental"],
+        "scheme": "ml",
+        "model": "both",
+        "label_days": 5,
+        "score_smooth": 5,
+        "eval_mode": "blind_test",
+        "isolation": "strict",
+        "mining_end": "2022-12-31",
+        "train_months": 18,
+        "step_months": 6,
+        "purge_days": 5,
+        "warmup_days": 250,
+        "decay_months": 12,
+        "max_corr": 0.6,
+        "blend_weight": "icir",
+        "n_seeds": 5,
+        "split_models": True,
+        "include_ml_increment": True,
+        "no_candidate": False,
+        "no_gate": False,
+        "write_pred": False,
+        "size_neutral": True,
+    },
+    "include_factors": ["f1", "f2"],
+}
+
+
+def test_report_args_alone_gives_zero_gap(tmp_path):
+    """没有 params.json，只要 run 自带 args ⇒ 「照着跑 = 同一次 run」（gap 为 0）。"""
+    out = _mk(tmp_path, None, _ARGS_REPORT)
+    cmd, gaps = _repro_plan(_ARGS_REPORT, out)
+    assert gaps == []
+    for token in ("--train-months 18", "--isolation strict", "--n-seeds 5",
+                  "--modes technical fundamental", "--split-models"):
+        assert token in cmd
+    assert "未能还原" not in cmd
+
+
+def test_report_args_beat_top_level_readings(tmp_path):
+    """report["args"] 是真实入参，与顶层读数冲突时以入参为准。"""
+    report = dict(_ARGS_REPORT, score_smooth=1, scheme="icir", label_days=10)
+    out = _mk(tmp_path, None, report)
+    cmd = _repro_command(report, out)
+    assert "--score-smooth 5" in cmd      # args 的 5 胜出（顶层写 1）
+    assert "--scheme ml" in cmd           # args 的 ml 胜出（顶层写 icir）
+    assert "--label-days 5" in cmd
+
+
+def test_params_json_beat_report_args(tmp_path):
+    """外部 params.json 优先（人工记录的真实入参）。"""
+    report = dict(_ARGS_REPORT)
+    out = _mk(tmp_path, {"train_months": 12}, report)
+    cmd = _repro_command(report, out)
+    assert "--train-months 12" in cmd
+    assert "--train-months 18" not in cmd
+
+
+def test_report_args_none_is_a_gap(tmp_path):
+    args = dict(_ARGS_REPORT["args"], train_months=None)
+    report = dict(_ARGS_REPORT, args=args)
+    out = _mk(tmp_path, None, report)
+    assert "--train-months" in _repro_gaps(report, out)
+    assert "--train-months" not in _repro_command(report, out).partition(" # ")[0]
+
+
+def test_report_args_nan_is_a_gap(tmp_path):
+    """NaN 是真值，真值判断拦不住（纪律 307）⇒ 必须进 gap 清单。"""
+    args = dict(_ARGS_REPORT["args"], max_corr=float("nan"))
+    report = dict(_ARGS_REPORT, args=args)
+    out = _mk(tmp_path, None, report)
+    assert "--max-corr" in _repro_gaps(report, out)
+    assert "--max-corr" not in _repro_command(report, out).partition(" # ")[0]
+
+
+def test_report_args_bad_shape_falls_back_to_top_level(tmp_path):
+    """args 形状不对（不是 dict）时必须退回顶层读数，而不是崩或当成有值。"""
+    report = {"args": ["oops"], "scheme": "ml", "score_smooth": 5}
+    out = _mk(tmp_path, None, report)
+    cmd = _repro_command(report, out)
+    assert "--scheme ml" in cmd
+    assert "--score-smooth 5" in cmd
+
+
+def test_report_args_known_false_flag_is_not_gap(tmp_path):
+    """已知的 False（脚本默认那一侧）省略即可，不算缺失。"""
+    out = _mk(tmp_path, None, _ARGS_REPORT)
+    gaps = _repro_gaps(_ARGS_REPORT, out)
+    assert "--no-gate" not in gaps
+    assert "--no-gate" not in _repro_command(_ARGS_REPORT, out)
+
+
+def _load_train_module():
+    import importlib.util
+    import sys
+
+    path = Path("scripts/train_ml_composite.py")
+    spec = importlib.util.spec_from_file_location("_train_ml_composite_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def test_report_args_helper_is_json_safe_and_drops_include_factors():
+    """`_report_args` 必须可 JSON 落盘，且不把整份因子名单抄第二遍（体积翻倍）。"""
+    import argparse
+
+    mod = _load_train_module()
+    args = argparse.Namespace(
+        out_dir=Path("artifacts/run_x"),
+        pred_out=Path("artifacts/run_x/scores.parquet"),
+        include_factors=["f" * 10] * 5000,
+        modes=["technical"],
+        train_months=18,
+        max_corr=0.6,
+        split_models=True,
+        mining_end=None,
+        n_seeds=5,
+    )
+    out = mod._report_args(args)
+    assert "include_factors" not in out
+    assert out["out_dir"] == str(Path("artifacts/run_x"))
+    assert out["split_models"] is True
+    assert out["mining_end"] is None
+    json.dumps(out)  # 不得抛：这条就是「能不能落盘」的判据
+    assert list(out) == sorted(out)
+
+
+def test_structure_lock_train_records_args():
+    """锁：`report["args"]` 只在写盘前赋值一次，且必须走 `_report_args`。"""
+    src = Path("scripts/train_ml_composite.py").read_text(encoding="utf-8")
+    assert 'report["args"] = _report_args(args)' in src
+    assert src.count('report["args"] = ') == 1
+    assert "_REPORT_ARGS_SKIP" in src
+

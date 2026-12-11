@@ -151,8 +151,9 @@ _read_report_json = read_report_json
 # ── 复现命令的「运行身份参数」（§70.263 / 缺陷 NX，2026-12-12）───────────────
 # 一张一键复现命令唯一的价值是「照着跑 = 同一次 run」。修前只印 5~7 个参数、其余静默落回
 # 脚本默认值，还把 --out-dir 指回**被复现的那个目录**（等于用默认参数覆盖掉证据）。
-# 取值优先级：params.json（真实入参，键名 = argparse dest）→ report.json（落盘读数）→
-# 都没有 ⇒ 进「未能还原」清单，在命令尾部注释里点名，绝不静默丢参。
+# 取值优先级：params.json（外部入参，键名 = argparse dest）→ report["args"]（§70.264 起由
+# train_ml_composite 随 run 落盘的真实入参）→ report.json 顶层读数 → 都没有 ⇒ 进「未能还原」
+# 清单，在命令尾部注释里点名，绝不静默丢参。
 _REPRO_VALUE_ARGS: tuple[tuple[str, str], ...] = (
     ("modes", "--modes"),
     ("scheme", "--scheme"),
@@ -195,9 +196,19 @@ def _read_run_params(out_dir: Path) -> dict[str, Any]:
     return d if isinstance(d, dict) else {}
 
 
+def _report_args_block(report: dict[str, Any]) -> dict[str, Any]:
+    """report["args"]（§70.264 起随 run 落盘的真实入参）；缺失/形状不对 ⇒ 空 dict。"""
+    args = report.get("args") if isinstance(report, dict) else None
+    return args if isinstance(args, dict) else {}
+
+
 def _repro_value(key: str, report: dict[str, Any], params: dict[str, Any]) -> Any:
-    """params → report 顺序取第一次出现的有效值；缺失/None/空串/NaN ⇒ None。"""
-    for src in (params, report):
+    """params → report["args"] → report 顶层读数，取第一次出现的有效值；
+
+    缺失/None/空串/NaN ⇒ None。`report["args"]` 在顶层读数之前：前者是真实入参，后者
+    是落盘读数（可能被后处理改写过），冲突时以入参为准。
+    """
+    for src in (params, _report_args_block(report), report):
         if not isinstance(src, dict) or key not in src:
             continue
         v = src[key]

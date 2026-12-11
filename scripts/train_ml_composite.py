@@ -367,6 +367,34 @@ def _parse_csv(text, cast) -> list:
     return out
 
 
+# 运行身份参数随 report 一起落盘（§70.264 / 缺陷 NY，2026-12-12）
+# 修前 report.json 里**一个入参都不记**：101 份实测 0 份带 args，10 个身份键
+# （modes/model/isolation/train_months/step_months/purge_days/warmup_days/decay_months/
+# max_corr/n_seeds）在落盘读数里恒缺 ⇒ 「一键复现」只能靠外部 params.json 反推，而 142 个
+# run 目录里只有 15 个有那类文件。`model_card.json` 不能当替代（26 份里 5 份的
+# `source_run` 与目录名不一致——A/B 臂目录装的是别次 run 的模型）⇒ 参数必须自己记。
+_REPORT_ARGS_SKIP = frozenset({
+    "include_factors",   # 名单已由 report["include_factors"]/["feature_names"] 记录，避免体积翻倍
+})
+
+
+def _report_args(args: argparse.Namespace) -> dict:
+    """argparse 入参 → 可 JSON 落盘的字典（键名 = argparse dest，按名排序保证 diff 稳定）。"""
+    out: dict = {}
+    for key, value in sorted(vars(args).items()):
+        if key in _REPORT_ARGS_SKIP:
+            continue
+        if isinstance(value, Path):
+            out[key] = str(value)
+        elif isinstance(value, (str, int, float, bool)) or value is None:
+            out[key] = value
+        elif isinstance(value, (list, tuple)):
+            out[key] = [str(v) if isinstance(v, Path) else v for v in value]
+        else:
+            out[key] = str(value)
+    return out
+
+
 def _excess_returns_from_nav(path) -> "pd.Series":
     """从门禁落盘的 nav.parquet 反推每日超额收益（nav 与 bench 各 pct_change 后相减）。
 
@@ -2108,6 +2136,9 @@ def main() -> None:
             f"声明右端 {_iso['panel_end']}，实际 {_detail} ⇒ 本 run 的「盲测段未加载」不成立，"
             f"其 OOS 读数覆盖了隔离线之后的数据（缺陷 FP）"
         )
+    # 运行身份参数（§70.264 / 缺陷 NY）：与读数同文件落盘，「照着 report 就能重跑」不再靠外部
+    # params.json。放在首次写盘之前，`--llm-assist` 的第二次写盘自动继承。
+    report["args"] = _report_args(args)
     (out_dir / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=1, default=str), encoding="utf-8"
     )
