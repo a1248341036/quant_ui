@@ -235,6 +235,10 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
     # 佣金/印花税/滑点/点差，读数却说年成本 0.00%。多空腿的融券费按日计、没有逐笔
     # 成交可挂，单列一支累计值，不摊进任何一天的成交费（两套口径分开报，纪律 125）。
     borrow_fee_total = 0.0
+    # 缺陷 NP（§70.255）：融券费是**三态**——`None` 表示这条 run 没有融券腿、
+    # 一次都没计过费；`0.0` 表示计过且为零。修前出口恒为 0.0，读侧分不出
+    # 「没算」与「算了是零」（`fee_annual_pct_incl_borrow` 因此恒等于不含融券的那列）。
+    borrow_charged = False
 
     def _fee_since(start: int) -> float:
         """当日已发生成交费的**唯一来源**：`trades_detail[start:]` 的 `fee` 之和。
@@ -821,6 +825,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
             _borrow_ccy = _borrow_today * _eq_prev
             if long_short:
                 borrow_fee_total += _borrow_ccy
+                borrow_charged = True
 
             nav[t] = nav[t - 1] * (1.0 + raw)
             bench[t] = bench[t - 1] * (1.0 + bench_ret)
@@ -912,6 +917,8 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
         # 缺陷 HL（§70.137）：融券费累计（只有多空支路会非零）。它与 `trades[*]["fee"]`
         # 里的成交费**分开报**：成交费挂在发生当天的调仓记录上，融券费按日计、没有
         # 逐笔成交可挂，混在一起会让「日均单笔费用」这类读数失真。
-        "borrow_fee_total": borrow_fee_total,
+        # 缺陷 NP（§70.255）：三态——没融券腿（`long_short=False` 或从未计费）落
+        # `None`，计过费落金额（真零也落 0.0）。修前恒 0.0 ⇒ 读侧把「没算」当「算了是零」。
+        "borrow_fee_total": borrow_fee_total if borrow_charged else None,
         "rejections": rejections, "last_chosen": last_chosen, "hold": hold,
     }

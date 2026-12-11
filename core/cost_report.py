@@ -19,12 +19,31 @@
 
 from __future__ import annotations
 
+import logging
+import math
 from typing import Any
 
 import pandas as pd
 
+logger = logging.getLogger(__name__)
+
 # 交易日年化基数：与 §70.32 的事后分账同源（不是日历天，见纪律 BB）。
 TRADING_DAYS_PER_YEAR = 244.0
+
+_TURNOVER_DEN_WARNED = False
+
+
+def _finite_pos(x: Any) -> float | None:
+    """有限正数才返回，其余（缺键 / None / 非数值 / NaN / inf / ≤0）一律 None。"""
+    if x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    if not (v == v) or v in (float("inf"), float("-inf")) or v <= 0.0:
+        return None
+    return v
 
 
 def _numeric(x: Any) -> pd.Series | None:
@@ -44,19 +63,33 @@ def build_cost_report(
     fees: Any = None,
     fee_dates: Any = None,
     turnover: Any = None,
-    borrow_fee_total: float = 0.0,
+    borrow_fee_total: float | None = None,
+    nav_mean: float | None = None,
 ) -> dict:
     """按撮合层已写好的费用 / 换手序列装配成本读数。
 
     参数
     ----
     nav_days : 净值观测天数（**换手与年化的唯一分母**）。
-    capital : 初始资本（`fee_annual_pct` 的分母，与事后分账同源）。
+    capital : 初始资本；`fee_annual_pct` 的分母（**历史口径，与净值不同基**，
+        见缺陷 NP / §70.255）。
     fees : 逐笔（或逐日）费用金额序列；`None` 表示该引擎没有费用明细。
     fee_dates : 与 `fees` 对齐的成交日期；给了就按**不同日期**数 `fee_days`
         （事件腿的 `trades_detail` 是逐笔成交，按行数会数成「笔数」）。
     turnover : 逐调仓日单边换手序列（`trades[*]["turnover"]` 语义）。
     borrow_fee_total : 融券费（只 `long_short` 支路有），单列不并入 `fee_total`。
+        **三态**：`None` = 这条支路没有融券腿（也没为此计过费），`0.0` = 计过且为零。
+    nav_mean : 净值序列的均值（货币单位）。给了才产 `fee_annual_pct_nav` ——
+        **成本占净值**的读数，与同一份报告里的「年化收益 / 超额年化」同基可比。
+
+    读数三个基（缺陷 NP，§70.255）
+    ------------------------------
+    `fee_annual_pct`       = 费用 / **初始资本** / 年数 × 100（历史列，分母不随净值变）
+    `fee_annual_pct_nav`   = 费用 / **平均净值** / 年数 × 100（与收益同基，判「吃掉多少收益」用这一列）
+    两列的比值恰好是 `初始资本 / 平均净值`：亏钱窗口里历史列**低估**成本拖累
+    （本地落盘了 `nav.parquet` 的 4 个 run，净值均值/起点低至 **0.8722** ⇒ 低估
+    1.147 倍），赚钱窗口里**高估**（高至 **1.1351**）。⇒ 成本率因此与业绩耦合，
+    跨窗口不得只看历史列；两者只在净值不涨不跌时相等。
     """
     nav_days = int(nav_days or 0)
     fee_vals = _numeric(fees)
@@ -76,33 +109,70 @@ def build_cost_report(
         fee_days = 0
 
     years = float(nav_days / TRADING_DAYS_PER_YEAR) if nav_days else 0.0
-    _cap = float(capital or 0.0)
+    _cap = _finite_pos(capital)
+    _nav_mean = _finite_pos(nav_mean)
+    # 融券费三态（缺陷 NP）：None = 这条支路没有融券腿，0.0 = 算过且为零。修前默认
+    # `0.0` + 调用处 `sim.get(...) or 0.0` 把两者并成一个 0 ⇒ 「含融券」列恒等于
+    # 「不含融券」列，读侧分不出「没算」与「算了是零」（纪律 243/307 同族）。
+    _borrow = None if borrow_fee_total is None else float(borrow_fee_total)
+    if _borrow is not None and not math.isfinite(_borrow):
+        _borrow = None
     cost: dict = {
         "fee_total": fee_total,
-        "borrow_fee_total": float(borrow_fee_total or 0.0),
+        "borrow_fee_total": _borrow,
+        "borrow_available": _borrow is not None,
         "fee_days": fee_days,
         "years": years,
         "fee_annual_pct": (fee_total / _cap / years * 100.0
-                           if _cap > 0 and years > 0 else float("nan")),
+                           if _cap is not None and years > 0 else float("nan")),
+        "fee_cost_basis": "initial_capital",
     }
-    cost["fee_annual_pct_incl_borrow"] = (
-        (fee_total + cost["borrow_fee_total"]) / _cap / years * 100.0
-        if _cap > 0 and years > 0 else float("nan"))
+    # 与收益同基的成本率（缺陷 NP）：分母是平均净值，不是初始资本。
+    cost["nav_mean"] = _nav_mean
+    cost["fee_annual_pct_nav"] = (
+        fee_total / _nav_mean / years * 100.0
+        if _nav_mean is not None and years > 0 else None)
+    _borrow_sum = fee_total + (_borrow if _borrow is not None else 0.0)
+    if _borrow is None:
+        cost["fee_annual_pct_incl_borrow"] = None
+        cost["fee_annual_pct_incl_borrow_nav"] = None
+    else:
+        cost["fee_annual_pct_incl_borrow"] = (
+            _borrow_sum / _cap / years * 100.0
+            if (_cap is not None and years > 0) else float("nan"))
+        cost["fee_annual_pct_incl_borrow_nav"] = (
+            _borrow_sum / _nav_mean / years * 100.0
+            if (_nav_mean is not None and years > 0) else None)
     cost["fee_available"] = fee_vals is not None
 
     if turn_vals is not None and turn_vals.notna().any():
         _turn = turn_vals.fillna(0.0)
-        _den = nav_days or int(len(_turn))
+        # 分母只许是净值天数（纪律 140）：`nav_days == 0` 时退回成交行数会把
+        # 「日均换手」偷偷换成「每次成交换手」——那是同族 HL/HO/HP 的病根。
+        # 读数保留（无 nav_days 时没有更好的分母），但**必须带来源标签**（纪律 295）。
+        global _TURNOVER_DEN_WARNED
+        if nav_days > 0:
+            _den, _den_src = nav_days, "nav_days"
+        else:
+            _den, _den_src = int(len(_turn)), "trade_rows"
+            if not _TURNOVER_DEN_WARNED:
+                _TURNOVER_DEN_WARNED = True
+                logger.warning(
+                    "缺陷 NP：nav_days=0 ⇒ 换手分母退回「成交行数」(%d)，"
+                    "日均换手会被放大数倍（纪律 140）；读数已标 turnover_den_source。",
+                    _den)
         cost["turnover_daily"] = float(_turn.sum() / _den)
         cost["turnover_annual"] = cost["turnover_daily"] * TRADING_DAYS_PER_YEAR
         cost["turnover_trade_days"] = int((_turn > 0).sum())
         cost["turnover_days"] = int(_den)
+        cost["turnover_den_source"] = _den_src
         cost["turnover_available"] = True
     else:
         cost["turnover_daily"] = None
         cost["turnover_annual"] = None
         cost["turnover_trade_days"] = None
         cost["turnover_days"] = None
+        cost["turnover_den_source"] = None
         cost["turnover_available"] = False
     return cost
 

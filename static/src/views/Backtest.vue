@@ -90,7 +90,12 @@
       <div class="card" v-if="btResult.cost">
         <h3>交易成本<span class="muted" v-if="btResult.cost.branch"> · 撮合支路 {{costBranch(btResult.cost.branch)}}</span></h3>
         <div class="cards" v-if="btResult.cost.available !== false">
-          <div class="metric"><div class="label">年成本（占净值）</div><div class="value neg">{{feeAnnualText(btResult.cost.fee_annual_pct)}}</div></div>
+          <!-- 缺陷 NP（§70.255）：成本率有两个基。`fee_annual_pct` 的分母是**初始
+               资本**（修前这里标着「占净值」，而右边的收益/超额是净值口径 ⇒ 读者
+               会把两者当成同基相减）；与收益同基的是 `fee_annual_pct_nav`。两个都
+               印，且只在有值时印净值那一列。 -->
+          <div class="metric"><div class="label">年成本（占初始资本）</div><div class="value neg">{{feeAnnualText(btResult.cost.fee_annual_pct)}}</div></div>
+          <div class="metric" v-if="costNavPct(btResult.cost) !== null"><div class="label">年成本（占净值）</div><div class="value neg">{{feeAnnualText(costNavPct(btResult.cost))}}</div></div>
           <!-- 缺陷 HO（§70.140）：成本必须与换手同屏，否则「冻结组合」被读成「降本成功」。 -->
           <div class="metric"><div class="label">年换手（单边）</div><div class="value">{{turnoverText(btResult.cost.turnover_annual)}}</div></div>
           <div class="metric" v-if="borrowShare(btResult.cost) !== null"><div class="label">其中融券费</div><div class="value neg">{{feeAnnualText(borrowShare(btResult.cost))}}</div></div>
@@ -296,7 +301,7 @@
 <script>
 import { store } from '../store/index.js'
 import { api, getTradingDefaults, getWindowDefaults } from '../utils/api.js'
-import { fmt, pct, sign, stock, metricText, sortCompare, fmtAmt, turnoverText, feeAnnualText } from '../utils/format.js'
+import { fmt, pct, sign, stock, metricText, sortCompare, fmtAmt, turnoverText, feeAnnualText, numOrNull } from '../utils/format.js'
 import { today } from '../utils/format.js'
 import { renderLine, renderMonthlyHeatmap } from '../utils/charts.js'
 
@@ -367,10 +372,25 @@ export default {
       if (branch === 'vector_weight') return '权重向量（点差与滑点已折进净值）';
       return branch || '未知';
     },
+    /**
+     * 与收益同基的年成本（缺陷 NP / §70.255）：分母是平均净值。
+     * 缺值（老记录、或引擎没给 `nav_mean`）返回 `null` 让那一格不显示——
+     * 不许用 `fee_annual_pct` 顶替（那就又变回初始资本口径了）。
+     */
+    costNavPct(cost) {
+      const v = numOrNull(cost && cost.fee_annual_pct_nav);
+      return v;
+    },
+    /**
+     * 融券费占比（缺陷 NP / §70.255）：三态。`borrow_available === false` ⇒ 这条
+     * 支路压根没有融券腿，返回 `null`（不印 0；修前靠 `Number(null) === 0` 的巧合
+     * 把「没算」混进「算了是零」）。
+     */
     borrowShare(cost) {
-      const incl = Number(cost && cost.fee_annual_pct_incl_borrow);
-      const base = Number(cost && cost.fee_annual_pct);
-      if (!Number.isFinite(incl) || !Number.isFinite(base)) return null;
+      if (!cost || cost.borrow_available === false) return null;
+      const incl = numOrNull(cost.fee_annual_pct_incl_borrow);
+      const base = numOrNull(cost.fee_annual_pct);
+      if (incl === null || base === null) return null;
       const d = incl - base;
       return d > 1e-12 ? d : null;
     },

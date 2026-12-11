@@ -1504,6 +1504,15 @@ def backtest(req: BacktestRequest):
             "fee_total": cost.get("fee_total"),
             "fee_annual_pct": cost.get("fee_annual_pct"),
             "fee_annual_pct_incl_borrow": cost.get("fee_annual_pct_incl_borrow"),
+            # 缺陷 NP（§70.255）：成本率两个基都要落盘——`fee_annual_pct` 的分母是
+            # **初始资本**（不随净值变，与同一行的 `annual`/`excess_annual` 不同基），
+            # `fee_annual_pct_nav` 的分母是**平均净值**（与收益同基，判「吃掉多少收益」
+            # 只能用这一列）。两者比值 = 平均净值/初始资本，亏钱窗口里历史列低估成本。
+            "fee_annual_pct_nav": cost.get("fee_annual_pct_nav"),
+            "nav_mean": cost.get("nav_mean"),
+            "fee_cost_basis": cost.get("fee_cost_basis"),
+            "borrow_fee_total": cost.get("borrow_fee_total"),
+            "borrow_available": cost.get("borrow_available"),
             "fee_basis": cost.get("fee_basis"),
             "cost_branch": cost.get("branch"),
             "cost_available": cost.get("available"),
@@ -1845,6 +1854,9 @@ def backtest_compare(req: CompareRequest):
                 "max_drawdown": it["metrics"].get("最大回撤"),
                 "last_signal_date": it["last_signal_date"],
                 "fee_annual_pct": it["cost"].get("fee_annual_pct"),
+                # 缺陷 NP（§70.255）：对比页也要能给「占净值」那一列——
+                # `fee_annual_pct` 的分母是初始资本，与同一行的 `annual` 不同基。
+                "fee_annual_pct_nav": it["cost"].get("fee_annual_pct_nav"),
                 "fee_basis": it["cost"].get("fee_basis"),
                 # 缺陷 HO：对比页的成本必须带换手，否则「谁更省成本」里混着
                 # 「谁更不交易」（§70.39）。
@@ -3083,7 +3095,11 @@ def backtest_quantstats(req: BacktestRequest):
         # 缺陷 HR（§70.142）：`fee_annual_pct` **已经是百分数**（`core/cost_report.py`
         # 里乘过 100），修前这里又乘一次 ⇒ 报告标题把 1.02% 印成 102.00%。百分比
         # 换算只允许出现在 `core/cost_report.py` 一处（纪律 143），这里直接格式化。
-        title += f" · 年成本 {_cost['fee_annual_pct']:.2f}%"
+        title += f" · 年成本 {_cost['fee_annual_pct']:.2f}%(占初始资本)"
+        # 缺陷 NP（§70.255）：与收益同基的那一列必须一起印——报告里的净值是净值口径，
+        # 把「占初始资本」的成本率与它并排会读成同基。
+        if _cost.get("fee_annual_pct_nav") is not None:
+            title += f"/{_cost['fee_annual_pct_nav']:.2f}%(占净值)"
         if _cost.get("fee_annual_pct_incl_borrow") not in (None, _cost.get("fee_annual_pct")):
             title += f"（含融券 {_cost['fee_annual_pct_incl_borrow']:.2f}%）"
         if _cost.get("fee_basis") == "explicit_fees_only":

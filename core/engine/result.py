@@ -196,7 +196,14 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         capital=capital,
         fees=(trades_df["fee"] if "fee" in trades_df.columns else None),
         turnover=(trades_df["turnover"] if "turnover" in trades_df.columns else None),
-        borrow_fee_total=sim.get("borrow_fee_total") or 0.0,
+        # 缺陷 NP（§70.255）：融券费直传三态，不再 `or 0.0`（那会把「没有融券腿」
+        # 写成 0）；同时给出净值均值，让成本率有一个与收益同基的分母。
+        # **`nav_s` 是归一到 1.0 的倍数序列**（`sim["nav"]`），必须乘回 `capital`
+        # 才是货币口径的净值均值——直接传 `nav_s.mean()` 会让分母变成 ~1 元，
+        # 成本率被放大 5 个数量级（这正是本缺陷要防的「分母错」）。
+        borrow_fee_total=sim.get("borrow_fee_total"),
+        nav_mean=(float(nav_s.mean()) * float(capital)
+                  if len(nav_s) and capital else None),
     )
     # 口径标签随读数走（纪律 79）：现金支路的滑点/冲击被折进**成交价**，不进 `fee`，
     # 所以那一列的「成本」只是显性费用（佣金/印花税/过户费/最低佣金）；权重支路没有
@@ -240,6 +247,8 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         "bench_metrics": compute_metrics(bench_s),
         # 缺陷 HL（§70.137）：成本汇总（`fee_total` / `fee_annual_pct` /
         # `borrow_fee_total`），两条支路同键同义；成交费明细仍在 `trades[*]["fee"]`。
+        # 缺陷 NP（§70.255）：`fee_annual_pct` 分母是初始资本，`fee_annual_pct_nav`
+        # 分母是平均净值（与 `metrics` 里的收益率同基）；`borrow_*` 是三态。
         "cost": cost,
         # 缺陷 IB（§70.152）：费用口径的生效值（法定日程 / 平坦费率、三项分解开关、
         # 点差 / 最低佣金 / 滑点）。成本读数离开它就不可归属：同一份 `sell_cost`

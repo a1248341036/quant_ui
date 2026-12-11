@@ -106,8 +106,12 @@ def test_cash_branch_daily_fee_matches_trades_detail():
 
     cost = res["cost"]
     assert cost["fee_total"] == detail
-    assert cost["borrow_fee_total"] == 0.0
+    # 缺陷 NP（§70.255）：现金支路没有融券腿 ⇒ 融券费是 `None`（三态），不是 0.0。
+    assert cost["borrow_fee_total"] is None
+    assert cost["borrow_available"] is False
+    assert cost["fee_annual_pct_incl_borrow"] is None
     assert cost["fee_annual_pct"] > 0.0
+    assert cost["fee_annual_pct_nav"] > 0.0
 
     # 逐日对账（不是只对总额）：任何一天漏记/重记都会在这里翻出来。
     per_day: dict[str, float] = {}

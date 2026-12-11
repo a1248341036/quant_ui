@@ -436,6 +436,13 @@ def run_event_backtest(
         fees=[t.get("fee") for t in trades_detail],
         fee_dates=[t.get("date") for t in trades_detail],
         turnover=(trades_df["turnover"] if "turnover" in trades_df.columns else None),
+        # 缺陷 NP（§70.255）：事件腿**没有**融券腿 ⇒ 融券费落 `None`（不写 0.0，
+        # 那会让「含融券」列与「不含」列逐位相等，读侧看不出这一腿没算）；同时给
+        # 净值均值，让成本率也能按「占净值」口径出数，与收益同基。
+        borrow_fee_total=None,
+        # `nav_s` 同样是归一到 1.0 的倍数序列 ⇒ 乘回 `capital` 才是货币净值均值。
+        nav_mean=(float(nav_s.mean()) * float(capital)
+                  if len(nav_s) and capital else None),
     )
     label_branch(
         cost, branch="cash_lots",
