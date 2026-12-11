@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **287 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **288 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.3k 行，§1–§70.243）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.4k 行，§1–§70.244）。
   **读之前先看索引**，别从第一行读。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
@@ -363,6 +363,25 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 289**：参数被更宽的既有约束吃掉时必须报「空转」（带 `*_noop` + `*_extra_*` 与可见告警）
   ——「我配了这个参数」≠「这个参数生效了」（纪律 250 同族）。
   回归 `tests/test_stacking_walkforward_embargo.py`（**25 项**，新增 8 项）。
+- **日频 IC 的显著性把重叠标签当独立观测，`z` 被放大 1.8~2.5 倍（§70.244，缺陷 NH）**：
+  `_pool_ic` / `_blended_oos_ic` 用 `z = mean/std·√n_days`，而 `--label-days h` 让相邻 h 个
+  交易日的 IC 共享 h−1 天收益窗口 ⇒ 日频 IC 强正自相关，把每个交易日当独立观测即系统性
+  放大。两个真实 run 同一批分数实测（h=1 是控制组，标签不跨日）：**h=1 VIF 1.18~1.23、
+  z 几乎不动；h=5 lag1 +0.827 / VIF 3.3、z_iid +8.77 → HAC +4.84；h=10 lag1 +0.903 /
+  VIF 6.4、z_iid +7.59 → HAC +3.00**。**处置**：唯一实现
+  `stacking/dataset.py::ic_significance(ic, *, horizon_days)`，`z`=Bartlett-HAC
+  （`lags=h−1`，**判读用这一格**）、`z_iid`=旧写法（**只对账**）、`ic_ir` 仍 `mean/std` 不变、
+  `n_eff_overlap=n_days/h` 是读数不是除数（与 `n_eff_kish` 不同名不可混读）；
+  `_pool_ic`/`_blended_oos_ic` 改为一行委托，5 处调用点穿 `horizon_days=args.label_days`，
+  两个 z **跨 |z|=2 时打可见告警**。只动读数、训练/净值链未动 ⇒ §70.53 四窗不用重跑。
+  **作废**：§70.239 引的「池化 z +10.06 / +7.49」是 iid，不得再当显著引用；
+  `ic_mean`/`ic_ir`/`n_days` 逐位不变（回归锁住）。**不能精确回算存量 run 的新 z**——
+  `oos_pool.parquet` 不带 label 列，复核要另取标签且成组门槛会改天数（361 vs 307），
+  这是 P0-1 剩下的欠账。**纪律 290**：显著性的分母必须尊重样本重叠（`n_obs ≠ n_eff`，
+  重叠倍数与 lag1 自相关随读数落盘）；**纪律 291**：换尺子时旧值必须留显式旧名、
+  不许原地覆盖又不留痕，也不许旧名进判读路径，且两个口径跨判据线时必须打可见告警。
+  回归 `tests/test_stacking_ic_significance.py`（**16 项**），含「脚本里不得再有第二份
+  `mean/std·√n`」的结构锁。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
   alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重（已落码）、
   敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以
