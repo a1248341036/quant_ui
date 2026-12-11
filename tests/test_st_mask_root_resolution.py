@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from alphaagent.core import paths as core_paths
 from alphaagent.factor import metrics
 from alphaagent.factor.metrics import st_mask
 
@@ -32,11 +33,14 @@ def _reset_caches(monkeypatch):
     """每个用例都从「未解析」开始，并清掉可能影响白名单的环境变量。"""
     monkeypatch.delenv("ALPHA_ST_MASK_PATH", raising=False)
     monkeypatch.setattr(st_mask, "_DATASET_DIR", False, raising=False)
+    # 主检出根的唯一实现与缓存都在 ``alphaagent.core.paths``（§70.249 起与数据插件共用）
+    monkeypatch.setattr(core_paths, "_MAIN_ROOT", False, raising=False)
     monkeypatch.setattr(st_mask, "_MAIN_ROOT", False, raising=False)
     # 告警是「同原因只打一次」的进程级去重：不清掉这一组，后面的用例一条都收不到
     monkeypatch.setattr(st_mask, "_WARNED", set(), raising=False)
     yield
     st_mask._DATASET_DIR = False
+    core_paths._MAIN_ROOT = False
     st_mask._MAIN_ROOT = False
     st_mask._WARNED.clear()
 
@@ -49,8 +53,13 @@ def _make_st(root: Path) -> Path:
 
 
 def _fake_checkout(tmp_path: Path, monkeypatch, *, current: Path, main: Path | None):
-    monkeypatch.setattr(st_mask, "_repo_root", lambda: current, raising=True)
-    monkeypatch.setattr(st_mask, "_main_checkout_root", lambda: main, raising=True)
+    """把「当前检出 / 主检出」替换成临时目录。
+
+    唯一实现与缓存都在 ``alphaagent.core.paths``（``st_mask`` 只是同名委托），
+    所以**必须从实现处打补丁**，否则委托函数会绕过补丁去问真 git。
+    """
+    monkeypatch.setattr(core_paths, "repo_root", lambda: current, raising=True)
+    monkeypatch.setattr(core_paths, "main_checkout_root", lambda: main, raising=True)
 
 
 def test_dataset_dir_falls_back_to_main_checkout(tmp_path, monkeypatch, caplog):

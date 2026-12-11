@@ -85,11 +85,13 @@ def _enabled() -> bool:
 
 
 def _repo_root() -> Path:
-    # alphaagent/factor/metrics/st_mask.py → 上溯 3 层 = 仓库根
-    return Path(__file__).resolve().parents[3]
+    # 唯一实现搬到 alphaagent/core/paths.py（数据插件要共用同一套候选根）
+    from alphaagent.core.paths import repo_root
+
+    return repo_root()
 
 
-_MAIN_ROOT: "Path | None | bool" = False  # False = 未解析；None = 解析不到
+_MAIN_ROOT: "Path | None | bool" = False  # 兼容保留；实现已迁到 core.paths
 _DATASET_DIR: "Path | None | bool" = False  # 自动发现的 dataset_dir 进程级缓存
 
 
@@ -107,65 +109,19 @@ def _main_checkout_root() -> Path | None:
     ``git rev-parse --git-common-dir`` 在 worktree 内返回主检出的 ``.git``，
     其父目录即主检出根；取不到再退回 ``<仓库根>/../..``（本仓库
     ``<主检出>/.worktrees/<name>`` 布局）。结果进程级缓存（一次 ``git`` 子进程）。
+    **实现已收敛到** ``alphaagent.core.paths``（数据插件要共用同一套候选根，
+    见 §70.249 / 缺陷 NJ），这里只保留同名委托。
     """
-    global _MAIN_ROOT
-    if _MAIN_ROOT is not False:
-        return _MAIN_ROOT  # type: ignore[return-value]
+    from alphaagent.core.paths import main_checkout_root
 
-    root = _repo_root()
-    main: Path | None = None
-    try:
-        import subprocess
-
-        out = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        text = (out.stdout or "").strip().splitlines()
-        if out.returncode == 0 and text:
-            cand = Path(text[0])
-            # 普通检出返回 <root>/.git；worktree 返回 <main>/.git
-            main = cand.parent if cand.name == ".git" else cand
-    except Exception:  # noqa: BLE001 — 没有 git / 超时都只是少一个候选目录
-        main = None
-    if main is None:
-        # <主检出>/.worktrees/<name> → parents[2]
-        try:
-            main = root.parents[2]
-        except IndexError:
-            main = None
-    if main is not None and main.resolve() == root.resolve():
-        main = None  # 不是 worktree，别重复一遍
-    _MAIN_ROOT = main
-    return main
+    return main_checkout_root()
 
 
 def _data_roots() -> list[Path]:
     """候选仓库根（当前检出优先 → 主检出 → 上一层）：去重、保持顺序。"""
-    cands: list[Path] = [_repo_root()]
-    main = _main_checkout_root()
-    if main is not None:
-        cands.append(main)
-    try:
-        cands.append(_repo_root().parents[1])
-    except IndexError:
-        pass
-    seen: set[str] = set()
-    out: list[Path] = []
-    for c in cands:
-        try:
-            key = str(c.resolve())
-        except OSError:
-            key = str(c)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(c)
-    return out
+    from alphaagent.core.paths import data_roots
+
+    return data_roots()
 
 
 def dataset_dir() -> Path | None:

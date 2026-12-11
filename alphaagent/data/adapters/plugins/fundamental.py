@@ -4,9 +4,16 @@
 parquet 文件，以 ann_date 为 point-in-time 锚点，展开为日频后 join 到核心行情 Panel。
 
 设计要点：
-- PIT：每条记录以 ann_date（公告日）为准，而非 end_date（报告期末），
-  确保因子在 t 日只使用 t 日及之前已公开的数据。
-- 去重：同一 (symbol, end_date) 可能存在多版报告，保留 ann_date 最晚的那条。
+- PIT：每条记录以 ann_date（公告日）为准，而非 end_date（报告期末）。
+- **锚点严格晚一天**（§70.249 / 缺陷 NJ）：``join_asof(allow_exact_matches=False)``
+  ⇒ ann_date 当日**不用**，从次一交易日起生效，与离线路径
+  ``panel.py::expand_quarterly_fundamentals_pit``（``np.searchsorted(side="right")``）
+  同一口径。此前默认 ``allow_exact_matches=True`` ⇒ 公告当日即用，两条链路差一天，
+  实测 **467,380 个 (票,日) 行（6.69%）** 提前一日读到财报，是前视。
+  环境变量 ``ALPHA_FUNDAMENTAL_PIT_SAME_DAY=1`` 可回到旧口径（只为复现旧面板）。
+- 去重：同一 (symbol, end_date) 可能存在多版报告（更正/重述），保留 **ann_date 最早**
+  的那条——即"当时市场看到的第一版"。锚点与数值必须来自**同一行**，故用
+  ``sort + unique(keep="first")`` 显式取行，不再依赖 ``group_by`` 的组内顺序。
 - 展开：polars join_asof(backward) 把季频记录广播到每个交易日，
   直到下一份财报披露才切换值。
 """
@@ -27,19 +34,26 @@ from alphaagent.data.adapters.registry import DataSourcePlugin
 logger = logging.getLogger(__name__)
 
 # CNE curated 根目录：优先从 CNE config data.root 解析，避免硬编码路径
-# 在换环境（docker/服务器）时失效；config 解析失败时回退到仓库内默认路径。
-_CURATED_ROOT_FALLBACK = (
-    Path(__file__).resolve().parents[4]
-    / "CNEquity" / "data" / "quant_dataset" / "_cnequity" / "curated"
-)
+# 在换环境（docker/服务器）时失效；config 解析失败时逐候选仓库根探测。
+# **worktree 里 `__file__` 上溯的根结构完整但数据为空**（§70.247 / §70.249），
+# 只认它会让基本面整族列变 NaN 而面板照建，故走 `core.paths.data_roots()`。
 _CNE_ROOT = Path(__file__).resolve().parents[4] / "CNEquity"
 _CNE_CONFIG = _CNE_ROOT / "configs" / "cnequity.quant_dataset.toml"
+_CURATED_REL = Path("CNEquity") / "data" / "quant_dataset" / "_cnequity" / "curated"
+_CURATED_ROOT_FALLBACK = _CNE_ROOT.parent / _CURATED_REL.relative_to("CNEquity")
 _curated_root_cache: Path | None = None
 
 
 def _curated_root() -> Path:
-    """从 CNE config 解析 curated 根目录（进程内缓存；失败回退默认路径）。"""
+    """curated 根目录：环境变量 → CNE config → 逐个候选仓库根（进程内缓存）。
+
+    都找不到时返回默认路径并打 **ERROR 级**告警——下游 ``_read_curated`` 会因此
+    抛 ``FileNotFoundError``，不再静默降级（纪律 294/295）。
+    """
     global _curated_root_cache
+    env = (os.environ.get("ALPHA_CURATED_ROOT") or "").strip()
+    if env:  # 环境变量优先且不进缓存（运维会中途改它）
+        return Path(env)
     if _curated_root_cache is not None:
         return _curated_root_cache
     try:
@@ -55,7 +69,23 @@ def _curated_root() -> Path:
             logger.info("fundamental: curated 根 = %s（来自 CNE config）", root)
             return root
     except Exception as exc:  # noqa: BLE001
-        logger.warning("fundamental: 解析 CNE config curated 根失败，回退默认路径: %s", exc)
+        logger.warning("fundamental: 解析 CNE config curated 根失败，逐根探测: %s", exc)
+
+    from alphaagent.core.paths import data_roots
+
+    for cand_root in data_roots():
+        cand = cand_root / _CURATED_REL
+        if cand.is_dir():
+            _curated_root_cache = cand
+            logger.info("fundamental: curated 根 = %s（候选根探测命中）", cand)
+            return cand
+
+    logger.error(
+        "fundamental: 所有候选根都没有 %s（候选 %s）⇒ 基本面列将整族缺失，"
+        "面板不应被当作有效产物",
+        _CURATED_REL,
+        [str(r) for r in data_roots()],
+    )
     _curated_root_cache = _CURATED_ROOT_FALLBACK
     return _curated_root_cache
 
@@ -195,17 +225,29 @@ def load(
         ("fina_indicator", _FINA_INDICATOR_COLS),
     ]
     parts: list[pl.DataFrame] = []
+    loaded: list[str] = []
+    missing: list[str] = []
     for ds_name, ds_cols in specs:
         try:
             raw = _read_curated(ds_name)
             sub = _select_and_rename(raw, ds_cols)
             parts.append(sub)
+            loaded.append(ds_name)
             logger.info("fundamental: %s loaded (%d rows)", ds_name, sub.height)
         except Exception as exc:
+            missing.append(ds_name)
             logger.warning("fundamental: skip %s: %s", ds_name, exc)
 
     if not parts:
         raise ValueError("fundamental: 所有 CNE 基本面数据集均无数据")
+    # 缺一个数据集 = 那一族 funda_* 整列 NaN，而面板照建、照缓存、照训练
+    # ⇒ 必须显式失败（纪律 294/295）。只有明确知道自己在干什么时才放行。
+    if missing and os.environ.get("ALPHA_FUNDAMENTAL_ALLOW_PARTIAL", "0") != "1":
+        raise ValueError(
+            "fundamental: 声明的 CNE 基本面数据集缺失 "
+            f"{missing}（已加载 {loaded}）⇒ 这些 funda_* 列会整族为 NaN。"
+            "确认要部分基本面请设 ALPHA_FUNDAMENTAL_ALLOW_PARTIAL=1。"
+        )
 
     # 1. 每个数据集聚合到 (symbol, end_date) 粒度，重命名 PIT 列避免 join 冲突
     pit_names: list[str] = []
@@ -213,13 +255,12 @@ def load(
         funda_cols_p = [c for c in p.columns if c.startswith("funda_")]
         pit_name = f"_pit_{i}"
         pit_names.append(pit_name)
+        # 同一 (symbol, end_date) 多版本时报「当时看到的第一版」：sort 后整行去重，
+        # 锚点 ann_date 与数值必然来自同一行（不再依赖 group_by 的组内顺序）。
         parts[i] = (
             p.sort(["symbol", "end_date", "ann_date"])
-            .group_by(["symbol", "end_date"])
-            .agg(
-                pl.col("ann_date").min().alias(pit_name),
-                *[pl.col(c).first() for c in funda_cols_p],
-            )
+            .unique(subset=["symbol", "end_date"], keep="first", maintain_order=True)
+            .rename({"ann_date": pit_name})
         )
 
     # 顺序 full outer join（只有 symbol/end_date 是共享键）
@@ -241,19 +282,56 @@ def load(
     if end:
         end_d = datetime.date.fromisoformat(end)
         quarterly = quarterly.filter(pl.col("ann_date") <= end_d)
+
+    # 确定性 tie-breaker：同一 symbol 同一 ann_date 可能同时公告两期报表
+    # （如 2023 年报 + 2024Q1 同在 2024-04-29 披露）。polars join_asof 在等值右键上
+    # 取哪一行取决于物理行序 → 面板不可复现。这里先按 end_date 排序，再按
+    # (symbol, ann_date) 去重保留最后一行（= 报告期更晚的一期），使右表在 asof 键上唯一，
+    # 取值完全由数据决定、与物理行序无关。
+    quarterly_sorted = quarterly.sort(["symbol", "ann_date", "end_date"]).unique(
+        subset=["symbol", "ann_date"], keep="last", maintain_order=True
+    )
+    # 只保留把「至今可见的最新报告期」推高的行：更正/重述有时会**晚公告一个更老的报告期**，
+    # 若直接按 ann_date 取最后一行，展开值会回退到旧报告期（§70.249 对账实测 1,178 行违例）。
+    # 取过 cum_max 之后右表的 end_date 沿 ann_date 单调不减，asof 取值即「当下最新的报告期」。
+    quarterly_sorted = (
+        quarterly_sorted.with_columns(
+            pl.col("end_date").cum_max().over("symbol").alias("_end_max")
+        )
+        .filter(pl.col("end_date") == pl.col("_end_max"))
+        .drop("_end_max")
+    )
+
     if start:
         start_d = datetime.date.fromisoformat(start)
-        # 保留 start 前最后一份报告（作为初始值），只过滤太老的
         cutoff = start_d - datetime.timedelta(days=400)
-        quarterly = quarterly.filter(pl.col("ann_date") >= cutoff)
+        # 保留 start 前最后一份**可见状态**作为初始值。整段砍掉 ann_date < cutoff 的行会让
+        # 公告节奏慢的票（IPO 前集中补披）失去锚点、回落到更老的报告期（实测 248 行）。
+        keep_recent = quarterly_sorted.filter(pl.col("ann_date") >= cutoff)
+        seed = (
+            quarterly_sorted.filter(pl.col("ann_date") < cutoff)
+            .group_by("symbol")
+            .agg(pl.col("ann_date").max().alias("_seed_ann"))
+        )
+        seed = (
+            quarterly_sorted.join(seed, on="symbol", how="inner")
+            .filter(pl.col("ann_date") == pl.col("_seed_ann"))
+            .drop("_seed_ann")
+        )
+        quarterly_sorted = pl.concat(
+            [seed.select(keep_recent.columns), keep_recent]
+        ).sort(["symbol", "ann_date", "end_date"])
 
-    if quarterly.height == 0:
+    if quarterly_sorted.height == 0:
         raise ValueError(f"fundamental: 过滤后无数据 (start={start}, end={end})")
 
-    logger.info("fundamental: %d unique (symbol, period) records after merge", quarterly.height)
+    logger.info(
+        "fundamental: %d unique (symbol, period) records after merge",
+        quarterly_sorted.height,
+    )
 
     # 2. PIT 展开为日频
-    symbols = quarterly["symbol"].unique().to_list()
+    symbols = quarterly_sorted["symbol"].unique().to_list()
 
     s = datetime.date.fromisoformat(start) if start else datetime.date(2015, 1, 1)
     e = datetime.date.fromisoformat(end) if end else datetime.date.today()
@@ -272,23 +350,24 @@ def load(
         pl.DataFrame({"symbol": pl.Series(symbols, dtype=pl.Utf8)}), how="cross"
     )
 
-    # 确定性 tie-breaker：同一 symbol 同一 ann_date 可能同时公告两期报表
-    # （如 2023 年报 + 2024Q1 同在 2024-04-29 披露）。polars join_asof 在等值右键上
-    # 取哪一行取决于物理行序 → 面板不可复现。这里先按 end_date 排序，再按
-    # (symbol, ann_date) 去重保留最后一行（= 报告期更晚的一期），使右表在 asof 键上唯一，
-    # 取值完全由数据决定、与物理行序无关。
-    quarterly_sorted = quarterly.sort(["symbol", "ann_date", "end_date"]).unique(
-        subset=["symbol", "ann_date"], keep="last", maintain_order=True
-    )
     grid_sorted = grid.sort(["symbol", "date"])
 
+    # allow_exact_matches=False：ann_date **当日不用**，从次一交易日起生效，
+    # 与离线路径 panel.py::expand_quarterly_fundamentals_pit 严格同口径。
+    same_day = os.environ.get("ALPHA_FUNDAMENTAL_PIT_SAME_DAY", "0") == "1"
     expanded = grid_sorted.join_asof(
         quarterly_sorted,
         left_on="date",
         right_on="ann_date",
         by="symbol",
         strategy="backward",
+        allow_exact_matches=same_day,
     )
+    if same_day:
+        logger.warning(
+            "fundamental: PIT 锚点回退到「公告当日生效」旧口径"
+            "（ALPHA_FUNDAMENTAL_PIT_SAME_DAY=1）⇒ 与离线面板路径差一天，读数不可与默认口径同表"
+        )
 
     # 过滤掉完全没有基本面数据的行（用 total_assets 是否非空判断）
     expanded = expanded.filter(pl.col("funda_total_assets").is_not_null())
@@ -296,5 +375,13 @@ def load(
     # 3. 输出格式适配 registry（原始列名，由 column_map 重命名）
     result = expanded.rename({"date": "trade_date", "symbol": "ts_code"})
     pdf = result.to_pandas()
-    logger.info("fundamental adapter: expanded to %d rows × %d cols", *pdf.shape)
+    pdf.attrs["pit_anchor"] = "same_day" if same_day else "strict_next_day"
+    pdf.attrs["funda_datasets"] = list(loaded)
+    pdf.attrs["funda_datasets_missing"] = list(missing)
+    logger.info(
+        "fundamental adapter: expanded to %d rows × %d cols（PIT=%s，数据集 %s）",
+        *pdf.shape,
+        pdf.attrs["pit_anchor"],
+        ",".join(loaded),
+    )
     return pdf

@@ -118,7 +118,11 @@ _CNE_STATE_FILE = (
 # v10: 聚焦面板恒载行业列（industry_sw_l1/code/ind_asof_days，plugins/industry.py）
 # v11: 聚焦面板恒载风格状态列（style_state，plugins/style_state.py，state_conditional_ic
 #      的输入，规格 §3.4.1）；改列即 bump，避免命中缺列旧面板
-_CACHE_SCHEMA_VERSION = 11
+# v12: 基本面 PIT 锚点改为严格次一交易日（plugins/fundamental.py
+#      join_asof(allow_exact_matches=False)，§70.249 / 缺陷 NJ）。旧缓存里
+#      公告当日的 funda_* 值是前视读数（实测影响 467,380 个 (票,日) 行），
+#      代码改了但签名不变会一直命中旧值 ⇒ 必须 bump。
+_CACHE_SCHEMA_VERSION = 12
 # 缓存文件数上限（全量面板 parquet+arrow ≈ 6GB，聚焦面板 ≈ 0.3-2.6GB）。
 # 小磁盘服务器可用 ALPHA_PANEL_CACHE_MAX_FILES 调小（代价：切换数据面组合时重建）。
 _CACHE_MAX_FILES = max(2, int(os.environ.get("ALPHA_PANEL_CACHE_MAX_FILES", "8") or 8))
