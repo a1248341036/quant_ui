@@ -515,6 +515,7 @@ def metrics_overview(last: int = 20) -> dict[str, Any]:
     """整体统计：扫描全部 run 的效率/漏斗指标聚合 + Reviewer 校准 + 数据面/算子成功率。"""
     import json
     from datetime import datetime
+    from alphaagent.factor.mining.bench.compare import gate_metric_blocks
     from alphaagent.factor.mining.run_metrics import compute_run_metrics, reviewer_calibration
     from alphaagent.factor.mining.memory.analytics import facet_operator_breakdown, research_funnel
 
@@ -561,16 +562,22 @@ def metrics_overview(last: int = 20) -> dict[str, Any]:
                 if sc.get("schema_version") == 4:
                     t_meta = sc.get("time_meta") or {}
                     m = compute_run_metrics(p.name, p)
+                    # 缺陷 MY（§70.235）：七个 v4 块此前是 `sc.get(块)` **原样引用**，等于把
+                    # scorecard 里的假读数直送前端卡片（写侧 §70.226 修完之后，存量 84 份空母体
+                    # run 的 0.0/1.0 还在文件里）。改成浅拷贝 + 读侧闸门：母体为空的评估派生栏、
+                    # 值域越界的「率」一律剔成 `None`（前端渲染 `-`），原因写进 `v4_read_gate`
+                    # 让「为什么没有这一格」可查（纪律 271：兜底必须留可见痕迹）。
                     m["v4"] = {
-                        "headline": sc.get("headline") or {},
-                        "exploration": sc.get("exploration") or {},
-                        "dynamics": sc.get("dynamics") or {},
-                        "quality": sc.get("quality") or {},
-                        "cost": sc.get("cost") or {},
-                        "process": sc.get("process") or {},
-                        "integrity": sc.get("integrity") or {},
+                        "headline": dict(sc.get("headline") or {}),
+                        "exploration": dict(sc.get("exploration") or {}),
+                        "dynamics": dict(sc.get("dynamics") or {}),
+                        "quality": dict(sc.get("quality") or {}),
+                        "cost": dict(sc.get("cost") or {}),
+                        "process": dict(sc.get("process") or {}),
+                        "integrity": dict(sc.get("integrity") or {}),
                         "time_meta": t_meta,
                     }
+                    m["v4_read_gate"] = gate_metric_blocks(sc, m["v4"])
                     m["created_at"] = t_meta.get("created_at") or sc.get("created_at")
                     m["ended_at"] = t_meta.get("ended_at")
                     m["model"] = t_meta.get("model")
@@ -589,6 +596,8 @@ def metrics_overview(last: int = 20) -> dict[str, Any]:
                 ext = compute_extended_metrics(p.name, p, base_metrics=m)
                 t_meta = ext.get("time_meta") or {}
                 m["v4"] = ext
+                # 活算分支同样过闸门：`ext` 里 `funnel` 是母体指纹、值域越界同样该剔。
+                m["v4_read_gate"] = gate_metric_blocks(ext, m["v4"])
                 m["created_at"] = t_meta.get("created_at") or m.get("created_at")
                 m["ended_at"] = t_meta.get("ended_at") or m.get("ended_at")
                 m["model"] = t_meta.get("model") or m.get("model")

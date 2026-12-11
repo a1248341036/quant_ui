@@ -153,6 +153,64 @@ def _mother_blocks(sc: dict[str, Any], key: str) -> bool:
     return mother == 0
 
 
+# 值域由**构造**保证在 `[0, 1]` 的「率」。显式声明，不许从观测范围反推（纪律 274）：
+# 观测范围随语料走，「看起来都在 0~1 之间」不等于「定义域是 0~1」。
+# 刻意**不含** `min_gap`（`|actual−expected|/|expected|` 的差距率可以 >1）、
+# `tool_time_ratio`（并行工具调用可 >1，§70.222 缺陷 ML 已为此改名）、
+# `stage_one_yield_pct` / `gate_survival_pct`（真百分点 0~100）。
+RATE_DOMAIN_METRICS: frozenset[str] = frozenset({
+    "effective_novelty_rate", "repeat_attempt_rate", "structure_variety",
+    "family_concentration", "no_interaction_rate", "prediction_coverage",
+    "ablation_coverage", "advisory_follow_rate", "post_contradiction_violation_rate",
+    "unsubmitted_passing_rate", "claim_implementation_consistency",
+    "temporal_stability", "late_gain_share", "dup_dead_end_rate", "tool_error_rate",
+})
+
+# 闸门给出的原因词表（读侧可分辨「为什么这一格没有了」）。
+GATE_MOTHER_EMPTY = "mother_empty"
+GATE_OUT_OF_DOMAIN = "out_of_domain"
+
+
+def gate_metric_blocks(
+    sc: dict[str, Any], blocks: dict[str, Any]
+) -> dict[str, str]:
+    """读侧闸门：把**不可能成立**的读数从指标块里剔成 `None`，返回 `{键: 原因}`。
+
+    缺陷 MY（§70.235）：`_extract_metric`（对比/趋势/报告）与 `_v4_series`（面板聚合）
+    早就走 `run_eval_mother` 的母体闸门，但**逐 run 的指标块本身**是第四个出口——
+    `backend/routers/alphaagent.py::metrics_overview` 把 scorecard 的七个 v4 块原样塞进
+    `runs[]`，前端 `MetricsPanel.vue` 的卡片/迷你走势图逐 run 读的就是这些块 ⇒ 存量 84 份
+    空母体 run 的假零/假一与 2 格破界率（`-14.4444`、`-0.0748`）一直印在面板上。
+    实测 284 行 × 24 张卡片：**673 格**（空母体 671 / 越界 2）本该印 `-`。
+
+    两个原因词分别对应两条既有纪律：
+      · `mother_empty` —— §70.226/§70.228/§70.229（纪律 263/266）：分母为 0 是状态、不是坑；
+      · `out_of_domain` —— §70.220（纪律 252）：`rate` 的值域由构造保证，越界即分子分母
+        来自两条序列，是**可证伪**的坏值，不是数据脏。
+
+    就地改 `blocks` 里的块（调用方保证块是本次请求私有的浅拷贝），不改 `sc`。
+    """
+    reasons: dict[str, str] = {}
+    mother, _mother_src = run_eval_mother(sc)
+    for block in blocks.values():
+        if not isinstance(block, dict):
+            continue
+        for key, val in list(block.items()):
+            if val is None:
+                continue
+            if key in EVAL_SCOPED_METRICS and mother == 0:
+                block[key] = None
+                reasons[key] = GATE_MOTHER_EMPTY
+                continue
+            if key in RATE_DOMAIN_METRICS:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    continue
+                if val < 0.0 or val > 1.0:
+                    block[key] = None
+                    reasons[key] = GATE_OUT_OF_DOMAIN
+    return reasons
+
+
 
 def _group_names(sc: dict[str, Any]) -> list[str]:
     """scorecard 里所有「指标块」的名字：优先顺序在前，其余字典块按字母序补在后面。
