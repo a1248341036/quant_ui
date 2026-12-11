@@ -115,6 +115,14 @@ def _parse_args() -> argparse.Namespace:
                          "与历史 run 逐位相同）；uniqueness = 按前向标签窗口重叠程度 1/并发数 "
                          "降权并均值归一（mlfinlab uniqueness 简化版）。只影响训练权重，"
                          "OOS 评估/IC/门禁不动。")
+    ap.add_argument("--sensitivity-top-n", default="",
+                    help="超参敏感性表的 top_n 取值（逗号分隔，如 5,10,20；docs §70.241 / P0-5）。"
+                         "给值 = 在门禁之后用同一份分数、同一窗口、同一执行口径逐臂再跑一次引擎，"
+                         "产出「参数 × 读数」表并与 PBO 共用同一个 (T,M) 矩阵（缺省空 = 不跑）。"
+                         "每条臂都是一次完整回测，臂数乘小时数决定耗时。")
+    ap.add_argument("--sensitivity-bands", default="",
+                    help="超参敏感性表的 no_trade_band 取值（逗号分隔，如 0.20,0.25）；"
+                         "与 --sensitivity-top-n 取笛卡尔积。两者都给才跑多维网格。")
     ap.add_argument("--model", default="both", choices=["ridge", "lgbm", "both"],
                     help="仅 --scheme ml 生效：拟合的 ML 模型")
     ap.add_argument("--n-seeds", type=int, default=5,
@@ -341,6 +349,125 @@ def _parse_args() -> argparse.Namespace:
                     help="组合因子库自动沉淀模式：gate_pass=仅通过 engine_gate 时自动入库（默认，保持高纯度）；"
                          "always=成功生成有效组合即入库；none=不自动入库。")
     return ap.parse_args()
+
+
+def _parse_csv(text, cast) -> list:
+    """把 `--sensitivity-*` 的逗号/分号分隔串解析成「去重 + 保序」列表。"""
+    out: list = []
+    for part in re.split(r"[,;]", str(text or "")):
+        part = part.strip()
+        if not part:
+            continue
+        val = cast(part)
+        if val not in out:
+            out.append(val)
+    return out
+
+
+def _excess_returns_from_nav(path) -> "pd.Series":
+    """从门禁落盘的 nav.parquet 反推每日超额收益（nav 与 bench 各 pct_change 后相减）。
+
+    `run_engine_gate` **不返回**净值数组，只写 `nav_out_path` —— 这就是「敏感性表与 PBO
+    必须同源」的物理来源：两边都只能从这同一份 parquet 重建，不存在第二份口径。
+    非有限值与 ±inf 一律丢弃（`open`/`close` 的 0 值会让 pct_change 出 inf）。
+    """
+    df = pd.read_parquet(path)
+    if "date" in df.columns:
+        df = df.set_index("date")
+    # 落盘形状两种都见过：`date` 作列（旧）或作索引（新，index.name="date"）⇒ 两种都认，
+    # 不许因为列名对不上就把净值当成「没落盘」。
+    idx = pd.to_datetime(df.index)
+    df = df.assign(**{"__dt": idx}).sort_values("__dt").set_index("__dt")
+    nav = pd.to_numeric(df["nav"], errors="coerce")
+    bench = pd.to_numeric(df["bench"], errors="coerce")
+    excess = nav.pct_change() - bench.pct_change()
+    return excess.replace([np.inf, -np.inf], np.nan).dropna()
+
+
+def run_sensitivity_grid(*, panel, scores, val_start, val_end, base_policy, out_dir,
+                         top_ns, bands, fold_diag) -> dict:
+    """超参敏感性表 + 同源 PBO（docs §70.241 / P0-5）。
+
+    对 `top_ns × bands` 的每个组合**用同一份分数、同一窗口、同一执行口径**再跑一次
+    `run_engine_gate`，从各臂落盘的 `nav.parquet` 重建 `(T, M)` 超额收益矩阵，
+    **同一个矩阵对象**既喂 `cscv`（PBO）又喂 `sensitivity_table`（三行读数）。
+    以前这两件事分居两处（`scripts/probe_gate_matrix.py` 跑臂、`cscv` 判排名），
+    于是同一批臂在报告里长成两份口径；`pbo_result=` 参数把 M 不一致变成硬失败。
+    """
+    from itertools import product
+
+    from alphaagent.factor.mining.engine_gate import run_engine_gate
+    from alphaagent.factor.stacking import pbo as _pbo
+
+    sens_dir = Path(out_dir) / "sensitivity"
+    sens_dir.mkdir(parents=True, exist_ok=True)
+    tops = list(top_ns or [base_policy.get("top_n") or 10])
+    band_list = list(bands or [None])
+    series: dict[str, pd.Series] = {}
+    failures: list[dict] = []
+    base_policy = {**base_policy, "selection_mode": "top_n"}
+    for top_n, band in product(tops, band_list):
+        arm = f"n{int(top_n)}" + ("" if band is None else f"_b{band:.2f}")
+        policy = {**base_policy, "top_n": int(top_n)}
+        if band is not None:
+            policy["no_trade_band"] = float(band)
+        nav_path = sens_dir / f"{arm}.parquet"
+        print(f"engine_gate 敏感性臂 {arm}（bands={band}）…")
+        try:
+            res = run_engine_gate(panel, scores, val_start=val_start, val_end=val_end,
+                                  policy=policy, ruler_source="ml_sensitivity",
+                                  ruler_extra={"st_mask": False, "materialize": "full",
+                                               "sensitivity_arm": arm},
+                                  nav_out_path=nav_path, n_folds=fold_diag["effective"])
+        except Exception as exc:  # 单臂失败不拖垮整张表，但要留名（不得静默跳过）
+            failures.append({"arm": arm, "error": f"{type(exc).__name__}: {exc}"})
+            print(f"  敏感性臂 {arm} 失败：{type(exc).__name__}: {exc}")
+            continue
+        if not Path(nav_path).exists():
+            failures.append({"arm": arm, "error": "nav_out_path 未落盘"})
+            print(f"  敏感性臂 {arm} 未落盘净值，无法进矩阵")
+            continue
+        series[arm] = _excess_returns_from_nav(nav_path)
+        m = res.get("metrics") or {}
+        print(f"  敏感性臂 {arm}：超额年化 {m.get('excess_annual')} 超额夏普 {m.get('excess_sharpe')}")
+
+    out: dict = {
+        "query": {"val_start": str(val_start), "val_end": str(val_end),
+                  "top_n": tops, "no_trade_band": band_list},
+        "n_arms": len(series), "arms": [], "best": None, "median": None, "worst": None,
+        "pbo": None, "n_arms_matches_pbo": None, "arm_failures": failures,
+        "nav_dir": str(sens_dir),
+    }
+    if len(series) < 2:
+        msg = (f"有效臂只有 {len(series)} 个（失败 {len(failures)} 个），"
+               "敏感性表与 PBO 都需要 ≥2 臂横向比——本表不可算")
+        out["note"] = msg
+        print(f"警告：{msg}")
+        return out
+
+    frame = pd.DataFrame(series).dropna(how="any")
+    if frame.shape[0] < 3:
+        out["note"] = f"各臂共有的期数只有 {frame.shape[0]} 期，不足以算 PBO"
+        print(f"警告：{out['note']}")
+        return out
+    names = [str(c) for c in frame.columns]
+    perf = frame.to_numpy(dtype=float)
+    pbo_res = _pbo.cscv(perf)
+    table = _pbo.sensitivity_table(perf, names, pbo_result=pbo_res)
+    # `logits` 是 ndarray，report.json 必须可序列化 ⇒ PBO 只留可读标量。
+    table["pbo"] = {k: pbo_res.get(k) for k in
+                    ("pbo", "n_splits", "n_strategies", "oos_rank_median", "blocks")}
+    table["window"] = {"start": frame.index[0].date().isoformat(),
+                       "end": frame.index[-1].date().isoformat(),
+                       "n_periods": int(frame.shape[0])}
+    table["query"] = out["query"]
+    table["arm_failures"] = failures
+    table["nav_dir"] = str(sens_dir)
+    (sens_dir / "sensitivity.json").write_text(
+        json.dumps(table, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    print(_pbo.format_sensitivity_line(table))
+    print("  " + _pbo.format_line(table["pbo"], label="PBO（敏感性臂矩阵）"))
+    return table
 
 
 def main() -> None:
@@ -1396,6 +1523,8 @@ def main() -> None:
 
     # ⑦ engine_gate 裁决（OOS 段，周调仓口径）
     gate_result = None
+    # 超参敏感性表（docs §70.241 / P0-5）：缺省 None = 没跑（= 没量），报告段照常读这个键。
+    sensitivity_meta = None
     # 门禁未跑（--no-gate / production）时报告段仍会引用这两个键：原实现只在 if 分支里赋值
     # ⇒ `--no-gate` 走到报告构造会 NameError。这里兜底成 None（= 没量），不是 0。
     gate_resolution = None
@@ -1516,6 +1645,17 @@ def main() -> None:
             # `ruler.n_folds_generated`，退化折明细在 `ruler.fold_degenerate`。
             n_folds=fold_diag["effective"],
         )
+        # 超参敏感性表（docs §70.241 / P0-5）：门禁跑完立刻用**同一份** stacked 分数、
+        # 同一 val 窗口、同一执行口径逐臂重跑，产出「参数 × 读数」表，并与 PBO 绑在
+        # 同一个 (T, M) 矩阵上。缺省两个参数都空 ⇒ 完全不出这一步（历史 run 逐位不变）。
+        _sens_tops = _parse_csv(args.sensitivity_top_n, int)
+        _sens_bands = _parse_csv(args.sensitivity_bands, float)
+        if _sens_tops or _sens_bands:
+            sensitivity_meta = run_sensitivity_grid(
+                panel=panel, scores=stacked,
+                val_start=str(first_oos.date()), val_end=str(end.date()),
+                base_policy=policy, out_dir=out_dir,
+                top_ns=_sens_tops, bands=_sens_bands, fold_diag=fold_diag)
         gm = gate_result.get("metrics") or {}
         print(f"gate passed={gate_result.get('passed')} fail_reasons={gate_result.get('fail_reasons')}")
         # 换手读数带口径（缺陷 GS，docs §70.120）：修前这里打的是
@@ -1775,6 +1915,8 @@ def main() -> None:
             # 训练样本权重口径（P0-4，§70.240）：mode=none 时旧行为（逐位不变）；
             # uniqueness 时同时给出 Kish 等效样本量，提醒行数 ≠ 独立观测数
             "sample_weights": sample_weight_meta,
+            # 超参敏感性表 + 同源 PBO（P0-5，§70.241）：None = 没跑（不是「跑了没差异」）
+            "sensitivity": sensitivity_meta,
             "fold_metrics": None,  # 逐组折指标在 report.per_frequency.groups.<k>.fold_metrics
             "feature_weights": None,
             "feature_contribution": None,
@@ -1818,6 +1960,8 @@ def main() -> None:
             "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, dataset.label, dts),
             # 训练样本权重口径（P0-4，§70.240）：mode=none 时旧行为（逐位不变）
             "sample_weights": sample_weight_meta,
+            # 超参敏感性表 + 同源 PBO（P0-5，§70.241）：None = 没跑（不是「跑了没差异」）
+            "sensitivity": sensitivity_meta,
             "fold_metrics": fold_reports,
             "feature_weights": feature_weights,
             "feature_contribution": feature_contribution,

@@ -56,6 +56,7 @@ KNOWN_VALUES = frozenset({
     "combo_scan",       # 组合扫描
     "subset_scan",      # 子集扫描
     "ml_exec_select",   # ML 执行参数选择
+    "ml_sensitivity",   # ML 超参敏感性表的单臂（§70.241）
 })
 
 # 只允许出现"未声明"语义的默认值。调用点显式传 "unknown" 是错误的

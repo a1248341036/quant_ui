@@ -508,6 +508,7 @@ def run_engine_gate(
     | `"baseline"` | `scripts/alpha158_baseline.py` | 外部因子集对照 |
     | `"combo_scan"` / `"subset_scan"` | `scripts/scan_factor_combos.py` / `scan_factor_subsets.py` | 组合与子集扫描 |
     | `"ml_exec_select"` | `scripts/select_ml_exec_params.py` | ML 执行参数选择 |
+    | `"ml_sensitivity"` | `scripts/train_ml_composite.py --sensitivity-top-n/--sensitivity-bands` | 超参敏感性表的单臂（同一分数、同一窗口，只改 `top_n`/`no_trade_band`；docs §70.241） |
     | `"unknown"` | 未声明（旧脚本、临时探针） | **出现即表示该数字不可追溯来源**，审计时应视为缺陷 |
 
     > **2026-12 补记（缺陷 CQ）**：原注释只列 4 个值，实际代码里已有 6 个（漏
