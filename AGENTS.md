@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **304 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **305 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.4k 行，§1–§70.263）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.4k 行，§1–§70.264）。
   **读之前先看索引**，别从第一行读。
 - **「一键复现命令」不保真：16 个身份参数从不打印，还把产物写回被复现目录（§70.263，缺陷 NX，2026-12-12 已修）**：
   `composite_factor_service._repro_command` 修前只印 5~7 个参数，`--train-months`/`--eval-mode`/
@@ -273,6 +273,28 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   「照着做就能重现」的判据是覆盖全部运行身份参数，不能还原的必须点名；**纪律 338**：复现/重跑
   不得写回证据目录，一律另开 `<原名>_repro/`。回归 `tests/test_composite_repro_command.py`（**19 项**，
   含「不许出现 `--isolation holdout` 字面量」「`--out-dir` 必经助手」两条结构锁）。
+- **运行身份参数从不落盘：142 个 run 目录里能重建训练入参的只有 15 个（§70.264，缺陷 NY，2026-12-12 已修）**：
+  §70.263 修好的是「复现命令不丢参」，但前提是**参数先存在某处**——`train_ml_composite` 跑完只落
+  读数，**一个训练入参都不落**：**142 个 run 目录 / 101 份 `report.json`，带 `args` 的 0 份**；
+  `modes`/`model`/`isolation`/`train_months`/`step_months`/`purge_days`/`warmup_days`/`decay_months`/
+  `max_corr`/`n_seeds` **10 个身份键 0/101**（顶层只能还原 `label_days` 101、`mining_end` 101、
+  `score_smooth` 93、`scheme` 80、`eval_mode` 66、`blend_weight` 25）；旁证 `params.json` 10 +
+  `exec_params.json` 5 + `model_card.json` 26 ⇒ **真正能重建的只有 15/142（10.6%）**，按当前口径
+  gap **均值 16.16**、range 6~20、合计 1632。**`model_card.json` 不能当 fallback 且有身份陷阱**：
+  26 份里 **5 份 `source_run` ≠ 目录名**（`ab_freq_A_daily`→`20261205_195733` 等 A/B 臂）⇒ 拿它反推
+  等于把主 run 参数记到别的臂上；`exec_params.json` 是门禁**执行**选择，不是训练入参。
+  **处置**：`_report_args(args)`（`Path`→`str`、键按名排序、`_REPORT_ARGS_SKIP={"include_factors"}`
+  因名单已落 `feature_names`）+ 首次写盘前赋值一次 `report["args"]`（`--llm-assist` 第二次写盘继承，
+  结构锁 `count==1`）；`_repro_value` 取值链改 **params.json → `report["args"]` → report 顶层**
+  （入参压过读数，形状坏退回顶层）。开销实测 **60 键 / 1295 B = +1.1%**；`llm_assist` 用显式
+  白名单视图 ⇒ `args` 不进提示词。端到端（真实 `_parse_args()`）**gaps == []**，`--train-months 18`
+  印 18（默认 12，这才是判据）。**存量 101 份不回填**（训练入参不可反推）⇒ gap 16.16 不变；
+  纯新增元数据 ⇒ §70.53 四窗基线不用重跑。顺带修红一条既有结构锁（`test_fold_diag_computed_before_gate`
+  拿全文首个 `n_folds=fold_diag["effective"]` 比位置，而 §70.241 的 `run_sensitivity_grid` 形参同名
+  ⇒ 恒假，改成只在 `main()` 体内比）。**纪律 339**：「可以复现」的证据必须是随产物一起落盘的入参，
+  靠外部旁证重建 ⇒ 覆盖率就是缺口率；**纪律 340**：旁证文件必须带身份校验才能当来源（先比
+  `source_run`/指纹，不一致只能作说明；派生文件描述的是**部署对象**不是某次 run 的全量身份）。
+  回归 `tests/test_composite_repro_command.py`（**28 项**，新增 9 项）+ 相关组 **86 项**全绿。
 - **名义权重不是实际生效权重：一条腿在 12.6% 的样本外日子里权重归零（§70.262，缺陷 NW，2026-12-12 已修）**：
   `split_fusion.py::blend_group_scores` 逐日做「有限值加权归一」（`num += z*w`、`den += w`），
   某条腿当天分数全 NaN 时它的权重**根本不进分母**、剩下两腿被放大；而落盘的

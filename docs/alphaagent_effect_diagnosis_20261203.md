@@ -35353,3 +35353,96 @@ gaps 必须入库）。`tests/test_ml_blind_test_isolation.py::test_repro_comman
 全部运行身份参数**；不能还原的参数必须**点名**并说明会用哪个默认值，静默落默认等于伪造复现。
 **338**：复现 / 重跑 / 实验性执行**不得写回证据目录**——产物目录是只增不改的证据区，
 重跑一律另开 `<原名>_repro/`，否则「复现」这个动作本身会销毁被复现的对象。
+
+---
+
+## §70.264 运行身份参数从不落盘：142 个 run 目录里能重建训练入参的只有 15 个（缺陷 NY，2026-12-12 已修）
+
+§70.263 把「一键复现命令」修成不静默丢参、缺口点名、产物另开 `_repro/`，但它只是**让缺口
+看得见**：命令要保真，前提是**参数先存在某个地方**。这一节说的是那件事——`train_ml_composite`
+跑完只落读数（IC / 净值 / 折诊断 / 门禁结论），**一个训练入参都不落**。
+
+### 一、量级
+
+语料：`artifacts/alphaagent/stacking/` 两处根目录共 **142 个 run 目录**（共享区 134 + 本轮
+worktree 8），其中 **101 份 `report.json`**（97 + 4）。
+
+| 事实 | 读数 |
+|---|---|
+| 带 `args` 键的 report | **0 / 101** |
+| 顶层可还原的身份键 | `label_days` 101/101、`mining_end` 101/101、`score_smooth` 93/101、`scheme` 80/101、`eval_mode` 66/101、`blend_weight` 25/101 |
+| **恒缺的身份键** | `modes`、`model`、`isolation`、`train_months`、`step_months`、`purge_days`、`warmup_days`、`decay_months`、`max_corr`、`n_seeds` —— **10 个，0/101** |
+| 外部旁证覆盖 | `params.json` **10**、`exec_params.json` **5**、`model_card.json` **26** |
+| 142 个目录里真正能重建训练入参的 | **15（10.6%）** |
+| 按当前实现口径（params → report 顶层）的 gap | **均值 16.16**、range 6~20、101 份合计 **1632** |
+
+那 10 个恒缺的键恰好就是 §70.263 里缺口最大的那批（`--train-months` / `--max-corr` /
+`--isolation` / `--decay-months` / `--n-seeds`），两份读数互相印证：不是命令构造处写漏了
+某个参数，是**参数压根没被记录过**。
+
+**`model_card.json` 不能当替代，而且它有身份陷阱**：26 份模型卡里 **5 份的 `source_run`
+与所在目录名不一致** —— `ab_freq_A_daily` → `20261205_195733`、`ab_freq_B_weekly` →
+`20261205_201526`、`ab_name_C_cap1m` → `20261205_233221`、`ab_embargo_E0` →
+`20261212_032037`、`ab_embargo_E40` → `20261212_033641`。也就是说这些目录里装的是**别次
+run 的模型**；拿模型卡反推参数 = 把主 run 的参数记到 A/B 臂上。它也没有那 10 个键
+（只有 `schema/source_run/trained_until/kinds/blend_weights/blend_label_days/smooth_window/
+size_neutral/groups/meta`，`meta` 里带 `eval_mode`/`n_seeds`/`panel_start`/`panel_end`），
+`smooth_window` 与 `--score-smooth` 语义相近但不能等同视之。
+
+### 二、处置
+
+1. `scripts/train_ml_composite.py` 新增 `_report_args(args)`：argparse `dest` → 可 JSON 落盘
+   的 dict（`Path` → `str`、`list/tuple` 逐项、其余原样），**键按名排序**（diff 稳定）。
+   `_REPORT_ARGS_SKIP = {"include_factors"}` 跳掉整份因子名单——它已经由
+   `report["include_factors"]/["feature_names"]` 记录，抄第二遍纯涨体积。
+2. 首次写盘之前赋值一次 `report["args"] = _report_args(args)`；`--llm-assist` 的第二次写盘
+   自动继承（一处赋值、两次落盘同内容，结构锁钉 `count == 1`）。
+3. `backend/composite_factor_service.py` 新增 `_report_args_block(report)`，`_repro_value`
+   取值链改成 **params.json → `report["args"]` → report 顶层读数**：前者是真实入参，后者是
+   落盘读数（可能被后处理改写过），冲突时以入参为准；`args` 形状不对（不是 dict）退回顶层，
+   不抛异常。
+4. 单次开销实测：canonical 命令 `_parse_args()` → `_report_args` ⇒ **60 个键 / 1295 B**
+   JSON（report 约 114 KB ⇒ **+1.1%**）。
+5. 不泄进 LLM：`llm_assist` 用的是显式白名单压缩视图（`view[...]` 逐键挑），`args` 不进请示。
+
+### 三、验证
+
+- `tests/test_composite_repro_command.py` **19 → 28 项**，新增 9 项：args 单独给全 ⇒ gap 0
+  且每个身份 token 都在命令里；args 压过顶层读数（`score_smooth` 5 vs 1、`scheme` ml vs
+  icir、`label_days` 5 vs 10）；`params.json` 压过 args；args 里 `None` ⇒ gap；args 里 `NaN`
+  ⇒ gap（纪律 307）；args 形状坏 ⇒ 回退顶层；已知 `False` 的开关不算 gap；`_report_args`
+  必须可 `json.dumps` 且丢掉名单、键有序；结构锁「赋值只许一次、必经助手、`_REPORT_ARGS_SKIP`
+  存在」。
+- 端到端（`testtmp/probe_ny_end_to_end.py`）：真实 `_parse_args()`（AGENTS 里的 canonical
+  命令）→ `_report_args` → `_repro_plan`，**gaps == []**，且命令里
+  `--train-months 18` / `--label-days 5` / `--max-corr 0.6` / `--isolation strict` /
+  `--blend-weight icir` 全部等于入参（不是脚本默认值 12/5/0.6/strict/icir 里那三个恰好
+  同值的巧合——`train_months` 默认是 12，命令印 18 才是判据）。
+- 顺带修红一条既有结构锁：`tests/test_effective_folds.py::test_fold_diag_computed_before_gate`
+  拿全文首个 `n_folds=fold_diag["effective"]` 比位置，而 §70.241 的 `run_sensitivity_grid`
+  定义在 `main()` **之前**、那个标识是它的形参 ⇒ 该断言**恒假**（HEAD 上也是红的，与本节
+  改动无关）。改成只在 `main()` 体内比位置，并钉住敏感性臂的 `fold_diag` 必须由形参传入。
+- 相关组一起绿：`test_composite_repro_command`（28）/ `test_ml_blind_test_isolation` /
+  `test_composite_ingest_comparison` / `test_train_ml_defaults` / `test_ml_gate_freq_source` /
+  `test_effective_folds` 共 **86 项** 通过。
+
+### 四、顺带否证与未动
+
+- **否证：`exec_params.json` 不是训练入参**。那 5 份文件是 `exec_select_v2` 的门禁执行参数
+  选择（`selection_mode/selection_pct/capital/freq/selected_window/selected_reason/
+  chosen_from/mining_end`），拿它当 fallback 会把「执行口径选择」和「训练身份」混为一谈。
+- **否证：模型卡当 fallback**（见一，5/26 身份不符）⇒ 不动代码，只在文档记账。
+- 未动：存量 101 份 report **不回填**（训练入参不可反推，`params.json` 只覆盖 10 份）；
+  `report["args"]` 与 `report["feature_names"]` 的重叠不回删；`train_ml_composite` 的
+  argparse 默认值一个没改（改默认值 = 改上万行读数的口径）。
+- 未动：本节只对**新 run** 生效 ⇒ 存量 gap 均值 16.16 不变，§70.263 的「存量 1 条入库记录
+  不回填」结论不变；§70.53 四窗基线不用重跑（纯新增元数据，不碰引擎/训练/净值链）。
+
+### 五、纪律
+
+**339**：**「可以复现」的证据必须是随产物一起落盘的那份入参**。靠外部旁证文件（`params.json` /
+模型卡 / 日志）重建，覆盖率就是缺口率——142 个目录只有 15 个能重建，这意味着
+「这批 run 可复现」这句话在当前语料上是假的。
+**340**：**旁证文件必须带身份校验才能当来源**：先比它的 `source_run`/指纹与所在目录，
+不一致的只能作说明、不能作参数；派生文件（模型卡 / 门面 / checkpoint / served model）
+描述的是**部署对象**，不是某一次 run 的全量身份。
