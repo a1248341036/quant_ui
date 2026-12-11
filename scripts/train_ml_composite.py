@@ -44,11 +44,14 @@ from alphaagent.data.adapters.cnequity import load_panel_from_cne  # noqa: E402
 from alphaagent.factor.cache import FactorValueCache  # noqa: E402
 from alphaagent.factor.stacking import (  # noqa: E402
     EMBARGO_DAYS_DEFAULT,
+    OVERLAP_WEIGHT_MODES,
     build_stacking_dataset,
     collect_factor_entries,
     daily_spearman_ic,
     decay_table,
     fit_predict_walkforward,
+    overlap_sample_weights,
+    sample_weight_summary,
     walk_forward_splits,
 )
 from alphaagent.factor.stacking.serve import (  # noqa: E402
@@ -107,6 +110,11 @@ def _parse_args() -> argparse.Namespace:
                          "0/1 = 日频全量（默认，旧行为）；建议与 --label-days 对齐"
                          "（如 --label-days 5 --sample-step-days 5），让训练样本粒度与调仓节拍"
                          "一致——慢频因子不必每日重复、截面信息不稀释，同时训练规模压缩到 1/N。")
+    ap.add_argument("--sample-weights", default="none", choices=list(OVERLAP_WEIGHT_MODES),
+                    help="训练样本权重口径（docs §70.240，P0-4）。none = 等权（默认，旧行为，"
+                         "与历史 run 逐位相同）；uniqueness = 按前向标签窗口重叠程度 1/并发数 "
+                         "降权并均值归一（mlfinlab uniqueness 简化版）。只影响训练权重，"
+                         "OOS 评估/IC/门禁不动。")
     ap.add_argument("--model", default="both", choices=["ridge", "lgbm", "both"],
                     help="仅 --scheme ml 生效：拟合的 ML 模型")
     ap.add_argument("--n-seeds", type=int, default=5,
@@ -980,6 +988,36 @@ def main() -> None:
             f"实际 {min(fold_gap_days)}~{max(fold_gap_days)}"
             f"（逐折 {fold_gap_days}）⇒ {'OK' if fold_gap['satisfied'] else '不满足！'}"
         )
+    # ── 训练样本权重（P0-4，docs §70.240，缺陷 ND）──────────────────────────────
+    # 前向 label 窗口重叠 ⇒ 相邻 `label_days` 个交易日的同票样本共享同一段未来收益，
+    # 「多少行」不等于「多少独立观测」。`uniqueness` 按 1/并发数 降权并把均值归一到 1；
+    # 默认 `none` 完全不生成权重（`sample_weight=None` ⇒ 与历史 run 逐位相同）。
+    # 只影响训练权重：OOS 评估、IC、门禁、净值链一律不动。
+    sample_weight_for_train = None
+    sample_weight_meta = sample_weight_summary(None, "none", horizon_days=args.label_days)
+    if args.sample_weights != "none":
+        # 面板 MultiIndex 是 (datetime, instrument)：取最后一层 = 股票代码（不写死层名，
+        # 层级名在不同构造路径下可能是 date/instrument，见 §70.239 那次踩坑）。
+        sample_weight_for_train, _w_diag = overlap_sample_weights(
+            dts, panel.index.get_level_values(-1), args.label_days
+        )
+        sample_weight_meta = sample_weight_summary(
+            sample_weight_for_train, args.sample_weights,
+            horizon_days=args.label_days, diagnostics=_w_diag,
+        )
+        print(
+            f"训练样本权重：{args.sample_weights}（horizon {args.label_days}d）"
+            f"共 {sample_weight_meta['n_rows']} 行，权重 {sample_weight_meta['min']}~"
+            f"{sample_weight_meta['max']}（CV {sample_weight_meta['cv']}），"
+            f"被降权行占比 {sample_weight_meta['share_downweighted']:.1%}"
+        )
+        print(
+            f"  重叠诊断：平均并发数 {_w_diag['mean_concurrency']} ⇒ 独立观测数上界 ≈ "
+            f"{_w_diag['n_eff_overlap']}（占行数 {_w_diag['n_eff_overlap_ratio']:.1%}）；"
+            f"权重离散度 Kish 等效量 {sample_weight_meta['n_eff_kish']}"
+            f"（占行数 {sample_weight_meta['n_eff_kish_ratio']:.1%}）"
+            f" —— 两者不是同一个量：前者是标签重叠的事实，后者只说明权重有没有区分度"
+        )
     # ── OOS 覆盖窗口体检（docs §40.9/§40.10，缺陷 AY）──────────────────────────
     # 设计与默认参数在这里互相矛盾：tuning 模式把 mining_end 对齐
     # DEFAULT_TRAIN_END 以「留出 2023~2024 作为安全 OOS 验证段」（24 个月），
@@ -1154,6 +1192,7 @@ def main() -> None:
                 dataset.feature_matrix, dataset.label, date_series, folds, kind=kind,
                 feature_names=dataset.feature_names, label_horizon=args.label_days,
                 train_day_mask=dataset.sampled_day_mask, n_seeds=args.n_seeds,
+                sample_weight=sample_weight_for_train,
             )
             model_outputs[kind] = pred
             fold_reports[kind] = report
@@ -1638,6 +1677,7 @@ def main() -> None:
                     dataset.feature_matrix, dataset.label, date_series, pfolds, kind=kind,
                     feature_names=dataset.feature_names, label_horizon=args.label_days,
                     train_day_mask=dataset.sampled_day_mask, n_seeds=args.n_seeds,
+                    sample_weight=sample_weight_for_train,
                 )
                 p_outs[kind] = p
             usable = [p_outs[k] for k in kinds if np.isfinite(p_outs[k]).any()]
@@ -1732,6 +1772,9 @@ def main() -> None:
             "dropped": split_dropped,
             # 真样本外池读数（P0-1，§70.239）：跨折拼接 ≠ 折内平均，判读用这一格
             "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, blended_label, dts),
+            # 训练样本权重口径（P0-4，§70.240）：mode=none 时旧行为（逐位不变）；
+            # uniqueness 时同时给出 Kish 等效样本量，提醒行数 ≠ 独立观测数
+            "sample_weights": sample_weight_meta,
             "fold_metrics": None,  # 逐组折指标在 report.per_frequency.groups.<k>.fold_metrics
             "feature_weights": None,
             "feature_contribution": None,
@@ -1773,6 +1816,8 @@ def main() -> None:
             "dropped": dataset.dropped,
             # 真样本外池读数（P0-1，§70.239）：跨折拼接 ≠ 折内平均，判读用这一格
             "oos_pool": oos_pool_summary(oos_pool_df, oos_pool_mask, stacked, dataset.label, dts),
+            # 训练样本权重口径（P0-4，§70.240）：mode=none 时旧行为（逐位不变）
+            "sample_weights": sample_weight_meta,
             "fold_metrics": fold_reports,
             "feature_weights": feature_weights,
             "feature_contribution": feature_contribution,

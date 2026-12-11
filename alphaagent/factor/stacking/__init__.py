@@ -35,8 +35,12 @@ from .groups import (
 )
 from .model import (
     EMBARGO_DAYS_DEFAULT,
+    OVERLAP_WEIGHT_MODES,
+    WEIGHT_FLAT_EPS,
     make_model,
     fit_predict_walkforward,
+    overlap_sample_weights,
+    sample_weight_summary,
     walk_forward_splits,
 )
 from .split_fusion import (
@@ -86,6 +90,10 @@ __all__ = [
     "parse_label_days",
     "make_model",
     "fit_predict_walkforward",
+    "overlap_sample_weights",
+    "sample_weight_summary",
+    "OVERLAP_WEIGHT_MODES",
+    "WEIGHT_FLAT_EPS",
     "walk_forward_splits",
     "EMBARGO_DAYS_DEFAULT",
     "FrequencyGroupResult",

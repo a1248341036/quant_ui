@@ -97,11 +97,14 @@ class _LgbmBag:
             verbose=-1,
         )
 
-    def fit(self, X, y):
+    def fit(self, X, y, sample_weight=None):
         self.models_ = []
         for seed in range(self.n_seeds):
             m = self._make(seed)
-            m.fit(X, y)
+            if sample_weight is None:
+                m.fit(X, y)
+            else:
+                m.fit(X, y, sample_weight=sample_weight)
             self.models_.append(m)
         return self
 
@@ -428,6 +431,170 @@ def _portfolio_risk_metrics(
     }
 
 
+OVERLAP_WEIGHT_MODES = ("none", "uniqueness")
+"""训练样本权重口径（P0-4，docs §70.240）。
+
+``none``       — 旧行为：等权，不向 ``model.fit`` 传 ``sample_weight``（与历史 run 逐位相同）。
+``uniqueness`` — 平均唯一性（mlfinlab ``get_av_uniqueness_from_t1`` 的等价实现）：每行权重 =
+                 其前向标签窗口内``1/并发数``的**平均**，再把权重均值归一到 1。
+"""
+
+WEIGHT_FLAT_EPS = 1e-12
+"""权重「全等于同一个值」的判定阈值；flat 时不传 ``sample_weight``，保证与等权逐位可比。"""
+
+
+def _avg_uniqueness_one_code(p: np.ndarray, horizon: int) -> tuple[np.ndarray, np.ndarray]:
+    """单票的平均唯一性（内部函数）。
+
+    ``p``：该票样本的**交易日序号**（升序，可能重复）。返回
+    ``(每行平均唯一性, 每行起点并发数)``。
+
+    第 i 行的标签占 ``[p_i, p_i + horizon)`` 这段交易日；时段内某交易日的**并发数**
+    ``c_t`` = 覆盖该日的标签个数（含自己）。平均唯一性 ``u_i = mean_t 1/c_t``。
+    用事件扫描 + 前缀积分算：``1/c_t`` 在相邻事件日之间是常数，故积分可解析累加，
+    整体 O(n log n)，不需要按「天 × 票」展开成稠密矩阵。
+    """
+    n = p.size
+    starts = p.astype(np.int64)
+    ends = starts + horizon
+    ev = np.concatenate([starts, ends])
+    delta = np.concatenate([np.ones(n), -np.ones(n)])
+    order = np.argsort(ev, kind="stable")
+    ev = ev[order]
+    delta = delta[order]
+    uniq, inv = np.unique(ev, return_inverse=True)
+    net = np.zeros(uniq.size, dtype=np.float64)
+    np.add.at(net, inv, delta)
+    conc = np.cumsum(net)                      # 在 [uniq[k], uniq[k+1]) 上取此值
+    inv_conc = 1.0 / np.maximum(conc, 1e-12)
+    seg = np.diff(uniq).astype(np.float64) * inv_conc[:-1]
+    pref = np.concatenate([[0.0], np.cumsum(seg)])
+
+    def _cum(day):
+        k = np.clip(np.searchsorted(uniq, day, side="right") - 1, 0, uniq.size - 1)
+        return pref[k] + inv_conc[k] * (day - uniq[k])
+
+    avg = (_cum(ends.astype(np.float64)) - _cum(starts.astype(np.float64))) / float(horizon)
+    k0 = np.clip(np.searchsorted(uniq, starts, side="right") - 1, 0, uniq.size - 1)
+    return avg, conc[k0]
+
+
+def overlap_sample_weights(
+    dates, codes, horizon_days: int
+) -> tuple[np.ndarray, dict]:
+    """按前向标签窗口的重叠程度给样本降权，返回 ``(权重, 诊断)``。
+
+    ``label_days=5`` 时同一只票相邻交易日的样本共享同一段未来收益 —— 它们不是 5 个独立
+    观测（mlfinlab 的 ``uniqueness`` 就是为此而设）。这里给每行一个 ``1/并发数`` 的
+    **窗口平均**（见 ``_avg_uniqueness_one_code``），再把权重均值归一到 1
+    （``min_child_samples`` / 正则强度等按权重尺度生效的超参不被整体缩放）。
+
+    **诚实边界**（必须与读数一起看）：在「每票每天都有、无停牌」的稳态面板上，所有行的
+    并发数都等于 ``horizon`` ⇒ 归一化后权重**几乎全等**，此时本功能近似空转。真正被区分
+    的是窗口边缘与不连续处（停牌 / 上市退市 / 稀疏采样）——即「重叠程度确实不同」的行。
+    「多少独立观测」这个量由诊断里的 ``n_eff_overlap = 行数 / 平均并发数``（≈ 行数/horizon）
+    如实报出，它是**读数**，不是靠权重能改掉的事实。
+
+    只影响训练权重：OOS 评估、IC、门禁、净值链一律不动。
+    """
+    horizon = int(horizon_days)
+    if horizon < 1:
+        raise ValueError(f"horizon_days 必须 >= 1，收到 {horizon_days}")
+    d = pd.DatetimeIndex(dates).to_numpy()
+    codes_arr = pd.Index(codes)
+    if len(codes_arr) != len(d):
+        raise ValueError(f"codes 长度({len(codes_arr)})与 dates 长度({len(d)})不一致")
+    n = len(d)
+    if n == 0:
+        return np.empty(0, dtype=np.float64), {"horizon_days": horizon, "n_rows": 0}
+    # 交易日序号：面板全部唯一日期排序后的位置（不是日历天）
+    uniq_days = np.unique(d)
+    pos = np.searchsorted(uniq_days, d).astype(np.int64)
+    # 一次性把行按「标的」分组：O(n log n)。**不要**在循环里 `codes == 某代码`
+    # ——那是 O(n × 标的数)，真实面板 582 万行 × 5304 只 = 逐票扫描 230 秒（实测）。
+    fid = pd.factorize(codes_arr, sort=False)[0].astype(np.int64)
+    order = np.argsort(fid, kind="stable")
+    fid_sorted = fid[order]
+    bounds = np.flatnonzero(
+        np.r_[True, fid_sorted[1:] != fid_sorted[:-1], True]
+    )
+    weights = np.ones(n, dtype=np.float64)
+    conc_start = np.ones(n, dtype=np.float64)
+    for k in range(bounds.size - 1):
+        sel = order[bounds[k]:bounds[k + 1]]
+        sel = sel[np.argsort(pos[sel], kind="stable")]
+        avg, cc = _avg_uniqueness_one_code(pos[sel], horizon)
+        weights[sel] = avg
+        conc_start[sel] = cc
+    mean_w = float(weights.mean())
+    if not np.isfinite(mean_w) or mean_w <= 0:
+        raise ValueError("overlap_sample_weights 均值非正，输入日期/代码可疑")
+    mean_conc = float(conc_start.mean())
+    diag = {
+        "horizon_days": horizon,
+        "n_rows": int(n),
+        "mean_concurrency": round(mean_conc, 6) if mean_conc > 0 else None,
+        # 「独立观测数」的诚实估计：行数 / 平均并发数。与权重无关，权重改不掉它。
+        "n_eff_overlap": round(n / mean_conc, 1) if mean_conc > 0 else None,
+        "n_eff_overlap_ratio": round(1.0 / mean_conc, 6) if mean_conc > 0 else None,
+    }
+    return weights / mean_w, diag
+
+
+def sample_weight_summary(
+    weights,
+    mode: str,
+    *,
+    horizon_days: int | None = None,
+    diagnostics: dict | None = None,
+) -> dict:
+    """权重口径摘要（落 ``report["sample_weights"]``）。
+
+    两个「等效样本量」必须分开读：
+    * ``n_eff_kish`` = ``(Σw)²/Σw²`` —— 权重**离散度**的等效量，只说明「权重有没有区分度」；
+      权重全等时它恒等于行数（无论权重尺度）。
+    * ``n_eff_overlap`` —— 标签重叠造成的独立观测数上界（行数 / 平均并发数），
+      由 ``overlap_sample_weights`` 的诊断给出；它才是「多少行 ≠ 多少独立观测」的那个数。
+    """
+    if mode == "none" or weights is None:
+        return {
+            "mode": "none",
+            "horizon_days": horizon_days,
+            "note": "等权（旧行为，不传 sample_weight）",
+        }
+    out: dict = {"mode": str(mode), "horizon_days": horizon_days}
+    if diagnostics:
+        out.update({k: v for k, v in diagnostics.items() if k != "horizon_days"})
+    w = np.asarray(weights, dtype=np.float64)
+    if w.size == 0:
+        out["n_rows"] = 0
+        return out
+    s1 = float(w.sum())
+    s2 = float((w * w).sum())
+    n_eff = (s1 * s1 / s2) if s2 > 0 else None
+    n = int(w.size)
+    out.update({
+        "n_rows": n,
+        "mean": round(float(w.mean()), 6),
+        "cv": round(float(w.std(ddof=0) / w.mean()), 6) if w.mean() > 0 else None,
+        "min": round(float(w.min()), 6),
+        "max": round(float(w.max()), 6),
+        "share_downweighted": round(float((w < 1.0 - 1e-9).mean()), 6),
+        "n_eff_kish": round(n_eff, 1) if n_eff is not None else None,
+        "n_eff_kish_ratio": round(n_eff / n, 6) if n_eff else None,
+        "note": "权重只进训练；OOS 评估/IC/门禁不动",
+    })
+    return out
+
+
+def _fit_model(model, X, y, sample_weight=None) -> None:
+    """统一拟合入口：``sample_weight is None`` 时**不传**该参数（保证与历史 run 逐位可比）。"""
+    if sample_weight is None:
+        model.fit(X, y)
+    else:
+        model.fit(X, y, sample_weight=sample_weight)
+
+
 def fit_predict_walkforward(
     feature_matrix: np.ndarray,
     label: np.ndarray,
@@ -440,6 +607,7 @@ def fit_predict_walkforward(
     label_horizon: int = 5,
     train_day_mask: np.ndarray | None = None,
     n_seeds: int = 1,
+    sample_weight: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[dict], list[dict] | None, list[dict] | None]:
     """逐折训练 + OOS 预测；返回 (拼接 OOS 预测 [n_rows]（折外 NaN）, 逐折指标, 特征权重, 置换贡献)。
 
@@ -469,10 +637,24 @@ def fit_predict_walkforward(
 
     collect_diagnostics=False（累积曲线等批量重训场景）时跳过权重与置换
     采集——置换是 O(n_features) 次重预测，批量场景下是平方级浪费。
+
+    sample_weight（全长 float 数组，可选，docs §70.240）：按 ``train_mask`` 切片后
+    传给 ``model.fit``；**全等于同一值时不传**（``WEIGHT_FLAT_EPS``）⇒ 与等权逐位
+    相同。权重只进训练，OOS 评估/IC/门禁一律不动。逐折报告里落
+    ``weight_n_eff``（Kish 等效样本量 ``(Σw)²/Σw²``），提醒行数 ≠ 独立观测数。
     """
     n_rows = feature_matrix.shape[0]
     oos_pred = np.full(n_rows, np.nan, dtype=np.float32)
     date_np = pd.to_datetime(pd.Series(dates)).to_numpy()
+    weight_np = None
+    if sample_weight is not None:
+        weight_np = np.asarray(sample_weight, dtype=np.float64)
+        if weight_np.shape[0] != n_rows:
+            raise ValueError(
+                f"sample_weight 长度({weight_np.shape[0]})与行数({n_rows})不一致"
+            )
+        if not np.all(np.isfinite(weight_np)):
+            raise ValueError("sample_weight 含非有限值（NaN/inf）")
     report: list[dict] = []
     weight_acc: list[np.ndarray] = []
     contrib_acc: list[dict] = []
@@ -502,7 +684,12 @@ def fit_predict_walkforward(
             })
             continue
         model = make_model(kind, n_seeds=n_seeds)
-        model.fit(X_use[valid], label[valid])
+        w_fold = None
+        if weight_np is not None:
+            sw = weight_np[valid]
+            if float(sw.max() - sw.min()) > WEIGHT_FLAT_EPS:
+                w_fold = sw
+        _fit_model(model, X_use[valid], label[valid], w_fold)
         if collect_diagnostics and feature_names and feature_matrix.shape[1]:
             try:
                 if kind == "ridge":
@@ -526,6 +713,9 @@ def fit_predict_walkforward(
             "oos_end": str(fold.oos_dates.max().date()),
             "n_train": int(valid.sum()),
             "n_oos": int(oos_ok.sum()),
+            **({"weight_n_eff": round(
+                float(w_fold.sum() ** 2 / float((w_fold * w_fold).sum())), 1
+            )} if w_fold is not None else {}),
             **metrics,
         })
 
