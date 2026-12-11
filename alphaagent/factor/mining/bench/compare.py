@@ -67,6 +67,14 @@ _NON_METRIC_BLOCKS = ("time_meta", "gate_failure_reasons", "stage_one_failure_re
 # 「0 → 0.42」也吞成无变化（旧守卫 `abs(base) > 1e-6 else 0.0` 就是那个病灶）。
 _REL_BAND_EPS = 1e-9
 
+# 容差带的两个默认值**只有一个真源**（缺陷 MT / §70.230）：`compare_scorecards` 的签名默认、
+# `classify_delta` 的签名默认、`trend.get_metric_trend` 的 Δ 判定、`benchmark_agent_run --compare`
+# 全部引用这两个常量。此前「这条读数算不算变了」在 bench 里有**两份实现**（纪律 239）：
+# 对比表走 `max(|base|,|curr|)` 相对带 10% / 百分点带 1.5pp，趋势表走**绝对** `1e-4`，
+# 于是同一对读数在两张表里给出相反的判定（实测 174 个 Δ 里 92 个被对比表判「无变化」）。
+_DEFAULT_REL_TOL = 0.10
+_DEFAULT_ABS_TOL_PP = 1.5
+
 
 # ── 母体判据（缺陷 MS / §70.229，纪律 267）──────────────────────────────────
 # 登记表：哪些指标**分子取自 `evaluate_factor` 的评估流**。一次评估都没发生
@@ -354,11 +362,59 @@ def config_group_key(meta: dict[str, Any]) -> str:
     return str(meta.get("config_hash") or "unknown")
 
 
+def classify_delta(
+    spec: dict[str, Any],
+    base_v: float | None,
+    curr_v: float | None,
+    *,
+    rel_tol: float = _DEFAULT_REL_TOL,
+    abs_tol_pp: float = _DEFAULT_ABS_TOL_PP,
+) -> dict[str, Any]:
+    """「这条读数算不算变了、变好还是变坏」的**唯一实现**（缺陷 MT / §70.230，纪律 239）。
+
+    调用者：`compare_scorecards`（对比表）与 `trend.get_metric_trend`（趋势表的 Δ 列）。
+    同一个问题在两处各写一份判据，就会给出相反答案——修前趋势表用**绝对** `1e-4`、
+    对比表用**对称相对** 10%，实测 `effective_novelty_rate` 的 174 个相邻Δ里
+    **92 个（53%）被对比表判「无变化」而趋势表印了箭头**。
+
+    第二件事：修前趋势表先 `delta = round(curr - prev, 4)` 再判 `abs(delta) < 1e-4`
+    ⇒ 四舍五入到 4 位之后 `|Δ|` 只能是 `0` 或 `≥1e-4`，**那个容差带结构上一次没生效过**
+    （纪律 262 同族：有个带子但它不可能拦住任何东西）。这里**先用原始差值判带、再四舍五入
+    显示**，两条路不再互相污染。
+
+    返回 `{"verdict", "delta", "rel_delta", "in_band"}`：任一侧无读数 ⇒ `verdict="-"`、
+    `in_band=None`（判不了 ≠ 无变化，纪律 240）。
+    """
+    out: dict[str, Any] = {"verdict": "-", "delta": None, "rel_delta": None, "in_band": None}
+    if base_v is None or curr_v is None:
+        return out
+
+    delta_raw = curr_v - base_v
+    # 对称分母（缺陷 MN / §70.224）：compare(A,B) 与 compare(B,A) 必须互为镜像。
+    band_denom = max(abs(base_v), abs(curr_v))
+    rel_raw = delta_raw / band_denom if band_denom > _REL_BAND_EPS else 0.0
+    out["delta"] = round(delta_raw, 4)
+    out["rel_delta"] = round(rel_raw, 4)
+
+    # 容差带**按原始差值判**（不许拿四舍五入后的值判，见上）。
+    is_pp = bool(spec.get("is_pp", False))
+    in_band = abs(delta_raw) <= abs_tol_pp if is_pp else abs(rel_raw) <= rel_tol
+    out["in_band"] = in_band
+    if in_band:
+        out["verdict"] = "[=]"
+        return out
+
+    higher_good = bool(spec.get("higher_is_better", True))
+    is_good = (delta_raw > 0) if higher_good else (delta_raw < 0)
+    out["verdict"] = "[+]" if is_good else "[-]"
+    return out
+
+
 def compare_scorecards(
     curr_sc: dict[str, Any],
     base_sc: dict[str, Any],
-    rel_tol: float = 0.10,
-    abs_tol_pp: float = 1.5,
+    rel_tol: float = _DEFAULT_REL_TOL,
+    abs_tol_pp: float = _DEFAULT_ABS_TOL_PP,
 ) -> dict[str, Any]:
     """对比两份 scorecard，产出指标对比明细与总评。
 
@@ -367,6 +423,9 @@ def compare_scorecards(
     `max(|base|,|curr|)`，否则 `compare(A,B)` 与 `compare(B,A)` 的判定不互为镜像
     （见 §70.224 的存量读数：21.4% 的可比格不满足反对称），「从 0 涨上来」更会被
     直接读成「无变化」。`item["rel_delta"]` 跟这个分母走，值域落在 `[-1, 1]`。
+
+    判定本身在 `classify_delta` 里，**本函数不再自带一份**（缺陷 MT / §70.230）——
+    趋势表的 Δ 列调的是同一个函数，否则一张表说「变了」另一张表说「没变」。
     """
     # 检查配置一致性：唯一判据见 _config_compare（报告头也走它，不许另写一份）。
     curr_meta = curr_sc.get("time_meta") or {}
@@ -404,38 +463,23 @@ def compare_scorecards(
         }
 
         if base_v is not None and curr_v is not None:
-            delta = curr_v - base_v
-            # 相对容差必须几何对称（缺陷 MN / §70.224）：分母取 `max(|base|,|curr|)`，
-            # 于是 compare(A,B) 与 compare(B,A) 的判定互为镜像。旧实现用 `delta/|base|`，
-            # 并在 `|base| <= 1e-6` 时把比率**强制成 0.0** ⇒ ①任何「从 0 涨上来」的变化
-            # 都被读成「无变化」（实测存量 64,729/547,341 格 = 11.8%）；②交换基线后同一对
-            # run 判定会翻面（实测 117,330/547,341 格 = 21.4% 不满足反对称）。
-            band_denom = max(abs(base_v), abs(curr_v))
-            rel_delta = delta / band_denom if band_denom > _REL_BAND_EPS else 0.0
-            item["delta"] = round(delta, 4)
-            item["rel_delta"] = round(rel_delta, 4)
+            # 判定全部委托 `classify_delta`（缺陷 MT / §70.230）：趋势表的 Δ 列走同一个函数，
+            # 两张表不可能再对同一对读数给出相反答案。相对容差必须几何对称
+            # （缺陷 MN / §70.224）：分母取 `max(|base|,|curr|)`，于是 compare(A,B) 与
+            # compare(B,A) 的判定互为镜像。旧实现用 `delta/|base|`，并在 `|base| <= 1e-6`
+            # 时把比率**强制成 0.0** ⇒ ①任何「从 0 涨上来」的变化都被读成「无变化」
+            # （实测存量 64,729/547,341 格 = 11.8%）；②交换基线后同一对 run 判定会翻面
+            # （实测 117,330/547,341 格 = 21.4% 不满足反对称）。
+            cls = classify_delta(spec, base_v, curr_v, rel_tol=rel_tol, abs_tol_pp=abs_tol_pp)
+            item["delta"] = cls["delta"]
+            item["rel_delta"] = cls["rel_delta"]
+            item["verdict"] = cls["verdict"]
 
-            # 容差带判断
-            is_pp = spec.get("is_pp", False)
-            in_band = False
-            if is_pp:
-                in_band = abs(delta) <= abs_tol_pp
-            else:
-                in_band = abs(rel_delta) <= rel_tol
-
-            if in_band:
-                verdict = "[=]"
-            else:
-                higher_good = spec["higher_is_better"]
-                is_good = (delta > 0) if higher_good else (delta < 0)
-                verdict = "[+]" if is_good else "[-]"
-                if spec["det"]:
-                    if is_good:
-                        improved_count += 1
-                    else:
-                        regressed_count += 1
-
-            item["verdict"] = verdict
+            if cls["in_band"] is False and spec["det"]:
+                if cls["verdict"] == "[+]":
+                    improved_count += 1
+                else:
+                    regressed_count += 1
 
         if spec["det"]:
             det_items.append(item)

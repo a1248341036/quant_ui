@@ -9,9 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from alphaagent.factor.mining.bench.compare import (
+    _DEFAULT_ABS_TOL_PP,
+    _DEFAULT_REL_TOL,
     EVAL_SCOPED_METRICS,
     METRIC_SPECS,
     _extract_metric,
+    classify_delta,
     config_group_key,
     run_eval_mother,
     same_config,
@@ -111,8 +114,9 @@ def get_metric_trend(
 
     # 计算同配置段内的 Δ 上一 run
     prev_val_by_cfg: dict[str, float] = {}
+    # 兜底 spec 只给「量纲/方向」两个键（`classify_delta` 用 `.get` 读，缺键退到默认），
+    # 不再在这里单独算一份 `higher_good`——那是判定的第二份实现（缺陷 MT / §70.230）。
     spec = METRIC_SPECS.get(metric_key, {"label": metric_key, "higher_is_better": True, "is_pp": False})
-    higher_good = spec.get("higher_is_better", True)
 
     results = []
     for r in run_records:
@@ -123,14 +127,18 @@ def get_metric_trend(
         prev_v = prev_val_by_cfg.get(cfg)
 
         delta = None
+        rel_delta = None
         verdict = "-"
         if curr_v is not None and prev_v is not None:
-            delta = round(curr_v - prev_v, 4)
-            if abs(delta) < 1e-4:
-                verdict = "[=]"
-            else:
-                is_good = (delta > 0) if higher_good else (delta < 0)
-                verdict = "[+]" if is_good else "[-]"
+            # Δ 的判定**委托** `compare.classify_delta`（缺陷 MT / §70.230）：修前这里是
+            # `delta = round(curr_v - prev_v, 4)` 再判 `abs(delta) < 1e-4` —— 四舍五入到
+            # 4 位之后 |Δ| 只能是 0 或 ≥1e-4，**那个容差带一次也没生效过**；同时它是
+            # 「这条读数算不算变了」的第二份实现（纪律 239），与对比表的对称相对带
+            # 10% 给出相反答案（实测 `effective_novelty_rate` 174 个相邻Δ里 92 个）。
+            cls = classify_delta(spec, prev_v, curr_v)
+            delta = cls["delta"]
+            rel_delta = cls["rel_delta"]
+            verdict = cls["verdict"]
 
         if curr_v is not None:
             prev_val_by_cfg[cfg] = curr_v
@@ -138,6 +146,7 @@ def get_metric_trend(
         results.append({
             **r,
             "delta": delta,
+            "rel_delta": rel_delta,
             "verdict": verdict,
             "is_segment_start": (prev_v is None),
         })
@@ -189,6 +198,20 @@ def format_trend_table(metric_key: str, trend_items: list[dict[str, Any]]) -> st
             f"  注: {not_measured} 行的母体为空（该 run 一次评估都没发生），"
             "其落盘值是写侧造出来的假零/假一，读侧已置为「未测」且不参与 Δ。"
         )
+
+    # 判定列的含义必须印出来（缺陷 MT / §70.230）：`[=]` 是「落在容差带内」而不是
+    # 「数值一模一样」，Δ 列照样给出原始差值。带子与对比表同源，两张表不会互相矛盾。
+    is_pp = bool(spec.get("is_pp", False))
+    band = (
+        f"绝对 {_DEFAULT_ABS_TOL_PP:g} 个百分点（该量是百分点口径）"
+        if is_pp
+        else f"对称相对 {_DEFAULT_REL_TOL:.0%}（分母 max(|上一条|,|本条|)）"
+    )
+    lines.append("  " + "-" * 78)
+    lines.append(
+        f"  注: 判定列与对比表用同一把尺——容差带 {band}；带内印 `[=]`（≠ 数值相同，原始 Δ 见左列），"
+        "带外按方向印 `[+]`/`[-]`。"
+    )
 
     lines.append("=" * 82)
     return "\n".join(lines)
