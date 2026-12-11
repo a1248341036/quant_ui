@@ -36175,3 +36175,137 @@ return valid.reduce((a, b) => (b.blended > a.blended ? b : a))
 分母的极值；要判「口径到没到前端」，看的是那几个键**有没有被读**（本条是纪律 350 的加强：
 350 要求组件只搬运，355 要求搬运时把口径键一起搬运）。
 
+## §70.272 「多样性增益」拿 20 日标签的单因子 IC 去减 5 日标签的组合 IC（缺陷 OG，2026-12-12 已修）
+
+§70.271 四、顺带把 `MlPanel.vue` 的 `bestSingleIc` / `diversificationGain`（「组合 OOS IC
+vs 最强单因子」那一格）记成「对手该取 max 还是中位，属于要另做决定的口径题」。一量就发现
+记错了方向：**这不是 max-vs-中位的选择题，那个 max 跨的是不同的 label 节拍**——节拍不对齐
+时取中位、取均值、取任何一个都在拿两把尺子相减。
+
+一、量级
+--------
+
+**(a) 两个读数的节拍不一样。** `--split-models` 下 `decay_table(...)` 是**逐频段**调用的
+（`alphaagent/factor/stacking/dataset.py`，调用点 `train_ml_composite.py` 的
+`horizon_days=gr.label_days`），每一行的 `ic_oos` 是该因子在**它自己那个 label 节拍**上的
+样本外 IC，并在调用处被打上 `row["frequency"] = key`（`1d` / `5d` / `20d`）。而
+`oos_ic_blended.ic_mean` 是融合之后**统一节拍**的读数（`forward_return_label(panel,
+args.label_days)`）。修前组件写的是：
+
+```js
+bestSingleIc() {
+  const ics = rows.map(r => r.ic_oos).filter(v => Number.isFinite(Number(v)))
+  return ics.length ? Math.max(...ics.map(Number)) : null     // ← 整张表，不看 frequency
+}
+diversificationGain() { return this.blendedIc - this.bestSingleIc }
+```
+
+于是「组合 5 日 IC 比最强单因子多赚多少」里，被减数是 5 日、减数可能是一个 20 日读数。
+一张 20 日标签的 IC 与一张 5 日标签的 IC 本来就不是一个量纲上的数：节拍越长截面 IC 越容易
+高（重叠期更长、噪声被平均掉更多），所以这个错误的方向是**稳定的**——增益被系统性地多减。
+
+**(b) 真实语料（97 份 `artifacts/alphaagent/stacking/*/report.json`、95 份带 `decay_table`、
+3435 行）**：
+
+- `frequency` 键的分布：**无键 2048 行 / `1d` 210 / `5d` 267 / `20d` 910**；
+  带该键的 report **21/95**，不带键的 **74/95**（非 `--split-models` 的 run），
+  **0 份**把「无键」与某个具体频段混在同一张表里 ⇒ 过滤规则可以只看键在不在 + 值等不等。
+- **21 份混节拍表里，16 份的 argmax 落在非本 run 的 label 节拍上，全部落在 `20d`**
+  （16 份的 label_days 都是 5）；差距 **+0.0255 ~ +0.0522**。逐份：`split_models_ops_20261030_162908`
+  20d **+0.1230** vs 5d **+0.0708**（+0.0522）、`split_models_blind_20261030` +0.1150 vs +0.0640
+  （+0.0509）、`20261206_172139` / `ab_freq_A_daily` / `ab_freq_B_weekly` / `ab_name_C_cap1m`
+  +0.1125 vs +0.0709（+0.0416）、`20261123_015308` +0.1131 vs +0.0754（+0.0377）。
+  另 5 份混节拍表的 argmax 恰好就落在本 run 的 `5d` 档上 ⇒ 读数本来就对。
+- **改动量**：修后 **16/95 份的读数改变**（全部落在混节拍表里，且全部 ≥0.005），其中
+  **13/95 份由负翻正**；**74/95 份读数逐位不变**。
+- **结论方向不变，量级收回**：全语料 95 份的「多样性增益」负占比 **90.5% → 76.8%**、
+  中位 **−0.0136 → −0.0097**、极值不动（最小 −0.1765 / 最大 +0.0199）。
+  也就是说「组合打不过最强单因子」在多数 run 上仍然成立——修的是那 13 份被异节拍顶掉的，
+  不是把这个结论翻过来。
+- **(c) 母体从来没落过**：「最强单因子」是 N 个点估计里挑出来的最大，同节拍候选数在本语料
+  从 **8 到 51** 不等（整表行数 8 ~ 76），页面一个字都不说；该行能拿到几天（`n_oos_days`）
+  也不说——本语料 **0/3435 行**有该键（§70.261 之后才落的新键，95 份 report 全在那之前）
+  ⇒ 今天的「天数」只能印「未测」，这是诚实读数，不是我漏取。
+- **(d) 第三态被画成了「负增益」**：`diversificationGain >= 0 ? 'ic-pos' : 'ic-neg'` 对
+  `null` 恒为 `false` ⇒ 算不出时印一个**空白 + 红色**，读起来就是「增益为负」。
+  本语料两端读数齐全（`oos_ic_blended.ic_mean` 缺 0/95、无有限 `ic_oos` 的表 0/95）
+  ⇒ **潜伏但可达**，不得写成「印错了 N 次」。
+
+二、处置
+--------
+
+判据只在 `static/src/utils/format.js` 写一次：`diversityGainText(report)` +
+常量 `GAIN_CALIBER_RULE = 'same_horizon'`。
+
+1. **节拍对齐**：候选行按 `frequency` 过滤——表里带 `frequency` 键时只留
+   `frequency === \`${label_days}d\`` 的行（`label_days` 必须是整数，否则不猜）；表里一个
+   `frequency` 键都没有（非 split run）则全部行本来就同节拍，全部保留。三个 `caliber`
+   取值：`same_horizon` / `single_horizon` / `no_same_horizon`，另有 `unknown_horizon`
+   （有频段但 `label_days` 缺失）与 `no_reading`（整表没有有限 `ic_oos`）两个出口。
+2. **第三态**：`best` / `gain` 都可以是 `null`；`text` 走 `未测`，`warn=true`，
+   **不落成 0、也不标红**（模板的 `:class` 绑定加了 `diversityPick.gain !== null` 守卫）。
+   真 `0.0` 的 `ic_oos` 保留为候选（`numOrNull` 三态，纪律 307）。
+3. **母体与天数随读数下发**：`n_candidates`（同节拍候选数）、`n_dropped`（被排除的异节拍行
+   数）、`n_rows` / `n_usable`、`n_days`（该行 `n_oos_days`，缺 ⇒ `null`），
+   `note` 印成「；N 个同节拍 5d 候选中的最大者；该行天数未测；已排除 37 条异节拍读数
+   （20d×29/1d×8）」，`title` 写明口径名、母体、天数与「max over N 是带母体的读数」。
+4. **并列**按因子名升序 tie-break（纪律 346：`sort` 稳定 ≠ 可复现）。
+5. 组件只搬：新增 computed `diversityPick`，模板改读 `diversityPick.blended/best/gain/
+   text/note/title/warn`；**删掉** `bestSingleIc` / `diversificationGain`，以及删掉后已无
+   任何引用的 `blendedIc`（同族清理，避免下一个人再从这里自算一遍）。
+
+三、验证
+--------
+
+- 新增 `tests/test_mlpanel_diversity_gain.py`（**15 项**）：
+  - 节拍对齐 3 项：混节拍表里 `best` 必须是同节拍的最大（+0.0708，不是 20d 的 +0.1230）、
+    被排除的频段在 `note` 里点名、同一份 report 旧口径（跨节拍 max）为负而同节拍为正；
+    非 split run 全行参与且不告警；
+  - 三态与母体 7 项：无同节拍行 ⇒ `未测` + `no_same_horizon` / `label_days` 缺失 ⇒ 拒绝挑行 /
+    `None`+`nan`+`inf` 不进候选（`n_usable == 0`）/ 真 `0.0` 保留 / `oos_ic_blended` 缺失 ⇒
+    增益 `未测` 但仍给出 `best` / 并列按名 / `n_oos_days` 出现时 `note` 与 `title` 都印天数 /
+    空 report 与 `null` 都印空；
+  - 结构锁 2 项：组件里**不许再出现** `Math.max(...ics` / `bestSingleIc()` /
+    `diversificationGain()`，必须 import `diversityGainText` 且 `:class` 带
+    `diversityPick.gain !== null`；helper 与常量只许在 `format.js` 里定义；
+  - 真语料不变式 1 项：95 份逐份跑 helper，**不带 `frequency` 的表必须 `caliber ==
+    'single_horizon'` 且 `n_dropped == 0`**（74 份）、改动数 `>= 15` 且 `<= 混节拍份数`、
+    符号翻正 `>= 10`。
+- `node` 侧逐位对账（测试里真跑 `node --input-type=module` 导入 `format.js`）；
+  payload 走临时文件——真实 report 的 JSON 塞进 `-e` 会撞 Windows 命令行长度上限
+  （`WinError 206 文件名或扩展名太长`），这是本轮踩到的第一个坑。
+- SFC 编译校验：`@vue/compiler-sfc` 解析 `MlPanel.vue`（模板 0 error）+ 把 script 块抽出来
+  过 `node --check`（本轮改了两处 inline 表达式，必须验）。
+- 相关组（`test_mlpanel_read_side` 16 / `test_decay_retention_display` 9 /
+  `test_subset_curve_summary` 32 / `test_stacking_decay_table` 11）**合计 83 项全绿**。
+- 复现：`testtmp/probe_og_best_single_ic.py`（跨节拍 argmax 与差距）、
+  `testtmp/probe_og_population.py`（是否混排 `None` + 母体分布）。
+
+四、顺带否证与未动
+------------------
+
+- **订正 §70.271 四、那条顺带记录**：那里写「这里的口径问题是『对手该取 max 还是中位』」，
+  实测表明 max 本身没有问题——「最强单因子」这句话就该取最大，取中位会变成另一句话
+  （「典型单因子」）。真正的病是**取最大的那个池子装了两个节拍**。处置因此是收窄池子，
+  不是换统计量（这是纪律 352 在展示层的第一次命中：两个口径的读数不许同表，哪怕只差一次
+  `Math.max`）。
+- **不是「印错了 N 次」**：读侧展示缺陷，引擎 / 训练 / 净值链一行未动 ⇒ §70.53 四窗基线
+  不用重跑；存量 95 份 report 与历史页面**不回填**（打开新页面即生效）。
+- **`warn` 的语义**：`n_dropped > 0` 就告警，不是「算错了」而是「这一格的读数与修前不同」
+  ——页面必须让人看见口径变了（同族纪律 355 的告警位思路）。
+- **未动**：`fmtNum` / `icClass` / `num2` / `pct` 只把 `NaN` 当缺值（`Number.isNaN(Number(v))`），
+  `Infinity` 会原样印出 `Infinity`。今天不可达（report 里非有限读数 0 处），记在这里免得重查；
+  `schemeRows` 表、`contribution` 榜（§70.268 已修）不动。
+
+五、纪律
+--------
+
+**356**：相减的两个数必须来自**同一个节拍 / 同一层聚合**——报告里凡是「A 比 B 多多少」的
+一格，先答「A 和 B 是不是同一把尺子量出来的」。`--split-models` 这类「按频段各自成表」的
+结构会让同一张表里混着不同 label 节拍，而汇总键只认一个节拍；这类跨口径比较**先过滤、
+再取极值**，不能靠改统计量（中位/均值）掩盖（同族 306/309/343/352）。
+**357**：凡是「挑出最好的那个」的读数，页面上必须同时给出**候选母体**与**每个候选的样本量**
+——`max` 的期望随候选数上升，「最佳 0.0708」在 8 个候选里和在 51 个候选里含义不同；
+样本量缺失要印「未测」，不许当 0 或省略（本条是纪律 351 的读侧落地：351 管计算，
+357 管展示）。
+

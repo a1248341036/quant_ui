@@ -251,14 +251,40 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **312 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **313 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（36.2k 行，§1–§70.271）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（36.3k 行，§1–§70.272）。
   **读之前先看索引**，别从第一行读。
+- **「多样性增益」拿 20 日标签的单因子 IC 去减 5 日标签的组合 IC（§70.272，缺陷 OG，2026-12-12 已修）**：
+  `MlPanel.vue` 那颗 `bestSingleIc()` 在**整张 `decay_table`** 上取 `Math.max(...ic_oos)`，再减
+  `oos_ic_blended.ic_mean`。而 `--split-models` 下每行的 `ic_oos` 是按**它自己那个频段的 label
+  节拍**算的（`decay_table(..., horizon_days=gr.label_days)`，调用处打 `row["frequency"]`），
+  `oos_ic_blended` 却是融合后**统一节拍** ⇒ 拿 20 日标签的单因子 IC 去减 5 日标签的组合 IC。
+  真实语料（97 份 report / 95 份带衰减表 / 3435 行，`frequency` 分布 `None` 2048 / `1d` 210 /
+  `5d` 267 / `20d` 910，**0 份**把无键与具体频段混排）：**21/95 份是混节拍表**，其中 **16/95 份**
+  的 argmax 落在非本 run 节拍（全是 `20d`），差距 **+0.0255 ~ +0.0522**
+  （`split_models_ops_20261030_162908`：20d +0.1230 vs 5d +0.0708）。修后 **16/95 读数改变、
+  **13/95 由负翻正**，全语料负占比 **90.5% → 76.8%**、中位 −0.0136 → −0.0097
+  （「组合打不过最强单因子」多数仍成立，收回的是那 13 份被异节拍顶掉的）；**74/95 份无
+  `frequency` 键（非 split run）读数逐位不变**。第二病：`max` 的候选母体（本语料 8~51 个）与
+  该行 OOS 天数（`n_oos_days` 本语料 **0/3435 行**有，§70.261 之后才落）一个都不印；
+  第三病：`gain >= 0 ? 'ic-pos' : 'ic-neg'` 对 `null` 恒 `false` ⇒ 算不出时印**空白 + 红**。
+  **处置**：判据只在 `format.js::diversityGainText` + `GAIN_CALIBER_RULE='same_horizon'` 写一次
+  （按 `frequency` 对齐 `label_days`；缺读数不进候选但计入母体；并列按名 tie-break；随读数下发
+  `n_candidates`/`n_days`/`n_dropped`/`caliber`/`note`/`title`；算不出走 `未测` 且**不标红**），
+  组件只搬 `diversityPick`，删掉 `bestSingleIc`/`diversificationGain`/已无引用的 `blendedIc`。
+  **订正 §70.271 四、那条顺带记录**：那里猜「这是 max-vs-中位的口径题」，实测表明 max 没错
+  ——错的是**取最大的池子装了两个节拍**，处置是收窄池子而不是换统计量。只动读侧 ⇒ §70.53 四窗
+  基线不用重跑、存量不回填。回归 `tests/test_mlpanel_diversity_gain.py`（**15 项**，真跑 node
+  对账 + 结构锁「不许再出现 `Math.max(...ics` / `bestSingleIc()` / `diversificationGain()`」+
+  真语料不变式「无 `frequency` 的表必须 `single_horizon` 且 `n_dropped==0`」），相关组 **83 项**
+  全绿；复现 `testtmp/probe_og_best_single_ic.py`、`probe_og_population.py`。
+  **纪律 356**：相减的两个数必须同节拍/同层聚合——「A 比 B 多多少」先答两边是不是一把尺子；
+  **纪律 357**：凡「挑出最好的那个」的读数，页面必须同屏给候选母体与每个候选的样本量。
 - **「衰减对照 Top20」按 |IC| 挑、曲线峰值把后端口径丢掉（§70.271，缺陷 OF，2026-12-12 已修）**：
   `MlPanel.vue` 两处读侧自算，同一病根——**挑极值时既不看符号也不看母体**。
   ①`decayRows` 按 `Math.abs(b.ic_oos || 0)` 降序取前 20（纪律 302/307）⇒ 方向反掉的因子被当
