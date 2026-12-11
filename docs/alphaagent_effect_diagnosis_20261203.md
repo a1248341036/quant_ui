@@ -33118,3 +33118,65 @@ O(n × 组数)，在 582 万行 × 5,304 组上是分钟级；一律 `factorize`
 回归 `tests/test_stacking_sensitivity.py`（**20 项**）+
 `tests/test_ml_sensitivity_grid.py`（**6 项**：两种 parquet 落盘形状、`band` 覆盖时机、
 单臂失败留名且拦住整表、`ruler_source`/`ruler_extra` 透传、表与 PBO 的 M 一致）。
+
+## §70.242 缺陷 NF：墙钟「没测到」被读成「耗时 0 分钟」
+
+### 一、原状
+
+§70.222（缺陷 ML）只把 `summary` 块的四个「率」改成 `None`，墙钟这条路一个字没动：写侧
+`run_metrics` 与 `bench/extended_metrics` 都给它 `0.0` 兜底，读侧再接力把缺值变回零。
+
+三条写侧、三条读侧，一共六处，全部把「没测到」写成「测到了且为零」：
+
+| 位置 | 修前写法 | 后果 |
+|---|---|---|
+| `run_metrics.py` 墙钟段 | `... if len(good) >= 2 else 0.0` | 带 `ts` 的事件不足 2 条 ⇒ 落盘 0.0 |
+| `extended_metrics.py` 时间元 | `wall_min = 0.0` + `if len(good_ts) >= 2` | **`time_meta.wall_minutes` 的唯一上游**，同样落 0.0 |
+| `run_metrics.py` 派生量 | `round(m["wall_minutes"] / delivered, 1)` | 上一步若给 `None` 则 `None / n` 直接抛 |
+| `bench/ledger.py` | `c_meta.get("wall_minutes") or 0.0` | 读侧把 `None` 变回 0.0，写进 `ledger.csv` |
+| `bench/ledger.py` | `sm.get("total_tokens", 0)` | 缺键时写 0（今天 0 命中，属预防性对齐） |
+| `bench/trend.py` | `t_meta.get("wall_minutes") or 0.0`；`f"{r['wall_minutes']:.0f}m"` | 缺值印「0m」；真给 `None` 则 TypeError |
+
+两个跨 run 汇总消费者（`scripts/alphaagent_metrics.py`、`backend/routers/alphaagent.py`）
+各有一份**逐字相同**的 `sum(m["wall_minutes"] for m in rows)`：写侧一旦改成 `None`，它们立刻崩。
+
+### 二、实测
+
+263 份真实 `scorecard.json`：`time_meta.wall_minutes` 恰为 `0.0` 的 **32 份（12.2%）**、
+正数 230 份、缺失 1 份；修后活算同批最近 60 个 run，`wall_minutes` 为 `None` 的 **7 个**、
+为 `0.0` 的 **0 个** —— 也就是说这 32 个零**全部**是「轨迹里带时间戳的事件不足 2 条」被
+印成零，本语料里**没有一条真零跨度**。旧写法的 `sum(...)` 混入一个 `None` 实测
+**立刻 `TypeError`**，所以写侧与读侧必须同批落地（纪律 264）。
+
+`summary.total_tokens` 的 83/263 为 `0`，抽 25 条活算**全部是真零**（`llm_calls == 0`，
+真没调过 LLM）⇒ 这一格**不是**假读数，本次只去掉 `.get(k, 0)` 兜底（今天 0 命中）；
+不得把这条算成「修好了假零」。
+
+### 三、处置
+
+- 写侧：`run_metrics` 与 `extended_metrics` 都改 `None`（事件不足 2 条）；**两个事件同 `ts`
+  （跨度真为 0）仍给 `0.0`** —— 「可测且为零」与「测不到」是两件事，不能一起抹掉。
+- 派生量：`minutes_per_delivered` 只在墙钟有读数且交付量 >0 时算，否则 `None`。
+- 读侧：`ledger` 原样透传（CSV 空单元格才是缺值）、`trend` 缺值印 `—`。
+- 跨 run 汇总：新增**唯一实现** `run_metrics.wall_totals(rows, delivered)`（总和、每个交付用时
+  的均值、`n_wall_measured` / `n_wall_unmeasured`），两份重复的内联实现删除并改为调用
+  （纪律 258）；均值只在**既有墙钟又有交付量**的行上取，分子分母同源。
+- 母体随读数走：面板/CLI 的汇总里多两个计数，从此「总时长 0 分钟」与「一个都没测到」分得开。
+
+### 四、纪律
+
+**纪律 286**：**「零」与「没测到」合用一条分母之后，修写侧必须同批清点读侧与派生量**——
+`else 0.0` / `or 0.0` / `get(k, 0)` / `None / n` / `f"{None:.0f}"` 是同一族的五个出口，
+只改一处等于把假零挪个位置（纪律 248/264 的第三次命中）。
+
+**纪律 287**：**汇总函数必须按值判可测性，不许按真值判**——`sum(x for x in xs if x)` 会把
+真零一起丢掉，`sum(xs)` 会因一个 `None` 崩；三态容器的汇总只走 `is_measured` + 显式计数，
+并把「有几条没测到」随结果返回。
+
+### 五、回归
+
+`tests/test_wall_clock_unmeasured.py`（**16 项**：`is_measured` 的 bool/字符串边界、单事件
+⇒ `None`、同 `ts` 两事件 ⇒ `0.0`、`time_meta` 三态、`ledger` 空单元格、`trend` 印 `—`、
+`wall_totals` 求和/均值同源/全缺值、旧写法 `sum` 必抛的回归锁）。行为边界 2026-12-12：
+此前的「总时长 / 每个交付用时」读数不可与新读数同表，存量 32 份 0.0 不回填（轨迹里已无
+可反推的跨度）。只动报表层与写侧派生量，引擎/净值链未碰 ⇒ §70.53 四窗基线不用重跑。

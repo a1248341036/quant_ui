@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **285 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **286 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.1k 行，§1–§70.241）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.2k 行，§1–§70.242）。
   **读之前先看索引**，别从第一行读。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
@@ -326,6 +326,25 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 285**：**敏感性是形状指标不是择优指标**——三行必须与 PBO **同一矩阵**输出（校验 M 并抛）
   且随表印出「最好臂是 M 次取最大」，一张没有 PBO 的最好臂读数等于两份口径。
   回归 `tests/test_stacking_sensitivity.py`（**20 项**）+ `tests/test_ml_sensitivity_grid.py`（**6 项**）。
+- **墙钟「没测到」被读成「耗时 0 分钟」（§70.242，缺陷 NF）**：`wall_minutes` 是**三态**
+  （分钟数 / `None`=没测到），但写侧两处 `else 0.0`（`run_metrics`、`bench/extended_metrics`
+  的 `time_meta` —— 后者是 `ledger`/`trend` 的唯一上游）先把「带 `ts` 的事件不足 2 条」
+  写成 0.0，读侧 `ledger` 的 `or 0.0`、`trend` 的 `or 0.0` + `f"{None:.0f}m"` 再接力变成
+  「耗时 0 分钟」，两处跨 run 汇总各有一份逐字相同的 `sum(m["wall_minutes"] ...)`
+  （写侧一给 `None` 立刻 `TypeError`，实测）。**263 份 `scorecard.json` 里
+  `time_meta.wall_minutes` 恰为 `0.0` 的 32 份（12.2%）、正数 230、缺失 1；修后活算同批
+  最近 60 个 run：`None` 7 个、`0.0` 0 个** ⇒ 那 32 个零全是「没测到」，本语料无真零跨度。
+  **处置**：写侧改 `None`（**两个事件同 `ts` 仍给 0.0**——可测且为零 ≠ 测不到），
+  `minutes_per_delivered` 加读数守卫，读侧透传/印 `—`，跨 run 汇总抽成**唯一实现**
+  `run_metrics.wall_totals(rows, delivered)`（同时返回 `n_wall_measured`/`n_wall_unmeasured`，
+  均值只在既有墙钟又有交付量的行上取）。**不是缺陷**：`summary.total_tokens` 的 83/263 个 `0`
+  抽 25 条全部是真零（`llm_calls==0`），本次只去掉 `.get(k,0)` 兜底（0 命中），不得算成假零；
+  `near_miss_count` 的 `or 0` 也不动（键恒存在、0 是真计数）。行为边界 2026-12-12，
+  存量 32 份不回填；只动报表层 ⇒ §70.53 四窗基线不用重跑。**纪律 286**：零与没测到共用一条
+  分母后，修写侧必须同批清点读侧与派生量（`else 0.0`/`or 0.0`/`get(k,0)`/`None / n`/
+  `f"{None:.0f}"` 是同一族五个出口）；**纪律 287**：汇总函数按值判可测性，不许按真值判
+  （`sum(x for x in xs if x)` 会丢掉真零、`sum(xs)` 会因一个 `None` 崩），并把「几条没测到」
+  随结果返回。回归 `tests/test_wall_clock_unmeasured.py`（**16 项**）。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
   alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重（已落码）、
   敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以
