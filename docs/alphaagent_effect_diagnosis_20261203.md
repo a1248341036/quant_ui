@@ -32277,3 +32277,108 @@ for key, spec in METRIC_SPECS.items():
   藏在 core 的 IC 被读出、真缺时 `max_abs_ic`/`mean_abs_ic` 是 `None` 而非 0、
   混合样本的均值只除已测份数且母体正确、`saturation_turn` 不抛、负 IC 仍取绝对值）。
   相关 4 个文件共 **57 项**通过。
+
+## §70.234 前端指标卡的 Δ 判据是第三份实现，而且那条容差带一次也没生效过（缺陷 MX，2026-12-11 已修）
+
+### 一、病象（真语料）
+
+面板「指标总览」那一排卡片（`static/src/components/alphaagent/MetricsPanel.vue`）是绝大多数人
+真正看读数的地方，它自己算 Δ、自己判「变了没」、自己决定颜色。把它的
+`getMetricVal` / `getSpark` / `formatMetricVal` / `formatDelta` / `deltaClass` 逐字复刻，
+在 `metrics_overview` 的 **284 个 run** 上跑一遍：
+
+- **A. 「最新值」不是最新 run 的值**：24 个指标里有 **6 个**最新 run 缺测，卡片静默回退到更早有值的
+  run 并把它当「当前读数」——`cost_of_first_pass_k_tokens` 落后 **281 个 run**、`temporal_stability`
+  **140**、`saturation_turn` **27**、`claim_implementation_consistency` / `eval_latency_p50_s` /
+  `min_gap` 各 **26**。读者看到的是一个可能半年前的数，屏幕上没有任何痕迹。
+- **B. Δ 跨过缺测的 run，标签却写「较上一Run」**：**21/24** 个指标存在这种格（`saturation_turn`
+  跨 38~39 个 run、`min_gap` 跨 22~23 个），修后实测跨间隙的格共 **227** 个、涉及 20 个指标。
+  标签在**说谎**——它比的不是上一条 run。
+- **C. 量纲靠取值大小猜**：`formatMetricVal` / `formatDelta` / 折线图 `yAxis.formatter` **三处**
+  都写 `Math.abs(v) <= 1.0 ? v*100 : v`。「0~1 的率」和「0~100 的百分点」共用一个 `isPct`
+  ⇒ `stage_one_yield_pct` / `gate_survival_pct`（真值域 0~100）一旦真跑出数，0.4% 会被印成
+  **40%**；今天它们的值是 `0.0`（分母是 §70.221 修掉的假分母时代产物）所以看不出，而
+  `advisory_follow_rate` 有 **1** 个真值 `130%` 被原样印成 `130.0%`（这一格今天就在错）。
+- **D. 容差带是死的**（最贵的那个）：`getSpark` 先 `delta = Number((curr - base).toFixed(4))`，
+  再判 `Math.abs(delta) < 1e-4`。四舍五入到 4 位之后 `|Δ|` 只能是 `0` 或 `≥1e-4`
+  ⇒ **那条带结构上一次也没拦住任何东西**（与 §70.230 同一个陷阱，纪律 268）。
+  于是前端与权威判据（`bench.compare.classify_delta`，对称相对 10% / 1.5 个百分点）各算各的：
+  284 个 run 的相邻可比格里 **887 格**「前端印 `+`/`-` 并涂色、权威判在带内」，
+  分布在 `effective_novelty_rate` 151、`operator_entropy` 139、`prediction_coverage` 117、
+  `structure_variety` 106、`facet_entropy` 95、`advisory_follow_rate` 55 …（D2 方向 **0 格**）。
+- **E. 同一行重复调 5~6 次**：模板里 `getSpark(m.key).points` / `.lastPoint` / `.color` /
+  `.delta` / `.deltaClass` 各调一次，每次都要重扫 284 个 run ⇒ 单次渲染 **24 × 284 × 5~6** 次取值，
+  而它换来的还是一个错答案。
+
+### 二、根因
+
+1. **「这条读数算不算变了」有第三份实现，长在前端里**。§70.230（MT）把 `compare_scorecards`
+   与 `trend.get_metric_trend` 收敛到 `classify_delta` 时，清点口径是「grep 判定符号」——
+   而前端那份把判据写成内联的 `Math.abs(delta) < 1e-4`，同一个符号在 `.vue` 里，
+   包内 grep 一次也没碰它（纪律 241 的第二次命中：出口清点必须覆盖**渲染层**）。
+2. **判据建在显示精度上**。`toFixed(4)` 是显示用的，却被拿来判带（纪律 268）。
+3. **量纲没有声明，只有断言**。`isPct` 一个字段承诺两种值域，"是不是 0~1" 靠样本自己证明自己，
+   而越界样本（130%）恰好证明不了。
+4. **标签与实际比较基准脱钩**：`prev = pts[pts.length-2]` 拿的是「上一条有值的 run」，
+   标签写「上一Run」——两个不同的量共用一个词。
+
+### 三、处置
+
+只动前端读侧（`MetricsPanel.vue` + `alphaagent.css`），判据与常量**照抄 Python 权威**：
+
+1. **收敛成唯一判据**：新增 `classifyDelta(spec, baseV, currV)`，逐字镜像
+   `compare.classify_delta`——原始差 `deltaRaw`、对称分母 `max(|base|,|curr|)`、
+   `bandDenom > DELTA_REL_BAND_EPS (1e-9)` 才除、`delta/relDelta` 各自 `toFixed(4)`、
+   **判带读 `deltaRaw`/`relRaw`（不是四舍五入后的值）**、`isPp` 走 `|Δ| <= 1.5`、否则
+   `|rel| <= 0.10`、任一侧缺值 `verdict="-"`（判不了 ≠ 没变化，纪律 240）。三个常量
+   `DELTA_REL_TOL / DELTA_ABS_TOL_PP / DELTA_REL_BAND_EPS` 与 `bench/compare.py` 的
+   `_DEFAULT_REL_TOL / _DEFAULT_ABS_TOL_PP / _REL_BAND_EPS` 同值，注释里点名出处。
+   删掉 `getSpark`，改成 `buildSpark(spec)`（额外返回 `latestMissing` / `staleTitle` /
+   `verdict` / `deltaText` / `deltaCls` / `deltaTitle`）+ 一个 `sparkMap()` computed
+   一次算完 24 个指标，模板只查表。
+2. **量纲由 spec 声明**：`stage_one_yield_pct` / `gate_survival_pct` 从 `isPct` 改成 **`isPp`**，
+   `formatMetricVal` 的 `isPp` 分支印 `xx.xx%`（不乘 100）、`isPct` 分支乘 100、
+   折线图 `yAxis.formatter` 同一套；`isPp` 的 Δ 印 `pp`（纪律 242：两个百分点量相减仍是百分点）。
+3. **缺测必须可见**（纪律 218）：最新 run 没测到该指标时，数值旁挂 `◷`（`.metrics-stale-mark`
+   金色小字，`title` 写明「回退自 N 个 run 之前」），趋势详情里的「最新值」pill 同标。
+4. **标签说实话**：Δ 标签从「较上一Run」改成 **「Δ上一条有值Run」**，`title` 印判带
+   （`±1.5 个百分点` / `对称相对 10%（分母取 max(|上一|,|本|)）`）、判定含义、
+   **跨过了几个缺测 run**、以及「最新 run 未测到」的说明；折线图 tooltip 同样改成
+   `Δ上一有值run: … +（跨 N 轮）`，并**回溯到上一条非空值**再算（修前直接减相邻点）。
+5. 卡片行改成 `nowrap`，避免 `◷` 把数字挤成两行。
+
+### 四、读数变化
+
+- 判带分歧：**887 → 0 格**（D2 维持 0），前端与 `classify_delta` 在 284 个 run 上逐格一致。
+- 6 个指标的最新值改为带 `◷` 的显式回退（数值本身不变，但读者第一次知道它不是最新的）。
+- 227 格跨间隙 Δ 的标签由「上一Run」改成「上一条有值Run + 跨 N 轮」。
+- 百分点量按 `xx.xx%` 打印（当前语料全是 `0.00%`，`advisory_follow_rate` 的 130% 仍按率打印，不变）。
+- 渲染开销从「每行 5~6 次全量重扫」降到一次 `sparkMap`。
+- **未处置（记档）**：`min_gap` / `cost_*` 等 6 个键**不在 `METRIC_SPECS` 里**，前端给它们的
+  `isPct` 声明目前无人能复核——要定案得先让写侧给出量纲元数据（与 §70.218 缺陷 MH同族：
+  注册了的指标读不到、没注册的指标没人管）。
+
+只动前端渲染 ⇒ §70.62 四窗基线不用重跑。
+
+### 五、纪律
+
+- **纪律 272**：清点「同一个判定有几份实现」时，**渲染层（`.vue` / `.ts` / `.js`）与
+  `scripts/` 下的 CLI 同等计入**——内联在模板表达式里的判据 grep 包内库函数永远找不到。
+  本次是同一份判据的第三份实现，前两份在 §70.230 才刚收敛。
+- **纪律 273**：**标签必须写明它实际用的比较基准**。「上一 run」与「上一条有值 run」是两个
+  不同的量，共用一个词等于让读者自己发现；跨了缺测 run 必须把跨越数印出来。
+- **纪律 274**：**量纲由生产者声明，不许从取值反推**——`|v| <= 1 ⇒ 0~1 的率` 是断言不是判据：
+  它在值域边界必错（130% 的率被印成 130.0% 的百分比），而且错只在越界样本上显形，
+  正常样本全绿。凡一个字段要表达两种值域，就拆成两个字段（`isPct` / `isPp`），
+  并在读侧以「不知道就按声明打印」代替猜。
+
+### 六、复现与回归
+
+- 探针：`testtmp/mx1_probe_frontend_cards.py`（A/B/C 三项）、`testtmp/mx2_probe_frontend_bands.py`
+  （修前 D1/D2 = 887/0）、`testtmp/mx3_probe_postfix.py`（修后 D1/D2 = 0/0、◷ 6 条、跨隙 227 格）。
+- 回归：`tests/test_metrics_panel_delta_band.py`（**10 项**）——常量同值、`isPp` 声明到位、
+  `|v|<=1` 猜量纲与死带不许回来、单次 `sparkMap` 构建、缺测标记存在、
+  **以及「跨语言逐点对撞」**：把 `.vue` 里的 `classifyDelta` 抠出来在 node 里跑 19 组夹具
+  （含零基线、两侧同零尺度、`0 ↔ 1` 满幅、百分点带内/带外、单侧缺值），
+  逐格与 `compare.classify_delta` 比 `verdict` / `delta` / `rel_delta` / `in_band`（纪律 269：
+  两个出口必须给同一个答案，端到端用例锁住，不只是源码级防腐）。
