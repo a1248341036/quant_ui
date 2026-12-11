@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +21,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "artifacts" / "alphaagent" / "composite_factors.db"
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS composite_factors (
@@ -67,6 +71,76 @@ def _find_score_file(out_dir: Path) -> str | None:
         if p.is_file():
             return str(p)
     return None
+
+
+_INGEST_RULE = "signed_ic_mean"
+
+
+def _ic_mean(block: Any) -> float | None:
+    """取 ``oos_ic_blended.ic_mean``（OOS 混合池化 IC 均值）。
+
+    **取不到就返回 ``None``，不回落 0.0**：0.0 是一个合法的 IC 取值（模型毫无排序力），
+    回落成 0 会让「这次没算出 IC」与「IC 恰好为零」在入库判定里完全等价（§70.250 / 纪律 243）。
+    """
+    if not isinstance(block, dict):
+        return None
+    oos = block.get("oos_ic_blended")
+    if not isinstance(oos, dict):
+        return None
+    raw = oos.get("ic_mean")
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def compare_composite_quality(
+    new_metrics: Any, existing_metrics: Any
+) -> dict[str, Any]:
+    """判定「新 run 是否值得覆盖同指纹的已有条目」——三态比较，缺失 ≠ 零，且**带符号**。
+
+    为什么不用 ``abs(ic_mean)``（修前写法）
+        组合分数是给 long-only top-N 用的：``ic_mean < 0`` 意味着排序方向反了（多头买到最差的
+        那批）。修前 ``abs()`` 让一个 ``−0.1305`` 的反向 run 赢过所有正确方向的条目
+        （实测库里 17 条 ``ic_mean`` 最大只有 ``+0.0887``）⇒ **方向坏掉的模型反而最容易被
+        判定为「更好」并覆盖掉它能找到的第一条正确条目**。这里改为带符号直接比较。
+
+    三态语义
+        · ``new_ic is None`` ⇒ ``decision="unknown"``（**不许**当成「比现有差」，只在
+          ``auto_ingest`` 的自动路径上保守跳过，并把原因写成 ``ic_missing``）；
+        · ``existing_ic is None`` ⇒ ``decision="overwrite"``，``reason="existing_ic_missing"``
+          （新的是有读数的那个，旧的没有证据）；
+        · 两者都有 ⇒ 严格 ``new > existing`` 才覆盖，否则 ``skipped_reason="duplicate_inferior"``。
+
+    返回的 ``rule`` / ``decision`` / ``reason`` 三个键会随入库结果一起落库，供事后回答
+    「这条为什么被覆盖 / 为什么被跳过」。
+    """
+    new_ic = _ic_mean(new_metrics)
+    old_ic = _ic_mean(existing_metrics)
+    res: dict[str, Any] = {
+        "new_ic_mean": new_ic,
+        "existing_ic_mean": old_ic,
+        "rule": _INGEST_RULE,
+        "decision": "unknown",
+        "reason": "",
+    }
+    if new_ic is None:
+        res["reason"] = "new_ic_missing"
+        return res
+    if old_ic is None:
+        res["decision"] = "overwrite"
+        res["reason"] = "existing_ic_missing"
+        return res
+    if new_ic > old_ic:
+        res["decision"] = "overwrite"
+        res["reason"] = "new_ic_higher"
+    else:
+        res["decision"] = "skip"
+        res["reason"] = "duplicate_inferior"
+    return res
 
 
 from backend.report_io import read_report_json
@@ -194,16 +268,42 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
             (combo_fp,)
         ).fetchone()
 
-        new_ic = abs(float((report.get("oos_ic_blended") or {}).get("ic_mean") or 0.0))
-
         if existing:
             existing_id = existing["id"]
             existing_name = existing["name"]
             existing_metrics = json.loads(existing["metrics_json"] or "{}")
-            existing_ic = abs(float((existing_metrics.get("oos_ic_blended") or {}).get("ic_mean") or 0.0))
+            comparison = compare_composite_quality(report, existing_metrics)
+            # 判定结果随条目落库：事后能回答「这条为什么被覆盖 / 为什么被跳过」
+            metrics["ingest_comparison"] = comparison
 
-            if auto_ingest and new_ic <= existing_ic:
-                return {"ok": True, "id": existing_id, "name": existing_name, "skipped_reason": "duplicate_inferior"}
+            if comparison["decision"] == "unknown":
+                # 新 run 没算出 OOS IC ⇒ 无法判优劣。**自动路径**按保守口径不覆盖，
+                # 但**不许**把它写成「比现有差」（修前 `or 0.0` 就是这么写的）；
+                # 手工入库（auto_ingest=False）是显式动作，照旧覆盖，只把 comparison 落库。
+                logger.warning(
+                    "composite ingest: 新 run 的 oos_ic_blended.ic_mean 缺失"
+                    "（existing_ic_mean=%s），无法判优劣 ⇒ %s（原因 ic_missing，"
+                    "不是 duplicate_inferior）",
+                    comparison.get("existing_ic_mean"),
+                    "不覆盖" if auto_ingest else "按手工动作覆盖",
+                )
+                if auto_ingest:
+                    return {
+                        "ok": True,
+                        "id": existing_id,
+                        "name": existing_name,
+                        "skipped_reason": "ic_missing",
+                        "comparison": comparison,
+                    }
+
+            if auto_ingest and comparison["decision"] == "skip":
+                return {
+                    "ok": True,
+                    "id": existing_id,
+                    "name": existing_name,
+                    "skipped_reason": "duplicate_inferior",
+                    "comparison": comparison,
+                }
 
             # 更新覆盖已有条目
             con.execute(
@@ -227,9 +327,22 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
                     existing_id,
                 ),
             )
-            return {"ok": True, "id": existing_id, "name": entry_name, "updated": True}
+            return {
+                "ok": True,
+                "id": existing_id,
+                "name": entry_name,
+                "updated": True,
+                "comparison": comparison,
+            }
 
         # 新增条目
+        metrics["ingest_comparison"] = {
+            "new_ic_mean": _ic_mean(report),
+            "existing_ic_mean": None,
+            "rule": _INGEST_RULE,
+            "decision": "inserted",
+            "reason": "no_existing_entry",
+        }
         con.execute(
             """
             INSERT INTO composite_factors
