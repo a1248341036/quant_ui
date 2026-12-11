@@ -272,6 +272,159 @@ export function seriesMetrics(points) {
   return { total, annual, vol, sharpe, mdd, n_days: n };
 }
 
+/** 「衰减对照」图默认取几行（与组件标题里的 Top20 同一个数）。 */
+export const DECAY_TOP_N = 20;
+
+/**
+ * 「衰减对照 Top20」挑哪几行（缺陷 OF / §70.271）。
+ *
+ * 修前组件写 `rows.sort((a, b) => Math.abs(b.ic_oos || 0) - Math.abs(a.ic_oos || 0))`，
+ * 两个病：
+ *  1. **对量值取绝对值做排序**（纪律 302）：方向反掉的因子（OOS IC < 0）绝对值也可以很大，
+ *     于是「排序方向错了的因子」被当成「最强的因子」排到图的最上面，且图上没有任何区分。
+ *     真实语料（97 份 stacking report.json、95 份带衰减表、3435 行）：`ic_oos < 0` 的行
+ *     **268 行（7.80%）**，按 |IC| 取前 20 时有 **49/95 份**的图里混进负 IC 行（合计 130 行），
+ *     **3/95 份**直接被顶掉一个正 IC 行（`ml_update_blind_20261108_171954` 用 −0.08287 的
+ *     `b1c_mgnbuy_gate_lowto` 挤掉了本来在末位的 +0.07148）。
+ *  2. **`|| 0` 当真值回落**（纪律 307）：`null`/缺键/`NaN` 全部变成 0 参与排序，
+ *     「没测到」与「测到就是 0」同形；本语料 3435 行读数齐全，这一条是潜伏项。
+ *
+ * 本函数是唯一实现：按**带符号** `ic_oos` 降序取前 `topN` 行，缺读数不参与排序但计入母体，
+ * `ic_oos < 0` 的行**单列**（`negative_rows`，越负越靠前），并列按因子名 tie-break
+ * （纪律 346：`sort` 稳定 ≠ 可复现）。
+ */
+export function pickDecayRows(rows, topN = DECAY_TOP_N) {
+  const list = Array.isArray(rows) ? rows : [];
+  const positive = [];
+  const negative = [];
+  let missing = 0;
+  for (const r of list) {
+    const v = numOrNull(r && r.ic_oos);
+    if (v === null) { missing += 1; continue; }
+    (v < 0 ? negative : positive).push({ row: r, v });
+  }
+  const byName = (a, b) => String((a.row && a.row.name) || '')
+    .localeCompare(String((b.row && b.row.name) || ''), 'zh-Hans-CN');
+  positive.sort((a, b) => (b.v - a.v) || byName(a, b));
+  negative.sort((a, b) => (a.v - b.v) || byName(a, b));
+  const n = Math.max(0, Math.floor(Number(topN)) || 0);
+  const top = positive.slice(0, n).map(x => x.row);
+  const negatives = negative.map(x => x.row);
+  const nUsable = positive.length + negative.length;
+  const parts = [];
+  if (!list.length) {
+    parts.push('衰减表为空');
+  } else {
+    parts.push(`共 ${list.length} 个因子：按带符号 OOS IC 取前 ${Math.min(n, positive.length)}`);
+    if (negatives.length) {
+      parts.push(`另有 ${negatives.length} 个方向为负（OOS IC < 0），已单列标红、不参与 Top 排名`);
+    }
+    if (missing) parts.push(`${missing} 个没有 OOS IC 读数（未测，不当 0 排序）`);
+  }
+  const title = [
+    `按 ic_oos 带符号降序取前 ${n} 行（缺陷 OF：修前按 |ic_oos| 排序，`
+      + '方向反掉的因子会被当成最强的排到最前）',
+    `母体：${list.length} 个因子 / 有读数 ${nUsable} / 未测 ${missing} / 方向为负 ${negatives.length}`,
+  ];
+  if (negatives.length) {
+    title.push('方向为负：' + negatives.map(r => r && r.name).filter(Boolean).join('、'));
+  }
+  return {
+    rows: top,
+    negative_rows: negatives,
+    n_total: list.length,
+    n_usable: nUsable,
+    n_positive: positive.length,
+    n_negative: negatives.length,
+    n_missing: missing,
+    top_n: n,
+    caliber: list.length ? 'signed_ic_oos' : 'empty',
+    note: parts.join('；'),
+    title: title.join('；'),
+  };
+}
+
+/**
+ * 「累积子集曲线的 IC 峰值」那句话（缺陷 OF / §70.271）。
+ *
+ * 修前组件自己 `valid.reduce((a, b) => (b.blended > a.blended ? b : a))` 取最大，两个病：
+ *  1. **丢掉后端刚算好的口径**（§70.270 的 `subset_curve_summary`）：`best_z`、`best_n_days`、
+ *     `inference="none_unpaired"`、`flags`、`delta_best_vs_full` 一个都不印 ⇒ 页面上的
+ *     「IC 峰值 k=11：0.04857」既没有样本天数也没有分辨力，读者无法判断它是信号还是
+ *     12 个点估计里的最大值。
+ *  2. **`!= null` 放过 NaN**（JS 里 `NaN != null` 为真）：`blended` 若是 `NaN`，
+ *     `b.blended > a.blended` 恒 `false` ⇒ reduce 恒返回首元素 ⇒ 页面印
+ *     `k=NaN：blended NaN`。
+ *
+ * 三态：有后端口径 ⇒ 用后端；只有曲线（早于 §70.270 的 run）⇒ 前端自算但**带星号 +
+ * 可见告警 + 标题写明口径不同**；曲线里一个有限 `blended` 都没有 ⇒ 「未测」。
+ */
+export function subsetPeakText(report) {
+  const rep = report || {};
+  const curve = Array.isArray(rep.subset_curve) ? rep.subset_curve : [];
+  const summary = rep.subset_curve_summary;
+  const fmtIc = v => (v === null ? '未测' : v.toFixed(5));
+  if (summary && typeof summary === 'object') {
+    const bestK = numOrNull(summary.best_k);
+    const bestIc = numOrNull(summary.best_ic);
+    const nDays = numOrNull(summary.best_n_days);
+    const z = numOrNull(summary.best_z);
+    const fullIc = numOrNull(summary.full_ic);
+    const delta = numOrNull(summary.delta_best_vs_full);
+    const flags = Array.isArray(summary.flags) ? summary.flags : [];
+    if (bestK === null || bestIc === null) {
+      return {
+        text: 'IC 峰值未测',
+        title: `后端读数：caliber=${summary.caliber ?? '未知'}`
+          + (flags.length ? `；flags=${flags.join(',')}` : '')
+          + '；这一轮没有任何 k 拿到 IC 读数。',
+        warn: false,
+      };
+    }
+    const unpaired = summary.inference === 'none_unpaired';
+    const weak = z === null || flags.includes('best_z_below_2');
+    const bits = [];
+    bits.push(`k=${bestK}：${bestIc.toFixed(5)}`);
+    bits.push(nDays === null ? '天数未测' : `${nDays} 天`);
+    bits.push(z === null ? 'z 未测' : `z=${z.toFixed(2)}`);
+    const title = [
+      `后端口径 caliber=${summary.caliber ?? '未知'}`
+        + (summary.blend_rule ? `（融合规则 ${summary.blend_rule}）` : ''),
+      `全量 k=${summary.full_k ?? '—'}：${fmtIc(fullIc)}`
+        + (delta === null ? '' : `，峰值 − 全量 = ${delta >= 0 ? '+' : ''}${delta.toFixed(5)}`),
+      unpaired
+        ? '未配对检验（inference=none_unpaired）：只能记录，不得据此删因子'
+        : '已带配对检验',
+      flags.length ? `flags=${flags.join(',')}` : '',
+    ].filter(Boolean);
+    return {
+      text: bits.join(' · ') + (unpaired || weak ? '*' : ''),
+      title: title.join('；'),
+      warn: unpaired || weak,
+    };
+  }
+  // ── 回落：早于 §70.270 的 run，只有曲线 ──
+  const cand = curve
+    .map(r => ({ k: numOrNull(r && r.k), ic: numOrNull(r && r.blended) }))
+    .filter(x => x.ic !== null);
+  if (!cand.length) {
+    return {
+      text: curve.length ? 'IC 峰值未测（曲线没有 IC 读数）' : '',
+      title: curve.length ? '曲线每一行的 blended 都不是有限数（未测 ≠ 0）' : '',
+      warn: false,
+    };
+  }
+  cand.sort((a, b) => (b.ic - a.ic) || ((a.k ?? 0) - (b.k ?? 0)));
+  const best = cand[0];
+  return {
+    text: `k=${best.k ?? '—'}：${best.ic.toFixed(5)}*`,
+    title: '此 run 早于 §70.270：没有后端口径读数，峰值由前端按 blended 最大值自算'
+      + '（跨模型等权 nanmean 融合），与报告 headline（--blend-weight / 分数平滑）不是同一口径，'
+      + '且没有天数与 z；只能记录，不得据此删因子。',
+    warn: true,
+  };
+}
+
 export function sortCompare(x, y, dir) {
   const nx = numOrNull(x), ny = numOrNull(y);
   if (nx !== null && ny !== null) return (nx - ny) * dir;

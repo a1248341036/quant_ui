@@ -434,7 +434,9 @@
           <div v-if="(activeReport.subset_curve || []).length" class="mlv-block">
             <div class="mlv-block-head">
               <h5>累积子集曲线（子集规模 vs OOS IC）</h5>
-              <span v-if="bestSubset" class="mlv-sub">IC 峰值 k={{ bestSubset.k }}：blended {{ fmtNum(bestSubset.blended) }}</span>
+              <span v-if="subsetPeak.text" class="mlv-sub" :class="{ 'mlv-warn': subsetPeak.warn }" :title="subsetPeak.title">
+                IC 峰值 {{ subsetPeak.text }}
+              </span>
             </div>
             <div id="ml-subset-curve" class="metrics-chart" style="height: 240px"></div>
           </div>
@@ -462,9 +464,12 @@
           </div>
 
           <!-- 衰减对照表 -->
-          <div v-if="decayRows.length" class="mlv-block">
-            <div class="mlv-block-head"><h5>衰减对照（挖掘期 IC vs OOS IC，Top20）</h5></div>
-            <div id="ml-decay-chart" class="metrics-chart" :style="{ height: Math.max(160, decayRows.length * 26 + 50) + 'px' }"></div>
+          <div v-if="decayChartRows.length" class="mlv-block">
+            <div class="mlv-block-head">
+              <h5>衰减对照（挖掘期 IC vs OOS IC，Top20）</h5>
+              <span class="mlv-sub" :title="decayPick.title">{{ decayPick.note }}</span>
+            </div>
+            <div id="ml-decay-chart" class="metrics-chart" :style="{ height: Math.max(160, decayChartRows.length * 26 + 50) + 'px' }"></div>
           </div>
         </template>
         <div v-else class="normal-mode-empty">
@@ -619,6 +624,9 @@
 <script>
 import { api } from '../../utils/api.js'
 import { chart } from '../../utils/charts.js'
+// 读侧口径唯一实现（缺陷 OF / §70.271）：衰减 Top20 的挑行与曲线峰值的口径判据
+// 都写在 format.js，组件只搬，不再自己 abs()/reduce() 重算。
+import { numOrNull, pickDecayRows, subsetPeakText } from '../../utils/format.js'
 
 const AXIS_LABEL = { color: '#8494b5', fontSize: 10 }
 const SEG_LABELS = [
@@ -742,18 +750,28 @@ export default {
     contribKinds() {
       return Object.keys(this.activeReport?.feature_contribution || {})
     },
-    bestSubset() {
-      const curve = this.activeReport?.subset_curve || []
-      const valid = curve.filter(r => r.blended != null)
-      if (!valid.length) return null
-      return valid.reduce((a, b) => (b.blended > a.blended ? b : a))
+    // 曲线峰值这句话（缺陷 OF）：口径判据在 format.js::subsetPeakText，
+    // 组件不再自己 reduce 取 max（NaN 会顺着 reduce 一路传到底）。
+    subsetPeak() {
+      return subsetPeakText(this.activeReport)
     },
     schemeRows() {
       return this.activeReport?.scheme_compare?.schemes || []
     },
+    // 衰减对照的挑行（缺陷 OF）：唯一实现在 format.js::pickDecayRows ——
+    // 按带符号 ic_oos 降序，方向为负的行单列，缺读数不进排序但计入母体。
+    decayPick() {
+      return pickDecayRows(this.activeReport?.decay_table || [])
+    },
     decayRows() {
-      const rows = this.activeReport?.decay_table || []
-      return rows.slice().sort((a, b) => Math.abs(b.ic_oos || 0) - Math.abs(a.ic_oos || 0)).slice(0, 20)
+      return this.decayPick.rows
+    },
+    // 方向为负的行单列：不参与 Top20 排名，但必须仍然可见（它们是「排序反了」的信号）。
+    decayNegativeRows() {
+      return this.decayPick.negative_rows
+    },
+    decayChartRows() {
+      return [...this.decayRows, ...this.decayNegativeRows]
     },
     blendedIc() {
       return this.activeReport?.oos_ic_blended?.ic_mean ?? null
@@ -1164,14 +1182,21 @@ export default {
         xAxis: { type: 'category', data: curve.map(r => 'k=' + r.k), axisLabel: { ...AXIS_LABEL } },
         yAxis: { type: 'value', axisLabel: { ...AXIS_LABEL }, scale: true },
         series: [{
-          name: 'Blended IC', type: 'line', data: curve.map(r => r.blended), showSymbol: true, lineStyle: { width: 2.5 }, itemStyle: { color: '#4f8cff' },
+          // 缺读数必须留空点，不能由 echarts 把 null 当 0 拉下来（缺陷 OF 同族）
+          name: 'Blended IC', type: 'line', data: curve.map(r => numOrNull(r.blended)), showSymbol: true, lineStyle: { width: 2.5 }, itemStyle: { color: '#4f8cff' },
         }],
       }, true)
     },
     renderDecay() {
-      const rows = this.decayRows
+      const rows = this.decayChartRows
       if (!rows.length) return
       const sorted = [...rows].reverse()
+      // 方向为负的行（OOS IC < 0）用红色标出：修前它们被 |IC| 排序混进 Top20，
+      // 与「最强的因子」同形（缺陷 OF / §70.271）。
+      const oosColor = (r) => {
+        const v = numOrNull(r.ic_oos)
+        return v !== null && v < 0 ? '#e2705a' : '#4fc3a1'
+      }
       const c = chart('ml-decay-chart')
       if (!c) return
       c.setOption({
@@ -1180,8 +1205,13 @@ export default {
         xAxis: { type: 'value', axisLabel: { ...AXIS_LABEL } },
         yAxis: { type: 'category', data: sorted.map(r => r.name), axisLabel: { ...AXIS_LABEL, width: 180, overflow: 'truncate' } },
         series: [
-          { name: '挖掘 IC', type: 'bar', data: sorted.map(r => r.ic_mining), barMaxWidth: 8, itemStyle: { color: '#5aa2e8' } },
-          { name: 'OOS IC', type: 'bar', data: sorted.map(r => r.ic_oos), barMaxWidth: 8, itemStyle: { color: '#4fc3a1' } },
+          { name: '挖掘 IC', type: 'bar', data: sorted.map(r => numOrNull(r.ic_mining)), barMaxWidth: 8, itemStyle: { color: '#5aa2e8' } },
+          {
+            name: 'OOS IC',
+            type: 'bar',
+            barMaxWidth: 8,
+            data: sorted.map(r => ({ value: numOrNull(r.ic_oos), itemStyle: { color: oosColor(r) } })),
+          },
         ],
       }, true)
     },
@@ -1200,6 +1230,8 @@ export default {
 
 <style scoped>
 .ml-agent-shell { height: 100%; min-height: 600px; }
+/* 「口径不完整 / 未配对」这类读数带星号并标红（缺陷 OF / §70.271） */
+.mlv-warn { color: #e2705a; }
 .ml-sidebar { min-width: 260px; max-width: 280px; }
 .ml-main { display: flex; flex-direction: column; height: 100%; min-width: 0; }
 .ml-header { padding: 12px 20px; }
