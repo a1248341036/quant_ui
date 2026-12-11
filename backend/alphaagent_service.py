@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -2560,53 +2562,153 @@ _safe_float = to_float
 #  因子实验室：保存因子到因子库
 # ══════════════════════════════════════════════════════════════════════
 
+# 候选池门槛不在这里写死：**唯一真源是 `CandidateCriteria`**（
+# `alphaagent/factor/mining/delivery/delivery_criteria.py`，逐项标了「【唯一真源】」）。
+# 修前本钩子自写 0.015/0.25/0.85/0.6 并声明「与挖掘流程 stage_one 对齐」，而 stage_one
+# 读的是 0.020/0.28/0.85/0.50 ⇒ **四项里三项漂移、且全部漂向宽松**（缺陷 NL，§70.251）：
+# 同一份因子在实验室拿到 `approve`，走挖掘链路却过不了 stage_one。
+_LAB_REVIEW_RULE = "candidate_criteria"
+_LAB_DISPLAY = {"ic": "|IC|", "icir": "ICIR", "coverage": "coverage"}
+
+
+@lru_cache(maxsize=1)
+def _lab_thresholds() -> dict[str, float]:
+    """候选池门槛（继承唯一真源，进程内缓存；导入成本约 1s 只付一次）。"""
+    from alphaagent.factor.mining.delivery.delivery_criteria import CandidateCriteria
+
+    criteria = CandidateCriteria()
+    return {
+        "min_abs_ic": float(criteria.min_abs_ic),
+        "min_icir": float(criteria.min_icir),
+        "min_coverage": float(criteria.min_coverage),
+        "max_abs_corr": float(criteria.max_abs_corr),
+    }
+
+
+def _lab_metric(
+    metrics: dict | None, *keys: str
+) -> tuple[float | None, str | None, str | None]:
+    """按 ``keys`` 顺序取第一个存在的键，返回 ``(值, 键名, 不可判原因)``。
+
+    三态（缺陷 NL，docs §70.251）：``(数值, key, None)`` = 可判；
+    ``(None, key, "non_finite")`` = 有键但值是 NaN/inf；``(None, None, "missing")`` =
+    整族键都不在。**绝不用 ``or 0`` 回落**——那会把「这次没算出 IC」读成
+    「IC 恰好为零」，再落进「不通过」那一侧，凭空造出一条 `|IC|=0.0000` 的理由。
+    真 ``0.0`` 照原样返回，由调用方走正常比较。
+    """
+    src = metrics or {}
+    for key in keys:
+        if key not in src:
+            continue
+        raw = src.get(key)
+        if isinstance(raw, bool):  # bool 是 int 的子类，别把 True 当 1.0
+            return None, key, "non_finite"
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None, key, "non_finite"
+        if not math.isfinite(value):
+            return None, key, "non_finite"
+        return value, key, None
+    return None, None, "missing"
+
+
 def _lab_save_review_hook(metrics: dict, similarity: dict | None) -> dict[str, any]:
     """因子实验室保存时的规则评审钩子（模拟挖掘流程的 LLM Reviewer）。
-    
+
     基于统计门槛自动判断因子质量，返回评审意见。
+
+    判定是**三态**的（缺陷 NL，docs §70.251）：每条门槛先答「这个量有没有值」，
+    再答「达没达」，最后才汇总——
+
+    * 有可判证据且全部达标、没有未测量项 ⇒ ``approve``；
+    * 有 1 条可判证据不达标 ⇒ ``revise``；≥2 条 ⇒ ``reject``；
+    * **没有一条不达标，但有量没测出来 ⇒ ``pending_review``**（不是 ``approve``，
+      也不是 ``revise``）。修前 ``float(nan)`` 因为 ``abs(nan) < x`` 恒为 ``False``
+      ⇒ 「IC 算不出来」被读成「IC 达标」，一份没测过的因子拿到
+      `因子达到候选池门槛，建议入库` 并写进 `review_status="approved"`。
+
+    门槛**不在这里定义**：全部继承 `CandidateCriteria`（唯一真源，见 `_lab_thresholds`）。
+
+    ``abs()`` 在这里是**合法**的（纪律 302 的例外）：这两条门槛问的是量级
+    （「够不够强」），方向由入库侧的 `long_group_annual_excess_direction` 单独管。
     """
-    ic = metrics.get("ic") or metrics.get("train_ic") or 0
-    icir = metrics.get("icir") or metrics.get("train_icir") or 0
-    coverage = metrics.get("factor_coverage") or metrics.get("coverage") or 0
-    max_corr = similarity.get("max_abs_corr") if similarity else 0
-    
-    # 候选池门槛（与挖掘流程 stage_one 对齐）
-    min_abs_ic = 0.015
-    min_icir = 0.25
-    min_coverage = 0.85
-    max_abs_corr = 0.6
-    
-    issues = []
-    
-    if abs(ic) < min_abs_ic:
-        issues.append(f"|IC|={abs(ic):.4f} < {min_abs_ic}")
-    if abs(icir) < min_icir:
-        issues.append(f"ICIR={abs(icir):.4f} < {min_icir}")
-    if coverage < min_coverage:
-        issues.append(f"coverage={coverage:.4f} < {min_coverage}")
-    if max_corr and max_corr > max_abs_corr:
-        issues.append(f"max_cs_corr={max_corr:.4f} > {max_abs_corr}")
-    
-    if not issues:
-        return {
-            "verdict": "approve",
-            "conclusion": "因子达到候选池门槛，建议入库",
-            "reviewer": "lab_auto_review",
-        }
-    elif len(issues) == 1:
-        return {
-            "verdict": "revise",
-            "conclusion": f"因子存在小问题：{issues[0]}，建议修订后重新提交",
-            "reviewer": "lab_auto_review",
-            "issues": issues,
-        }
+    th = _lab_thresholds()
+    # (标签, 键候选, 门槛, 比较方式)
+    checks: list[tuple[str, tuple[str, ...], float, str]] = [
+        ("ic", ("ic", "train_ic"), th["min_abs_ic"], "min_abs"),
+        ("icir", ("icir", "train_icir"), th["min_icir"], "min_abs"),
+        ("coverage", ("factor_coverage", "coverage"), th["min_coverage"], "min"),
+    ]
+
+    issues: list[str] = []
+    measured: list[str] = []
+    unmeasured: list[str] = []
+    evidence: dict[str, Any] = {}
+
+    for label, keys, threshold, mode in checks:
+        value, key, reason = _lab_metric(metrics, *keys)
+        if value is None:
+            unmeasured.append(label)
+            evidence[label] = {"source_key": key, "status": reason}
+            continue
+        measured.append(label)
+        probe = abs(value) if mode == "min_abs" else value
+        evidence[label] = {"source_key": key, "value": probe, "threshold": threshold}
+        if probe < threshold:
+            issues.append(f"{_LAB_DISPLAY[label]}={probe:.4f} < {threshold}")
+
+    corr, corr_key, corr_reason = _lab_metric(similarity, "max_abs_corr")
+    if corr is None:
+        unmeasured.append("max_cs_corr")
+        evidence["max_cs_corr"] = {"source_key": corr_key, "status": corr_reason}
     else:
-        return {
-            "verdict": "reject",
-            "conclusion": f"因子未达门槛：{'；'.join(issues)}，建议重新设计",
-            "reviewer": "lab_auto_review",
-            "issues": issues,
+        measured.append("max_cs_corr")
+        evidence["max_cs_corr"] = {
+            "source_key": corr_key,
+            "value": corr,
+            "threshold": th["max_abs_corr"],
         }
+        if corr > th["max_abs_corr"]:
+            issues.append(f"max_cs_corr={corr:.4f} > {th['max_abs_corr']}")
+
+    evidence["rule"] = _LAB_REVIEW_RULE
+    evidence["measured"] = measured
+    evidence["unmeasured"] = unmeasured
+
+    common = {
+        "reviewer": "lab_auto_review",
+        "rule": _LAB_REVIEW_RULE,
+        "evidence": evidence,
+        "evidence_used": measured,
+        "evidence_missing": unmeasured,
+    }
+
+    if issues:
+        verdict = "revise" if len(issues) == 1 else "reject"
+        head = "因子存在小问题" if verdict == "revise" else "因子未达门槛"
+        tail = "建议修订后重新提交" if verdict == "revise" else "建议重新设计"
+        # 有未测量项时必须说清「已判的这几条基于哪些证据、还有哪些没测」
+        suffix = (
+            f"（另有未测量项未参与判定：{'、'.join(unmeasured)}）" if unmeasured else ""
+        )
+        return {**common, "verdict": verdict,
+                "conclusion": f"{head}：{'；'.join(issues)}{suffix}，{tail}",
+                "issues": issues}
+
+    if unmeasured:
+        return {
+            **common,
+            "verdict": "pending_review",
+            "conclusion": (
+                "证据不足，未做门槛判定：" + "、".join(unmeasured) + " 未测出或不适用"
+                + (f"（已达标的：{'、'.join(measured)}）" if measured else "")
+            ),
+            "issues": [],
+        }
+
+    return {**common, "verdict": "approve",
+            "conclusion": "因子达到候选池门槛，建议入库", "issues": []}
 
 
 def save_factor(
@@ -2718,6 +2820,10 @@ def save_factor(
         metrics = assessment.metrics
         review = _lab_save_review_hook(metrics, assessment.similarity)
         review_verdict = str((review or {}).get("verdict") or "").lower()
+        # 第四个取值 `pending_review` 是**有意的第三态**（缺陷 NL，docs §70.251）：
+        # 修前它只是「未知 verdict」的兜底，而真正走到的路径是 `approve`（NaN 被当达标）
+        # 或 `revise`（缺值被当 0）。现在证据不足就明确落在这一档，且 candidates
+        # 的 review_status 与 review 正文都留着 `evidence_missing` 供人复核。
         review_status = (
             {"approve": "approved", "revise": "revise", "reject": "rejected"}.get(review_verdict, "pending_review")
         )
