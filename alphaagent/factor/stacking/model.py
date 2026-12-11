@@ -16,7 +16,7 @@ from typing import Callable, Literal, Sequence
 import numpy as np
 import pandas as pd
 
-from .dataset import daily_spearman_ic
+from .dataset import daily_spearman_ic, ic_significance
 
 ModelKind = Literal["ridge", "lgbm"]
 
@@ -918,6 +918,16 @@ def fit_predict_walkforward(
     return oos_pred, report, feature_weights, feature_contribution
 
 
+SUBSET_CURVE_BLEND_RULE = "equal_weight_nanmean_across_kinds"
+"""累积子集曲线里 `blended` 的融合规则（缺陷 OE / §70.270）。
+
+**它不是报告 headline 那一条**：`report["oos_ic_blended"]` 吃 `--blend-weight`（默认
+ICIR 加权）再叠分数平滑，这里是「可用各模型预测逐行等权 `nanmean`」。同一份预测上两者
+不等（真实语料 `20260907_221540` 全量 k=12：0.04215 vs 0.03989，差 +5.7% 相对）
+⇒ 曲线里的数只能与**曲线内其它 k** 比，不得与 report 的 OOS IC 同表。
+"""
+
+
 def cumulative_subset_curve(
     feature_matrix: np.ndarray,
     label: np.ndarray,
@@ -936,10 +946,14 @@ def cumulative_subset_curve(
 
     ranked_names：完整特征名按置换贡献降序排列（来自 fit_predict_walkforward
     的第 4 返回值）。每 k 对每个 kind 重训一遍（collect_diagnostics=False，
-    避免 O(n²) 次置换重预测）。IC 统一口径 = 主训练 _blended_oos_ic：date ≥
-    first_oos（给了 first_oos 时）且 pred/label 有限值的行。blended 预测上
-    顺便计算组合 OOS Sharpe 与最大回撤（_portfolio_risk_metrics，轻量口径）。
-    返回 [{"k", per-kind IC..., "blended", "oos_sharpe", "oos_max_drawdown"}]。
+    避免 O(n²) 次置换重预测）。IC 的**掩码**口径 = 主训练 `_blended_oos_ic`：date ≥
+    first_oos（给了 first_oos 时）且 pred/label 有限值的行；**融合口径不同**——这里是
+    跨模型等权 `nanmean`（`SUBSET_CURVE_BLEND_RULE`），报告 headline 走 `--blend-weight`
+    ⇒ 两个数不可互换（缺陷 OE / §70.270）。blended 预测上顺便计算组合 OOS Sharpe 与
+    最大回撤（`_portfolio_risk_metrics`，轻量口径）。
+    返回 [{"k", per-kind IC..., "blended", "blended_ic_ir", "blended_z",
+    "blended_n_days", "oos_sharpe", "oos_max_drawdown", "blend_rule"}]；
+    读侧小结走 `summarize_subset_curve` / `format_subset_curve`。
     """
     name_to_idx = {str(n): i for i, n in enumerate(feature_names)}
     order = [name_to_idx[str(n)] for n in ranked_names if str(n) in name_to_idx]
@@ -952,11 +966,34 @@ def cumulative_subset_curve(
         return mask
 
     def _ic(pred: np.ndarray) -> float | None:
+        sig = _ic_sig(pred)
+        return sig["ic_mean"] if sig else None
+
+    def _ic_sig(pred: np.ndarray) -> dict | None:
+        """一段预测的 OOS IC 读数（**带母体与显著性**，缺陷 OE / §70.270）。
+
+        修前只返回一个 `round(mean, 5)`：`n_days`（在几天上算的）与 HAC `z`（这个均值
+        有没有分辨力）都不下发 ⇒ 读侧拿 12 个 `k` 的均值直接 `max()` 挑最优规模，相当于
+        在 12 个点估计里挑最大且不知道噪声多大。均值算式一行未改（`ic.mean()` 相同、
+        同一 `round` 位数），只是**顺带**把 `ic_significance` 的读数一起带出来。
+        """
         mask = _mask(pred)
         if mask.sum() < 20:
             return None
         ic = daily_spearman_ic(pred[mask], label[mask], pd.Series(date_np[mask]))
-        return round(float(ic.mean()), 5) if len(ic) else None
+        if not len(ic):
+            return None
+        sig = ic_significance(ic, horizon_days=label_horizon)
+        mean = sig.get("ic_mean")
+        if mean is None or not math.isfinite(float(mean)):
+            return None
+        return {
+            "ic_mean": round(float(mean), 5),
+            "ic_ir": sig.get("ic_ir"),
+            "z": sig.get("z"),
+            "n_days": sig.get("n_days"),
+            "z_method": sig.get("z_method"),
+        }
 
     def _risk(pred: np.ndarray) -> dict:
         mask = _mask(pred)
@@ -985,19 +1022,240 @@ def cumulative_subset_curve(
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", category=RuntimeWarning)
                 blended = np.nanmean(np.column_stack(usable), axis=1).astype(np.float32)
-            row["blended"] = _ic(blended)
+            _sig = _ic_sig(blended)
+            row["blended"] = _sig["ic_mean"] if _sig else None
+            row["blended_ic_ir"] = _sig.get("ic_ir") if _sig else None
+            row["blended_z"] = _sig.get("z") if _sig else None
+            row["blended_n_days"] = _sig.get("n_days") if _sig else None
             row.update(_risk(blended))
         else:
             row["blended"] = None
+            row["blended_ic_ir"] = None
+            row["blended_z"] = None
+            row["blended_n_days"] = None
             row["oos_sharpe"] = None
             row["oos_max_drawdown"] = None
+        row["blend_rule"] = SUBSET_CURVE_BLEND_RULE
         curve.append(row)
         if progress:
             risk_txt = ""
             if row.get("oos_sharpe") is not None:
                 risk_txt = f"，Sharpe={row['oos_sharpe']}，回撤={row['oos_max_drawdown']}"
-            progress(f"[{k}/{len(order)}] Top{k} 子集 blended OOS IC = {row['blended']}{risk_txt}")
+            z_txt = f"，z={row['blended_z']:+.2f}" if row.get("blended_z") is not None else ""
+            progress(
+                f"[{k}/{len(order)}] Top{k} 子集 blended OOS IC = {row['blended']}"
+                f"（{row['blended_n_days'] if row['blended_n_days'] is not None else '未测'}"
+                f" 天{z_txt}）{risk_txt}"
+            )
     return curve
+
+
+def _finite_num(v: object) -> float | None:
+    """三态取数（纪律 345 同族）：`bool` 先判、非数值/`None`/`NaN`/`inf` 一律 `None`。
+
+    真 `0.0` 原样返回——「测到零」不是「没测到」。
+    """
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def summarize_subset_curve(curve, *, full_k: int | None = None) -> dict:
+    """累积子集曲线的读侧小结（缺陷 OE / §70.270，唯一实现）。
+
+    修前印这段的是 `scripts/train_ml_composite.py` 内联的五行：`valid = [r for r in curve
+    if r.get("blended") is not None]` 之后 `max(valid, key=...["blended"])`，三个病：
+
+    1. **口径冒充**：修前 docstring 写「IC 统一口径 = 主训练 `_blended_oos_ic`」，但这里
+       的融合是**跨模型等权 `nanmean`**，而报告 headline 吃的是 `--blend-weight`（ICIR）
+       再加分数平滑。真实语料 `20260907_221540`（唯一跑过曲线的 run，12 个特征）：
+       全量 k=12 的 `blended` = **0.04215**，同 run `report.oos_ic_blended.ic_mean` =
+       **0.03989** ⇒ **+5.7% 相对差**，两个数不同基、不可互换。
+    2. **在 12 个点估计里挑最大**：那个 run 的最优是 k=11（`blended` **0.04857**）对全量
+       k=12 的 **0.04215**，差 **+0.00642**，而当行 `n_days` 与 HAC `z` 一个都没印
+       ⇒ 读不出这是信号还是噪声（`inference="none_unpaired"`，本节**不做**配对检验，
+       不给裁决权）。
+    3. **崩溃与错标**：`best` 只在 `valid` 非空时定义，而下一段 `risk_valid`（按
+       `oos_sharpe`）可以非空 ⇒ `f"IC 峰值 k={best['k']}"` 抛 `NameError`；`full =
+       valid[-1]` 把「最大的**有读数**的 k」当全量（末几个 k 没读数时标签就错）。
+
+    「全量」一律按 **k 最大**那一行取（`full_k` 显式给定优先），取不到就 `full_measured
+    = False`，不许拿 `valid[-1]` 顶替。`best_*` 只在**有限值**里挑、并列取**小 k**
+    （纪律 346）。
+    """
+    rows = [r for r in (curve or []) if isinstance(r, dict)]
+    out: dict = {
+        "n_points": len(rows),
+        "blend_rule": SUBSET_CURVE_BLEND_RULE,
+        "caliber": "empty",
+        "inference": "none_unpaired",
+        "n_ic_measured": 0,
+        "n_ic_missing": 0,
+        "best_k": None,
+        "best_ic": None,
+        "best_z": None,
+        "best_n_days": None,
+        "best_names": None,
+        "full_k": full_k,
+        "full_ic": None,
+        "full_z": None,
+        "full_n_days": None,
+        "full_measured": False,
+        "best_is_full": None,
+        "delta_best_vs_full": None,
+        "n_risk_measured": 0,
+        "risk_best_k": None,
+        "risk_best_sharpe": None,
+        "risk_best_max_drawdown": None,
+        "flags": [],
+    }
+    if not rows:
+        out["flags"].append("empty_curve")
+        return out
+
+    ic_rows = []
+    risk_rows = []
+    for r in rows:
+        k = _finite_num(r.get("k"))
+        if k is None:
+            continue
+        k = int(k)
+        ic = _finite_num(r.get("blended"))
+        if ic is not None:
+            ic_rows.append({
+                "k": k,
+                "ic": ic,
+                "z": _finite_num(r.get("blended_z")),
+                "n_days": _finite_num(r.get("blended_n_days")),
+            })
+        shp = _finite_num(r.get("oos_sharpe"))
+        if shp is not None:
+            risk_rows.append({
+                "k": k,
+                "sharpe": shp,
+                "mdd": _finite_num(r.get("oos_max_drawdown")),
+            })
+
+    out["n_ic_measured"] = len(ic_rows)
+    out["n_ic_missing"] = len(rows) - len(ic_rows)
+    out["n_risk_measured"] = len(risk_rows)
+    out["caliber"] = "ic" if ic_rows else ("risk_only" if risk_rows else "none")
+
+    if full_k is None:
+        ks = [int(_finite_num(r.get("k"))) for r in rows if _finite_num(r.get("k")) is not None]
+        full_k = max(ks) if ks else None
+        out["full_k"] = full_k
+    full_row = next((r for r in rows if _finite_num(r.get("k")) == full_k), None)
+    if full_row is not None:
+        out["full_ic"] = _finite_num(full_row.get("blended"))
+        out["full_z"] = _finite_num(full_row.get("blended_z"))
+        out["full_n_days"] = _finite_num(full_row.get("blended_n_days"))
+        out["full_measured"] = out["full_ic"] is not None
+    if not out["full_measured"]:
+        out["flags"].append("full_row_missing_ic")
+
+    if ic_rows:
+        best = sorted(ic_rows, key=lambda x: (-x["ic"], x["k"]))[0]
+        out["best_k"] = best["k"]
+        out["best_ic"] = best["ic"]
+        out["best_z"] = best["z"]
+        out["best_n_days"] = best["n_days"]
+        best_row = next((r for r in rows if _finite_num(r.get("k")) == best["k"]), None)
+        if best_row is not None:
+            names = best_row.get("names")
+            out["best_names"] = [str(n) for n in names] if isinstance(names, (list, tuple)) else None
+        if out["full_ic"] is not None:
+            out["delta_best_vs_full"] = round(best["ic"] - out["full_ic"], 6)
+            out["best_is_full"] = best["k"] == full_k
+            if out["best_is_full"]:
+                out["flags"].append("best_equals_full")
+        if best["z"] is not None and abs(best["z"]) < 2.0:
+            out["flags"].append("best_z_below_2")
+    else:
+        out["flags"].append("no_ic_measured")
+
+    if risk_rows:
+        rb = sorted(risk_rows, key=lambda x: (-x["sharpe"], x["k"]))[0]
+        out["risk_best_k"] = rb["k"]
+        out["risk_best_sharpe"] = rb["sharpe"]
+        out["risk_best_max_drawdown"] = rb["mdd"]
+    else:
+        out["flags"].append("no_risk_measured")
+    return out
+
+
+def format_subset_curve(summary: dict) -> list[str]:
+    """`summarize_subset_curve` → 可直接 print 的行（读侧唯一实现，缺陷 OE / §70.270）。
+
+    三处必须印：**口径**（等权 nanmean ≠ 报告 headline 的 `--blend-weight` 融合）、
+    **母体**（`n_days` 与 `n_ic_measured/n_points`）、**不做裁决**（`inference`），
+    否则「最优规模 k=4」会被当成「砍到 4 个因子」的依据。
+    """
+    cal = summary.get("caliber")
+    n_pt = int(summary.get("n_points") or 0)
+    out: list[str] = []
+    out.append(
+        f"口径：跨模型等权 nanmean 融合（blend_rule={summary.get('blend_rule')}）"
+        f"⇒ 与 report.oos_ic_blended（--blend-weight 融合 + 分数平滑）不同基，不可互换"
+    )
+    if cal == "empty":
+        out.append("累积子集曲线：没有 k 行（未跑或全部被跳过）")
+        return out
+    n_ic = int(summary.get("n_ic_measured") or 0)
+    if n_ic:
+        bk = summary.get("best_k")
+        bz = summary.get("best_z")
+        bnd = summary.get("best_n_days")
+        z_txt = f"z={bz:+.2f}" if bz is not None else "z=未测"
+        nd_txt = f"{int(bnd)} 天" if bnd is not None else "天数未测"
+        out.append(
+            f"IC 口径最优：k={bk}，blended OOS IC={summary.get('best_ic')}"
+            f"（{nd_txt}，{z_txt}）"
+            f"；全部 {n_pt} 个 k 里有读数 {n_ic} 个、缺读数 {int(summary.get('n_ic_missing') or 0)} 个"
+        )
+    else:
+        out.append(f"IC 口径：{n_pt} 个 k 一个都没测出 IC（不是「IC 为零」）")
+    if summary.get("full_measured"):
+        fz = summary.get("full_z")
+        fnd = summary.get("full_n_days")
+        z_txt = f"z={fz:+.2f}" if fz is not None else "z=未测"
+        nd_txt = f"{int(fnd)} 天" if fnd is not None else "天数未测"
+        out.append(
+            f"全量（k={summary.get('full_k')}）：blended OOS IC={summary.get('full_ic')}"
+            f"（{nd_txt}，{z_txt}）"
+        )
+    else:
+        out.append(
+            f"全量（k={summary.get('full_k')}）：这一行没有可读 IC ⇒ 全量基线取不到，"
+            f"「精简多少」的问题本 run 无法回答"
+        )
+    if summary.get("best_is_full") is True:
+        out.append("结论：IC 峰值就在全量那一行 ⇒ 没有可精简的空间（IC 口径）")
+    elif summary.get("delta_best_vs_full") is not None:
+        names = summary.get("best_names")
+        names_txt = f"（精简到 {summary.get('best_k')} 个：{'、'.join(names)}）" if names else ""
+        out.append(
+            f"差值：最优 k={summary.get('best_k')} − 全量 k={summary.get('full_k')} = "
+            f"{summary.get('delta_best_vs_full'):+.6f}{names_txt} —— **未配对检验**，"
+            f"只能记录，不得据此删因子（inference={summary.get('inference')}）"
+        )
+    if summary.get("risk_best_k") is not None:
+        mdd = summary.get("risk_best_max_drawdown")
+        mdd_txt = f"{mdd:.2%}" if isinstance(mdd, float) else "未测"
+        out.append(
+            f"风险口径峰值：k={summary.get('risk_best_k')}，OOS Sharpe="
+            f"{summary.get('risk_best_sharpe')}，回撤={mdd_txt}"
+            f"（风险口径母体 {int(summary.get('n_risk_measured') or 0)} 个 k；"
+            f"两口径不一致时优先风险口径——IC 高不等于可交易）"
+        )
+    flags = [f for f in (summary.get("flags") or []) if f not in ("no_risk_measured",)]
+    if flags:
+        out.append(f"标记：{'、'.join(flags)}")
+    return out
 
 
 # ── D 族对照：不挑因子——全因子简单投票合成 OOS 分数 ─────────────────────

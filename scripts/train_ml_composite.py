@@ -1796,8 +1796,13 @@ def main() -> None:
     # ⑦b 累积子集曲线（可选）：按置换贡献降序 Top-k 逐级重训，
     #     回答"加到第几个因子后边际收益归零、最优小组合是多少个"
     subset_curve = None
+    subset_summary = None
     if args.subset_curve and feature_contribution:
-        from alphaagent.factor.stacking.model import cumulative_subset_curve
+        from alphaagent.factor.stacking.model import (
+            cumulative_subset_curve,
+            format_subset_curve,
+            summarize_subset_curve,
+        )
 
         ranked_names = [x["name"] for x in feature_contribution.get(kinds[0]) or []]
         if ranked_names:
@@ -1809,18 +1814,12 @@ def main() -> None:
                 train_day_mask=dataset.sampled_day_mask,
                 progress=lambda msg: print(" ", msg, flush=True),
             )
-            valid = [r for r in subset_curve if r.get("blended") is not None]
-            if valid:
-                best = max(valid, key=lambda r: r["blended"])
-                full = valid[-1]["blended"]
-                print(f"最优规模 k={best['k']}：blended OOS IC={best['blended']}（全量 {full}，"
-                      f"精简 {len(best['names'])} 个因子：{'、'.join(best['names'])}）")
-            risk_valid = [r for r in subset_curve if r.get("oos_sharpe") is not None]
-            if risk_valid:
-                best_r = max(risk_valid, key=lambda r: r["oos_sharpe"])
-                print(f"Sharpe 峰值 k={best_r['k']}：OOS Sharpe={best_r['oos_sharpe']} "
-                      f"回撤={best_r['oos_max_drawdown']}（IC 峰值 k={best['k']}，"
-                      f"两口径不一致时优先看风险口径——IC 高不等于可交易）")
+            # 读侧小结（缺陷 OE，§70.270）：修前这里内联五行，`max(blended)` 直接挑最优
+            # 规模、`valid[-1]` 当全量、`best` 在 `valid` 空而 `risk_valid` 非空时抛
+            # NameError，且从不说这条曲线的融合口径不是报告的 `--blend-weight`。
+            subset_summary = summarize_subset_curve(subset_curve)
+            for _line in format_subset_curve(subset_summary):
+                print("  " + _line)
 
     # ⑦c 多路径对照（可选）：折边界平移后整条路径重训，报告 OOS 指标分布
     multi_path = None
@@ -1993,6 +1992,8 @@ def main() -> None:
             "feature_weights": None,
             "feature_contribution": None,
             "subset_curve": None,
+            # 子集曲线读侧小结（缺陷 OE，§70.270）：口径/母体/inference 与曲线一起落盘
+            "subset_curve_summary": None,
             "decay_table": decay,
             "gate": gate_result,
             # 组合层读数有没有分辨力（§70.25）：T / σ_ann / SE / z。|z|<2 的 run
@@ -2044,6 +2045,9 @@ def main() -> None:
             "feature_weights": feature_weights,
             "feature_contribution": feature_contribution,
             "subset_curve": subset_curve,
+            # 子集曲线读侧小结（缺陷 OE，§70.270）：`best_k` 不带母体与 z 时会被当成
+            # 「砍到几个因子」的依据，所以口径与 inference 必须与曲线一起落盘
+            "subset_curve_summary": subset_summary,
             "decay_table": decay,
             "gate": gate_result,
             "judgement_resolution": gate_resolution,
