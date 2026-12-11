@@ -306,6 +306,11 @@ def blend_group_scores(
             continue
         weights: dict[str, float] | None = None
         fallback: str | None = None
+        # 名字上的权重（weights）与实际生效的权重（effective_weights）不是同一个量：
+        # 逐日做有限值加权归一，某条腿当天全 NaN 时它的权重不进分母 ⇒ 名义 1/N 的腿
+        # 可以整天零贡献。旧版只落名义权重、且丢掉一条腿时连一行记录都没有
+        # （同族纪律 317 / §70.262 缺陷 NW）。
+        dropped: dict[str, str] = {}
         if blend_weight == "icir" and i > 0:
             hist_mask = (
                 (date_np >= first_oos_ts)
@@ -315,26 +320,35 @@ def blend_group_scores(
             for g in group_results:
                 hm = hist_mask & np.isfinite(g.scores) & np.isfinite(g.label)
                 if int(hm.sum()) < min_hist_rows:
+                    dropped[g.key] = f"hist_rows<{min_hist_rows}"
                     continue
                 ic = daily_spearman_ic(g.scores[hm], g.label[hm], pd.Series(date_np[hm]))
                 if len(ic) > 2 and ic.std() > 1e-12:
                     icirs[g.key] = float(ic.mean() / ic.std())
                 else:
                     icirs[g.key] = 0.0
+                    dropped[g.key] = (
+                        "no_ic_days" if len(ic) <= 2 else "zero_ic_dispersion"
+                    )
             pos = {k: max(v, 0.0) for k, v in icirs.items()}
             total = sum(pos.values())
             if total > 1e-12:
                 weights = {k: pos[k] / total for k in pos}
             else:
-                fallback = "all_icir_nonpositive"
+                # 「全都没测到」与「测了但全非正」是两种成因，旧版一律报后者（假读数）。
+                # 零离散的腿算「测过」（ICIR 为 0 是观测结果），因此仍归 nonpositive 侧。
+                measured = [k for k in icirs if dropped.get(k) != "no_ic_days"]
+                fallback = "all_icir_nonpositive" if measured else "all_icir_missing"
         if weights is None:
             weights = {k: 1.0 / len(keys) for k in keys}
             fallback = fallback or ("equal_first_fold" if i == 0 else "equal_no_hist")
         num = np.zeros(len(oos_idx), dtype=np.float64)
         den = np.zeros(len(oos_idx), dtype=np.float64)
+        den_by_leg = {k: np.zeros(len(oos_idx), dtype=np.float64) for k in keys}
         for g in group_results:
             w = weights.get(g.key, 0.0)
             if w <= 0:
+                dropped.setdefault(g.key, "zero_weight")
                 continue
             seg = np.asarray(g.scores[oos_idx], dtype=np.float64)
             seg_dates = pd.Series(date_np[oos_idx])
@@ -342,12 +356,24 @@ def blend_group_scores(
             finite = np.isfinite(z)
             num += np.where(finite, z * w, 0.0)
             den += np.where(finite, w, 0.0)
+            den_by_leg[g.key] += np.where(finite, w, 0.0)
         ok = den > 1e-12
         blended[oos_idx] = np.where(ok, num / np.maximum(den, 1e-12), np.nan).astype(np.float32)
+        mean_den = float(den[ok].mean()) if ok.any() else 0.0
+        effective = {
+            k: (float(den_by_leg[k][ok].mean()) / mean_den if mean_den > 1e-12 else 0.0)
+            for k in keys
+        }
+        for k, v in effective.items():
+            if v <= 1e-12:
+                dropped.setdefault(k, "no_finite_score_in_fold")
         fold_weights.append({
             "oos_start": str(pd.Timestamp(fold.oos_dates.min()).date()),
             "oos_end": str(pd.Timestamp(fold.oos_dates.max()).date()),
             "weights": {k: round(float(weights[k]), 6) for k in weights},
+            "effective_weights": {k: round(v, 6) for k, v in effective.items()},
+            "dropped": dict(dropped),
+            "n_days": int(ok.sum()),
             "fallback": fallback,
         })
 
@@ -371,6 +397,10 @@ def blend_group_scores(
             "full_oos_icir 为全 OOS 段 ICIR，仅判读、不回填权重。"
             "慢周期组（20d）重叠标签使逐日 IC 自相关、ICIR 系统性偏高，"
             "icir 组间权重会偏向慢周期组——矫正（horizon 折扣/简单回归配权）留二期。"
+            "fold_weights[*].weights 是**名义**权重；effective_weights 是按当日有限分数"
+            "归一后的**实际生效**权重，两者不等就说明有腿在部分日期零贡献；"
+            "dropped 记下每条缺失腿的成因（没测到 / 测到但零离散 / 权重为零 / 折内无分数），"
+            "fallback 的 all_icir_missing 与 all_icir_nonpositive 是两种不同成因。"
         ),
     }
     return blended, diag

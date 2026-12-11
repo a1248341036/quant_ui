@@ -1318,7 +1318,8 @@ def main() -> None:
         for fw_row in blend_diag["fold_weights"]:
             ws = "、".join(f"{k}={v:.3f}" for k, v in fw_row["weights"].items())
             fb = f"（{fw_row['fallback']}）" if fw_row["fallback"] else ""
-            print(f"  融合权重 {fw_row['oos_start']}~{fw_row['oos_end']}: {ws}{fb}")
+            print(f"  融合权重 {fw_row['oos_start']}~{fw_row['oos_end']}: {ws}{fb}"
+                  f"{_blend_legs_note(fw_row)}")
         split_state.update({
             "group_results": group_results,
             "blend_diag": blend_diag,
@@ -2032,6 +2033,12 @@ def main() -> None:
                     "panel_start": str(panel_start.date()),
                     "panel_end": str(end.date()),
                     "blend_fallback": fw_rows[-1].get("fallback") if fw_rows else None,
+                    # 名义权重喂推理、实际生效权重来自评估口径：两者不等时必须能看见
+                    # 差在哪条腿上（缺陷 NW / §70.262）。
+                    "blend_effective_weights": (
+                        fw_rows[-1].get("effective_weights") if fw_rows else None
+                    ),
+                    "blend_dropped": fw_rows[-1].get("dropped") if fw_rows else None,
                 },
                 progress=lambda msg: print(" ", msg, flush=True),
             )
@@ -2736,6 +2743,29 @@ def _decay_note(row: dict) -> str:
     if usable is None:
         return f"{span}（保留比未算出：{detail}）"
     return f"{span}（保留比不可读：{detail}）"
+
+
+def _blend_legs_note(fw_row: dict) -> str:
+    """融合折的「腿」注记（缺陷 NW，§70.262）。
+
+    名义权重（``weights``）是给下游 served model 用的配比，实际生效权重
+    （``effective_weights``）是逐日有限值归一后的真实份额——两者不等说明有腿
+    在部分日期零贡献。**只加后缀，不改任何数字**。
+    """
+    eff = fw_row.get("effective_weights") or {}
+    nom = fw_row.get("weights") or {}
+    gaps = [
+        f"{k} {nom.get(k, 0.0):.3f}→{eff[k]:.3f}"
+        for k in eff
+        if abs(float(nom.get(k, 0.0)) - float(eff[k])) > 0.05
+    ]
+    dropped = fw_row.get("dropped") or {}
+    parts = []
+    if gaps:
+        parts.append("实际生效 " + "、".join(gaps))
+    if dropped:
+        parts.append("缺腿 " + "、".join(f"{k}={v}" for k, v in dropped.items()))
+    return "" if not parts else "（" + "；".join(parts) + "）"
 
 
 if __name__ == "__main__":

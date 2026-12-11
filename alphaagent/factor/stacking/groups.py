@@ -193,10 +193,14 @@ def blend_weights(
         z = {g: daily_zscore(group_scores_map[g], dts) for g in groups}
         halflife = max(1, int(policy.icir_halflife_days))
         icir: dict[str, float] = {}
+        # 没测到的腿与「测到 ICIR 为 0」必须分开记：前者权重 0 是缺值造成的，
+        # 后者是观测结果（同族纪律 315 / §70.261 缺陷 NV）。
+        icir_missing: dict[str, str] = {}
         for g in groups:
             ic = daily_spearman_ic(z[g][idx], label[idx], dts_s.iloc[idx])
             if not len(ic):
                 icir[g] = 0.0
+                icir_missing[g] = "no_ic_days"
                 continue
             ages = (m_end - pd.DatetimeIndex(ic.index)).days.to_numpy(dtype=np.float64)
             w_days = 0.5 ** (np.clip(ages, 0, None) / halflife)
@@ -204,12 +208,23 @@ def blend_weights(
             vals = ic.to_numpy(dtype=np.float64)
             mean = float((vals * w_days).sum())
             std = float(np.sqrt((w_days * (vals - mean) ** 2).sum()))
-            icir[g] = mean / std if std > 1e-12 else 0.0
+            if std > 1e-12:
+                icir[g] = mean / std
+            else:
+                icir[g] = 0.0
+                icir_missing[g] = "zero_ic_dispersion"
         diag["icir"] = {g: round(v, 4) for g, v in icir.items()}
+        if icir_missing:
+            diag["icir_missing"] = dict(icir_missing)
         pos = {g: max(v, 0.0) for g, v in icir.items()}
         total = sum(pos.values())
         if total <= 1e-12:
-            diag["fallback"] = "all_icir_nonpositive"
+            # 全零有两种成因，回落原因词必须能区分（旧版一律报 all_icir_nonpositive，
+            # 而「全都没测到」时那个词是假读数）。零离散的腿算「测过」，仍归 nonpositive 侧。
+            measured = [g for g in groups if icir_missing.get(g) != "no_ic_days"]
+            diag["fallback"] = (
+                "all_icir_nonpositive" if measured else "all_icir_missing"
+            )
             return _equal_weights(groups), diag
         return {g: pos[g] / total for g in groups}, diag
 
