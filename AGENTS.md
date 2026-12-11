@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **288 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **289 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.6k 行，§1–§70.246）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.7k 行，§1–§70.247）。
   **读之前先看索引**，别从第一行读。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
@@ -414,6 +414,29 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   判不动**，只作「不许跨口径比较」的理由记录。缺省 `--embargo-days` 仍为 0，无默认值改动。
   复现 `testtmp/embargo_ab.py`（守卫：两臂 nav 索引/`label_days`/`score_smooth`/`folds_effective`
   逐项相同、任一臂 `noop=True` 退 2、从不比较 `z`）。
+- **ST 真源按 `__file__` 定根，worktree 里静默退化成「无 ST」，超额被高估 7.96pp（§70.247，缺陷 NI）**：
+  `st_mask.dataset_dir()` 只认 `Path(__file__).parents[3]`，而 `.worktrees/<name>/CNEquity` **只有源码
+  没有数据**（数据只在主检出）⇒ 返回 `None` ⇒ `st_row_mask()` 为 `None` ⇒ `_enrich_trade_flags` 回落
+  CNE 面板 `is_st`（2018–2024 全 0，缺陷 EQ）⇒ 引擎按板块 10% 判涨跌停（ED）+ `exclude_st=True`
+  一只也剔不掉（GG），**两条默认同时静默空转**，症状与「这批票本来没有 ST」在数值上同形
+  （`is_st` 覆盖率 100%、值全 0）。这是 `is_st` 家族第五处静默降级。**四臂实测**（α 面板缓存
+  4,339,326 行 / `is_st` 非零 2.9511% + `ab_embargo_E40/scores.parquet`，OOS 124 天）：
+  A 真源+剔 +7.81% / 夏普 0.662、B 真源+不剔 +12.32%、C 零 ST+剔 **+15.77%**、
+  D 零 ST+不剔 **+15.77%**（=上述 worktree run 的实际口径）⇒ **D−A = +7.96pp**（HAC L=5
+  t=+0.70，判不动），**C−D 逐位为零 ⇒ `is_st` 全 0 时 `exclude_st` 是彻底 no-op**（GG 的机制实测）。
+  **处置**：`_main_checkout_root()`（`git rev-parse --git-common-dir` 取主检出，进程级缓存）+
+  `_data_roots()`（当前检出→主检出→`parents[1]`，去重保序）+ `_resolve_dataset_dir()` 逐根探测并
+  打 INFO；`ALPHA_ST_MASK_PATH` 白名单放宽到任一候选根且**不进缓存**；`cnequity` 降级分支补
+  `_warn_once_st()` 与 `panel.attrs["st_source"] ∈ {cne:stock_st, unavailable:cne_is_st}`。
+  修后 worktree 内 `st_row_mask` **274,217 行 / 3.3413%**（§70.67 同量级）、面板 `is_st` 2023/2024
+  从 0 变成 2.4871%/2.4266%。**存量怎么读**：主检出里跑的历史 run 不受影响；**§70.241
+  （`20261212_020929`）与 §70.246（`ab_embargo_E0/E40`）的绝对数都在降级口径下测的**
+  （偏乐观约 8pp 量级，与 §70.246 待测效应 9.78pp 同阶）⇒ 其「判不动」结论站得住但归因要改：
+  **不是上游缺数据，是 worktree 的数据根指错了**；要正确口径的 embargo 效应必须重跑两臂。
+  **纪律 294**：「本地有没有」要问两层——代码在不在、**数据在不在**（`__file__` 只保证前者，
+  worktree/容器/只读检出里同一行代码会指向结构完整而数据为空的根）；**纪律 295**：降级态的读数
+  必须带**来源标签**（`attrs["st_source"]`），否则它与「业务上本来为零」不可分辨。
+  回归 `tests/test_st_mask_root_resolution.py`（**11 项**）。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
   alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重（已落码）、
   敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以
