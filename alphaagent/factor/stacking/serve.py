@@ -115,15 +115,34 @@ def blend_group_scores_fixed(
     scores_by_group: Mapping[str, np.ndarray],
     weights: dict[str, float],
     dates: Sequence,
+    diag: dict | None = None,
 ) -> np.ndarray:
     """按固定权重融合各组分数（推理侧；训练侧的 ``blend_group_scores`` 逐折算权重）。
 
     逐组逐日 zscore 后加权、按在场权重归一——与训练侧同一折内合成口径一致。
+
+    ``diag``（可选出参）填入**这次推理**的名义权重与实际生效权重（缺陷 OA，§70.266）：
+    ``model_card.json`` 里的 ``blend_effective_weights`` 来自最后一折的 OOS 窗口，
+    描述的是**训练折**不是**部署对象**；推理面板的逐腿覆盖不同，两个数会不相等。
     """
+    blended, info = _blend_with_diag(scores_by_group, weights, dates)
+    if diag is not None:
+        diag.update(info)
+    return blended
+
+
+def _blend_with_diag(
+    scores_by_group: Mapping[str, np.ndarray],
+    weights: dict[str, float],
+    dates: Sequence,
+) -> tuple[np.ndarray, dict]:
+    """融合一次并同时产出「名义 vs 生效」权重读数（唯一实现，勿在别处重算）。"""
     date_np = pd.to_datetime(pd.Series(dates)).to_numpy()
     n = len(date_np)
     num = np.zeros(n, dtype=np.float64)
     den = np.zeros(n, dtype=np.float64)
+    keys = list(scores_by_group)
+    den_by_leg = {k: np.zeros(n, dtype=np.float64) for k in keys}
     for key, scores in scores_by_group.items():
         w = float(weights.get(key, 0.0))
         if w <= 0:
@@ -132,8 +151,38 @@ def blend_group_scores_fixed(
         finite = np.isfinite(z)
         num += np.where(finite, z * w, 0.0)
         den += np.where(finite, w, 0.0)
+        den_by_leg[key] += np.where(finite, w, 0.0)
     ok = den > 1e-12
-    return np.where(ok, num / np.maximum(den, 1e-12), np.nan).astype(np.float32)
+    blended = np.where(ok, num / np.maximum(den, 1e-12), np.nan).astype(np.float32)
+
+    mean_den = float(den[ok].mean()) if bool(ok.any()) else 0.0
+    effective = {
+        k: (float(den_by_leg[k][ok].mean()) / mean_den if mean_den > 1e-12 else 0.0)
+        for k in keys
+    }
+    # 行数与天数是两个母体：一条腿在某天「有分数」指当天至少一行有限值。
+    uniq_dates = pd.unique(date_np)
+    present_days = {k: int(pd.unique(date_np[den_by_leg[k] > 1e-12]).size) for k in keys}
+    contrib_days = {
+        k: int(pd.unique(date_np[(den_by_leg[k] > 1e-12) & ok]).size) for k in keys
+    }
+    info = {
+        "nominal_weights": {k: round(float(weights.get(k, 0.0)), 6) for k in keys},
+        "effective_weights": {k: round(v, 6) for k, v in effective.items()},
+        "leg_days_present": present_days,
+        "leg_days_contributing": contrib_days,
+        "n_rows": int(ok.sum()),
+        "n_rows_no_leg": int((~ok).sum()),
+        "n_days": int(pd.unique(date_np[ok]).size),
+        "n_days_no_leg": int(uniq_dates.size - pd.unique(date_np[ok]).size),
+        "zero_weight_legs": sorted(k for k in keys if float(weights.get(k, 0.0)) <= 0),
+        "note": (
+            "effective_weights 是这次推理逐日有限值归一后的真实份额；"
+            "model_card.json 里的同名键来自最后一折训练 OOS 窗口，不是部署对象的读数"
+            "（纪律 335/340，§70.266）。"
+        ),
+    }
+    return blended, info
 
 
 # ── 服务模型：结构 / 拟合 / 存取 ───────────────────────────────────────────
@@ -408,11 +457,16 @@ def predict_served(
     end: str | pd.Timestamp | None = None,
     cache=None,
     progress: Callable[[str], None] | None = None,
+    diag: dict | None = None,
 ) -> pd.DataFrame:
     """在给定面板上推理，返回 ``date, code, score`` 长表（可裁剪到 [start, end]）。
 
     幂等：同模型同数据 → 同分数（无随机性）。分数已按 ``smooth_window`` 平滑，
     与训练脚本写 pred 的口径一致。
+
+    ``diag``（可选出参）填入**这次推理**的名义/生效融合权重（缺陷 OA，§70.266）：
+    部署对象的生效权重取决于推理面板的逐腿覆盖，与 ``model_card.json`` 里那份
+    （最后一折训练窗口）不是同一个读数。
     """
     dates = pd.DatetimeIndex(panel.index.get_level_values("datetime"))
     scores_by_group: dict[str, np.ndarray] = {}
@@ -423,14 +477,22 @@ def predict_served(
         features = _group_matrix(served, group, panel, cache=cache)
         scores_by_group[key] = _predict_group(group, features)
 
-    blended = blend_group_scores_fixed(scores_by_group, served.blend_weights, dates)
+    blended = blend_group_scores_fixed(
+        scores_by_group, served.blend_weights, dates, diag=diag
+    )
     if served.smooth_window and int(served.smooth_window) > 1:
         blended = wma_smooth_scores(blended, panel, int(served.smooth_window))
     if progress:
         progress(
-            "融合完成："
+            "融合完成（名义）："
             + "、".join(f"{k}={served.blend_weights.get(k, 0.0):.3f}" for k in served.group_keys())
         )
+        if diag and diag.get("effective_weights"):
+            eff = diag["effective_weights"]
+            progress(
+                "融合完成（实际生效）："
+                + "、".join(f"{k}={eff.get(k, 0.0):.3f}" for k in served.group_keys())
+            )
 
     frame = to_pred_frame(blended, panel)
     if frame.empty:

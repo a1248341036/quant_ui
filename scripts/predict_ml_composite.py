@@ -203,6 +203,43 @@ def _apply_board_mask(frame: pd.DataFrame, board: str | None) -> tuple[pd.DataFr
     return kept.reset_index(drop=True), int(len(frame) - len(kept)), name, tuple(allowed)
 
 
+def _report_blend_diag(diag: dict, served, threshold: float = 0.05) -> list[str]:
+    """打印「名义权重 vs 本次推理实际生效权重」的差异，返回差异超阈的腿。
+
+    ``model_card.json`` 的 ``blend_effective_weights`` 来自最后一折训练 OOS 窗口，
+    描述的不是部署对象（纪律 340）；推理面板的逐腿覆盖不同 ⇒ 两个读数会不相等，
+    差多少必须看得见（缺陷 OA，§70.266）。
+    """
+    if not diag:
+        return []
+    nominal = diag.get("nominal_weights") or {}
+    effective = diag.get("effective_weights") or {}
+    n_days = int(diag.get("n_days") or 0)
+    if n_days <= 0 or not nominal:
+        return []
+    off = [
+        k for k in nominal
+        if abs(float(effective.get(k, 0.0)) - float(nominal.get(k, 0.0))) > threshold
+    ]
+    print(f"  融合生效权重（本次推理 {n_days} 天）：" + "、".join(
+        f"{k}={float(effective.get(k, 0.0)):.3f}（名义 {float(nominal.get(k, 0.0)):.3f}）"
+        for k in served.group_keys() if k in nominal
+    ))
+    if off:
+        print(
+            "[告警] 名义权重与本次推理的生效权重不一致（|差|>{:.2f}）：{}——"
+            "model_card.json 里那份来自最后一折训练 OOS 窗口，不是部署对象的读数".format(
+                threshold, "、".join(off)
+            ),
+            file=sys.stderr,
+        )
+    zero_days = int(diag.get("n_days_no_leg") or 0)
+    if zero_days:
+        print(f"[告警] {zero_days}/{n_days} 天所有腿都没有有限分数 ⇒ 那些天无分数",
+              file=sys.stderr)
+    return off
+
+
 def _write_pred(frame: pd.DataFrame, out_path: Path, append: bool) -> tuple[int, int]:
     """写 pred；append 时按 date+code 去重（本次为准），返回 (总行数, 新增行数)。"""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -264,13 +301,17 @@ def main(argv: list[str] | None = None) -> int:
     panel = load_panel_from_cne(start=panel_start, end=end, include_fundamentals=True)
     print(f"panel: {len(panel)} 行 × {panel.shape[1]} 列")
 
+    blend_diag: dict = {}
     frame = predict_served(
         served, panel, start=start, end=end,
         progress=lambda msg: print(" ", msg, flush=True),
+        diag=blend_diag,
     )
     if frame.empty:
         print("[error] 推理结果为空（检查 panel 区间/因子物化）")
         return 3
+
+    blend_off = _report_blend_diag(blend_diag, served)
 
     scored_days = frame["date"].nunique()
     n_before = len(frame)
@@ -300,6 +341,24 @@ def main(argv: list[str] | None = None) -> int:
         written, new_rows = _write_pred(frame, out_path, append=args.append)
         print(f"已写入 {out_path}：{written} 行（本次新增 {new_rows}），"
               f"覆盖 {start.date()} ~ {frame['date'].max().date()}")
+        # 部署对象的融合读数随 pred 落盘（纪律 303/340，§70.266）：
+        # 「这份分数到底是哪几条腿按什么份额产出的」不能只存在于控制台里。
+        diag_path = out_path.with_name(out_path.stem + "_blend_diag.json")
+        diag_path.write_text(
+            json.dumps(
+                {
+                    "model": str(model_path),
+                    "pred_path": str(out_path),
+                    "score_start": str(frame["date"].min().date()),
+                    "score_end": str(frame["date"].max().date()),
+                    "weights_off_nominal": blend_off,
+                    **blend_diag,
+                },
+                ensure_ascii=False, indent=1,
+            ),
+            encoding="utf-8",
+        )
+        print(f"融合读数已写入 {diag_path}")
 
     summary = {
         "ts": started.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -319,6 +378,10 @@ def main(argv: list[str] | None = None) -> int:
         "new_rows": int(new_rows),
         "dry_run": bool(args.dry_run),
         "pred_path": str(out_path),
+        # 缺陷 OA（§70.266）：名义权重与本次推理实际生效权重的差值随读数下发
+        "weights_off_nominal": blend_off,
+        "blend_effective_weights": (blend_diag.get("effective_weights") or None),
+        "blend_nominal_weights": (blend_diag.get("nominal_weights") or None),
         "elapsed_sec": round((datetime.now() - started).total_seconds(), 1),
     }
     if args.json:
