@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **291 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **292 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.1k 行，§1–§70.250）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.2k 行，§1–§70.251）。
   **读之前先看索引**，别从第一行读。
 - **入库优劣判定的两端都可以是假值：`abs(IC)` 让反向模型最容易被判「更好」（§70.250，缺陷 NK，2026-12-12 已修）**：
   `backend/composite_factor_service.py::save_composite_factor` 修前用
@@ -286,6 +286,31 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   否则「为什么被覆盖」只在出错后才有人问（同族 292）。
   回归 `tests/test_composite_ingest_comparison.py`（**24 项**，tmp SQLite，含 9 种缺值形态与
   `abs(float(`/`ic_mean") or 0.0` 两个指纹的结构锁）。
+- **实验室评审钩子自写一份门槛、并把缺值读成「达标」（§70.251，缺陷 NL，2026-12-12 已修）**：
+  `backend/alphaagent_service.py::_lab_save_review_hook`（前端「因子实验室 → 保存到因子库」）
+  修前自写 `0.015/0.25/0.85/0.6` 并注释「与 stage_one 对齐」，而唯一真源
+  `CandidateCriteria` 是 **0.020/0.28/0.85/0.50** ⇒ **四项三项错、全漂向宽松**，同一条因子
+  实验室拿 `approve`、走挖掘链路过不了 stage_one。**第二处更狠**：`float(metrics.get("ic") or 0)`
+  一类取证据，`abs(nan) < x` 恒 `False` ⇒ 一份**根本没算出 IC** 的因子拿到 `approve` +
+  「因子达到候选池门槛，建议入库」+ `review_status="approved"`；缺键则印出**伪造读数**
+  `|IC|=0.0000 < 0.015`。**量级**：15 份 registry / 425 条带 metrics 记录 / 248 个 `factor_id`，
+  落在漂移带的 **10 个**（旧 pass、真源 fail）；17 条记录三项指标为字面 `null`（会印 3 条假
+  `0.0000`）；58 条缺 `similarity.max_abs_corr`（修前静默不判）。**但语料里
+  `reviewer=="lab_auto_review"` 0 条、`source=="lab_save"` 0 条 ⇒ 潜伏但可达，不得写成
+  「污染了 N 条」**。**处置**：`_lab_thresholds()`（`lru_cache` 包装 `CandidateCriteria`，读值
+  不写字面量）、`_LAB_REVIEW_RULE="candidate_criteria"`（旧名 `lab_thresholds_v2` 在夸自己）、
+  `_LAB_DISPLAY` 替掉显示名 if/else、`_lab_metric()` 三态（数值 / `non_finite` / `missing`，
+  **真 `0.0` 原样返回**）、判定加第三态（无 issue 但**有量没测出** ⇒ `pending_review`，
+  经 `normalize_review_status()` 落 `REVIEW_STATUS_PENDING`）、`evidence`/`evidence_used`/
+  `evidence_missing` 随 verdict 落库。修后 0.018/0.26 ⇒ `reject`、`corr=0.55` ⇒ `revise`、
+  NaN ⇒ `pending_review`。只动实验室评审钩子 ⇒ §70.53 四窗基线不用重跑，行为边界 2026-12-12。
+  **纪律 304**：注释里写「与 X 对齐」的常量必须**直接用 X 那份对象**（把 X 的默认值改掉，
+  这个常量的行为要跟着变），文字对齐不是对齐（同族 298）；**纪律 305**：`abs(x) < t` 之前先答
+  「x 有没有值」——NaN 让所有比较恒 `False` ⇒ 缺值从「伪装成不达标」升级成「伪装成通过」；
+  **纪律 306**：审阅/入库判定必须留第三态，且第三态要**能落库、能被读侧承接**。
+  回归 `tests/test_lab_save_review_hook.py`（**35 项**，含「门槛必须等于 `CandidateCriteria`
+  当前值」这条会跟着真源一起红的结构锁）。**记为潜在项（不动）**：
+  `stacking_ops_service._paper_accounts` 的 `or 0` 同类写法，本地 0 个模拟盘账户 ⇒ 不可测。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
   但只落三个数 ⇒ 无法重采样/切块/喂 PBO·DSR，且它的正确性依赖两个**没人校验**的前提

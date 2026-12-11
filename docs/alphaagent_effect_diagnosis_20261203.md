@@ -34074,3 +34074,108 @@ for p in sorted(glob.glob(r'D:\Quant\quant_ui\artifacts\alphaagent\stacking\*\re
 `tests/test_composite_ingest_comparison.py`（24 项）里两组是**结构锁**而不是行为锁：
 `_ic_mean` 对 9 种缺值形态全部返回 `None`（含 `0.0` 必须原样返回的对照格），以及源码里
 `abs(float(` 与 `ic_mean") or 0.0` 两个指纹不得复活。
+
+## §70.251 实验室评审钩子自写一份门槛、并把缺值读成「达标」（缺陷 NL，2026-12-12 已修）
+
+`backend/alphaagent_service.py::_lab_save_review_hook` 是前端「因子实验室 → 保存到因子库」
+那条路径上的自动评审，它给出 `approve / revise / reject` 并直接决定写进 registry 的
+`review_status`。修前它有两处病根，**一个是口径，一个是判据方向**。
+
+### 一、门槛漂移：注释说「与 stage_one 对齐」，数值四项里三项不是
+
+修前钩子自写四个常量并注释「与挖掘流程 stage_one 对齐」：
+
+| 常量 | 钩子自写值 | `CandidateCriteria`（唯一真源） | 关系 |
+|---|---|---|---|
+| `min_abs_ic` | 0.015 | **0.020** | 旧更松 |
+| `min_icir` | 0.25 | **0.28** | 旧更松 |
+| `min_coverage` | 0.85 | 0.85 | 一致 |
+| `max_abs_corr` | 0.6 | **0.50** | 旧更松 |
+
+`alphaagent/factor/mining/delivery/delivery_criteria.py::CandidateCriteria` 逐项标了
+「【唯一真源】」，stage_one 读的就是它。于是**同一条因子在实验室拿到 `approve`，
+走挖掘链路却过不了 stage_one**；`max_abs_corr ∈ (0.50, 0.60]` 的因子还会被实验室判
+「冗余没问题」，而 stage_one 必拦。这与 AD（`materialize` 两套实现）、NV 同族：
+**两份口径不是"差不多"，是同一个问题的两个答案。**
+
+### 二、缺值方向反了：NaN 从「没测出来」伪装成「达标」
+
+修前用 `float(metrics.get("ic") or 0)` 一类写法取证据，两个后果方向相反：
+
+- **NaN**：`abs(nan) < 0.015` 恒为 `False` ⇒ 判「不达标」分支不进去 ⇒ 一份**根本没算出 IC**
+  的因子拿到 `approve` + `因子达到候选池门槛，建议入库` + `review_status="approved"`。
+  这比 `or 0` 更危险——`or 0` 把没测到伪装成"不达标"，NaN 把它伪装成"通过"。
+- **键缺失**：`or 0` 让理由行印出**伪造的读数** `|IC|=0.0000 < 0.015`，用户看到的是一次
+  不存在的测量结果（纪律 243 / 281）。
+
+### 三、量级（真实语料，不夸大）
+
+扫 `artifacts/alphaagent/**/*registry*.json`：**15 份文件 / 425 条带 `metrics` 的记录 /
+248 个不同 `factor_id`**。
+
+- **门槛维度**：落在漂移带内的不同 `factor_id` **10 个**（记录实例 29 条，多份 `.bak` 重复计数），
+  旧钩子判 pass、`CandidateCriteria` 判 fail；三个漂移项方向**全部是旧更松**。
+- **缺值维度**：17 条记录（全部在 `ml_increment_main/mining_ml_increment_registry.json`）
+  的 `metrics.ic / icir / coverage` 是字面 `null` ⇒ 修前会一次性印出 3 条伪造的 `0.0000` 理由；
+  58 条记录没有 `similarity.max_abs_corr` ⇒ corr 那一项修前**静默不判**（既不通过也不拦）。
+- **钩子活跃度**：`review.reviewer == "lab_auto_review"` **0 条**、`source == "lab_save"`
+  **0 条**（`source` 分布 `submit_stage_one 366 / ml_increment_screen 50 /
+  harness_rp_batch_20261123 8 / None 1`）⇒ 语料里**一条实盘记录都没有**。
+
+⇒ 本缺陷是**潜伏但可达**（UI 那条路径是活的，走一次就命中），**不得**写成「污染了 N 条记录」。
+可测的部分是门槛漂移的 4 个数字（3 个错）与 NaN/`0.0000` 的复现输出，不是履约记录。
+
+### 四、处置
+
+- `_lab_thresholds()`：`@lru_cache(maxsize=1)` 包一层 `CandidateCriteria()`，钩子**读值不写字面量**
+  （该 import 成本实测 0.94s，进程内只付一次）。
+- `_LAB_REVIEW_RULE` 从 `"lab_thresholds_v2"` 改成 `"candidate_criteria"`：旧名字在夸自己
+  「对齐到 v2」，而实际对齐的是不存在的口径。
+- `_LAB_DISPLAY = {"ic": "|IC|", "icir": "ICIR", "coverage": "coverage"}`：替掉那串
+  `if mode == "min_abs" and label == "ic"` / `if ... label == "icir"` 的显示名推导。
+- `_lab_metric(metrics, *keys)` 三态：数值 ⇒ `(v, key, None)`；`NaN/inf/bool/非数值/None`
+  ⇒ `(None, key, "non_finite")`；键不存在 ⇒ `(None, None, "missing")`；**真 `0.0` 原样返回**
+  （真零该判不达标，不能与"没测到"合流）。
+- 判定：issues ≥2 ⇒ `reject`；==1 ⇒ `revise`；无 issue 但**有量没测出** ⇒ **`pending_review`**；
+  全部测出且达标 ⇒ `approve`。`pending_review` 经
+  `registry_io.normalize_review_status()` 落到 `REVIEW_STATUS_PENDING`，是合法落库值。
+- `evidence` / `evidence_used` / `evidence_missing` 与 verdict 一起落库（纪律 303）。
+
+修后七组输入的复现（`testtmp/demo_nl_hook.py`）：
+
+| 输入 | 修前 | 修后 |
+|---|---|---|
+| 全部达标（0.05/0.60/0.95/corr 0.20） | approve | approve |
+| `ic = NaN` | **approve「达到候选池门槛」** | pending_review，`conclusion` 印 `ic 未测出或不适用` |
+| `ic = None` | approve | pending_review |
+| `ic/icir/coverage` 全 `null` | revise + 伪造 `|IC|=0.0000 < 0.015` | pending_review，四项全进 `evidence_missing` |
+| 三项真零 | reject（理由带旧线 0.015 / 0.25） | reject（理由带真源 0.02 / 0.28） |
+| 0.018 / 0.26（漂移带内） | approve | **reject** |
+| `max_abs_corr = 0.55` | approve（旧线 0.6） | **revise**（0.5） |
+
+### 五、三条纪律
+
+- **纪律 304**：注释里写「与 X 对齐」的常量，必须**直接使用 X 的那份对象**（import / 共用
+  dataclass / 共用常量），文字对齐不是对齐。判据：把 X 的默认值改掉，这个常量的行为要跟着变。
+  （同族 298「同一语义的两条链路必须逐格对齐」）
+- **纪律 305**：`abs(x) < t` / `x > t` 这类比较之前先答「x 到底有没有值」——`NaN` 让所有比较恒
+  `False`，于是「没测出来」会从 `or 0` 的"伪装成不达标"升级成"伪装成通过"。缺值必须走第三态，
+  不许交给比较运算符决定。
+- **纪律 306**：审阅/入库这类判定必须留**第三态**（`pending_review`）。二态（通过 / 修回）在
+  证据不足时只能二选一造谣，且第三态必须**能落库、能被读侧承接**——否则等于新造一个"看起来
+  有结论其实没结论"的值。
+
+### 六、边界与欠账
+
+- 只动实验室评审钩子：引擎、训练、净值链、门槛真源（`CandidateCriteria`）**一行未动**
+  ⇒ §70.53 四窗基线不用重跑。行为边界 **2026-12-12**，存量 0 条 `lab_auto_review` 记录不回填。
+- **记为潜在项（不动）**：`backend/stacking_ops_service.py::_paper_accounts` 里
+  `round(float(last_eq.get("equity") or 0), 2)` 同类写法，但本地 **0 个模拟盘账户** ⇒ 不可测，
+  且前端 `MlOpsPanel.vue:87` 已 `a.pnl_pct ?? 0` 兜底；等有真实账户再改，别拿不可测的代码换风险。
+- 回归 `tests/test_lab_save_review_hook.py`（**35 项**），其中三组是结构锁：`_lab_metric` 对
+  9 种缺值形态的三态返回（含 `0.0` / `True` / `"abc"` / `[1.0]` / `±inf` 五个对照格）；
+  源块里不得再有 `or 0` 回落、`float(metrics.get` 复活、`_LAB_MIN_ABS_IC` 与那四个字面量回流；
+  以及门槛必须**等于 `CandidateCriteria` 的当前值**（把真源改掉，这一项要跟着红）。
+- 复现：`testtmp/probe_nl_review_gate.py`（15 份 registry 回放两套门槛，逐条列出翻转项）、
+  `testtmp/probe_nl_review_gate_dedup.py`（按 `factor_id` 去重，248 / 10）、
+  `testtmp/demo_nl_hook.py`（七组输入）。
