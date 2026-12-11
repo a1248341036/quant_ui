@@ -251,14 +251,51 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **313 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **314 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（36.3k 行，§1–§70.272）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（36.5k 行，§1–§70.273）。
   **读之前先看索引**，别从第一行读。
+- **组合因子库把不同预测周期的 OOS IC 当成同一个数（§70.273，缺陷 OH，2026-12-12 已修）**：
+  `compute_combo_fingerprint` 的身份只有「方案 + 特征集合 + 挖掘终点」，**没有 `label_days`**，
+  而 `--label-days` 决定标签怎么造、重叠期与惩罚期 —— 同特征同终点只改持有周期的两次 run
+  预测的不是同一个东西，在指纹里却同形。真实语料（97 份 `stacking/*/report.json`、96 份可读）：
+  修前折出 **48 个指纹**，其中 **2 个横跨多种周期**（`eaecf6b398914b49` = ld `[5,5,20,5,5]`；
+  `edd41a347c428517` = ld `[5,5,1,3,5,10,5]`），这两组内部 `ic_mean` 极差最大
+  **0.0958−0.0536 = 0.0422（74%）** ⇒ 入库那条「IC 更高才覆盖」在拿两个量纲不同的数比大小。
+  **但「跨周期比较系统性偏乐观」不成立**（按周期分组：ld5 n=90 中位 +0.0630 而 ld20 n=4 中位
+  +0.0594、ld10 那份全语料最高）⇒ 正确结论是**不可比**，不是「减一个偏移量」。
+  第二病：**0/17 条 `metrics_json` 带任何口径键**（`provenance` 有 `label_days` 17/17 但判定与
+  展示都不读它）⇒ 页面上 17 个数并排在一列、一个字不说几日标签。第三病（今天的可见后果只有
+  一条，但它在榜首）：线上库 17 条是 **5 日×16 + 20 日×1**，那唯一一条 20 日
+  `cf_20261128_231423` 的 IC **0.0887 是全库最高**（第二名 0.08485）。
+  **处置**：`_FP_VERSION=2` + `label_days` 进指纹（`ld=` 走三态 token，读不出自成一体）+
+  `legacy_combo_fingerprint` 只用于找回存量；`_CALIBER_KEYS`/`_caliber_from_report`（**args 优先**，
+  §70.264）/`_caliber_from_stored`（`caliber`→`provenance`→顶层，只填 `None` 槽）+ 落
+  `metrics["caliber"]`；`compare_composite_quality` 五步（新端无 IC → 旧端无 IC 仍覆盖 →
+  周期读不出 → 周期不同 → 同周期带符号比）、`caliber_match` 三态**与 decision 同一条记录**落库，
+  `_INGEST_RULE` 改名 **`signed_ic_mean_same_horizon`**（⇒ 跨这天 `rule` 不可同表）；去重改
+  「新指纹 OR 旧指纹」并逐候选比它**自己存的**周期（同指纹全属别的周期 ⇒ 记一条并另建条目）；
+  `list_composite_factors` 下发 `label_days`/`caliber`，`format.js::compositeIcText` +
+  `COMPOSITE_LIB_CALIBER_RULE='same_horizon'` 印 `20d` / 读不出印 `周期未知`（**不回落 5 日、
+  不印 0**），`MlPanel.vue` 库表加「持有周期」列且只搬运。
+  顺带修一个真会崩的次生缺陷：id 是**秒级**时间戳，不同周期各成一条后同一秒入库两条会
+  `UNIQUE constraint failed: composite_factors.id`（本轮第一版就是这么崩的）⇒
+  `_unique_entry_id` 撞号接 `_2`/`_3`。
+  **诚实边界**：`combo_fp` 在 17 条里 3 个 `NULL` + 14 个互不相同 ⇒ 覆盖路径**触发 0 次**，
+  跨周期覆盖记**潜伏但可达**（测试里已构造）；只动判定与展示 ⇒ §70.53 四窗基线不用重跑；
+  存量 17 条不回填。另记一条**口径断层**：这 17 条跨 2026-09-10→12-06，横跨 EC/ED 引擎修复
+  ⇒ 即使同周期，跨 12-06 的两侧也是两把尺子。回归
+  `tests/test_composite_library_caliber.py`（**43 项**：身份 5 / 口径块 5 / 判定 8 / 入库 9 /
+  读侧 5 / 真语料不变式 1，含 AST 结构锁「比较里没有 `abs`」与「真语料不许有指纹跨周期」），
+  相关组 **126 项**全绿；复现 `testtmp/probe_oh_fingerprint.py`、`probe_oh_library.py`。
+  **纪律 358**：身份字段必须覆盖**改变被比较量纲**的参数（指纹/缓存键/去重键少哪个语义参数，
+  「同一条」就会跨两个量纲被比较）；**纪律 359**：三态（同口径/明确不同/读不出）必须与结论
+  **落在同一条记录**里上报；**纪律 360**：把「重复」改成「不重复」的同时要检查 id/主键/文件名
+  是不是按秒按天生成的，否则新行为一上线就撞键抛错。
 - **「多样性增益」拿 20 日标签的单因子 IC 去减 5 日标签的组合 IC（§70.272，缺陷 OG，2026-12-12 已修）**：
   `MlPanel.vue` 那颗 `bestSingleIc()` 在**整张 `decay_table`** 上取 `Math.max(...ic_oos)`，再减
   `oos_ic_blended.ic_mean`。而 `--split-models` 下每行的 `ic_oos` 是按**它自己那个频段的 label

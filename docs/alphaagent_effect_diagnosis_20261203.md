@@ -36309,3 +36309,199 @@ diversificationGain() { return this.blendedIc - this.bestSingleIc }
 样本量缺失要印「未测」，不许当 0 或省略（本条是纪律 351 的读侧落地：351 管计算，
 357 管展示）。
 
+
+## §70.273 组合因子库把不同预测周期的 OOS IC 当成同一个数（缺陷 OH，2026-12-12 已修）
+
+§70.272 修的是**页面**上的一次跨节拍相减。顺着「同节拍」这条线索去看**库**，发现库里更彻底：
+「这条组合好不好」这件事从入库判定到页面展示，**全程不记录预测的是几日后的收益**。
+一个 5 日标签的 OOS IC 与一个 20 日标签的 OOS IC 被放进同一列、用同一句话比较、谁大谁留下。
+
+一、量级
+--------
+
+**(a) 指纹里没有 `label_days`。** `compute_combo_fingerprint(scheme, features, mining_end)`
+把「特征集合 + 挖掘终点 + 方案」当身份，而 `--label-days` 是训练**最硬的语义参数**：它决定
+标签怎么造（`forward_return_label(panel, args.label_days)`）、决定重叠期、决定惩罚期
+（`purge_days` 默认跟它走）、决定整条 IC 序列的自相关结构。同特征同终点、只改持有周期的
+两次 run 预测的**不是同一个东西**，在指纹里却同形。
+
+真实语料（97 份 `artifacts/alphaagent/stacking/*/report.json`，其中 **96 份可读 IC**）：
+按修前公式折出 **48 个不同指纹**，其中 **2 个指纹已经横跨多种持有周期**——
+
+- 一组是 `eaecf6b398914b49`，`label_days = [5, 5, 20, 5, 5]`，同指纹 5 份 report 的
+  `ic_mean` 依次 **0.0759 / 0.0759 / 0.0664 / 0.0771 / 0.0597**
+  （`20261123_015308` / `20261123_191805` / `20261126_005815` / `20261128_102434` /
+  `20261128_115257`）；
+- 另一组是 `edd41a347c428517`，`label_days = [5, 5, 1, 3, 5, 10, 5]`——**1/3/5/10/20 五种
+  周期混在同一个指纹里**（7 份），`ic_mean` **0.0711 / 0.0733 / 0.0536 / 0.0719 / 0.0835 /
+  0.0958 / 0.0590**。
+
+这两组内部 `ic_mean` 的极差最大 **0.0958 − 0.0536 = 0.0422**（相对 **74%**）。也就是说修前
+那条「新 run 的 IC 更高才覆盖」的判定，在这 2 个指纹上是拿**两个量纲不同的数**比，比出来的
+差额能到 4.2pp——和真实 alpha 一个量级。修后指纹数 **52**、跨周期组 **0**。
+
+**(b) 但「长周期一定更高」不成立，所以这不能当「系统性偏乐观」报。** 按持有周期分组
+（`ic_mean` 的分布）：`ld=1` n=1 **+0.0536**、`ld=3` n=1 **+0.0719**、
+**`ld=5` n=90 中位 +0.0630**、`ld=10` n=1 **+0.0958**、`ld=20` n=4 **中位 +0.0594**。
+长周期两侧都有：20 日 4 份里有低于 5 日中位的，10 日那份则是全语料最高。⇒ 正确结论是
+**不可比**，不是「跨周期比较一律偏高」。这条差别很重要：它决定了处置是「先对齐周期再比」
+而不是「减一个偏移量」（纪律 356 的老毛病：不可比的东西不许换算）。
+
+**(c) 条目落库时不带口径。** `metrics_json` 里 17/17 条都有的键是
+`oos_ic_blended` / `gate_passed` / `gate_fail_reasons` / `decay_retention_mean` / `decay_table`
+（15 条另有 `gate` / `fold_metrics` / `scheme_compare` / `oos_window`），
+而 **`label_days` / `score_smooth` / `eval_mode` 一个都没有（0/17）**。
+`provenance_json` 倒是 17/17 带 `label_days`——但 provenance 是「怎么跑出来的」的档案，
+**判定与展示都不读它**，所以那格读数在功能上等于不存在。
+
+**(d) 今天的可见后果只有一条，但它就在榜首。** 线上库
+`artifacts/alphaagent/composite_factors.db` 现有 **17 条**，`label_days` 分布是
+**5 日 ×16 + 20 日 ×1**。那唯一一条 20 日条目 `cf_20261128_231423`（`label_days=20`、
+`score_smooth=20`）的 `ic_mean` = **0.0887**，是**全库最高**，比第二名
+`cf_20261108_171854` 的 0.08485 高 0.0039；页面把 17 个数并排放在 `OOS IC` 一列里，
+**一个字都不说这几个数是几日标签上算的**。读页面的人看到的是「这条组合最好」，
+实际看到的是「这条组合用的节拍不同」。
+
+**(e) 入库判定的覆盖路径今天没被触发。** 17 条里 `combo_fp` 是 **3 个 `NULL` + 14 个互不
+相同**的值（历史条目没有该列或未回填），⇒ 「同指纹才比较」这条路径在本库**触发 0 次**。
+所以跨周期覆盖这件事是**潜伏但可达**：它不是「已经覆盖了 N 条」，而是「下一次同特征、
+只改持有周期的 run 一落库就会发生」。本节不得写成「污染了 N 条」。
+
+**(f) 还有一层口径断层，与本节无关但必须一起说。** 这 17 条的时间跨度是
+**2026-09-10 → 2026-12-06**，横跨 §70.43/§70.44 的引擎修复（EC 除权事件、ED 的 ST 涨跌停
+掩码），那两次修复实测把组合层超额移动了 **−6.0~+14.5pp / −0.75~+6.13pp**。
+⇒ 即使是**同周期**的两条，跨 2026-12-06 的两侧也是两把尺子。本节只修「周期」这一维，
+存量条目的年代断层**不回填、不换算**（读数不可反推，只能重跑），在页面的标题里也不假装
+它们可比。
+
+二、处置
+--------
+
+**(1) 指纹升版，`label_days` 进身份。** `_FP_VERSION = 2`，
+`compute_combo_fingerprint(scheme, features, mining_end, label_days=None)` 的原料变成
+`v2|{scheme}|{feats}|{mining_end}|ld={_horizon_token(ld)}`。`_horizon_token` 是三态：
+可读整数 ⇒ 十进制串，其余一律 **`ld=`（空）**——「读不出周期」是**它自己的身份**，
+既不冒充 5 日也不冒充「任意周期」。旧公式原样保留为
+`legacy_combo_fingerprint(...)`，只用于**找回存量条目**。
+
+**(2) 口径块随条目落库。** 新增 `_CALIBER_KEYS = (label_days, score_smooth, scheme,
+eval_mode, isolation, blend_weight, split_models, modes, model, train_months, step_months,
+purge_days, max_corr)` 与 `_HORIZON_KEY = "label_days"`；`_caliber_from_report(report)`
+**优先读 `report["args"]`**（§70.264 之后运行身份才随产物落盘），缺则回顶层；
+`_caliber_from_stored(metrics, provenance)` 按「条目自己的 `caliber` → provenance →
+传入 dict 顶层」三级取，**只填 `None` 槽位、不覆盖已有值**，取不到就是 `None`。
+`metrics["caliber"]` 从此与 `oos_ic_blended` 同层落盘 ⇒ 判定与展示都能读到同一个口径。
+其余键**只存不用**：没有证据表明它们会让 IC 不可比，拿它们做拒绝条件会把库锁死。
+
+**(3) 判定改成五步、带第三态。** `compare_composite_quality(...)` 的检查顺序是：
+
+1. 新端没有 IC ⇒ `unknown` / `new_ic_missing`（`{}` 形态的旧证据保留原原因词，纪律 301）；
+2. 旧端没有 IC ⇒ `overwrite` / `existing_ic_missing`——**即使周期不同也覆盖**：旧条目
+   本来没有一个会被丢掉的读数，此时保守跳过等于用「不知道」挡住「知道」；
+3. 任一端周期读不出 ⇒ `unknown` / `caliber_unknown`；
+4. 两端周期不同 ⇒ `unknown` / `horizon_mismatch`，并把 `new_label_days` /
+   `existing_label_days` 一起回传；
+5. 同周期 ⇒ 按**代数值**比（`overwrite`/`new_ic_higher` 或 `skip`/`duplicate_inferior`）。
+
+`caliber_match` 是三态且**在第一步就定好**：`True`（同）/`False`（明确不同）/`None`
+（有一端读不出）——这样每条判定结果都自带「这次比较是不是同一把尺子」，
+第 2 步那种「跨周期也覆盖」的路径也会如实上报 `False`（纪律 303）。
+
+**(4) 去重按「同指纹且同周期」认领。** 查询改成
+`WHERE combo_fp = ? OR combo_fp = ?`（新指纹 + 旧指纹），逐个候选检查它**自己存的**
+周期：`None` 或等于新 run 的周期才认领；全都不是就记一条
+「同指纹条目都属别的持有周期 ⇒ 按不同预测目标另建条目，不覆盖」并**新增**一行。
+这样存量 3 个 `combo_fp IS NULL` 之外的旧指纹条目仍能被同周期 run 找回，
+而一个 20 日老条目不会借旧指纹吞掉 5 日新 run。
+
+**(5) 判据名跟着语义走。** `_INGEST_RULE` 由 `"signed_ic_mean"` 改成
+**`"signed_ic_mean_same_horizon"`**。旧名字只承诺「按符号比」，没承诺「同节拍」；
+留着旧名等于让历史证据与当前判据同名不同义。⇒ **跨 2026-12-12 的
+`ingest_comparison.rule` 不得同表比较**（那天的旧值确实只做了符号比较）。
+
+**(6) 读侧印出周期。** `list_composite_factors` 每条新增 `label_days`（`_horizon_of(caliber)`，
+三态）与整块 `caliber`；`format.js` 新增 `COMPOSITE_LIB_CALIBER_RULE = 'same_horizon'` 与
+`compositeIcText(row)` → `{text, horizon, title, warn}`：可读 ⇒ `20d`，并只在
+`score_smooth !== label_days` 时补一句「分数平滑窗口 N 日」；读不出 ⇒ **`周期未知` + 告警**，
+绝不回落成 5 日、也不印 0（纪律 307）。`MlPanel.vue` 的库表加一列 **持有周期**，
+组件只搬 `compositeIc(c)`，不再自算。
+
+**(7) 顺带修掉一个真会崩的次生缺陷。** 出厂 id 是 `cf_%Y%m%d_%H%M%S`（**秒级**）。
+修前「同指纹必覆盖」让同一秒最多落一条，撞不上；本节让不同周期的两次 run **各自成条**，
+于是同一秒内入库两条会 `UNIQUE constraint failed: composite_factors.id` 直接抛错——
+本轮第一版代码就是在测试里这么崩的（`test_same_features_different_horizon_saves_two_rows`）。
+处置：`_unique_entry_id(con, base)` 撞号时接 `_2` / `_3`（纪律 311 的反面：唯一键不许
+变成丢数据或抛错的理由）。
+
+三、验证
+--------
+
+- 新增 `tests/test_composite_library_caliber.py`（**43 项**），六层：
+  - 身份 5 项：同特征同终点只改周期 ⇒ 指纹不同；特征顺序无关且长度 16；周期读不出
+    自成一体（≠ 显式 5 日）；`legacy_combo_fingerprint` **逐位等于修前公式**
+    （`sha256("ml|f1,f2|2026-06-30")[:16]`，否则存量一条都找不回来）；结构锁
+    「新指纹原料必须含版本号与 `ld=`」。
+  - 口径块 5 项：`_horizon_of` 的 13 组取值（`None`/`0`/负数/`"abc"`/`nan`/`inf`/
+    `True`/`False` 全 `None`，`5`/`5.0`/`"20"` 读成整数）；`_caliber_from_report`
+    的 args 优先与顶层回落；`{}` ⇒ `label_days is None`（**不许**回落 5）；
+    `_caliber_from_stored` 三级来源。
+  - 判定 8 项：同周期带符号比较（含 `overwrite`/`skip` 两侧）；跨周期 ⇒ `unknown` +
+    两端周期回传 + `caliber_match is False`，并断言「新的代数值更高也不覆盖」；
+    周期读不出 ⇒ `caliber_unknown` 且 `caliber_match is None`；IC 缺失**先于**周期检查；
+    旧端无 IC 时跨周期也覆盖且 `caliber_match is False`；显式传口径块；AST 结构锁
+    「`compare_composite_quality` 里没有 `abs` 调用」（纪律 302）。
+  - 入库 9 项（真 tmp SQLite）：不同周期 ⇒ **两条**且各自 `caliber.label_days` 正确；
+    条目带 `caliber` 且 provenance 有 `combo_fp_version` / 两个指纹；同周期照旧去重并更新；
+    旧指纹 + provenance 口径的存量条目能被同周期找回（`updated is True`、仍 1 条）；
+    同形老条目是 20 日 ⇒ **不覆盖、变 2 条**；新 run 周期读不出且靠旧指纹命中 ⇒
+    `skipped_reason == "caliber_unknown"`；周期读不出的 run 与新指纹不撞车 ⇒ 另建条目
+    （`label_days` 记为 `None`）；`list_composite_factors` 同时给 `label_days` / `caliber`
+    且缺口径条目是 `None`。
+  - 读侧 5 项：真跑 `node --input-type=module` 导入 `format.js`——`5d` / `20d` /
+    ①无口径 ⇒ `周期未知` + `warn` + `horizon is None` / ②`label_days: 0` ⇒ `None` /
+    结构锁「组件只搬 `compositeIc(c).text` 并从 `format.js` import」。
+  - 真语料不变式 1 项：96 份 report 逐份按新公式算指纹分组，**不许有任何一组横跨
+    两个及以上周期**（修前有 2 组）。
+- 更新 `tests/test_composite_ingest_comparison.py`（**24 项全绿**）：4 条断言跟着契约走
+  ——`test_compare_rule_label_is_stable` 认新名字并在 docstring 里写明「跨这天不可同表」，
+  另三条改比 `cfs._INGEST_RULE` 而不是字面量；`_metrics()` 助手默认注入
+  `label_days=5`，使「同周期」成为测试基线而不是隐式的错。
+- 相关组（`test_composite_ingest_comparison` 24 / `test_composite_library_caliber` 43 /
+  `test_mlpanel_diversity_gain` 15 / `test_mlpanel_read_side` 16 /
+  `test_composite_repro_command` 28）**合计 126 项全绿**。
+- `node --check src/utils/format.js` 通过；`MlPanel.vue` 过 `@vue/compiler-sfc`
+  解析（0 error）+ 抽出的 script 块过 `node --check`（模板与 script 两侧都改了）。
+- 复现：`testtmp/probe_oh_fingerprint.py`（48 指纹 / 2 组跨周期 / 极差 4.2pp）、
+  `testtmp/probe_oh_library.py`（17 条库的 `label_days` 分布与 `metrics_json` 键覆盖）。
+
+四、顺带否证与未动
+------------------
+
+- **否证「跨周期比较系统性偏乐观」**：按周期分组的中位数不支持（20 日 4 份中位 0.0594
+  **低于** 5 日的 0.0630，10 日那份是全语料最高）。这条本来最容易写成「修前高估了 N pp」，
+  实测只能写成「不可比」。本节所有数字都不含「修正了多少」这种表述。
+- **不是「覆盖了 N 条」**：`combo_fp` 在 17 条里 3 个 `NULL` + 14 个互不相同 ⇒ 该路径
+  触发 0 次。跨周期覆盖记**潜伏但可达**，并已在测试里构造出来（不是推测）。
+- **只动判定与展示**，引擎 / 训练 / 净值链一行未动 ⇒ §70.53 四窗基线不用重跑；
+  存量 17 条**不回填**（`label_days` 可从 provenance 读出，但 `combo_fp` 是历史值，
+  改成新公式等于伪造「当时就是这个身份」，所以只在查询时**同时**用两个指纹）。
+- **`caliber["label_days"]` 与 provenance 的 `label_days` 从此有两处**：写入时同源
+  （都取 `caliber`），但读侧只认 `metrics["caliber"]`，provenance 那份退化为「历史档案」。
+  这是有意的（纪律 340：派生文件描述的是当时那次 run，不是条目当前生效的口径）。
+- **未动**：`get_composite_factor` 详情抽屉不展示 `caliber`（列表已够用，抽屉要连同
+  `ingest_comparison` 一起设计，留到下一轮）；`score_smooth` 与 `label_days` 不等时的
+  语义（今天 17/17 相等，无一例可分）不做判定，只在标题里说明；`(f)` 那条年代断层不回填。
+
+五、纪律
+--------
+
+**358**：身份字段必须覆盖**改变被比较量纲**的参数。指纹/缓存键/去重键里少了哪个语义参数，
+「同一条」就会跨着两个量纲被比较——判据写得再对也没用（`label_days` 决定标签、重叠期与
+惩罚期，是组合的**预测目标**而不是超参，同族 350/352）。
+**359**：三个状态（同口径 / 明确不同 / 读不出）必须在**判定结果的同一条记录里**上报，
+不能只体现在 `decision` 上——「这次比较是不是同一把尺子」与「结论」是两份信息，
+分开存会让下一个人只能靠读代码去猜（纪律 303 的加强：`caliber_match` 与 `decision` 一起落库）。
+**360**：让两条记录各自成立时，唯一键必须同时能容纳它们——把「重复」改成「不重复」的同时
+要检查 id / 主键 / 文件名是不是**按秒 / 按天**生成的，否则新行为一上线就撞键抛错
+（本轮次生缺陷即此）。
+
