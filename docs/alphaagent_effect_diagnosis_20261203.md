@@ -34720,3 +34720,155 @@ json_out or three_state"`）全绿；`tests/test_cost_report_walkforward.py` 的
   它的分母就得和策略那个数出自同一处（同族纪律 314）；顺手写一句「不同基、不换算」只能救
   已经落盘的旧列，救不了当场被相减的新列。
 
+## §70.258 regime 的暖机期被当成「震荡市」：21.82% 的行没测到，却全被计进 range_pct 并改写因子权重（缺陷 NS，2026-12-12 已修）
+
+**症状**：`core/regime.py` 的 ADX(14)+MA(60) 制度判定只有两个状态出口——趋势上行 / 震荡 / 趋势下行——
+而指标本身有个**暖机期**：MA(60) 要 60 根 K 线、ADX 的 Wilder 平滑还要再吃掉 14 根，**前 59 个交易日
+根本没测到**。修前那句 `regime[adx.isna() | ma.isna()] = RANGE` 把「没测到」直接写成 `0`
+（= 震荡），于是三件事同时发生：
+
+1. `regime_summary` 的分母是 `max(len(regime), 1)`（**全部行**）⇒ 暖机行被计进
+   `range_pct`，报表上的「震荡占比」里混进一批**从没被判定过**的行；
+2. `screen_factors` 取信号日 regime 用的是 `regime_up_to.iloc[-1]` ⇒ 信号日落在暖机期时拿到 `0`
+   ⇒ 一路按震荡市给因子族加权（`use_family_boost` 默认 `True`）；
+3. `regime_label="震荡"` 被写进 `factor_matrix` 的 `screener_log` 与工具返回体
+   （`screen_factors` 的 `result.regime`）⇒ 喂给 LLM 与前端的是**一个凭空断言的制度**。
+
+**第二个病在同一条链上**：`compute_adx_series` 的 `dx = 100·|+DI − −DI| / (+DI + −DI)` 在
+**没有方向性移动**（`+DM` 与 `−DM` 的 14 日均值都为 0，而 ATR > 0，即「有真实波幅但既没新高也没新低」）
+时是 `0/0 = NaN`，而 `dx.rolling(period).mean()` 把这一个 `NaN` 扩散成**其后 14 行全 NaN**
+⇒ 一次 0/0 就让 14 行掉进暖机期。Wilder 原文的约定是 **DX = 0**（无方向性 ⇒ 无趋势强度），
+不是「无定义」。
+
+### 一、量级
+
+真实语料：α 面板缓存 `panel_v11_d0ce05c81aeb1493_all.parquet` 的 `close/high/low`，
+按日取截面均值当指数，**1732 天（2019-10-08 ~ 2026-11-25）**。两条口径都要看，
+因为它们在仓库里是**两条真实在跑的路径**：
+
+- 回退口径：`close` 的滚动 14 日 max/min 当 high/low。这是 `screen_factors` 的**实际口径**
+  ——`alphaagent/factor/mining/tools/_dispatch.py::_dispatch_screen_factors` 只传 `index_close`；
+- 生产口径：各股 `high`/`low` 的截面均值（`core/engine/factor_matrix.py:115` 就是这么构造的）。
+
+（甲）修前 vs 修后，未测到行数（全窗 1732 天）：
+
+| 口径 | 修前未测到 | 其中 0/0 毒化行 | 修后未测到 | 首个已测到行号 |
+|---|---|---|---|---|
+| 回退口径 | **378 / 21.82%** | 84 行 × 14 = 毒化 362 行 | **59 / 3.41%** | 59 |
+| 生产口径 | 59 / 3.41% | 0 | 59 / 3.41% | 59 |
+
+⇒ 回退口径的 21.82% 里 **362 行（20.9pp）是 `dx` 的 0/0 扩散出来的**，不是真的暖机；
+修后两条口径都收敛到「只有 MA(60) 的那 59 行」。`84` 这个数是 (票,日) 层面「14 日无新高无新低
+但 ATR > 0」的指数行数——它在 A 股这种横盘密集的池上很常见。
+
+（乙）**报表读数歪了多少**：未测到的行 100% 被标成 RANGE（`(未测到行 == RANGE).mean() == 1.0`），
+所以 `range_pct` 里混进去的量和未测到率完全相等：
+
+| 口径 | 修前 `range_pct` | 已测到行里的真·震荡占比 | 虚增 |
+|---|---|---|---|
+| 回退口径 | 21.82% | **0.00%**（1354 行 = 776 上行 / 0 震荡 / 578 下行） | **+21.82pp** |
+| 生产口径 | 35.68% | 33.41%（1673 行 = 567 / 559 / 547） | +2.27pp |
+
+**最刺眼的一格是回退口径的「真·震荡 0 行」**：滚动 max/min 造出来的 high/low 系统性偏高，
+ADX 几乎恒在阈值之上 ⇒ 这条路径**根本产生不出震荡判定**，报表里的「震荡 21.82%」
+字面意义上**全部是「没测到」**。⇒ 读这份 `regime_dist` 的人会得出「市场 1/5 时间在震荡」，
+而事实是「这段时间没有判定」。
+
+（丙）**窗口越短越严重**（这是它被当成「效果太差」的一个来源——短窗正是被反复查看的那些）：
+
+| 窗口 | 回退未测到 | 回退 `range_pct`（修前 → 修后） | 生产未测到 | 生产 `range_pct`（修前 → 修后） |
+|---|---|---|---|---|
+| 125 天 | 47.20% | 47.20% → **0.00%** | 47.20% | 67.20% → **37.88%** |
+| 250 天 | 23.60% | 23.60% → **0.00%** | 23.60% | 44.40% → 27.23% |
+| 484 天 | 12.19% | 12.19% → **0.00%** | 12.19% | 38.22% → 29.65% |
+| 748 天 | 7.89% | 7.89% → **0.00%** | 7.89% | 31.28% → 25.40% |
+| 1732 天 | 3.41% | 3.41% → **0.00%** | 3.41% | 35.68% → 33.41% |
+
+**每个窗口的前 30 天 100% 未测到**（MA(60) 决定的，任何窗口都一样）；半年窗未测到 47.20%
+⇒ 半年窗口的「震荡占比」有近一半是编的，生产口径虚增 **29.32pp**。
+
+（丁）**权重被改写**：`score = ic × boost`、`weight = |score| / Σ|score|`、`selected` 按 `|score|` 降序
+（`core/screener.py:290-292 / 342-359`）。四个族同一份 `|IC|=0.05` 时：
+
+| 因子族 | 上行 boost | 震荡 boost | 下行 boost | 未测到（正确） |
+|---|---|---|---|---|
+| momentum | 1.2 | **0.8** | 0.7 | 1.0 |
+| reversal | 0.7 | **1.2** | 1.0 | 1.0 |
+| volatility | 0.9 | **1.1** | 1.2 | 1.0 |
+| volume | 1.1 | **1.0** | 0.9 | 1.0 |
+
+把「没测到」当震荡 ⇒ 得分 momentum `0.0500 → 0.0400`（**−20%**）、reversal `0.0500 → 0.0600`（**+20%**）、
+volatility `0.0500 → 0.0550`（+10%）；归一化后权重 momentum **0.2500 → 0.1951**、
+reversal **0.2500 → 0.2927**，`selected` 排序从「等权并列」变成「reversal > volatility > volume > momentum」
+⇒ **进组合的是另一批因子、另一套权重**。相对「上行档」看 momentum 差 −33.3%、相对「下行档」
+reversal 差 +71.4%，但那两个是真实的制度判定，只有对「未测到」这一列才是无中生有。
+
+**诚实边界**：这条缺陷污染的是**动态权重筛选路径**（`screen_factors` / `factor_matrix` 的
+screener 分支 / `screen_factors` 工具），**不是默认 ML 组合链**（`train_ml_composite` 读的是
+`scores.parquet`，不经过 screener）⇒ 记「机制可达 + 静默错标签」，**不得写成「N 个 run 被污染」**；
+存量 `screener_log` / 工具轨迹里的「震荡」标签一律不可信（无法反推当时是否在暖机期）。
+
+### 二、处置
+
+1. **三态进函数签名**：`core/regime.py` 新增 `detect_regime_series_masked(...) -> (regime, measured)`，
+   `measured = (~adx.isna()) & (~ma.isna())`；原 `detect_regime_series` 保留为
+   **一行委托**（返回第一个值），docstring 明写「没测到的行也落在 0 上，读 label/占比前必须取 mask」
+   ——纪律 309：留一份旧签名可以，但必须留警示，不许两份实现各写一遍逻辑。
+2. **`regime_summary(regime, measured=None)`**：给 mask 时 `mask.reindex().fillna(False)`，
+   `basis="measured_rows"`，三项百分比**以 `n_measured` 为分母**，`n_measured <= 0` 时三项一律
+   `None`；不给 mask 时 `basis="all_rows_legacy"`（旧口径可复现，但结果自带出处）。
+   返回值新增 `n_measured` / `n_unmeasured` / `unmeasured_pct` / `current_measured`，
+   `current_regime` 在末行没测到时为 `None`（**不再回落到 0**）。
+3. **`REGIME_LABELS` 认 `None`**：`REGIME_UNKNOWN_LABEL = "未测到"`，`REGIME_LABELS[None] = 未测到`
+   ⇒ 标签层不用 `if/else` 各写一份。
+4. **ADX 的 0/0 取 0**（Wilder 约定）：
+   `dx = 100·|+DI − −DI| / di_sum.where(di_sum > 0)` 再 `dx.mask(di_sum == 0.0, 0.0)`
+   ⇒ 一个没有方向性移动的窗口不再毒化其后 14 行。
+5. **`core/screener.py` 吃 mask**：`ScreenerResult` 新增 `regime_measured: bool`，
+   `regime: int | None`（`None` = 没测到）；信号日 `mask.iloc[-1]` 为假就 `current_regime = None`；
+   `boost_map` 用 `FACTOR_FAMILY_BOOST.get(current_regime, {})` ⇒ `None` 落到空表、所有 boost = 1.0
+   （**「没测到」不许落到任何一个偏好映射上**，那等于凭空给某一族加权）；两处 `ScreenerResult(...)`
+   （早退分支与正常分支）都带上 `regime_measured`。
+6. **随行下发**：`factor_matrix` 的 `screener_log` 两个写入点、`_dispatch` 的 `screen_factors`
+   返回体都加 `regime_measured`；`prompt/modules/tool_contracts.py` 的字段说明写清
+   「值为『未测到』时**不代表震荡市**」与「三项百分比以已测到行为分母」。
+
+### 三、验证
+
+- 回归 `tests/test_screener_regime_three_state.py`（**17 项**）：
+  ①mask 把前 59 行标出来、旧签名在这些行仍落 0（证明 mask 的必要）；
+  ②`measured` 口径三项之和 `== 1`、`n_measured + n_unmeasured == len`；
+  ③不给 mask 时 `basis="all_rows_legacy"` 且 `range_pct` **严格大于** mask 口径（暖机虚增可复现）；
+  ④全在暖机期 ⇒ 三项 `None` + `current_regime is None` + 标签「未测到」（不是 0）；
+  ⑤空序列全 `None`；⑥中间挖掉 40 行 ⇒ 分母同步减 40；⑦末行没测到 ⇒ `current_regime is None`；
+  ⑧横向窄带构造：修后 ADX 在横向段**无 NaN**、且判为真震荡（「测过且为震荡」与「没测到」分开）；
+  ⑨把修前的裸除法摊开，钉住「那些位置确实会 NaN」这一事实（否则这条回归锁会因构造失效而假绿）；
+  ⑩`screen_factors` 在暖机信号日：`regime is None` + `regime_measured is False` + 标签「未测到」+
+  **每个因子得分逐位等于自己的 IC**（boost 中性）；
+  ⑪同一份数据把信号日挪到末行（regime 已测到、判上行）⇒ 得分 `== IC × 1.2` 且 `!= IC`；
+  ⑫`regime_dist` 的母体加总等于行数；
+  ⑬三条结构锁——`core/regime.py` 不许再出现 `max(len(regime), 1)`、必须有
+  `detect_regime_series_masked` 与 `di_sum == 0.0`；`core/screener.py` 必须调用 masked 版本、
+  必须 `regime_summary(..., measured=mask_up_to)`、**不许**出现 `FACTOR_FAMILY_BOOST[current_regime]`；
+  `REGIME_LABELS[None]` 必须是「未测到」且不等于震荡标签。
+- 一起跑过且全绿：`test_engine_factor_adjfactor` / `test_forward_return_total_return` /
+  `test_caliber_knob_matrix` / `test_paper_knob_parity` / `test_backtest_archive_caliber` /
+  `test_backtest_quantstats_parity` / `test_backtest_report_tag` / `test_compare_router_knobs` /
+  `test_fund_leg_knob_disclosure`（共 85 项）。
+- 复现 `testtmp/probe_ns_regime_unmeasured.py`（两臂 × 全窗 + 五窗扫描 + 权重搬运，只读面板三列）。
+- **净值链一行未动**（`train_ml_composite` 不经过 screener）⇒ §70.53 四窗基线不用重跑。
+  行为边界 2026-12-12；只影响动态权重筛选路径的制度标签、占比与族偏好。
+
+### 四、纪律
+
+- **纪律 323**：**「没测到」在同一条函数链上必须能一路传到出口**。判定函数返回两个值
+  （值 + 可测性），比在每个调用处重新判断 `isna()` 可靠——后者一定会漏一处，而漏的那处恰好是
+  给人看的那处（同族 309/318）。
+- **纪律 324**：**指标的定义域也是口径**。凡是「先补默认值再统计」的写法（`fillna(0)`、
+  `[isna()] = RANGE`、`or 0`），默认值都会被计入分母并出现在占比里；暖机期/上市前/停牌段
+  这类**结构性无定义区**必须在分母里被剔除，且剔除量要随读数下发（`n_unmeasured`）。
+- **纪律 325**：**「没有方向性」是一个合法取值，不是缺值**。`0/0` 在 ATR > 0 时的物理含义是
+  「这段没有趋势」，按缺值处理会让它扩散成整段不可用（一个 `NaN` × 滚动窗口 = `period` 行），
+  并且下游分不清「横盘」与「没数据」。
+- **纪律 326**：**偏好/加权映射的键必须是「已判定的状态」**。给 `dict.get(None, {})` 回落空表是
+  正确写法，`[unknown_key]` 直接索引或 `get(unknown, <某个真实状态>)` 都是把未知偷换成已知。
