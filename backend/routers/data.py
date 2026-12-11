@@ -4,7 +4,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from backend.validation import StrictRequestModel
 
 from backend import services
 from core.data import data_status, load_index
@@ -34,12 +34,12 @@ def _with_alphaagent_panel_info(value: dict[str, Any]) -> dict[str, Any]:
     return value
 
 
-class UpdateRequest(BaseModel):
+class UpdateRequest(StrictRequestModel):
     mode: str = "incremental"
     end: str | None = None
 
 
-class ConfiguredUpdateRequest(BaseModel):
+class ConfiguredUpdateRequest(StrictRequestModel):
     params: dict[str, Any] = {}
 
 

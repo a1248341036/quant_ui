@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel
+from backend.validation import StrictRequestModel
 
 # --- Load .env so QUANT_UI_PASSWORD can be configured there ---
 try:
@@ -96,7 +96,7 @@ def require_auth(request: Request) -> str:
     return username
 
 
-class LoginRequest(BaseModel):
+class LoginRequest(StrictRequestModel):
     username: str
     password: str
 

@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from backend.validation import StrictRequestModel
 
 from core import trading_config
 from core import trading_config_store
@@ -24,7 +24,7 @@ LABS_DIR = PROJECT_ROOT / "labs"
 router = APIRouter(prefix="/api/code", tags=["code"])
 
 
-class SaveRequest(BaseModel):
+class SaveRequest(StrictRequestModel):
     name: str
     code: str = ""
     registry: str = ""
@@ -32,7 +32,7 @@ class SaveRequest(BaseModel):
     engine: str = "legacy"
 
 
-class JQRunRequest(BaseModel):
+class JQRunRequest(StrictRequestModel):
     code: str
     start: str
     end: str = ""
@@ -41,11 +41,11 @@ class JQRunRequest(BaseModel):
                                      # 会无条件盖掉面板值，前端又从不传 ⇒ 面板这一格也是空转）
 
 
-class JQPreflightRequest(BaseModel):
+class JQPreflightRequest(StrictRequestModel):
     code: str
 
 
-class QweaveRunRequest(BaseModel):
+class QweaveRunRequest(StrictRequestModel):
     code: str = ""
     universe: str = WIDE_UNIVERSE
     start: str = BT_DEFAULT_START

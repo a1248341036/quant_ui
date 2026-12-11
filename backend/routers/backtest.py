@@ -12,7 +12,8 @@ import tempfile
 from typing import Any
 
 from fastapi import APIRouter
-from pydantic import BaseModel, Field, field_validator
+from pydantic import Field, field_validator
+from backend.validation import StrictRequestModel
 
 from backend import services
 from backend.logging_config import error_logger
@@ -316,7 +317,7 @@ def _strategy_supplied(req, merged: dict, strat: dict | None) -> dict:
     return out
 
 
-class BacktestRequest(BaseModel):
+class BacktestRequest(StrictRequestModel):
     universe: str = _DEFAULT_UNIVERSE
     strategy: str = "低换手冷门"
     top_n: int = 3
@@ -874,7 +875,7 @@ def _report_tag(engine_kw: dict, *, label: str, universe: str,
     ).hexdigest()[:8]
 
 
-class CompareRequest(BaseModel):
+class CompareRequest(StrictRequestModel):
     universe: str = _DEFAULT_UNIVERSE
     strategies: list[str] = ["低换手冷门", "反转 20 日", "低波动"]
     top_n: int = trading_config.COMPARE_TOP_N
@@ -1148,7 +1149,7 @@ def composites():
     return list(load_composites().values())
 
 
-class CompositeSave(BaseModel):
+class CompositeSave(StrictRequestModel):
     name: str
     weights: dict[str, float]
     directions: dict[str, bool] | None = None
@@ -1860,7 +1861,7 @@ def backtest_compare(req: CompareRequest):
             "bench_metrics": bench_metrics}
 
 
-class SignalsRequest(BaseModel):
+class SignalsRequest(StrictRequestModel):
     universe: str = _DEFAULT_UNIVERSE
     strategy: str = "低换手冷门"
     top_n: int = 10
@@ -1989,7 +1990,7 @@ def _sweep_event_caliber(req) -> dict:
     return caliber
 
 
-class SweepRequest(BaseModel):
+class SweepRequest(StrictRequestModel):
     mode: str = "event"  # event=双均线金叉参数扫描, factor=因子策略 walk-forward
     start: str
     end: str
@@ -2061,7 +2062,7 @@ class SweepRequest(BaseModel):
         return v or _dt.date.today().isoformat()
 
 
-class AttributionRequest(BaseModel):
+class AttributionRequest(StrictRequestModel):
     """事件策略回测 + Brinson 归因的请求。
 
     注意：本模型里有 4 个字段在事件腿上**结构性不落地**（`amount_q`/`affordable`/
@@ -2333,7 +2334,7 @@ def signals_post(req: SignalsRequest):
     return err if err is not None else data
 
 
-class SignalOrderRequest(BaseModel):
+class SignalOrderRequest(StrictRequestModel):
     """信号 → 隔夜订单单请求。
 
     持仓来源二选一：account_id（模拟盘账户，含 avg_cost → 止损触发价）

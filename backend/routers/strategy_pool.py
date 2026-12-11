@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 from fastapi import APIRouter
-from pydantic import BaseModel
+from backend.validation import StrictRequestModel
 
 from core import strategy_pool as sp
 from core.sqldb import configured
@@ -14,11 +14,11 @@ from core.sqldb import configured
 router = APIRouter(prefix="/api/strategy-pool", tags=["strategy-pool"])
 
 
-class NameReq(BaseModel):
+class NameReq(StrictRequestModel):
     name: str
 
 
-class ReorderReq(BaseModel):
+class ReorderReq(StrictRequestModel):
     names: list[str]
 
 

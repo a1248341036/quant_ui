@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 from fastapi import APIRouter
-from pydantic import BaseModel
+from backend.validation import StrictRequestModel
 
 from backend import services
 from core.data import load_etf_panel
@@ -57,7 +57,7 @@ def _jq_panel(end: str | None = None) -> pd.DataFrame:
     return _stock_panel(all_codes, end)
 
 
-class AccountRequest(BaseModel):
+class AccountRequest(StrictRequestModel):
     name: str
     strategy_name: str
     strategy_type: str = "factor"
@@ -82,11 +82,11 @@ class AccountRequest(BaseModel):
     alpha_library: str = "candidate"
 
 
-class StatusRequest(BaseModel):
+class StatusRequest(StrictRequestModel):
     status: str = "active"
 
 
-class StrategySwitchRequest(BaseModel):
+class StrategySwitchRequest(StrictRequestModel):
     strategy_name: str
     universe: str | None = None
     top_n: int | None = None
@@ -94,7 +94,7 @@ class StrategySwitchRequest(BaseModel):
     risk_config: dict | None = None
 
 
-class RunRequest(BaseModel):
+class RunRequest(StrictRequestModel):
     account_id: int | None = None
     exec_date: str | None = None
     dry_run: bool = False

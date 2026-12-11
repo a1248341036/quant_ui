@@ -6,7 +6,8 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import Field
+from backend.validation import StrictRequestModel
 
 from backend import alphaagent_service as service
 from core.store import ALL_A_UNIVERSE
@@ -42,7 +43,7 @@ from alphaagent.factor.types import (
 router = APIRouter(prefix="/api/alphaagent", tags=["alphaagent"])
 
 
-class StartRequest(BaseModel):
+class StartRequest(StrictRequestModel):
     train_start: str = DEFAULT_TRAIN_START
     train_end: str = DEFAULT_TRAIN_END
     val_start: str = DEFAULT_VAL_START
@@ -87,15 +88,15 @@ class StartRequest(BaseModel):
     research_spec: dict[str, Any] = Field(default_factory=build_default_research_spec)
 
 
-class ContinueRequest(BaseModel):
+class ContinueRequest(StrictRequestModel):
     content: str = Field(min_length=1, max_length=10000)
 
 
-class RenameRequest(BaseModel):
+class RenameRequest(StrictRequestModel):
     title: str = Field(min_length=1, max_length=200)
 
 
-class PinRequest(BaseModel):
+class PinRequest(StrictRequestModel):
     pinned: bool
 
 
@@ -352,7 +353,7 @@ def default_research_spec(mode: str = "technical") -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-class ResearchSpecUpdate(BaseModel):
+class ResearchSpecUpdate(StrictRequestModel):
     # 前端编辑后的完整有效 spec；后端与注册表默认 diff 后只持久化增量覆盖。
     spec: dict[str, Any]
 
@@ -830,7 +831,7 @@ def rename_run(run_id: str, req: RenameRequest) -> dict[str, Any]:
     return run.snapshot(tail=20)
 
 
-class ArchiveRequest(BaseModel):
+class ArchiveRequest(StrictRequestModel):
     archived: bool = True
 
 
@@ -899,7 +900,7 @@ async def events(run_id: str):
 #  单因子评估 API
 # ══════════════════════════════════════════════════════════════════════
 
-class EvalFactorRequest(BaseModel):
+class EvalFactorRequest(StrictRequestModel):
     multi_line_expr: str = Field(min_length=1, max_length=10000)
     factor_name: str = "expr"
     profile_id: str = "train_screen"
@@ -980,7 +981,7 @@ def get_session_cache_stats() -> dict[str, Any]:
 # ══════════════════════════════════════════════════════════════════════
 
 
-class StackingTrainRequest(BaseModel):
+class StackingTrainRequest(StrictRequestModel):
     modes: list[str] = Field(default=["technical", "fundamental"])
     scheme: str = Field(default="ml")             # ml | equal | icir | hrp（equal/icir/hrp 不拟合模型）
     model: str = Field(default="both")            # ridge | lgbm | both（仅 scheme=ml）
@@ -1016,7 +1017,7 @@ def stacking_train(req: StackingTrainRequest) -> dict[str, Any]:
     return result
 
 
-class StackingRecommendRequest(BaseModel):
+class StackingRecommendRequest(StrictRequestModel):
     modes: list[str] = Field(default=["technical", "fundamental"])
     label_days: int = Field(default=5, ge=1, le=60)
     max_corr: float = Field(default=0.6, ge=0.1, le=1.0)
@@ -1091,7 +1092,7 @@ def stacking_ops() -> dict[str, Any]:
 # ══════════════════════════════════════════════════════════════════════
 
 
-class CompositeFactorSaveRequest(BaseModel):
+class CompositeFactorSaveRequest(StrictRequestModel):
     out_dir: str                                   # 组合运行产物目录（含 report.json + 分数 parquet）
     name: str | None = None                        # 条目名（缺省按方案+OOS 起点自动命名）
     note: str | None = None                        # 备注
@@ -1140,7 +1141,7 @@ def evict_all_sessions() -> dict[str, Any]:
     return service.evict_all_sessions()
 
 
-class DeleteFactorRequest(BaseModel):
+class DeleteFactorRequest(StrictRequestModel):
     library: str = "production"
 
 
@@ -1163,7 +1164,7 @@ def delete_factor(factor_id: str, library: str = "production", category: str = "
 #  因子实验室：保存因子 + 回测
 # ══════════════════════════════════════════════════════════════════════
 
-class SaveFactorRequest(BaseModel):
+class SaveFactorRequest(StrictRequestModel):
     multi_line_expr: str = Field(min_length=1, max_length=10000)
     factor_name: str = Field(min_length=1, max_length=200)
     comment: str = Field(default="", max_length=2000)
@@ -1196,7 +1197,7 @@ def save_factor(req: SaveFactorRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
-class BacktestFactorRequest(BaseModel):
+class BacktestFactorRequest(StrictRequestModel):
     multi_line_expr: str = Field(min_length=1, max_length=10000)
     factor_name: str = "expr"
     start: str = DEFAULT_VAL_START
@@ -1377,7 +1378,7 @@ def dsl_operator_monitor(
 # ══════════════════════════════════════════════════════════════════════
 
 
-class OvernightMonitorStartRequest(BaseModel):
+class OvernightMonitorStartRequest(StrictRequestModel):
     # HH:MM（顺延到明天）或完整日期时间 YYYY-MM-DD HH:MM / ISO T 格式
     deadline: str = Field(
         default="07:00",

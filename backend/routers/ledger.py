@@ -3,7 +3,7 @@ from __future__ import annotations
 import pandas as pd
 
 from fastapi import APIRouter
-from pydantic import BaseModel
+from backend.validation import StrictRequestModel
 
 from backend import services
 from core.ledger import (add_deposit, add_transaction, compute_equity,
@@ -37,7 +37,7 @@ def _ledger_panel() -> pd.DataFrame:
                               need_panel=True, need_heavy=False)["panel"]
 
 
-class TransactionRequest(BaseModel):
+class TransactionRequest(StrictRequestModel):
     date: str
     code: str
     name: str = ""
@@ -48,7 +48,7 @@ class TransactionRequest(BaseModel):
     note: str = ""
 
 
-class DepositRequest(BaseModel):
+class DepositRequest(StrictRequestModel):
     date: str
     amount: float
     note: str = ""

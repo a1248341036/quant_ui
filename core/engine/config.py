@@ -1,8 +1,10 @@
 """BacktestConfig 数据类与 run_backtest / run_backtest_config 门面。"""
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import fields as _dataclass_fields
 
 import pandas as pd
 
@@ -223,8 +225,45 @@ class BacktestConfig:
     statutory_fee_split: bool = True
 
 
+def non_finite_params(cfg: BacktestConfig) -> list[str]:
+    """列出配置里的非有限数值形参（`NaN` / `inf`），空列表表示全部有限。
+
+    缺陷 NO（§70.254）：这些形参此前**没有任何入口守卫**，而两类后果都不好读：
+    - 直接崩：`capital=nan` / `slippage_bps=nan` / `buy_cost=nan` 走到整手取整时抛
+      `ValueError: cannot convert float NaN to integer`；`amount_q=nan` 抛
+      `ValueError: Quantiles must be in the range [0, 1]`。崩了至少看得见，但报错信息
+      只说「无法转整数」，指不回是谁传了 NaN。
+    - 静默失效（更危险）：`price_ceiling=nan` / `max_participation=nan` /
+      `position_scale=nan` / `no_trade_band=nan` / `selection_pct=nan` 全部**跑通且净值
+      与不设约束时逐位相同** —— 因为 `x > nan` / `x < nan` 恒 `False`，阈值判断直接
+      失效，风险旋钮变成空转，读数上看不出任何异常（同族：缺陷 NM 的下单表 NaN 价格、
+      纪律 305「`abs(x) < t` 之前先答 x 有没有值」）。
+
+    判据按**值**判而不是按注解判（`isinstance(val, float) and not math.isfinite(val)`）：
+    注解解析要处理 `float | None` 与字符串化注解，容易漏；按值判对 `bool`/`int`/`str`
+    天然免疫，也不会跟新加的形参脱节。
+    """
+    out: list[str] = []
+    for f in _dataclass_fields(cfg):
+        val = getattr(cfg, f.name, None)
+        if isinstance(val, float) and not math.isfinite(val):
+            out.append(f"{f.name}={val!r}")
+    return out
+
+
+def require_finite_params(cfg: BacktestConfig) -> None:
+    """入口守卫：任一数值形参非有限即抛，报错要指得出是哪几个参数。"""
+    bad = non_finite_params(cfg)
+    if bad:
+        raise ValueError(
+            "回测参数必须是有限数（NaN/inf 会让阈值判断静默失效，或让整手取整崩溃）："
+            + ", ".join(bad)
+        )
+
+
 def run_backtest_config(cfg: BacktestConfig) -> dict:
     """按 BacktestConfig 执行完整回测管线（阶段 1-4）。"""
+    require_finite_params(cfg)
     from .prepare import _prepare_backtest
     from .factor_matrix import _build_factor_matrix
     from .simulate import _simulate
