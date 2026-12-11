@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **289 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **290 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.8k 行，§1–§70.248）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.0k 行，§1–§70.249）。
   **读之前先看索引**，别从第一行读。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
@@ -460,6 +460,32 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **纪律 297**：点估计若随无关口径摆动近 10pp，它就不是效应量而是口径的指纹——报这类读数必须
   同时报摆动范围与口径组合数，禁止报单个数字。复现 `testtmp/embargo_ab_true_st.py`（P 池）、
   `testtmp/embargo_ab_run_caliber.py`（R 池，退出 2 属预期）；引擎/训练链一行未动。
+- **财报 PIT 锚点两条链路差一天，467,380 个「票×日」提前一日读到财报（§70.249，缺陷 NJ）**：
+  基本面这一族列有两条实现——离线 `data/panel.py::expand_quarterly_fundamentals_pit` 用
+  `searchsorted(td, disc, side="right")`（严格次一日），CNE 插件 `plugins/fundamental.py` 用
+  `join_asof(strategy="backward")` 且 polars 的 **`allow_exact_matches` 默认 True**（当日就用）；
+  生产面板走插件 ⇒ 训练/回测/门禁的 `funda_*` 全是宽松口径。**量级**：curated 记录 1,074,151 条、
+  落在交易日上的 ann_date **467,380（43.5116%）** ⇒ 受影响 (symbol, trade_date) **467,380 行 /
+  6.6879%**（分母 ≈6,988,470）；只影响公告日那一格（次日两链路一致）⇒ 形状是「每票每期错位约
+  1 个交易日」，方向**对策略有利**（前视）。**同族另外三处**：①asof 可回退到更老报告期
+  （晚公告的更正/重述，实测 **1,178 行**违例）⇒ 加 `cum_max().over("symbol")`；②`start − 400d`
+  一刀切砍掉慢披露/IPO 补披票的**种子行**（残留 **248 行**，例 `301503.SZ` 2023-03-23 用
+  `2019-12-31` 应为 `2021-03-31`）⇒ 每票保留一行窗口外种子；③数据集缺失静默降级成整族 NaN
+  ⇒ 改 `ValueError`（`ALPHA_FUNDAMENTAL_ALLOW_PARTIAL=1` 才放行）+ `attrs["funda_datasets_missing"]`；
+  另把 curated 根改走 `core.paths.data_roots()`（与 §70.247 同一病根）。**处置**：显式
+  `allow_exact_matches=same_day` + `ALPHA_FUNDAMENTAL_PIT_SAME_DAY=1` 复现旧口径 + `attrs["pit_anchor"]`；
+  同日多期确定性 tie-break（取更晚报告期）+ `cum_max` 过滤；`_CACHE_SCHEMA_VERSION` **11 → 12**
+  ⇒ 下一次生产面板请求触发**一次性全量重建**（≈10~20 分钟，走
+  `build_panel_cache_batched.py --batch-days 20 --low-priority`）。**验收**：`scripts/audit_pit_fundamentals.py`
+  A 数据面（26/37/16/37）/ B 第三方独立重算对账（`searchsorted(side="left")-1` + `running_max`；
+  2023Q1 抽 200,000 行、2024 全程抽 300,000 行，违例均 **0**）/ C 存量实证（只记账：v11 缓存上
+  2024 全年 400 个抽样公告日，可判 364、「公告当日已用新报告」**322（88.46%）**、「当日仍是旧报告」
+  **0**、vintage 不可判 42）。**存量 v11 面板的 `funda_*` 不可换算、只能重跑**；§70.53/§70.241/§70.246
+  /§70.248 的绝对水平带这条前视，但「判不动」的结论不受影响。**纪律 298**：同一语义的两条链路
+  必须逐格对齐边界那一刻用不用（库默认值都在宽松那侧）；**纪律 299**：拿合取式当判据前先证明
+  每个合取项在母体里取得到值（本轮第一版要求「当日=新 且 前一日=旧」，把 88.46% 读成 2.63%，
+  缺失被当成否定）；**纪律 300**：按日期配对前先看 dtype（`datetime64[ms]` 与 `datetime.date`
+  比较**静默返回空集**）。回归 `tests/test_pit_fundamental_anchor.py`（**10 项**）。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
   alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重（已落码）、
   敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以

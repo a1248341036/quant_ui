@@ -33798,3 +33798,158 @@ $env:PYTHONUTF8='1'; $env:PYTHONIOENCODING='utf-8'; $env:PYTHONPATH=(Get-Locatio
 
 两脚本共用 `scripts/probe_gate_matrix.py` 的面板/分数加载与 `BASE` 旋钮；单次全跑 ≈3 分钟
 （含一次面板读取），无面板重建、无训练。
+
+## §70.249 缺陷 NJ：财报 PIT 锚点两条链路差一天（`allow_exact_matches` 默认 True），467,380 个「票×日」提前一日读到财报，2026-12-12 已修
+
+「效果太差」这一轮先查**不是策略的东西**。基本面这一族列有两条实现路径，它们对
+「公告日当天用不用这份财报」的理解**差一个交易日**，而生产走的正是宽松那条：
+
+- 离线路径 `alphaagent/data/panel.py::build_panel → expand_quarterly_fundamentals_pit`：
+  `np.searchsorted(td_arr, disc, side="right")` ⇒ 首个**严格晚于**披露日的 bar（当日不用）。
+- CNE 插件 `alphaagent/data/adapters/plugins/fundamental.py`：
+  `join_asof(strategy="backward")`，而 polars 的 `allow_exact_matches` **默认 True**
+  ⇒ ann_date 当日就把新报告值贴上去。
+
+生产面板走插件（`cne://`），所以训练/回测/门禁读到的 `funda_*` 全是宽松口径；
+离线路径只在少数脚本里跑，两条链路从来没对过账。
+
+### 一、量级（修复前实测）
+
+`testtmp/pit_anchor_impact.py` 直接数 curated 记录：
+
+| 数据集 | 记录数 | 落在交易日上的 ann_date | 占该数据集 |
+|---|---|---|---|
+| balancesheet | 250,739 | 109,690 | 43.7467% |
+| income | 316,732 | 117,190 | 36.9997% |
+| cashflow | 183,600 | 119,959 | 65.3371% |
+| fina_indicator | 323,080 | 120,541 | 37.3100% |
+| **合计** | **1,074,151** | **467,380** | **43.5116%** |
+
+一条记录影响的是它自己的那一格：**(symbol, trade_date) 行 = 467,380 行**，
+分母取面板 (票,日) 总量（≈**6,988,470**）⇒ **6.6879% 的行提前一日读到财报**。
+
+两个必须一起说的限定：①只有公告日当天那一格错，次日起两条链路口径一致 ⇒ 偏差形状是
+「每票每期错位约 1 个交易日」，不是整段污染；②它是**前视**（用了当天收盘后才可能公开的
+信息），符号**对策略有利**，所以它只会让历史读数偏乐观，不会偏悲观。
+
+### 二、顺着这条链又挖出三个同族缺陷
+
+1. **报告期会回退**：asof 取「右表里 ann_date ≤ 当日的最后一行」，而更正/重述常**晚公告一个
+   更老的报告期** ⇒ 展开值从新期跳回旧期。2023Q1 对账实测 **1,178 行违例**。
+   修法：`cum_max().over("symbol")` 只留「把报告期推进到新最大」的行（更老的更正不再接管）。
+2. **种子行被裁掉**：`start − 400 天` 一刀切掉 `ann_date < cutoff` 的行，公告节奏慢的票
+   （IPO 前集中补披）因此**失去初始状态**，asof 回落到更老的报告期。修 cum_max 之后仍剩
+   **248 行**违例，逐条追下去就是这一类（例：`301503.SZ` 在 2023-03-23 插件用 `2019-12-31`，
+   独立重算应为 `2021-03-31`，因为 `2021-03-31 @2021-09-30` 那行被 cutoff 砍了）。
+   修法：`start` 之前只保留**每票一行种子**（`ann_date` 最大的那条），与窗口内行一起参与 asof。
+3. **数据集缺失静默降级**：`_read_curated` 失败只 `warning`，那一族 `funda_*` 整列为 NaN，
+   而面板照建、照缓存、照训练。修法：缺数据集直接 `ValueError`
+   （`ALPHA_FUNDAMENTAL_ALLOW_PARTIAL=1` 才放行），并把 `funda_datasets` /
+   `funda_datasets_missing` 写进 `pdf.attrs`（纪律 294/295 的第二次命中）。
+
+另加一条同源修复：curated 根改走 `core.paths.data_roots()`（§70.247 那个病根在基本面侧的
+翻版——worktree 里 `__file__` 上溯的根**结构完整而数据为空**，只认它会让基本面整族变 NaN）。
+
+### 三、处置（7 处改动，全部在数据层）
+
+1. 模块 docstring 写清 PIT 语义（严格次一日）+ 实测数字 + 去重规则（同 `(symbol, end_date)`
+   多版本保留 **ann_date 最早**那版 = 当时市场看到的第一版）。
+2. `_curated_root()`：环境变量 → CNE config → `data_roots()` 逐根探测；都找不到打 **ERROR**。
+3. 版本去重改成显式 `sort(["symbol","end_date","ann_date"]).unique(keep="first")`
+   ——**锚点与数值必须来自同一行**，不再依赖 `group_by` 的组内顺序。
+4. 缺失数据集显式抛错（见上）。
+5. `join_asof(..., allow_exact_matches=same_day)`，`same_day` 由
+   `ALPHA_FUNDAMENTAL_PIT_SAME_DAY=1` 打开（**只为复现旧面板**，打开时打可见 warning）；
+   `pdf.attrs["pit_anchor"] ∈ {strict_next_day, same_day}`，读侧能看见口径。
+6. 同日多期确定性 tie-break：`sort(["symbol","ann_date","end_date"]).unique(keep="last")`
+   ⇒ 同一公告日一次披露多期时取**报告期更晚**的那期，且与物理行序无关；随后 `cum_max` 过滤。
+7. 代码**重排**：`end` 过滤与 tie-break/cum_max 全部挪到任何 `start` 过滤之前，然后
+   `start` 段按「窗口内行 + 每票一行种子」组装；`cnequity._CACHE_SCHEMA_VERSION` **11 → 12**
+   （改了展开口径却不改版本 = 旧缓存被当成新口径命中，读数完全不可分辨）。
+
+### 四、验收：三段式只读审计 `scripts/audit_pit_fundamentals.py`
+
+- **[A] 数据面**：curated 四数据集 parquet 文件数 **26 / 37 / 16 / 37**；缺任一项退出 2。
+- **[B] 口径对账**：插件展开 vs **第三方独立重算**——numpy 逐票
+  `searchsorted(ann, days, side="left") - 1` + `running_max`（既不是 `join_asof`，也不是
+  `searchsorted(side="right")`），逐 `(symbol, trade_date)` 比**报告期**。
+  2023Q1：抽 200,000 行（全量 303,604）⇒ 违例 **0**；
+  2024 全年：抽 300,000 行（全量 1,287,852）⇒ 违例 **0**。
+- **[C] 存量缓存实证**（只记账、不回填）：判据是**单值三态**——公告当日的面板值
+  ① = 新报告值 ⇒ 当日用了未来信息；② = 严格口径下当日应可见值 ⇒ 口径正确；
+  ③ 两者都不是 ⇒ 数据 vintage 不同，**不投票**。2024 全年抽 400 个公告日：
+  抽中可判 **395**、其中真的进判据（新旧两期不同值）**364**、
+  「当日已用新报告」**322（88.46%）**、「当日仍是旧报告」**0**、vintage 不同不可判定 **42**。
+
+**C 段有一段自伤记录，值得单独记下来**：第一版判据要求「当日=新值 **且** 前一日=旧值」，
+同一批样本只报 **2.63%（7/266）**。看着像「前视其实很少」，实际是**判据自己测不出**——
+「前一日旧值」取自 corrected/restated 的上一报告期，86% 的样本压根匹配不上，而缺失又被
+那个合取式当成「不成立」⇒ 强证据被压成弱证据。改成单值三态后同一批样本给 **89.01%**，
+且「当日仍是旧报告」恰好 **0** 行——与 `allow_exact_matches=True` 的机制预测逐条吻合。
+（这就是纪律 299 的来处；它不是新原理，是纪律 243「没测过≠零」的反向版本：**缺失被当成否定**。）
+
+### 五、回归与代价
+
+`tests/test_pit_fundamental_anchor.py`（**10 项**，全部用临时 curated 目录，不碰真实数据）：
+公告当日不出现、次一交易日出现且值/报告期正确；`SAME_DAY=1` 回到旧口径且 `attrs` 如实标注；
+同日两期取更晚报告期（**两种物理行序各测一次**）；晚公告更老报告期不回退；种子行在 400 天外
+仍保留且取的是**最新可见期**而非更老那期；缺数据集抛 `ValueError` 与显式放行后 attrs 带缺失
+清单；默认 `pit_anchor`/数据集清单三键。
+
+**一个静默陷阱写进了测试注释**：插件输出的日期列是 `datetime64[ms]`，与 `datetime.date`
+直接比较**不抛异常地返回空集**（pandas 不在 ms 精度上与 date 对齐）。第一版测试正是因此把
+「次一日已生效」判成「没有这一行」，debug 半天才发现是 dtype 而不是代码（纪律 300）。
+
+**缓存代价**：`_CACHE_SCHEMA_VERSION` 11→12 ⇒ 下一次生产面板请求会触发**一次性全量重建**
+（≈10~20 分钟、峰值 11~19GB）。必须走
+`scripts\build_panel_cache_batched.py --batch-days 20 --low-priority` 分批跑，不要裸请求。
+存量 `panel_v11_*` 里的 `funda_*` 是旧口径，**不可换算、只能重跑**。
+
+### 六、存量读数怎么读
+
+- 2026-12-12 及以前构建的面板：`funda_*` 在**公告当日**即可见，与离线 `panel.py` 路径
+  差一天。凡在该面板上训练/回测出来的读数都带这一天前视，量级 6.69% 的 (票,日) 行；
+  **不得换算**（偏差随窗口内公告日落在交易日的比例摆动）。
+- §70.53 四窗表、§70.241 敏感性表、§70.246/§70.248 的 A/B 都在这类面板上跑
+  ⇒ 它们的**绝对水平**带这条前视，但**判不动的结论不受影响**（一天错位改不了 `|t|<2`）；
+  今后重跑这些实验时先重建 v12 面板，否则读数不可与本文之后的表格同表。
+- 与 ST 那一族（§70.247 / §70.248）**互不动**：那条是 `is_st` 真源定位，这条是 `funda_*`
+  的可得日，两条正交，不要合并成一次重跑。
+
+### 七、纪律
+
+**纪律 298**：**同一个语义的两条链路，必须逐格对齐「边界那一刻用不用」**。
+`searchsorted(side="right")` 与 `allow_exact_matches=False` 是同一件事的两种写法，而
+**库的默认值恰好都在宽松那一侧**（polars `join_asof` / pandas `merge_asof` 默认 True）
+⇒ 只要一侧没显式写边界语义，两条链路就自动差一格，且**没有任何报错、没有异常数值**——
+只有 6.69% 的行各自差一天。凡 PIT / 可得日 / 前瞻类逻辑，实现处必须显式写出边界语义，
+并让读侧能读到（`attrs["pit_anchor"]`）。
+
+**纪律 299**：**用一个合取式当判据之前，先证明每个合取项在母体里真的取得到值**，
+并把「每个合取项各进了几个样本」随读数印出来。本轮「当日=新 且 前一日=旧」把 89.01% 的
+前视读成 2.63%：第二项在 86% 样本上取不到，缺失被当成「不成立」。
+与纪律 243 同族、方向相反——那条是「缺失被当成零」，这条是**缺失被当成否定**。
+判据里任何一个 `and` 都要能回答「另一半样本去哪了」。
+
+**纪律 300**：**按日期配对之前先看 dtype**。`datetime64[ms]` 与 `datetime.date` 比较会
+**静默返回空集**（`==` 与 `isin` 都一样），于是「查询结果为空」可以被读成「业务上不存在」。
+凡按日期配对/抽样的测试或探针，先打印 dtype 并统一经 `pd.Timestamp` 比较；
+「查不到」在下结论之前必须先排除 dtype 不匹配这一层。
+
+### 八、复现
+
+```powershell
+cd <worktree>
+$env:PYTHONUTF8='1'; $env:PYTHONIOENCODING='utf-8'; $env:PYTHONPATH=(Get-Location).Path
+# 三段式审计（只读；A 数据面 / B 口径对账 / C 存量实证）
+& D:\Quant\quant_ui\.venv\Scripts\python.exe scripts\audit_pit_fundamentals.py `
+    --start 2024-01-01 --end 2024-12-31 --max-rows 300000 --c-samples 400
+# 只跑 B（跳过存量缓存扫描）
+& D:\Quant\quant_ui\.venv\Scripts\python.exe scripts\audit_pit_fundamentals.py --skip-cache
+# 回归
+& D:\Quant\quant_ui\.venv\Scripts\python.exe -m pytest tests\test_pit_fundamental_anchor.py -q
+```
+
+B 段结构上不可能自己证明自己（它读的就是被审计的那个 `load()`），所以第三方重算必须是
+**另一套算法**；C 段读的是**修复前的 v11 缓存**，它的用途是量化旧产物的前视，不是用来
+"修数据"——看到 89.01% 不要试图回填，v12 起新面板按严格次一日展开。
