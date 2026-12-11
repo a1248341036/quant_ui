@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **293 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **294 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.2k 行，§1–§70.252）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（34.3k 行，§1–§70.253）。
   **读之前先看索引**，别从第一行读。
 - **入库优劣判定的两端都可以是假值：`abs(IC)` 让反向模型最容易被判「更好」（§70.250，缺陷 NK，2026-12-12 已修）**：
   `backend/composite_factor_service.py::save_composite_factor` 修前用
@@ -338,6 +338,32 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `_finite_price` 11 组取值与「不许再出现 `or 0.0` 式价格读法」的结构锁）。
   复现 `testtmp/probe_nm_order_price.py` / `probe_nm_order_nan_backfill.py` /
   `probe_nm_panel_nan_close.py`。
+- **响应体出界没人守卫：一个 NaN 就让整条请求 500（§70.253，缺陷 NN，2026-12-12 已修）**：
+  Starlette 的 `JSONResponse.render` 走 `json.dumps(allow_nan=False)` ⇒ **响应体里一个
+  `NaN`/`inf` 就抛 `ValueError` ⇒ 整条请求 500**；`np.int64`/`np.float32` 更早在
+  `jsonable_encoder` 抛。修前**四份互不一致的实现**：`services.common.clean_records` 只看
+  **顶层 `float`**（嵌套 `dict`/`list` 的 NaN、`np.float32(nan)`、`np.int64` 全漏）、
+  `core/paper/storage._jsonable` 的 `np.floating → float(obj)` **提前返回**把
+  `np.float32(nan)` 漏成 `nan`、`alphaagent_service` 内联单点、`strategy_types._jsonable`
+  （**不是同类**：它是 `config_hash` 的哈希规范化，不动）。**12 条出口**裸
+  `to_dict(orient="records")` 进响应（backtest 4 组 `holdings`/`trades` + `_compute_signals`
+  的 `items`、alphaagent_service、lab_runner、ledger 3 处、sentiment），`ledger` 的 `summary`
+  还 `float(eq[...].iloc[-1])` 把 NaN 直接抬出去。**可达性说实话**：缓存面板 203,480 行
+  `close` NaN **0 个**、台账 CSV 本机不存在、`sentiment_ic_group.csv` 不存在 ⇒ 记作
+  「12 条出口没守卫、4 份实现分叉」，**不是「坏了 N 次」**。**处置**：`core/jsonutil.py::json_safe`
+  唯一真源（三态：数值原样 / 缺值 `None` / 认不出的类型原样返回；`pd.NaT` 是 `datetime`
+  子类必须判在它**之前**）+ `backend/responses.py::SafeJSONResponse` 只重写 `render` +
+  `backend/main.py` 用 `default_response_class` 收口**全部 138 条路由**（实测无一条路由自定
+  `response_class`；真 app 打含 NaN 的路由得 **200 + `null`**，有限值原样）+ 三处实现收口成
+  委托 + 12 条出口逐点包 `json_safe`、ledger 的 5 个 `float(...)` 换 `services._to_float`。
+  **边界**（写进代码注释）：`jsonable_encoder` 在 `SafeJSONResponse` **之前**跑 ⇒ 出口挡不住
+  `np.int64`/`np.float32`，那类必须在产生数据处挡；`to_dict(orient="records")` 产出的是
+  python 原生 `int`/`float`/`Timestamp` ⇒ 对这 12 条出口 `NaN`/`inf` 就是**全部**危险类。
+  **纪律 309**：同一清洗语义写了 N 份，**修一份等于没修**（漏的那份恰是最脏数据走的路），
+  收口后必须留结构锁；**纪律 310**：出口守卫与入口守卫不是替代关系，必须各自实测
+  「它挡不住什么」并把边界写进注释。回归 `tests/test_json_out_guard.py`（**28 项**，含
+  「backend 里不许裸 `to_dict` 进响应」「不许路由自定 `response_class`」「两个别名函数体
+  只许一句委托」三条结构锁）。复现 `testtmp/probe_nn_json_out.py`。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
   但只落三个数 ⇒ 无法重采样/切块/喂 PBO·DSR，且它的正确性依赖两个**没人校验**的前提

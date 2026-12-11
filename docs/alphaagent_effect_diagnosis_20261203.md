@@ -34241,3 +34241,81 @@ NaN / inf / ≤0 一律 `None`，有限正值原样返回），`signal_orders` �
 `ValueError`、`one_none` 印「资金不足一手」、`one_inf` 编码崩）、
 `testtmp/probe_nm_order_nan_backfill.py`（持仓停牌两臂）、
 `testtmp/probe_nm_panel_nan_close.py`（α 面板 2026-11 逐日 NaN close 计数）。
+
+---
+
+## §70.253 响应体出界没人守卫：一个 NaN 就让整条请求 500，而「没有读数」本该印 `null`（缺陷 NN，2026-12-12 已修）
+
+**症状与机制**。Starlette 的 `JSONResponse.render` 走
+`json.dumps(..., allow_nan=False)`，所以**响应体里只要有一个 `NaN`/`inf`，
+渲染这一步就抛 `ValueError: Out of range float values are not JSON compliant`
+⇒ 整条请求 500**；`np.int64`/`np.float32` 更早，在 FastAPI 的 `jsonable_encoder`
+里就抛（实测报错是 `[TypeError("'numpy.int64' object is not iterable"), ...]`）。
+两者在展示层的正确含义都只有一个：**这个格子没有读数**，前端 `fmt` 印 `-`。
+
+**这不是一处漏写，是四份互不一致的实现**。修前仓里对同一件事各写各的：
+
+| 位置 | 修前的行为 | 漏在哪 |
+|---|---|---|
+| `backend/services/common.py::clean_records` | 只看**顶层 Python `float`** | 嵌套 `dict`/`list` 里的 NaN、`np.float32(nan)`、`np.int64` 全部漏过 |
+| `core/paper/storage.py::_jsonable` | 递归、覆盖 numpy/pandas | `np.floating` 先被 `float(obj)` **提前返回** ⇒ `np.float32(nan)` 变成 `nan`，永远走不到末尾那行 `isnan` 兜底 |
+| `backend/alphaagent_service.py` 内联 `_safe_float` 一类 | 单点、只服务某一支 | 只管一个值，不管响应体 |
+| `core/strategy_types.py::_jsonable` | `str(v)` 兜底 + 排序 | **不是同类**：它是给 `config_hash` 用的哈希规范化，改它等于改哈希 |
+
+**12 条出口没守卫**（`to_dict(orient="records")` 直接进响应体）：
+`backtest.py` 的 4 组 `holdings`/`trades`（1486/1540/1788 + `_compute_signals` 的 `items`）、
+`alphaagent_service.py:3096`、`lab_runner.py:130`、`ledger.py` 的 3 处
+（`transactions`/`deposits`/`equity`）、`sentiment.py:65`。
+`ledger.py` 的 `summary` 更直接：`float(eq["equity"].iloc[-1])` 把 NaN 原样抬进响应。
+
+**可达性要说实话，不许写成「污染了 N 次」**。三条口径分别实测：
+①`holdings_df["price"]` 的 NaN 来自面板缺价，而缓存 `…a95edfcbb612556f`
+（2026-09-20~11-20 / 203,480 行 / 39 个交易日）**NaN `close` 0 个**（最后 6 天各 0）
+⇒ 这一档**在本面板上是潜伏的**；②台账 CSV（`data/account/*.csv`）本机不存在
+⇒ 台账三条出口当前**零账户、只走空列表**；③`results/sentiment_ic_group.csv` 不存在
+⇒ 情绪那条短路。所以这一节的status是「**12 条出口没有守卫、4 份实现互不一致**」，
+不是「已经坏了 N 次」。
+
+**处置**（唯一实现 + 一个出口 + 逐点接线）：
+
+1. **`core/jsonutil.py::json_safe`** 为唯一真源。语义三态：看得懂的数值原样返回
+   （真 `0.0` 还是 `0.0`）、**缺值一律 `None`**、认不出来的类型**原样返回**
+   （不静默改成字符串，那会伪造可读性）。覆盖 `dict`/`list`/`tuple`/`set` 递归、
+   `float` 非有限、`np.bool_`/`np.integer`/`np.floating`/`np.ndarray`、
+   `pd.NaT`/`pd.NA`、`datetime`/`date`/`Timestamp`。**`pd.NaT` 必须判在
+   `datetime` 之前**——它是 `datetime` 的子类，顺序错了会印成字符串 `"NaT"`（像真读数）。
+2. **`backend/responses.py::SafeJSONResponse`** 只重写 `render`：先 `json_safe` 再交父类。
+3. **`backend/main.py:25` 用 `default_response_class=SafeJSONResponse` 收口**。这条能一次
+   覆盖全部 **138 条**路由，因为实测**没有任何一条路由自己指定 `response_class`**
+   （`backend/*.py` + `backend/routers/*.py` grep = 0 命中），并且 FastAPI 0.141.1 的
+   `include_router` 把路由包成 `_IncludedRouter`、`response_class` 在请求时从 app 默认值解析
+   ⇒ 真 app 实测 `/api/ledger/deposits` 返回含 NaN 的 DataFrame 时 **200 + `"amount":null`**，
+   有限值 `1000.0` 原样（修前同一 payload 是 500）。
+4. **三处实现收口成委托**：`clean_records`（约 20 处调用面不动）、
+   `paper.storage._jsonable`、以及内联那份。`strategy_types._jsonable` **不动**
+   （它不是 JSON 出口守卫，是哈希规范化）。
+5. **12 条出口逐点包 `json_safe`**；`ledger.py` 的 5 个 `float(...)` 换
+   `services._to_float(...)`（NaN ⇒ `None`）。
+
+**边界（写进代码注释，否则下一个人会以为它是万能的）**：`jsonable_encoder` 在
+`SafeJSONResponse` **之前**就跑了，所以这个出口**挡不住 `np.int64`/`np.float32`**
+（它们在编码阶段就抛，进不到 `render`）——那类必须在**产生数据的地方**挡住。实测
+`pd.DataFrame.to_dict(orient="records")` 产出的是**Python 原生** `int`/`float`/`Timestamp`
+（不是 numpy 标量）⇒ 对这 12 条出口来说，`NaN`/`inf` 就是**全部**危险类，出口守卫够用；
+一旦有人改成 `.values.tolist()` 或直接塞 numpy 标量，出口守卫就漏，所以回归里同时锁住
+「`to_dict` 必须在出口处被包」。
+
+**回归** `tests/test_json_out_guard.py`（**28 项**）：`json_safe` 17 组取值表
+（含 `NaT`/`NA`/`np.float32(nan)`/真零/未知类型原样）、递归与 `dumps(allow_nan=False)`、
+`clean_records` 五种旧盲区、`paper._jsonable` 委托、`C.json_safe is J.json_safe`（口径不许分叉）、
+真 app 默认响应类、**真 app 打 NaN 路由得 200+null**、`SafeJSONResponse.render` 直接转 `null`、
+以及三条结构锁（`backend/` 里不许有裸 `to_dict` 进响应、不许有路由自定 `response_class`、
+两个别名函数体只许一句委托）。复现：`testtmp/probe_nn_json_out.py`（裸响应类 4 组全
+`ValueError`、旧 `clean_records` 五种形态、真 app 200+null）。
+
+**纪律 307 延伸 / 纪律 308 同源**：**「展示层崩掉」和「数值算错」是两类错，修法不同**——
+后者要回数据面查，前者只要求出口把「没有读数」印成「没有读数」。
+**纪律 309**：同一个清洗语义写了 N 份实现时，**修其中一份等于没修**（漏的那份恰是最脏的数据
+经过的那条路）；收口后必须留**结构锁**，否则下一份会以「复制一下现成的」为名再长出来。
+**纪律 310**：出口守卫与入口守卫**不是替代关系**——编码器前后的两道关各挡一类，
+必须各自实测「它挡不住什么」，并把边界写进代码注释（本节第 5 条就是凭这一条写出来的）。
