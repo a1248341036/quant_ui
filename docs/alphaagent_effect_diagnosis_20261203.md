@@ -35446,3 +35446,112 @@ size_neutral/groups/meta`，`meta` 里带 `eval_mode`/`n_seeds`/`panel_start`/`p
 **340**：**旁证文件必须带身份校验才能当来源**：先比它的 `source_run`/指纹与所在目录，
 不一致的只能作说明、不能作参数；派生文件（模型卡 / 门面 / checkpoint / served model）
 描述的是**部署对象**，不是某一次 run 的全量身份。
+
+## §70.265 尺子被判定失真之后，它的裁决权还留在原地：臂矩阵至今印着反解 σ 的 z（缺陷 NZ，2026-12-12 已修）
+
+§70.57（缺陷 EH，2026-12-06）已经证明 `resolution_stats` 的退回分支——σ = 几何年化 ÷ 算术夏普
+——是**分子分母不同源**的混合口径，并把「`report.json → judgement_resolution` 里所有 z 一律作废」
+写进了文档。但那只收回了**读数**，没收回答**尺子**：`scripts/probe_gate_matrix.py::resolution()`
+修前调用 `resolution_stats` 时**从不传 `sigma_ann`**，于是它印出的 z 列一路走的就是那条被作废的
+算路；而 `resolution_stats` 自己的 `judged` 只看 `|z| ≥ 2`、**不看 σ 从哪来** ⇒ 一个由反解 σ
+算出的 z 照样能被判成「可判读」，与本模块 docstring 里那句「差 3.5 倍」直接打脸。
+
+### 一、量级
+
+语料：本地落盘 `artifacts/alphaagent/stacking/*/nav.parquet` **4 份**（`20261212_014911` /
+`20261212_020929` / `ab_embargo_E0` / `ab_embargo_E40`）。同一份净值序列，两种 σ 各算一次
+（`testtmp/probe_nz_sigma_source.py`，不加载面板）：
+
+| run | 天数 | σ 反解 | σ 真值 | 比 | z 反解 | z 真值 |
+|---|---|---|---|---|---|---|
+| `20261212_014911` | 125 | 36.5% | 9.2% | **3.98×** | +0.23 | +0.93 |
+| `20261212_020929` | 367 | **2517.9%** | 15.9% | **158.04×** | −0.00 | −0.49 |
+| `ab_embargo_E0` | 125 | 36.5% | 9.2% | **3.98×** | +0.23 | +0.93 |
+| `ab_embargo_E40` | 125 | 40.0% | 12.2% | **3.29×** | +0.41 | +1.35 |
+
+三条必须一起读：
+
+1. **失真倍率随臂摆动（3.29×~158×），不是常数偏移** ⇒ 拿它横着比 z 等于**每臂各用一个分母**，
+   而 §70.30 的十臂执行矩阵、§70.39/§70.46 各表的 z 列正是这么来的（§70.57 已整体作废，
+   但工具本身还在原样出货，谁重跑谁再得一份作废读数）。
+2. **`20261212_020929` 那格是极端样本**：算术夏普 −0.002 ⇒ σ 反解 **2517.9%**，SE 被撑到
+   天文数字 ⇒ z 被压成 −0.00。这不是「保守」，是分母失去量纲。
+3. **判读翻转在当前语料上是 0/4**（4 份净值修前修后 `judged` 都是 False）——所以这一节收回的
+   是**尺子**，不是某条结论。诚实记账：不得写成「历史上 N 个判读因此错了」。
+
+第二处病不在脚本里，在模块里：`judged` 不带来源条件。构造同一份数据两种口径——
+`annual_return=0.50`、`sharpe=1.0`、`n_days=1708`（T=7）、`excess_annual=0.60`：
+
+- 走退回分支（σ=0.50）⇒ SE≈18.9pp ⇒ **z=+3.17 ⇒ 「可判读」**；
+- 传真 σ=1.00 ⇒ SE≈37.8pp ⇒ **z=+1.59 ⇒ 判不动**。
+
+同一个超额读数、同一段窗口，**判读结论由「σ 从哪来」决定**，而修前没有任何出口表达这件事。
+
+第三处（会让整张表消失的那种）：探针打印 z 用的是
+`f"{r['z']:+.2f}" if np.isfinite(r["z"]) else "-"`，而 `z` 的三态是 `None`。实测
+`np.isfinite(None)` ⇒ `TypeError: ufunc 'isfinite' not supported for the input types`
+⇒ **任一臂退化成 `z=None`（夏普为 0、窗口为空、σ 反解出 0）时，整张矩阵表抛异常，不是印一个 `-`**。
+守卫写成了「判空装饰」，反把空值变成崩溃点（同族纪律 307）。
+
+顺带一条死码：`resolution()` 返回元组的第一项是 `st.get("excess_annual", nan)`，而
+`resolution_stats` **从不返回这个键** ⇒ 该项恒为 `NaN`，调用侧解包成 `ex_sh` 后**从未使用**。
+AGENTS 里早记过这个陷阱（「超额正源是 `result["metrics"]["超额年化"]`」），但脚本里那份假读数
+一直留着，等着下一个人去接。
+
+### 二、处置
+
+1. `alphaagent/factor/stacking/resolution.py`：`judged` 增加来源条件——
+   `judged = z_usable and |z| ≥ MIN_ABS_Z`，其中 `z_usable = (sigma_source == "excess_series")`；
+   `z_usable` 作为**独立键**随结果下发（三态布尔，供读侧承接），`z` 与 `se_excess` 数值照给
+   （记录量不变，只收判读权）。`format_line` 对「反解 σ 且 |z|≥2」印
+   `不可判读（σ 反解口径，|z| 再大也只能记录）`，不再印「可判读」。
+   模块 docstring 把这条从「告警」升级成**判据**（原来只有注释，代码没执行它）。
+2. `scripts/probe_gate_matrix.py`：新增 `_num()`（缺键 / `None` / 非数值 / 非有限 ⇒ `None`，
+   真 `0` 保留）+ 重写 `resolution(m, nav, bench) -> dict`：σ 一律由
+   `excess_sigma_ann(nav, bench)` 从**被检验的那条超额序列**现算再传进去；真算不出来时
+   如实标 `sigma_source="derived"` 并让模块侧收回判读权。表格新增 `σ(超额)` 与 `可判读`
+   两列，`z` 改成 `None` 安全的 `"-" if z is None else f"{z:+.2f}"`；表尾对
+   `sigma_source != "excess_series"` 的臂打一条可见告警；`excess_annual` 直接从
+   `out["metrics"]["超额年化"]` 取，恒 `NaN` 的那一项删掉。
+
+### 三、验证
+
+- `tests/test_stacking_resolution.py` **14 → 19 项**，新增 5 项：
+  ①反解 σ 且 |z|≥2 ⇒ `judged=False` 但 `z` 照给、`z_usable=False`（同一份数据传真 σ 后
+  |z|<2 ⇒ 「反解说可判读、真值说判不动」被钉住）；②同源 σ 过线仍 `judged=True`
+  （修 NZ 只收反解口径，没把判据关掉）；③`z_usable` 在四条退化分支上都存在且与
+  `judged` 恒等；④`format_line` 必须把反解口径写成「不可判读」、同源口径写「超额净值序列」；
+  ⑤结构锁：探针源码里 `resolution()` 体内必须有 `excess_sigma_ann(` 与 `sigma_ann=sigma`、
+  全文不许再出现 `np.isfinite(r["z"])`、`可判读` 列必须随表印出。
+- 相关组一起绿：`test_stacking_resolution`（19）/ `test_recompute_resolution` /
+  `test_stacking_significance`(+dedup) / `test_stacking_sensitivity` / `test_stacking_pbo` /
+  `test_stacking_oos_pool` / `test_composite_repro_command` 共 **128 项**通过。
+- 修后复算同一批 4 份净值（`testtmp/probe_nz_after.py`）：`sigma_source` 全部
+  `excess_series`，z = **+0.93 / −0.49 / +0.93 / +1.35**，`judged` 全 `False`，
+  `z_usable` 全 `True`；缺项（缺 `年化收益`/`夏普`）与全空入参都返回全 `None` 的字典
+  而不是抛异常。
+
+### 四、顺带否证与未动
+
+- **否证：「当前语料有判读被这个缺陷翻掉」**。4/4 份净值修前修后 `judged` 一致
+  （全 False），翻转数 **0**。修的是「换一份数据就会翻」的结构，不是已发生的错误结论。
+- **否证：把 `recompute_resolution` 也算进来**。`scripts/recompute_resolution.py:235` 自己按
+  `MIN_ABS_Z` 算 `judged`，但它的 σ 本来就走 `excess_sigma_ann`、且**没有 `sigma_source`
+  键即拒绝出数**（§70.201）⇒ 那条链不需要改。
+- 未动：`significance.py` 的 `judged`（DSR 层，与分辨率不是一回事）、`finalize_run` /
+  `patrol_report_mode` 里的 `judged` 计数（统计的是报表字段，不是这把尺子的判据）。
+- 未动：存量 `report.json` 的 z **不回填**（§70.57 已整体作废，且没有 `nav.parquet` 的 run
+  无法回算）；§70.30 的十臂矩阵表**不重跑**（需要面板 + 引擎，本机在压测红线内），
+  只在指引里标明「该表 z 列作废，要重算必须用修后探针」。
+- 未动：`resolution_stats` 的退回分支保留（旧调用方还在用），只收回它的判读权；
+  `MIN_ABS_Z=2.0` 与 `TRADING_DAYS_PER_YEAR=244.0` 两个口径常量一个没动。
+- 只动判读层与一个探针脚本 ⇒ 净值链 / 训练链 / 门禁一行未改 ⇒ §70.53 四窗基线不用重跑。
+
+### 五、纪律
+
+**341**：**一把尺子被证明失真之后，必须同时收回它的裁决权**——只把结论标作废、不把
+`judged` 的条件补上，下一个人重跑一次就得到一份新的「可判读」；「文档里说了它不准」
+不是判据，`judged` 的分支才是。
+**342**：`x.get("键", nan)` 在读一个**从不存在的键**时造的是**假读数**而不是缺省值——
+先确认那个键在不在（`resolution_stats` 不返回 `excess_annual`），再决定要不要接；
+三态格式化同理，`np.isfinite(None)` 不是判空，是崩溃点。

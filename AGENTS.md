@@ -251,14 +251,35 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **305 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **306 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.4k 行，§1–§70.264）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.5k 行，§1–§70.265）。
   **读之前先看索引**，别从第一行读。
+- **尺子被判失真后裁决权没收回：臂矩阵至今印着反解 σ 的 z（§70.265，缺陷 NZ，2026-12-12 已修）**：
+  §70.57（EH）只把「`judgement_resolution` 里的 z 作废」，**没收回尺子**——
+  `scripts/probe_gate_matrix.py::resolution()` 修前**从不传 `sigma_ann`** ⇒ 它印的 z 列走的正是
+  被作废的「几何年化 ÷ 算术夏普」算路（4 份落盘净值实测 σ 反解/真值 = **3.29× / 3.98× / 158.04×**，
+  随臂摆动 ⇒ 跨臂 z 等于每臂各用一个分母；`20261212_020929` 夏普 −0.002 把 σ 撑到 **2517.9%**）；
+  而 `resolution_stats.judged` 修前只看 `|z|≥2`、**不看 σ 从哪来** ⇒ 构造同一份数据两套口径
+  （`ann=0.50 / sharpe=1.0 / T=7 / excess=0.60`）反解说 **z=+3.17 可判读**、真 σ=1.0 说
+  **z=+1.59 判不动**。第三处：z 的三态是 `None`，而打印守门写成 `np.isfinite(r["z"])`
+  ⇒ **任一臂 `z=None` 时整张矩阵表抛 `TypeError`**，不是印 `-`（纪律 307 同族）。
+  顺带一条死码：`st.get("excess_annual", nan)` 读的键**从不存在** ⇒ 恒 NaN 且调用侧从未使用。
+  **处置**：`judged = z_usable and |z|≥MIN_ABS_Z`（`z_usable = sigma_source=="excess_series"`，
+  独立键下发，`z`/`se_excess` 数值照给只收判读权）；`format_line` 对「反解 σ 且 |z|≥2」印
+  「不可判读」；探针新增 `_num()` 三态助手 + `resolution(m, nav, bench)` 现算
+  `excess_sigma_ann`，表格加 `σ(超额)`/`可判读` 两列、`z` 走 `None` 安全格式化、非
+  `excess_series` 的臂打可见告警。**诚实边界**：4/4 份净值修前修后 `judged` 一致（全 False）
+  ⇒ 判读翻转 **0**，修的是「换数据就会翻」的结构；`recompute_resolution` 本来就用真 σ 且
+  缺 `sigma_source` 即拒绝出数，不动；存量 report 的 z 不回填、§70.30 十臂矩阵不重跑
+  （该表 z 列作废，重算须用修后探针）。回归 `tests/test_stacking_resolution.py`（**19 项**，
+  新增 5 项含结构锁）；相关组 **128 项**全绿。**纪律 341**：尺子被证明失真必须同时收回裁决权
+  ——只标结论作废、不补 `judged` 条件，下一个人重跑就得到一份新的「可判读」；
+  **纪律 342**：`.get("键", nan)` 读从不存在的键造的是**假读数**，先确认键在不在。
 - **「一键复现命令」不保真：16 个身份参数从不打印，还把产物写回被复现目录（§70.263，缺陷 NX，2026-12-12 已修）**：
   `composite_factor_service._repro_command` 修前只印 5~7 个参数，`--train-months`/`--eval-mode`/
   `--step-months`/`--max-corr`/`--blend-weight`/`--split-models` 等 **16 个从不出现** ⇒ 照着跑吃的是
