@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **275 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **276 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.1k 行，§1–§70.231）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（32.2k 行，§1–§70.232）。
   **读之前先看索引**，别从第一行读。
 - **「reviewer 通过率」有两个分母（§70.214，缺陷 MD）**：`factor_review` 事件流里同一个
   `verdict` 词由**三个裁决者**共用——`research_spec_metric_precheck`（纯规则、只会 `revise`、
@@ -646,6 +646,27 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   「数据不存在」——报表循环的兜底必须留**可见痕迹**（跳过谁、为什么）。
   复现 `testtmp/mu1_probe_ablation_readside.py`；回归 `tests/test_ablation_summary_cells.py`
   （**17 项**）。
+- **`bench score` 的单 run 报告把「没测到」的指标整行删掉（§70.232，缺陷 MV）**：
+  `format_one_page_report(sc, base_sc=None)` 的单 run 分支写成
+  `if val is not None: lines.append(...)` ⇒ **渲染层用「有没有值」决定「要不要有这一行」**，
+  27 个注册指标里读者只能看见一部分，缺失没有任何痕迹（纪律 218）。同一函数的**对比分支**
+  早就印 `N/A` ⇒ 同一件事两套渲染（纪律 239 的渲染版）。真语料 263 份 `schema_version==4`
+  逐份真跑：修前印 **23 / 10 / 25** 栏（中位/最小/最大），**空母体的 84 份恒定只印 12 栏**
+  （`_extract_metric` 母体闸门读成 `None`，渲染层再删行）；修后 **263/263 份都是 27 栏**，
+  合计新露出 **1,987 格**。四栏恒缺里 `tool_error_rate` 是真缺（写侧无生产者，§70.218/MH），
+  另三栏属「不是缺陷的空栏」（纪律 221）——但**不印 = 读者不知道这一栏存在**。
+  **处置**：单 run 分支先取 `run_eval_mother`（与趋势表同一把尺，不另写一份），
+  **遍历全部 `METRIC_SPECS`**，缺值分两态渲染：评估派生栏且 `mother_n == 0` ⇒
+  `N/A（母体为空，来源 <src>）`（纪律 251），其余 ⇒ `N/A（未测）`；表尾印
+  `注: N/27 栏没测到（逐栏标在上面的 N/A）；缺值不是零，不进任何均值与计数。`
+  有读数的栏格式/数值一字未改（`0.0` 照常印 `0`）。**行为边界 2026-12-11**：`bench score`
+  输出跨此不可逐字节比较（每份多出 4~15 行 `N/A`，有读数的行逐字节相同）；存量不回填；
+  只动渲染层 ⇒ §70.62 四窗基线不用重跑。**纪律 272**：**「没测到」必须在版面上占一格**
+  ——渲染层不许用 `if val is not None` 决定**要不要有这一行**，只许决定**这一行印什么**；
+  登记表注册 N 个指标，单 run 报告就必须有 N 行（纪律 246 的读侧对应项）。**纪律 273**：
+  **同一个函数里的两个分支不许对同一件事有两套渲染**——判据分叉给出相反结论，渲染分叉
+  只让**一部分读者**看得见缺失。复现 `testtmp/mv6_probe_before_after.py`；
+  回归 `tests/test_bench_score_unmeasured_visible.py`（**14 项**）。
 - **加口径旋钮 / 动引擎调用点前**：`tests/test_caliber_knob_matrix.py` 定义了 27 个旋钮的
   **矩阵单点**（`KNOBS`）并扫全部 6 条引擎调用点（§70.187）。新增开关时在 `KNOBS` 加一行，
   漏传立刻红；别再为「这一个旋钮」单独写守卫（FB/FC/GG/KN 已经各写了一份，正是覆盖不全的原因）。

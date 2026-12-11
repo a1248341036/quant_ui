@@ -32093,3 +32093,85 @@ except Exception:
   `None` 一律 `None`、**真跑两个脚本的 `generate_ablation_summary`** 断言含 `None` 的
   arm 仍在大表里且缺值印 `—`、重复 arm 的均值跳过缺值（10.0 而不是 5.0）、
   坏 `scorecard.json` 必须留 stderr 告警）。相关 13 个文件共 **253 项**通过。
+
+## §70.232 `bench score` 的单 run 报告把「没测到」的指标整行删掉（缺陷 MV，2026-12-11 已修）
+
+### 一、症状：27 栏的报告只印 23 栏，空母体只印 12 栏
+
+`python scripts/bench.py score <run_id>`（以及 `cmd_score` 的同一个出口
+`format_one_page_report(sc, base_sc=None)`）是「不带基线看一份 scorecard」的**唯一**
+人话出口。修前这个分支这样写：
+
+```python
+lines.append("\n[提示] 暂无对比基线，显示当前单 run 指标：")
+for key, spec in METRIC_SPECS.items():
+    val = _extract_metric(curr_sc, key)
+    if val is not None:                                    # ← 没测到的指标连行都不印
+        lines.append(f"  - [{spec['category']}] {spec['label']:<16}: {val:.4g}")
+```
+
+`if val is not None` 在**渲染**层做了一次过滤，于是「没测到」这件事在报告里没有任何痕迹
+（纪律 218：缺失必须可见）。读者拿到的是一份看起来完整的报告——27 个注册指标里他只能
+看见 23 个，且有 4 个（`tool_error_rate` / `cost_per_candidate_k_tokens` /
+`cost_of_first_pass_k_tokens` / `temporal_stability`）**在全部语料上恒不出现**。
+
+同一个函数的**对比分支**（`base_val is None` ⇒ 印 `N/A`）早就是另一套渲染
+⇒ 同一件事在同一个函数里有两份实现（纪律 239 的同族：不是两份判据，是两份**渲染**）。
+
+**真语料实测**（`logs/factor_mining/ui/*/scorecard.json`，`schema_version==4` 共 **263** 份，
+逐份真跑 `format_one_page_report(sc, None)`）：
+
+| 口径 | 印出的栏数（中位 / 最小 / 最大） |
+|---|---|
+| 修前 | **23 / 10 / 25** |
+| 修后 | **27 / 27 / 27** |
+
+- **263/263 份**的报告栏数都变多，合计**新露出 1,987 格**；
+- **空母体**（`run_eval_mother(sc)[0] == 0`，共 **84** 份 = 31.9%）修前**恒定只印 12 栏**
+  （12/12/12）——`_extract_metric` 的母体闸门（§70.229）把这些评估派生栏读成 `None`，
+  渲染层再把它们删掉 ⇒「这个 run 什么都没干」在报告里表现为「报告本来就只有 12 栏」；
+- 四栏恒缺里只有 `tool_error_rate` 是**真缺**（写侧无生产者，§70.218 缺陷 MH 已记），
+  另三栏属**不是缺陷的空栏**（纪律 221：分母 0 / 需要 `passed=True` 的评估 / 旧 schema 无
+  `temporal_stability_n`）——但「不是缺陷」不等于「可以不印」，读者需要知道这一栏存在且没测到。
+
+### 二、处置：27 栏全部渲染，缺值印 `N/A` 并写明为什么
+
+`alphaagent/factor/mining/bench/compare.py::format_one_page_report` 的单 run 分支改为：
+
+1. 先取母体 `mother_n, mother_src = run_eval_mother(curr_sc)`（与趋势表/对比表同一把尺，
+   **不另写一份**）；
+2. **遍历全部 `METRIC_SPECS`**，一栏一行，缺值也占一行；
+3. 缺值分两态渲染（纪律 251：率的读数必须连母体一起给）：
+   - `EVAL_SCOPED_METRICS` 且 `mother_n == 0` ⇒ `N/A（母体为空，来源 <src>）`
+     （`src ∈ declared / declared_partial / funnel_fingerprint`）；
+   - 其余 ⇒ `N/A（未测）`；
+4. 报告尾加一行计数：`注: N/27 栏没测到（逐栏标在上面的 N/A）；缺值不是零，不进任何均值与计数。`
+
+有读数的栏**格式与数值一字未改**（`{val:.4g}`，`0.0` 照常印 `0`），`0` 仍是读数不是缺值
+（纪律 243）。对比分支的 `N/A` 字形保留不动 —— 现在两个分支对「没测到」用同一个 glyph。
+
+### 三、行为边界（2026-12-11）
+
+- **只动渲染层**：读值仍走 `_extract_metric` / `run_eval_mother`，写侧、引擎、净值链未碰
+  ⇒ §70.62 四窗基线不用重跑；
+- `bench score` 的输出**跨此不可逐字节比较**：修前的行数与内容都不含缺值行，修后每份
+  报告都多出 4~15 行 `N/A`；有读数的那些行逐字节相同；
+- 存量 263 份 `scorecard.json` **不回填**（缺的值本来就不在文件里）；
+- `bench diff --report-md` 走的是同一个函数，导出的 md 同步多出缺值行。
+
+### 四、纪律
+
+- **纪律 272**：**「没测到」必须在版面上占一格**——报表的渲染层不许用
+  `if val is not None:` 决定**要不要有这一行**，只许决定**这一行印什么**；登记表里注册了
+  N 个指标，单 run 报告就必须有 N 行（纪律 218 在版面上的直译，纪律 246 的读侧对应项：
+  「注册了」不只要求「有人写」，还要求「没写的时候看得出来」）。
+- **纪律 273**：**同一个函数里的两个分支不许对同一件事有两套渲染**——`format_one_page_report`
+  的对比分支早就用 `N/A`，单 run 分支却在删行；收敛时先 grep 这个 glyph 的所有出现处，
+  再决定保留哪一个（纪律 239 的渲染版：判据分叉会给出相反结论，渲染分叉会让**只有一部分
+  读者**看得见缺失）。
+- **回归**：`tests/test_bench_score_unmeasured_visible.py`（**14 项**：27 栏一栏不少、
+  摘掉字段后该行仍在且印 `N/A（未测）`、27 栏全清空时 27 行都是 `N/A`、空母体印
+  「母体为空」且带 `declared` / `funnel_fingerprint` 来源、空母体**不吃**非评估派生栏、
+  有读数栏格式逐字不变、全有读数时不出计数行、`N/27` 计数正确、`0.0` 印 `0` 且不含
+  `N/A`、对比分支仍用 `N/A` 且两种版式不混排、报告尾仍是分隔线且不带 `None`）。
+  相关 14 个文件共 **284 项**通过。
