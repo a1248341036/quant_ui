@@ -32488,3 +32488,101 @@ m["v4"] = {
   `scorecard` 不被改写、**闸门与 `_extract_metric` 在空母体上逐键恒等**（纪律 269）、
   接线在两条分支上都存在且块必须是浅拷贝。
 - 相关套件 12 个文件共 **236 项**，`exit 0`。只动读侧 ⇒ §70.62 四窗基线不用重跑。
+
+## §70.236 率域闸门只装在面板一个出口：同一格面板印 `-`、`bench score` 印 `-14.44`（缺陷 MZ，2026-12-12 已修）
+
+### 一、症状
+
+§70.235 给逐 run 行装了 `gate_metric_blocks`（母体闸门 + 率域闸门），面板那 24 张卡片从此
+不再印空母体假零与破界率。但「这一格能不能读」这件事在 bench 里有**两个出口**：
+
+| 出口 | 函数 | 修前判据 |
+|---|---|---|
+| 逐 run 指标块（面板 `/metrics/overview`） | `gate_metric_blocks` | 母体为空 + 率越界 |
+| 对比表 / 趋势表 / `bench score` 单 run 报告 / `benchmark_agent_run.py --compare` | `_extract_metric` | **只有**母体为空 |
+
+于是同一格有两个答案。真实语料的两份 run：
+
+```
+bc0090d8255b  advisory_follow_rate = -14.4444
+  面板卡片 : -
+  单 run 报告: - [过程] 死路提示遵循率         : -14.44
+```
+
+这个量在 `METRIC_SPECS` 里是 `det: True / higher_is_better: True` ⇒ 修前它不只印出来，
+还在对比表里**投了一票「退步」**（负值 < 任何合法基线）。
+
+### 二、实测（263 份 `schema_version==4`，探针 `testtmp/mz3_probe_scope.py`）
+
+- **破界格 3 个 / 涉及 2 份 run**，两个键：`advisory_follow_rate` 2 格（`-0.0748`、`-14.4444`）、
+  `post_contradiction_violation_rate` 1 格（`1.3252`）；三格的母体都是 `None (absent)`。
+- **对比表**：34,453 对里 **521 对**含破界格、受影响 **782 格**，其中 **521 格修前真的印出了方向**
+  （每对一格，`[+]/[-]` 都有）。
+- **趋势表**：3,290 个相邻可比格里 **6 格**任一侧破界。
+- 单 run 报告：这 2 份 run 的那几行从 `-14.44` / `1.33` 变成「读数越界」字样。
+
+数量不大，但性质是**同一判据的两份实现**（纪律 239 的又一次命中）；而且率域这条轴在
+§70.235 的跨出口测试里**根本没被覆盖**——那里只对撞了母体轴，所以面板修好了、CLI 一个字节没动，
+测试全绿（纪律 276 的来历）。
+
+### 三、修法与落点（`alphaagent/factor/mining/bench/compare.py`）
+
+1. 新增 **`metric_gate_reason(key, val, mother) -> str | None`**：纯判据，两条轴都在里面——
+   `mother == 0` 且键在 `EVAL_SCOPED_METRICS` ⇒ `GATE_MOTHER_EMPTY`；键在 `RATE_DOMAIN_METRICS`
+   且值不在 `[0,1]`（`bool`/非数值不参与域判）⇒ `GATE_OUT_OF_DOMAIN`；否则 `None`。
+2. 新增 **`metric_gate_reason_for(sc, key)`**：给**渲染层**用（报告要把「为什么没有值」印成人话），
+   内部走 `_lookup_metric` 取原值，母体只在 `EVAL_SCOPED_METRICS` 上才算。
+3. `gate_metric_blocks` 的循环体改成 `reason = metric_gate_reason(key, val, mother)`，
+   原先内联复制的两段判断删除。
+4. `_extract_metric` 改成同一句判据：
+
+   ```python
+   val = _lookup_metric(sc, key)
+   if val is None:
+       return None
+   mother = run_eval_mother(sc)[0] if key in EVAL_SCOPED_METRICS else None
+   if metric_gate_reason(key, val, mother) is not None:
+       return None
+   return val
+   ```
+
+   （不再调 `_mother_blocks`：母体仍是惰性算，性能剖面与修前一致。）
+5. `format_one_page_report` 的单 run 分支在「母体为空」与「`N/A（未测）`」之间新增第三档：
+   `N/A（读数越界，值域 [0,1] 被破）`。
+
+### 四、读数变化与边界
+
+- 面板出口**逐格不变**（它本来就拦）；CLI 出口那 3 格变 `None` ⇒ 对比表 521 对不再印方向、
+  趋势表 6 格变 `-`、2 份 run 的单 run 报告换字形。**其余指标逐位不变**。
+- `post_contradiction_violation_rate` **不在 `METRIC_SPECS` 里**（面板不印这一栏），闸门照样覆盖它
+  ⇒ 判据绑在「量本身的值域」上，不绑在登记表上（纪律 277）。
+- 只动读侧 ⇒ §70.62 四窗基线不用重跑；存量 scorecard 不回填；行为边界 2026-12-12，
+  跨界的「改进/退步计数」与总评不可同表。
+- 未处置（不是缺陷）：`reviewer_calibration_lift` 仍按 `pp` 打印；12 份旧公式
+  `stage_one_yield_pct` 的 headline / `funnel` 分歧按 §70.221 的「存量不回填」留原样
+  （`_lookup_metric` 的 headline 优先序不动——两边都是旧口径垃圾，改优先级换不来读数）。
+
+### 五、纪律
+
+- **纪律 276**：**判据收敛后，两个出口要在「每一条轴 × 每一格」上对撞，不是只在一条轴上验**
+  ——§70.235 的跨出口测试只覆盖母体轴，率域那条轴就让 CLI 继续印人话且全绿。
+  「同一个函数」不等于「同一套结论」：对撞用例必须是 `键 × 值 × 轴` 的网格。
+- **纪律 277**：**闸门按量本身的定义域判、不按登记表判**——`post_contradiction_violation_rate`
+  没登记在 `METRIC_SPECS` 里，靠 `METRIC_SPECS` 驱动的闸门会漏掉它；反之未登记的量也随时可能
+  被 CLI 读到（`_group_names` 全块扫描）。
+- **纪律 278**：**渲染层的每一档缺失要有自己的字形**——「母体为空」「读数越界」「没测到」
+  是三种不同成因，印成同一串 `N/A` 会让读表的人把「写侧坏了」读成「这次没跑」。
+
+### 六、回归
+
+`tests/test_bench_rate_gate_exit_parity.py`（**176 项**）：判据本体（两条轴、非数值、四个
+「值域不是单位区间」的键、未知母体放行）、`RATE_DOMAIN_METRICS × {5 个破界值 + 3 个合法值}`
+的逐格双出口对撞、`EVAL_SCOPED_METRICS × {0, None, 40}` 的母体轴对撞、`funnel` 指纹路径、
+`_lookup_metric` 保持纯取值、三档字形、源码级防腐（`_extract_metric` 与 `gate_metric_blocks`
+都调 `metric_gate_reason`，且判据本体不许在两处各留一份字面量）。
+
+连带按新值域修正两处**测试夹具**（不是放松断言）：`test_bench_metric_readability.py` 的
+「未知未来块可读」用例原先给所有键喂 `3.5`（率栏越界），改成率栏喂 `0.5`；
+`test_bench_compare_band_symmetry.py` 的反对称网格对率栏只用域内值、`1.0→1.05` 那格换成
+`0.5→0.55`（`|Δ|/max=0.0909` 仍在带内）。相关套件 13 个文件共 **428 项**，`exit 0`；
+全仓 `pytest tests` 的失败仍全部是既有的 `行业数据不存在: tech_universe_sw.csv`（与本改动无关）。
