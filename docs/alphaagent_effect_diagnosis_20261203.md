@@ -32382,3 +32382,109 @@ for key, spec in METRIC_SPECS.items():
   （含零基线、两侧同零尺度、`0 ↔ 1` 满幅、百分点带内/带外、单侧缺值），
   逐格与 `compare.classify_delta` 比 `verdict` / `delta` / `rel_delta` / `in_band`（纪律 269：
   两个出口必须给同一个答案，端到端用例锁住，不只是源码级防腐）。
+
+## §70.235 逐 run 行是母体闸门的第四个出口：空母体假零与破界率一直印在面板卡片上（缺陷 MY，2026-12-11 已修）
+
+### 一、症状
+
+`/api/alphaagent/metrics/overview` 返回的 `runs[]` 每一行都带七个 v4 指标块，前端
+`MetricsPanel.vue` 的 24 张卡片、每行的迷你走势图、Δ 标记**逐 run 读的就是这些块**。
+修前这两处对话是这么接的（`backend/routers/alphaagent.py`）：
+
+```python
+m["v4"] = {
+    "headline": sc.get("headline") or {},     # ← 同一份 dict 对象的引用
+    "exploration": sc.get("exploration") or {},
+    ...
+}
+```
+
+`sc.get(块)` 是 **scorecard 里那个 dict 本身**，一个字节都没过闸门。而「母体为空（一次评估
+都没发生）的 run 不许有评估派生读数」这条判据，到 §70.226 才落在**写侧**（新记录写 `None`），
+到 §70.228（面板六格聚合）、§70.229（`_extract_metric` 之于对比表 / 趋势表 / 单 run 报告）
+才落在**读侧**——落点全是「聚合」与「`_extract_metric`」，**逐 run 的块从来没有第四处**。
+于是同一个 run 在两处有两个答案：对比表说「这一栏读不到」，面板卡片说「新颖率 0.0、
+预测覆盖率 0.0、死路提示遵循 100%」。
+
+### 二、实测（284 行 × 24 张卡片）
+
+用 `/metrics/overview` 自己产出的行（探针 `testtmp/my1_probe_fake_readings.py` /
+`my3_probe_gate_full_sc.py` 直接调 `router.metrics_overview(last=0)`）：
+
+- 母体来源分布（284 份 scorecard）：`funnel_fingerprint`（空母体）**84**、`absent`（无证据）
+  179、`declared` 21。那 84 份正是 §70.226 数出来的「`n_eval == 0`」那批，
+  每份在 `effective_novelty_rate` / `facet_coverage` / `family_coverage` / `operator_entropy` /
+  `structure_variety` / `facet_entropy` / `prediction_coverage` / `unsubmitted_passing_rate`
+  上**都印着一个假读数**（`0.0` 或 `1.0`）。
+- 可证伪的**越界**格：`advisory_follow_rate` = **−14.4444**（`bc0090d8255b`）与 **−0.0748**
+  （`1bcda380c469`）、`post_contradiction_violation_rate` = **1.3252**。这三个是「率」的值域
+  由构造保证在 `[0,1]`、而旧口径分子分母来自两条不同序列的产物——§70.220 就是这么定性的，
+  但修的是写侧，落盘的坏值还在。
+- 合计**673 格**（空母体 671 + 越界 2）本该印 `-`。按卡片看，`prediction_coverage` 有值格
+  从 269 掉到 185、`effective_novelty_rate` 269→185、`unsubmitted_passing_rate` 261→178、
+  `facet_coverage` / `family_coverage` / `operator_entropy` / `facet_entropy` /
+  `structure_variety` 各少 84 点。
+
+为什么这比「一格读数不准」更值得修：**面板是用户唯一直接看的界面**。前六轮修的读侧
+（聚合、趋势、报告、CLI）都得先跑一条命令才看得到，而假零在面板上表现为
+「挖掘质量一条线压在地板上」——这正是「效果太差」这个主观判断最直接的来源，而它
+**有一整类格子根本没在测**。
+
+### 三、处置
+
+`compare.py` 新增 `gate_metric_blocks(sc, blocks) -> dict[str, str]`（**就地**剔值、返回
+`{键: 原因}`），原因词表两个：`mother_empty` / `out_of_domain`。判据全部复用既有唯一真源，
+一个都不新造：
+
+- `mother_empty` —— `run_eval_mother(sc)` 判 0（`declared` 的 `exploration.eval_attempts_n`、
+  `declared_partial` 的 `process.prediction_eval_n`、历史代理 `funnel.unique_train_evaluated == 1`）
+  × `EVAL_SCOPED_METRICS` 的 12 个键；
+- `out_of_domain` —— 新增声明式常量 `RATE_DOMAIN_METRICS`（15 个「率」），值落在 `[0,1]` 外即剔。
+
+`RATE_DOMAIN_METRICS` **刻意不含**三类：`min_gap`（`|actual−expected|/|expected|` 的差距率
+可以 >1）、`tool_time_ratio`（并行工具调用，§70.222 已为此改名并去掉 `min(1.0, ·)`）、
+`stage_one_yield_pct` / `gate_survival_pct`（真百分点 0~100）。值域是**声明**出来的，
+不许从观测范围反推（纪律 274）。
+
+接线改两处、都在 `metrics_overview`：
+①七个块全部改**浅拷贝**（`dict(sc.get(块) or {})`）再挂到行上，闸门就地剔值不会污染
+`scorecard` 对象（回归锁了 `repr(sc)` 逐字不变）；②两条分支都过闸门——落盘 scorecard 分支
+用 `sc`（`funnel` 指纹在它身上，行里没有），活算 `extended_metrics` 分支用 `ext`；原因写进
+`m["v4_read_gate"]`，让「为什么这一格是空的」可查（纪律 271）。
+
+**前端的零改动**：闸门给的是 `None`，`formatMetricVal` 早就渲染 `-`，
+`sparkMap` 的 `latestMissing` / `◷` 逻辑（§70.234）自动生效；`classifyDelta` 任一侧 `None`
+⇒ `verdict="-"`。这条是故意的——读侧口径必须收在一处，前端不许再抄第二份判据（纪律 239）。
+
+### 四、没做什么（边界）
+
+`run_eval_mother` 对 179 份老 scorecard 返回 `(None, "absent")`（无母体证据），
+闸门**照给读数**（纪律 240：未知 ≠ 空）。因此仍有一批 `0.0` / `1.0` 的边界值不可判定——
+它们既可能是真的 0%/100%，也可能是空母体留下的痕迹，修完后实测这类格子 864 格。
+**不回填、不猜**：判据只处理「可证伪」（越界）与「可判定」（母体确为零）两类，
+剩下的留在那儿并在 `absent` 桶里可见。要给它们定性只能回读轨迹重算（成本 ≈300 run × JSONL），
+不在本缺陷范围内。
+
+### 五、纪律
+
+- **272（延伸）**：「同一个判据有几份读侧出口」的字面清单必须包含**逐条记录的渲染层**——
+  聚合（`_v4_series`）、抽取（`_extract_metric`）、报表（CLI/ablation）、前端卡片四类，
+  漏掉最后一类就等于假读数仍在用户眼前。
+- **275**：**写侧改成 `None` 之后，读侧每一处「原样引用」都是假读数的复活点**。判断收敛
+  不能靠「我改了写侧」或「聚合那处改了」，只能靠**逐出口的 grep + 真实语料计数**
+  （本次 `sc.get(块)` 这种「看起来只是转发」的写法就是漏网的那一处）。
+- **276**：**值域越界是「可证伪」而不是「数据脏」**——`rate` 越界说明分子分母来自两条序列，
+  读侧该直接判无效（`None` + 原因），不许夹到 `[0,1]`（夹是把坏值伪装成正常值，
+  §70.222 的 `min(1.0, ·)` 就是先例）。
+
+### 六、复现与回归
+
+- 探针：`testtmp/my1_probe_fake_readings.py`（逐卡片 n / 越界 / 边界无母体三分类）、
+  `my2_probe_panel_gate.py`（行内只有七块、必须用完整 `sc` 判母体）、
+  `my3_probe_gate_full_sc.py`（修前 673 格该印 `-`，修后 0）。
+- 回归：`tests/test_panel_row_value_gate.py`（**12 项**）——两条母体来源各剔除一次、
+  非评估派生栏不受牵连、母体未知放行、母体非空时真 `0.0` 保留、两格越界率剔除、
+  边界值保留、四个「值域不是单位区间」的键一个字不动、`bool` / 字符串不参与域判、
+  `scorecard` 不被改写、**闸门与 `_extract_metric` 在空母体上逐键恒等**（纪律 269）、
+  接线在两条分支上都存在且块必须是浅拷贝。
+- 相关套件 12 个文件共 **236 项**，`exit 0`。只动读侧 ⇒ §70.62 四窗基线不用重跑。
