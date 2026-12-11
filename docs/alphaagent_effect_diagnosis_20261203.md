@@ -35260,3 +35260,96 @@ icir 给出的名义配比是 `1d=0.141406 / 5d=0.312223 / 20d=0.546371`——**
 权重会被读成敞口。
 **336**：回落/退化路径的原因词必须能区分「没测到」与「测到但为零或为负」（同族 315/318）；
 一条腿缺席时不许用裸 `continue`，因为「我没记录」与「它不存在」在报告里同形。
+
+## §70.263 一键复现命令不保真：16 个身份参数从不打印，还把产物写回被复现的目录（缺陷 NX，2026-12-12 已修）
+
+### 一、量级
+
+`backend/composite_factor_service.py::_repro_command` 是因子库「复现详情」面板上那张一键命令
+（`MlPanel.vue:588` 直接渲染 `provenance.repro_command`）的唯一来源。修前它只印 5~7 个参数：
+
+```
+--modes / --scheme / --label-days / --score-smooth(仅 >1) / --include-factors
+/ --mining-end / --isolation holdout(写死) / --out-dir / --pred-out
+```
+
+**结构性漏印 16 个运行身份参数**（把它们逐个加进白名单才看得见漏了什么）：
+`--train-months --step-months --purge-days --warmup-days --decay-months --max-corr --model
+--n-seeds --blend-weight --eval-mode --split-models --include-ml-increment --no-candidate
+--no-gate --write-pred --no-size-neutral`。漏印不是中性的：`train_ml_composite.py` 的 argparse
+默认值是 **`--train-months 12`、`--isolation strict`、`--eval-mode tuning`、`--score-smooth 0`**，
+照着这张命令跑，用的是默认值而不是那一次 run 的值。
+
+真实语料（`artifacts/alphaagent/stacking/`，134 个 run 目录）：
+
+| 读数 | 值 |
+|---|---|
+| `report.json` 里 `isolation` / `train_months` / `step_months` / `purge_days` / `max_corr` / `modes` 键 | **0/97**（这六个参数从来没落过盘） |
+| `report.json` 里 `scheme` / `eval_mode` / `score_smooth` 键 | 76/97 · 62/97 · 89/97 |
+| `params.json` 存在的 run | **10/134**（且只有 13 个键，是脚本自己写的最小集） |
+| 这 10 个 run 的 `train_months` | **10/10 = 18**（脚本默认 12） |
+| 修后按白名单重算的「未能还原」参数 | 平均 **8.0 个/run**（6~9），10 个 run 合计 **80** |
+| 其中 `--eval-mode` / `--decay-months` / `--blend-weight` / `--n-seeds` / `--split-models` | 10/10 run 都缺 |
+
+`--isolation holdout` 是**写死的字面量**，而脚本默认是 `strict`；样本里 10/10 run 恰好都是
+`holdout`（所以历史读数没被它坑），但口径一旦回到默认 `strict`，这张命令就会把一次 `strict`
+run 印成 `holdout` 重跑。
+
+**第二处更严重**：`--out-dir "{out_dir}"` 指回**被复现的那个目录**。库内唯一一条真实条目
+（`20261212_033641`）的旧命令是
+`--out-dir "...\stacking\ab_embargo_E40" --pred-out "...\ab_embargo_E40\scores.parquet"`；照着跑，
+`report.json` / `params.json` / `scores.parquet` 会被**用默认参数的新结果原地覆盖**——
+一次「复现」就把 embargo A/B 那一臂的证据抹掉，而且没有任何报错。第三处：`--mining-end
+{report.get('mining_end')}` 缺键时印字面 `None`（PowerShell 会把它当字符串传进去）；`int(
+score_smooth or 0) > 1` 吞掉真值 1（本语料 `score_smooth` 分布是 `{5:84, 20:4, 15:1, None:8}`，
+没有 1，所以这条是「潜伏但可达」）。
+
+### 二、处置
+
+只改命令构造与入库字段，不动训练链一行：
+
+- `_REPRO_VALUE_ARGS` / `_REPRO_FLAG_ARGS` 两张白名单 + `_SIZE_NEUTRAL_OFF`：运行身份参数
+  **逐个枚举**，取值优先级 `params.json`（真实入参，键名 = argparse dest）→ `report.json`（落盘
+  读数）→ 都没有则进「未能还原」清单；
+- `_repro_value()`：缺键 / `None` / 空串 / `NaN` 一律 `None`（`NaN` 是真值，真值判断拦不住，
+  纪律 307），真 `0` 与 `False` 照原样返回（真 0 是读数，`--score-smooth 0` 必须印）；
+- `_repro_out_dir()`：`--out-dir` / `--pred-out` 一律写到 `<原目录>_repro/`，**结构锁**钉住
+  `` `--out-dir` 只许来自 `_repro_out_dir(out_dir)` ``；
+- 命令尾部追加 `# 复现写入 <x>_repro/，原产物留在 <x>/；未能还原（会按脚本默认值跑）: …`
+  （`#` 是 PowerShell 注释，复制粘贴不破坏命令），并新增 `_repro_gaps()`；入库时把
+  `provenance["repro_unknown"]`（list）与 `repro_command` 一起落库 ⇒ 「这条能不能真复现」
+  从此是读得出来的字段，不是要靠猜。
+- 行为边界 2026-12-12：存量 1 条入库记录与 97 份 `report.json` 的旧命令文本**不回填**
+  （`params.json` 只有 10/134，`isolation`/`train_months` 等键 0/97 ⇒ 旧命令**不可反推**，
+  反推出来的只会是「看起来能复现」的假命令）。
+
+### 三、验证
+
+`tests/test_composite_repro_command.py`（**19 项**）：身份参数逐个印出、`--train-months` 缺失时
+不许凭空印默认 12（且必须进 gaps）、证据齐时 `gaps == []`、`--score-smooth 1`/`0` 都印、
+`params.json` 覆盖 `report.json`、缺 `mining_end` 时正文里没有字面 `None`、`NaN`/空串按缺失处理、
+已知 `False` 的开关省略但不算 gap、`size_neutral=False` 印 `--no-size-neutral`、
+`--out-dir` 指向 `_repro` 且原目录不出现在正文、尾注是 `#` 注释、`_read_run_params` 容坏 JSON，
+外加三条结构锁（不许再出现 `"--isolation holdout"` 字面量、`--out-dir` 必经助手、
+gaps 必须入库）。`tests/test_ml_blind_test_isolation.py::test_repro_command_dynamic_modes`
+同步改口径（它原来断言 `--isolation holdout` 在命令里，而那正是要删的硬编码）。
+`tests/test_composite_repro_command.py` + `test_composite_ingest_comparison.py` +
+`test_ml_blind_test_isolation.py` 合计 **55 项全绿**。
+
+### 四、顺带否证与未动
+
+- **不是「历史复现都错了」**：复现命令是给人看的字符串，没有下游自动执行它（全仓只有这一处
+  写、`MlPanel.vue` 一处显示）⇒ 记「命令从未保真」，不记「有 N 次错误复现」。真正的风险是
+  将来第一次有人照着它跑——尤其那条 `--out-dir` 指回原目录的。
+- **`report.json` 该不该落 `train_months` 等训练入参**：这才是根治（命令可由读数完整重建）。
+  本次只做「不静默丢参 + 点名缺失」，让缺口可见；把训练入参全量落进 `report["args"]`
+  是另一件事（会动 report schema 与 97 份存量的一致性判断），记入下一轮候选。
+- 未动：`_find_score_file` / `_repro_command` 之外的 provenance 字段；`save_composite_factor`
+  的入库判定（§70.250 / §70.251）与指纹去重逻辑一行未改。
+
+### 五、纪律
+
+**337**：凡产出「照着做就能重现」的东西（复现命令 / 一键脚本 / 配置快照），判据是**它是否覆盖
+全部运行身份参数**；不能还原的参数必须**点名**并说明会用哪个默认值，静默落默认等于伪造复现。
+**338**：复现 / 重跑 / 实验性执行**不得写回证据目录**——产物目录是只增不改的证据区，
+重跑一律另开 `<原名>_repro/`，否则「复现」这个动作本身会销毁被复现的对象。

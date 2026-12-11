@@ -251,14 +251,28 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **303 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **304 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.3k 行，§1–§70.262）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.4k 行，§1–§70.263）。
   **读之前先看索引**，别从第一行读。
+- **「一键复现命令」不保真：16 个身份参数从不打印，还把产物写回被复现目录（§70.263，缺陷 NX，2026-12-12 已修）**：
+  `composite_factor_service._repro_command` 修前只印 5~7 个参数，`--train-months`/`--eval-mode`/
+  `--step-months`/`--max-corr`/`--blend-weight`/`--split-models` 等 **16 个从不出现** ⇒ 照着跑吃的是
+  脚本默认值（10 份带 `params.json` 的 run **10/10 是 `--train-months 18`**，默认 12）；`--isolation
+  holdout` 是写死的字面量（脚本默认 `strict`）；`report.json` 里 `isolation`/`train_months`/
+  `step_months`/`purge_days`/`max_corr`/`modes` 键 **0/97**、`params.json` 只有 **10/134** ⇒ 旧命令
+  **不可反推**。**最狠一条**：`--out-dir` 指回被复现目录（库内那条是 `ab_embargo_E40` 本身）——
+  一次「复现」就用默认参数覆盖掉那一臂的证据。**处置**：`_REPRO_VALUE_ARGS`/`_REPRO_FLAG_ARGS` 白名单 +
+  `_repro_value`（params → report → 缺失进清单；`NaN` 当真值漏 ⇒ 纪律 307）+ `_repro_out_dir`
+  一律 `<原名>_repro/` + 尾注 `# 未能还原（会按脚本默认跑）: …` + 入库落 `provenance["repro_unknown"]`；
+  10 个 run 平均 **8.0 个** gap（合计 80）。存量 1 条入库记录与 97 份 report 不回填。**纪律 337**：
+  「照着做就能重现」的判据是覆盖全部运行身份参数，不能还原的必须点名；**纪律 338**：复现/重跑
+  不得写回证据目录，一律另开 `<原名>_repro/`。回归 `tests/test_composite_repro_command.py`（**19 项**，
+  含「不许出现 `--isolation holdout` 字面量」「`--out-dir` 必经助手」两条结构锁）。
 - **名义权重不是实际生效权重：一条腿在 12.6% 的样本外日子里权重归零（§70.262，缺陷 NW，2026-12-12 已修）**：
   `split_fusion.py::blend_group_scores` 逐日做「有限值加权归一」（`num += z*w`、`den += w`），
   某条腿当天分数全 NaN 时它的权重**根本不进分母**、剩下两腿被放大；而落盘的
