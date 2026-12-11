@@ -61,6 +61,23 @@ def test_engine_signature_accepts_min_commission():
     assert "min_commission" in inspect.signature(run_backtest).parameters
 
 
+def test_api_request_default_comes_from_config_center():
+    """缺陷 MU 的老二：**API 建户路径**默认值写 0.0，经 `risk.setdefault` 覆盖账户口径。
+
+    这条断言是 OCR review 抓出来的（一轮制，已修）：`AccountRequest.min_commission`
+    若是 0.0，`account_create` 会把它 setdefault 进 risk_config，而 `create_account`
+    的合并顺序让 risk_config 最内层优先 ⇒ 页面建户的股票账户仍是 0.0。
+    """
+    from backend.routers.paper import AccountRequest
+
+    req = AccountRequest(name="t", strategy_name="t", factor="mom20",
+                         universe="全A主板", capital=50_000.0, top_n=10, freq="monthly")
+    assert req.min_commission == pytest.approx(float(trading_config.MIN_COMMISSION))
+    router_src = (REPO_ROOT / "backend" / "routers" / "paper.py").read_text(encoding="utf-8")
+    assert "min_commission: float = trading_config.MIN_COMMISSION" in router_src
+    assert "min_commission: float = 0.0" not in router_src
+
+
 # ---------- 2. 默认值不变（存量账户逐位重放） ----------
 
 def test_default_risk_keeps_historical_zero():

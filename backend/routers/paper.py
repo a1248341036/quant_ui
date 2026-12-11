@@ -75,7 +75,12 @@ class AccountRequest(StrictRequestModel):
     buy_cost: float = trading_config.BUY_COST
     sell_cost: float = trading_config.SELL_COST
     spread_bps: float = 0.0
-    min_commission: float = 0.0
+    # 缺陷 MU：默认**必须**是配置中心那个真源。写 0.0 会让下面 `risk.setdefault(...)`
+    # 把 0.0 灌进 risk_config，而 `create_account` 的合并顺序是
+    # `{**DEFAULT_RISK, **NEW_ACCOUNT_RISK_CALIBER, **risk_config}` ⇒ 最内层的 0.0
+    # 覆盖账户口径的 5.0，**API 建户路径的最低佣金依旧被静默关掉**
+    # （浏览器/脚本两条路径从此同尺；显式传 0.0 仍被当作值，不会被 `or` 掉）。
+    min_commission: float = trading_config.MIN_COMMISSION
     lot_size: int = 100
     limit_flags: bool = True
     alpha_factor_id: str | None = None
