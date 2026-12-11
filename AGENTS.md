@@ -251,14 +251,40 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **317 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **318 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（36.9k 行，§1–§70.276）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.1k 行，§1–§70.277）。
   **读之前先看索引**，别从第一行读。
+- **「低价过滤」那一格在真实语料上从未给出过读数，阈值还是写死的 10 元（§70.277，缺陷 OM，2026-12-12 已修）**：
+  `stacking_ops_service._score_overview` 的低价过滤块与 §70.276 同源同写法：①`load_panel_from_cne(start=end=分数日)`
+  + `p.xs(last)` ⇒ 面板只要比 pred 晚一天就整份取空，`KeyError` 被 `except` 吞成「不可判定」——
+  真实语料（pred 最新分 **2026-11-27** / v11 面板止于 **2026-11-25**）**这一格从上线起恒为「未知」**，
+  且 `latest_day_codes`/`latest_day_priced`/`filter_low_price_coverage`/`filter_low_price_priced`
+  **四个键根本不存在**（不是 `None`）；②不传 `keep_columns` ⇒ 展示接口把 232 列全量物化（内存红线，
+  且与主缓存 `include_fundamentals=True` 口径不一致）；③读数没有日期主语；④上界 `10.0` 写在判定里，
+  而真源是 `core.trading_config.GATE_PRICE_CEILING`。读侧另有假零 `(…coverage ?? 0) * 100` ⇒ 缺测印
+  **`0.0%`**。**修后同语料实测**：请求窗口 `2026-11-07~11-27`、`keep_columns=("close",)`、
+  `filter_price_date=2026-11-25`、`latest_day_codes=2077` / `priced=2075`、`coverage=0.999`、
+  `filter_low_price_share=0.999`（**2073/2075 只 ≤10 元，2 只越界**）、`filter_low_price=false`
+  （价格分位 0.95/3.82/5.43/7.40/10.09）。**处置**：新增**价格窗口唯一实现**
+  `_load_price_slice(day, columns=())`（`_latest_watchlist` 与 `_score_overview` 都改走它，服务里
+  `load_panel_from_cne(` 只剩一处调用）+ `_low_price_ceiling()`（读不出/非有限/≤0 ⇒ `None` ⇒ 不判并留
+  `filter_check_error`）+ 五个键**分支前先摆成 `None`**（键形状恒定，读侧不用猜）+ 新增
+  `filter_low_price_share`/`filter_price_date`/`filter_price_note`/`filter_low_price_threshold`；
+  读侧唯一实现 `format.js::lowPriceFilterText`（`已启用` / `未启用（2/2075 只 >10 元）` / `未测` + 分母与
+  价格日 in `note`/`title`），`MlOpsPanel.vue` 只搬运，删掉「≤10 元」两处写死文案与 `?? 0` 兜底。
+  **未动**：`GATE_PRICE_CEILING` 的值、引擎侧 `price_ceiling=0.0` 的「不启用低价池」、`signal_universe_mask`
+  四道判据、`pool_size` 语义、`pred_demo` 与面板缓存、§70.53 四窗基线（只动读侧）。回归
+  `tests/test_ops_low_price_filter.py`（**24 项**，含三条结构锁：`_score_overview` 里不许单日请求 /
+  不许字面量 `10.0`、服务里 `load_panel_from_cne(` 只允许一处且不在 `_latest_watchlist`、
+  `format.js` 助手是读侧唯一实现），相关组全绿；复现 `testtmp/probe_om_lowprice.py`。
+  **纪律 370**：同一个量在同一个服务里只允许有一条取数链（第二条调用 = 第二次「单日请求/忘传
+  `keep_columns`/吞异常」的机会）；**纪律 371**：布尔判定必须与它的比例同屏（`false` + `0.999`
+  才是完整读数，365 的布尔版）。
 - **最新名单的一手合计把「没有价」算成 0 元、把「不知道价」印成「买不起」（§70.276，缺陷 OL，2026-12-12 已修）**：
   `stacking_ops_service._latest_watchlist` 三病同源：①`load_panel_from_cne(start=end=分数日)` 只求
   那一天 ⇒ 面板比 pred 晚一天就整份取空（真实语料 pred 最新分 **2026-11-27**、共享 v11 面板止于

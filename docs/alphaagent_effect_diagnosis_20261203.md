@@ -36947,3 +36947,123 @@ affordable_700 = bool(pd.notna(c) and c * 100 <= 700)                # ③NaN �
 **纪律 369**：**展示层用到的每一个阈值都必须在配置中心有名字。** 判定表达式里出现字面量
 （`700`）意味着「页面上的 ✗」没有任何可追溯的口径，也意味着改一次预算要改代码；
 预算/上限/门槛一律走 `core/trading_config.py`，且**读不出时降级为「未测」而不是某个默认值**。
+
+## §70.277 「低价过滤」那一格在真实语料上从未给出过读数，且它的阈值是写死的 10 元（缺陷 OM，2026-12-12 已修）
+
+§70.276 修完「最新名单」后留下的结构缺口：同一个服务里还有一条**价格取数链**，用的是
+§70.276 修复前那套写法，而且它的输出是页面上唯一回答「这套分数到底是不是低价池」的读数。
+
+### 一、量级
+
+真实语料（`pred_demo.parquet` 1,043,479 行 / 586 天 / 2,945 只，最新分 **2026-11-27**；
+共享 v11 面板 `panel_v11_d0ce05c81aeb1493_all.parquet` 到 **2026-11-25**）：
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| 面板请求 | `start=end='2026-11-27'`（单日） | `2026-11-07 ~ 2026-11-27`（留 20 天窗口） |
+| 取到的行 | **0** | 该窗口逐日切片，取「≤ 分数日的最后一个交易日」 |
+| `keep_columns` | 未传（232 列全量物化） | `("close",)` |
+| `filter_low_price` | `null`（**永远**） | `false` |
+| `filter_check_error` | `KeyError: Timestamp('2026-11-27 00:00:00')` | 无 |
+| `latest_day_codes` | **键不存在** | `2077` |
+| `latest_day_priced` | **键不存在** | `2075` |
+| `filter_low_price_coverage` | **键不存在** | `0.999` |
+| `filter_low_price_share` | 无此键 | `0.999`（2073/2075 只 ≤10 元） |
+| `filter_price_date` | 无此键 | `2026-11-25` |
+| `filter_low_price_threshold` | 字面量 `10.0` 埋在判定里 | `10.0`（读 `GATE_PRICE_CEILING`） |
+
+四病同处一行代码：
+
+1. **单日请求 + `p.xs(last)`**：面板只要比 pred 最新分晚一天，整份取空 ⇒ `KeyError` 被
+   `except Exception` 吞成「不可判定」⇒ 页面那格**从上线起就恒为「未知」**，§70.275 做的三态
+   机器在真实语料上是一段死代码（与 §70.276 ①同源、同因、同一个写法）。
+2. **不传 `keep_columns`**：一个展示接口把面板 232 列全量物化（内存红线），且与主缓存
+   `include_fundamentals=True` 的口径不一致 ⇒ 刷新页面就可能触发全量重建。
+3. **没有日期主语**：修好后价格日（2026-11-25）与分数日（2026-11-27）本来就差两个日历日，
+   不印出来的话「全部 ≤10 元」是个无法复核的句子（纪律 367）。
+4. **阈值写死 `10.0`**：这个数在配置中心有名字（`core/trading_config.GATE_PRICE_CEILING`，
+   推分链路 `--low-price-floor` 的默认值），改配置后页面**三处**仍说 10 元——`<th>` 的
+   「≤10 元」、注解里的「全部 ≤10 元 / 存在 >10 元」，以及判定表达式本身（纪律 369）。
+
+读侧还有一个假零：`((ops.score.filter_low_price_coverage ?? 0) * 100).toFixed(1)` ——
+覆盖率缺失时印 **`0.0%`**，把「没测到」写成「覆盖率为零」（纪律 348）。
+
+### 二、处置
+
+**后端**（`backend/stacking_ops_service.py`）：
+
+- 新增 `_load_price_slice(day, columns=())` —— **价格窗口的唯一实现**，`2026-11-07~11-27`
+  的窗口、`keep_columns=("close", *columns)`（去重去序漂移）、`include_fundamentals=False`、
+  「`≤ day` 的最后一个交易日」全部收在这里；`_latest_watchlist` 与 `_score_overview` 都改走它
+  （纪律 350/363：一份口径，一处实现）。返回值三分：`(pday, price_date, error)`，
+  **「加载失败」与「没取到这一天」是两种状态**，不合并。
+- 新增 `_low_price_ceiling()` —— 上界唯一真源 `GATE_PRICE_CEILING`；读不出 / 非有限 / ≤0
+  （`0` 在配置中心里的语义是「不过滤」）一律 `None`，此时**不判**低价过滤并在
+  `filter_check_error` 里说清原因（沿用 §70.276 的 `_watchlist_lot_budget` 形状）。
+- `_score_overview` 新增下发 `filter_price_date` / `filter_price_note` /
+  `filter_low_price_threshold` / `filter_low_price_share`，并把
+  `latest_day_codes` / `latest_day_priced` / `filter_low_price_coverage` /
+  `filter_low_price_priced` / `filter_low_price` **五个键在分支前先摆成 `None`**
+  ⇒ 读侧不必按分支猜键在不在（修前是「键根本不存在」，前端落到 `?? '—'`）。
+- `filter_low_price_share`（≤ 上界的只数 / 有价只数）是新增读数：布尔只回答「有没有例外」，
+  比例回答「例外多大」——本轮真值就是 `false` + `0.999`（2073/2075 只 ≤10 元，2 只越过）。
+
+**前端**：
+
+- `static/src/utils/format.js` 新增 `lowPriceFilterText(score)` —— 判据/文案/分母的唯一实现，
+  三态 `已启用` / `未启用（2/2075 只 >10 元）` / `未测`，并带 `note`（有价只数、覆盖率）与
+  `title`（解释 + 价格日）。`null` 走 `未测` 且**保留解释行**，不再印 `0.0%`。
+- `MlOpsPanel.vue` 那格退化成绑定：`<th>低价过滤（≤{{ filter_low_price_threshold ?? '?' }} 元）</th>`
+  + `lowPrice.cls` / `lowPrice.text` / `lowPrice.note`；删掉写死的「≤10 元」「全部 ≤10 元」
+  两处文案与 `?? 0` 兜底。
+
+### 三、验证
+
+- 新增 `tests/test_ops_low_price_filter.py`（24 项）：上界真源与 5 种非法值、窗口请求参数、
+  `keep_columns` 去重、加载异常命名、空面板不报错、三态判定、滞后取日 + 日期注解、
+  覆盖率不足拒绝下结论、上界读不出拒绝下结论、五个键形状恒定，
+  外加三条**结构锁**（`_score_overview` 里不许再出现单日请求 / 字面量 `10.0`；
+  整个服务里 `load_panel_from_cne(` 只允许出现一次，且不在 `_latest_watchlist` 里；
+  `format.js` 助手是读侧唯一实现、组件里不许再出现阈值与兜底）。
+- 相关组 `tests/test_ops_watchlist_price.py`（27）、`test_ops_pred_source.py`（12）、
+  `test_ops_watchlist_masks.py`、`test_stacking_ops.py` 全绿 —— 重构加载器**没有动**
+  一手金额那一路的任何一个读数（`keep_columns == ("close","is_st")` 的断言原样通过）。
+- `format.js` 的四条分支在 `node` 下逐一取值：`已启用 / 未启用（2/2075 只 >10 元）/ 未测 /
+  未测（上界读不出）`，类名与 `state` 同步。
+- 复现：`testtmp/probe_om_lowprice.py`（本节表格全部数字，只读 parquet 切片 + monkeypatch
+  加载器，**不加载面板**）。
+
+### 四、顺带否证与未动
+
+**否证**：
+
+1. **「低价过滤未启用」这个旧说法站不住**：真实语料 2,075 只有价标的中 **2,073 只 ≤10 元**
+   （价格分位 0.95 / 3.82 / 5.43 / 7.40 / 10.09），只有 2 只越界 ⇒ 分池**基本就是**低价池。
+   修前那个「未知」既不支持这个结论，也不反对它——它什么也没说。
+2. **`except Exception` 把口径错压成「没数据」**：与 §70.276 否证 2 同构，这次命中的是另一个
+   函数 ⇒ 这不是个别失误，而是这个服务里价格取数的**共用写法**，所以修法是抽公共加载器，
+   而不是就地打补丁。
+3. **覆盖率 0.99 的线不是拦路虎**：真值 0.999 一次性过线，`PRED_PRICE_MIN_COVERAGE` 的
+   存在意义是拦「面板整体缺价」这种真故障，不是让正常读数卡在「不可判定」。
+
+**未动**：
+
+- **低价池的判定口径一行未改**：`GATE_PRICE_CEILING` 的值（10.0）、`price_ceiling=0.0`
+  的引擎侧「不启用」决定、`signal_universe_mask` 的板块/ST/停牌判据全部保持。
+  本轮只改「上界从哪来、价格怎么取、读数怎么印」。**改 `GATE_PRICE_CEILING` 会同时改
+  推分链路的池子**，那是口径变更，不是本轮内容。
+- **`WATCHLIST_PRICE_LOOKBACK_DAYS = 20` 继续当窗口宽度**（不是阈值），两个消费方共用。
+- 只动读侧 ⇒ §70.53 的四窗对账基线不用重跑；`pred_demo.parquet` 与面板缓存未动。
+- 已知现状不变：本机 `load_panel_from_cne` 因 `_CACHE_SCHEMA_VERSION=12` 与 v11 缓存不匹配
+  而必然全量重建，探针一律直接读 parquet 切片，不触发加载。
+
+### 五、纪律
+
+**纪律 370**：**同一个量在同一个服务里只允许有一条取数链**。OWS 服务里出现第二条
+`load_panel_from_cne` 调用，就意味着第二次「单日请求 / 忘传 `keep_columns` / 吞异常」的
+机会（§70.276 修完，§70.277 就长在隔壁）。价格类取数一律走 `_load_price_slice`，
+新消费方加参数而不是复制代码；结构锁直接数 `load_panel_from_cne(` 的出现次数。
+**纪律 371**：**布尔判定必须与它的比例同屏**。`filter_low_price=false` 与
+`filter_low_price_share=0.999` 是同一件事的两句话，只印前者会把「2 只越界」写成
+「池子没过滤」；凡是 `all()/any()` 产出的布尔读数，产出方必须同时给分子与分母（365 的
+布尔版）。
