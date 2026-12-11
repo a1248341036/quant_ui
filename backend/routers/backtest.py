@@ -2365,6 +2365,37 @@ class SignalOrderRequest(BaseModel):
     price_ceiling: float = trading_config.GATE_PRICE_CEILING
 
 
+def _finite_price(*candidates: Any) -> float | None:
+    """按顺序取第一个**有限且为正**的价格；缺键 / `None` / NaN / inf / ≤0 一律 `None`。
+
+    缺陷 NM（§70.252）：修前这张订单表的价格全走真值回落 ——
+    `float(it.get("close") or 0.0)`。两处病：
+
+    1. **`float("nan")` 在 Python 里是真值**，`or 0.0` 拦不住它 ⇒ NaN 原样进
+       `_buy_shares` 的 `int(capital * pct // (px * (1 + cost)) // lot)`，
+       抛 `ValueError: cannot convert float NaN to integer` ⇒ **整条
+       `/api/signals/orders` 500**（一只停牌票让整份下单表消失）；`inf` 更远一步，
+       它躲过整数运算，直接进响应体，FastAPI 的 JSON 编码器（`allow_nan=False`）
+       再抛 `ValueError` ⇒ 同样 500。
+    2. **真缺值（键缺 / `None`）被读成 0 元** ⇒ 下游印「资金不足一手」+
+       `target_value: 0`，把「这只票今天没有价格」报成「你的钱不够买一手」；
+       `avg_cost` 缺值则印 `0.00` 成本（纪律 305：缺值不许伪装成某个具体读数）。
+
+    `NaN` 在这里不是假设：`load_signal_panel` → `pivot("close")` 对**当日无行情**
+    （停牌 / 退市 / 未上市）的票给出 NaN，而持仓侧的补查正是把这列原样塞进价格表。
+    """
+    for v in candidates:
+        if v is None:
+            continue
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(f) and f > 0:
+            return f
+    return None
+
+
 @router.post("/signals/orders")
 def signal_orders(req: SignalOrderRequest):
     """把最新信号变成可挂隔夜单的订单清单（T-1 收盘信号 → T 开盘竞价成交）。
@@ -2408,8 +2439,14 @@ def signal_orders(req: SignalOrderRequest):
                            "avg_cost": float(r.get("avg_cost") or 0.0)}
 
     target_codes = [normalize_code(it["code"]) for it in items]
-    close_map = {normalize_code(it["code"]): float(it.get("close") or 0.0)
-                 for it in items}
+    # 缺陷 NM（§70.252）：价格表只收**有限且为正**的价格，缺值/NaN/inf 不入表
+    # （`close_map` 的「在不在」从此等价于「有没有可用价格」，下面的 `missing`
+    # 才真的表示「缺价格」而不是「键不在」）。
+    close_map: dict[str, float] = {}
+    for it in items:
+        _px = _finite_price(it.get("close"))
+        if _px is not None:
+            close_map[normalize_code(it["code"])] = _px
     nm = services.get_name_map()
 
     # 持仓现价补查（信号 items 只含目标股）
@@ -2420,27 +2457,41 @@ def signal_orders(req: SignalOrderRequest):
             last = hp[hp["date"] == hp["date"].max()]
             for c, px in zip(last["code"].astype(str).map(normalize_code),
                              last["close"]):
-                close_map.setdefault(str(c), float(px))
+                _px = _finite_price(px)
+                if _px is not None:
+                    close_map.setdefault(str(c), _px)
         except Exception as exc:
             print(f"[signals/orders] 持仓现价补查失败: {exc}", file=sys.stderr)
 
     lot = max(int(req.lot_size), 1)
 
-    def _buy_shares(px: float, pct: float) -> int:
-        if px <= 0:
+    def _buy_shares(px: float | None, pct: float) -> int:
+        if px is None:
             return 0
         return int(req.capital * pct // (px * (1 + req.buy_cost)) // lot) * lot
 
-    buys, holds = [], []
+    buys, holds, unknown_price = [], [], []
+
+    def _note_unknown(c: str) -> None:
+        if c not in unknown_price:
+            unknown_price.append(c)
+
     for it in items:
         c = normalize_code(it["code"])
-        px = close_map.get(c, 0.0) or float(it.get("close") or 0.0)
+        px = close_map.get(c)
         base = {"code": c, "name": it.get("name") or nm.get(c, ""),
                 "score": it.get("score"), "close": px,
                 "turnover": it.get("turnover"), "weight": round(weight, 4)}
         if c in held:
             holds.append({**base, "shares": int(held[c]["shares"]),
                           "action": "继续持有"})
+            continue
+        if px is None:
+            # 没有价格 ⇒ 生成不出股数/限价，也必须**说清是价格缺失**，
+            # 不许落到「资金不足一手」那一侧（缺陷 NM）
+            _note_unknown(c)
+            buys.append({**base, "shares": 0, "action": "价格缺失，未生成订单",
+                         "target_value": None, "limit_price": None})
             continue
         sh = _buy_shares(px, weight)
         buys.append({**base, "shares": sh,
@@ -2450,19 +2501,22 @@ def signal_orders(req: SignalOrderRequest):
 
     sells, stoploss = [], []
     for c, pos in held.items():
-        px = close_map.get(c, 0.0)
-        cost = float(pos["avg_cost"] or 0.0)
-        pnl = round(px / cost - 1, 4) if (px and cost) else None
+        px = close_map.get(c)
+        # 成本同样是三态：缺值不许写成 0.00 元成本（缺陷 NM）
+        cost = _finite_price(pos.get("avg_cost"))
+        pnl = round(px / cost - 1, 4) if (px is not None and cost is not None) else None
         if c not in target_codes:
+            if px is None:
+                _note_unknown(c)
             sells.append({"code": c, "name": nm.get(c, ""),
-                          "shares": int(pos["shares"]), "close": px or None,
+                          "shares": int(pos["shares"]), "close": px,
                           "pnl_pct": pnl,
-                          "limit_price": round(px * (1 - req.limit_buffer_pct), 2) if px else None,
+                          "limit_price": round(px * (1 - req.limit_buffer_pct), 2) if px is not None else None,
                           "reason": "不在最新目标持仓"})
         stoploss.append({"code": c, "name": nm.get(c, ""),
                          "shares": int(pos["shares"]), "avg_cost": cost,
-                         "close": px or None, "pnl_pct": pnl,
-                         "trigger_price": round(cost * (1 - req.stoploss_pct), 2) if cost else None})
+                         "close": px, "pnl_pct": pnl,
+                         "trigger_price": round(cost * (1 - req.stoploss_pct), 2) if cost is not None else None})
 
     return {
         "signal_date": data.get("signal_date"),
@@ -2471,6 +2525,9 @@ def signal_orders(req: SignalOrderRequest):
         "capital": req.capital, "weight": round(weight, 4),
         "n_held": len(held),
         "buys": buys, "sells": sells, "holds": holds, "stoploss": stoploss,
+        # 缺陷 NM（§70.252）：哪些票「今天没有可用价格」必须随单子交出去——
+        # 修前这些票要么让整份订单 500，要么被印成「资金不足一手」。
+        "unknown_price": unknown_price,
         # 缺陷 JL（§70.167）：隔夜单也必须带口径——这份订单是在哪个可买集合上生成的
         # （ST / am20 分位 / 价格上界 / 股票池），否则用户无法复核单子与回测是否同池。
         "caliber": data.get("caliber"),
@@ -2479,6 +2536,7 @@ def signal_orders(req: SignalOrderRequest):
             "买入按 T 开盘集合竞价成交: 限价=收盘×(1+缓冲)，开盘高于限价自动放弃",
             "卖出限价=收盘×(1-缓冲)，防止竞价砸跌停价成交",
             "止损条件单触发价=成本×(1-止损%)，委托价请再留 2% 滑点空间",
+            "价格缺失（停牌 / 无当日行情）的票不会生成单子，也不会按 0 元计价",
         ],
     }
 
