@@ -33391,3 +33391,161 @@ h 日移动平均的合成序列 VIF>2 且 `|z| < 0.8·|z_iid|`、`lags` 随 hor
 复现：`testtmp/probe_ic_z_overlap.py`（诊断版，自带 NW 实现）、
 `testtmp/nh_measure.py`（用上线后的 `ic_significance` 复算上表）、
 `testtmp/nh_pooled.py`（落盘 z 与现算 z 的对撞，含「不能逐位复现」的取证）。
+
+## §70.245 欠账清零：逐日 IC 序列落盘，HAC 的 `z` 从此可逐位回算
+
+> 承接 §70.244（NH）。本节不是新缺陷，是把 NH 明确记下的那条欠账还掉：
+> **「不能精确回算存量 run 的新 z」**。
+
+### 一、欠账的准确形状
+
+§70.244 把日频 IC 的 `z` 换成 Bartlett-HAC 之后，两个真实 run 的新 `z` 只在一次性探针
+（`testtmp/nh_measure.py`）里算过一次，**落盘产物无法复核**：
+
+- `oos_pool.parquet` 的列是 `date, code, score, fold_id, is_oos, train_end, gap_days, row_pos`
+  ——**没有标签列**。要拿它算 IC，必须另去面板取标签；
+- 而另取标签重新成组，`daily_spearman_ic` 的最小成组门槛与标签 NaN 边界会改参与天数：
+  同一批分数上 run 内是 **361 天**（`20261212_020929`）/ **119 天**（`20261212_014911`），
+  探针重算只有 **307 / 102 天** ⇒ `testtmp/nh_pooled.py` 实测 `点估计逐位一致: False`。
+
+⇒ 问题不在算术，而在**「被算的那个对象没落盘」**（纪律 281 的第二次命中：数值对不对 /
+以什么形状存在 / 合法性由谁保证，三问里的第二问）。
+
+### 二、处置：把 `ic_significance` 的输入落成产物
+
+1. **`_pool_daily_ic(values, label, dts, mask)` 抽成唯一实现**。`_pool_ic` 改成一行委托；
+   脚本里 `daily_spearman_ic(` 只剩 3 处（这里、`_blended_oos_ic`、fused IC 预览），
+   「`_pool_ic` 函数体内不许再出现 `daily_spearman_ic(`」写进回归锁
+   —— 落盘序列与报出来的 `z` 必须是同一个对象（纪律 258）。
+2. **`oos_pool_ic_frame(...)` → `DataFrame[date, fold_id, ic, n_codes]`**。
+   `fold_id = -1` 是跨折池化那一条（与 `report["oos_pool"]["pooled_ic"]` 同源），
+   其余按折（与 `report["oos_pool"]["folds"][i]` 同源）。`n_codes` 是当日参与相关的票数：
+   「某天少了」到底是成组门槛剔掉的、还是本来没有标签，读的人必须能自己判
+   ——它正是「361 vs 307」这类天数差异的来源。
+3. **`_write_oos_pool_ic(...)`** 在两个 report 分支各调一次，落 `oos_pool_ic.parquet` 并打
+   一行可见读数。**标签用本分支实际喂给 IC 的那一个**（分频 `blended_label` /
+   非分频 `dataset.label`），不靠事后猜口径 —— 这条同样写成结构锁（两个分支的
+   `_write_oos_pool_ic` 与 `oos_pool_summary` 必须带同一个标签变量）。
+4. **`scripts/recompute_ic_significance.py`**：从落盘序列回算并与 `report.json` 对账。
+   退出码 **0 = 可审计** / **1 = 不一致**（序列与 `z` 不同源，是 bug）/ **2 = 口径未知**
+   （缺序列或缺 `label_days` ⇒ 不出数、不猜，纪律 243）。
+
+### 三、判据与实测
+
+`recompute_ic_significance.py` 的三态是**互斥且可指向**的：它只认落盘序列这一个输入，
+所以「回算 == 落盘」是「这条 `z` 可审计」的充分证据，而不是又跑了一遍同一段代码
+（NH 那次 193/193 一致的教训：两条路径一致只能证明它们抄的是同一份规则，见 §70.223）。
+
+实测（真实面板，`ab_embargo_E40`：`--embargo-days 40` / `--label-days 5` / 2024-07-02~2024-12-31）：
+
+```text
+$ python scripts/recompute_ic_significance.py ab_embargo_E40
+[可审计] ab_embargo_E40  label_days=5  n_days=119（落盘 119）  z=+4.6568  z_iid=+8.4204  VIF=+3.2696
+$ echo $LASTEXITCODE
+0
+$ python scripts/recompute_ic_significance.py ab_embargo_E0
+[口径未知] ab_embargo_E0：无 oos_pool_ic.parquet（落在 §70.245 之前，序列未落盘）
+$ echo $LASTEXITCODE
+2
+$ python scripts/recompute_ic_significance.py --all
+汇总：可审计 1 / 不一致 0 / 口径未知 7（共 8 个 run）
+```
+
+- **同源成立**：从 5,411 字节的 `oos_pool_ic.parquet` 单独回算，`ic_mean` / `n_days` / `z` /
+  `z_iid` / `variance_inflation` 五个键与 `report.json` 全部对到 `1e-9` 以内，`n_days` 天数是
+  **119 = 119**（这正是修前做不到的那一格：探针重算只能给 102/307 天）。
+- **VIF 自洽**：这份序列在 `label_days=5` 下 VIF **3.2696**，与 §70.244 用另一条路径测到的
+  **3.29** 同量级 ⇒ 落盘对象带的是同一套物理（标签重叠），不是一串对得上的数字。
+- **存量不吃回填**：8 个 run 里除这一个全是「口径未知」，CLI 明确拒绝出数。
+  单条 `z` 从 +8.42（iid）收到 **+4.66（HAC）**，比值 1.81，与 §70.244 记的 h=5 放大倍数一致。
+
+### 四、纪律
+
+**纪律 292**：**凡是要「回算」的读数，必须先把它的输入落成产物**——「重跑一遍就能算出来」
+不等于「可审计」：重跑会带上新的门槛、新的成组边界、新的数据版本，量出来的东西换了主语。
+反过来，落盘对象要**按消费者取形**（这里是 `(date, fold_id, ic, n_codes)`，不是原始
+`values/label` 两条大数组），否则序列虽然存在，复核仍然要重建环境。
+
+**纪律 293**：**落盘序列的标签来源必须与读数的标签来源在同一条构造链上**——同一份
+`report` 的两个分支（分频 / 非分频）喂的是两个不同的标签数组，落盘处若写死其中一个，
+另一条分支的 `z` 就再也对不上；这类「同一函数两套输入」的分支必须逐个分支写落盘点，
+并让回归锁住「落盘与读数带同一个参数」。
+
+### 五、回归与复现
+
+- `tests/test_oos_pool_ic_series.py`（**14 项**）：序列重建 `ic_significance` 与 `_pool_ic`
+  逐位相同、逐折序列与 `fold` 读数相同、NaN 日**缺席而不是 0**（纪律 243）、空池/缺掩码
+  返回 `None`、落盘列与提示行、CLI 三态退出码、以及两条结构锁（唯一实现 + 分支标签配对）。
+- 复现：
+  ```powershell
+  .venv\Scripts\python.exe scripts\recompute_ic_significance.py <run_id>
+  .venv\Scripts\python.exe scripts\recompute_ic_significance.py --all --limit 30
+  ```
+- 行为边界 2026-12-12：跨此之前的 run **没有** `oos_pool_ic.parquet` ⇒ CLI 判「口径未知」，
+  不回填、不用面板重算冒充。只新增产物与只读 CLI，训练/折切/净值链一行未动
+  ⇒ §70.53 四窗基线不用重跑。
+
+## §70.246 首次「embargo 真的生效」的 A/B：点估计 +9.78pp、HAC t=+0.82，仍然判不动
+
+> 承接 §70.243（NG）。NG 定的两条判据（`embargo_noop` 与 `embargo_extra_days`）此前没有
+> 任何一条真实 A/B 用过；本次是第一次两臂都过 `noop=False` 的对照。
+
+### 一、两臂口径（先证明变量真的变了）
+
+同一份代码、同一面板、同窗口（OOS `2024-07-02~2024-12-31`、124 个配对交易日），只改
+`--embargo-days`：
+
+| 臂 | `embargo_arg` | 生效 purge | `extra` | `actual_min` | `noop` | `satisfied` |
+|---|---|---|---|---|---|---|
+| E0 | 0 | 20 | 0 | 20 | False | True |
+| E40 | 40 | 20 | **+20** | **40** | False | True |
+
+`actual_min` 真的从 20 变成 40（`fold_gap` 落盘可查），所以这不是「参数配了但被既有 purge
+吃掉」的那类空转对照（纪律 289）。**如果当初按「+20 天差不多」的直觉用
+`--embargo-days 20` 去做这个 A/B，两臂训练集逐折逐位相同**，得到的会是一个漂亮的
+「embargo 无影响」假结论。
+
+### 二、读数
+
+| 项 | E0（embargo 0） | E40（embargo 40） | 差 |
+|---|---|---|---|
+| 池化 IC 均值（`label_days=5`） | 0.074908 | 0.084232 | +0.009324 |
+| 池化 ICIR | 0.6863 | 0.7719 | +0.0857 |
+| 池化天数 | 119 | 119 | 0 |
+| 超额年化（几何） | +12.04% | +23.14% | **+9.78pp** |
+| 绝对年化（几何） | +73.08% | +90.24% | +17.16pp |
+| 夏普 | 1.983 | 2.232 | +0.249 |
+| 超额夏普 | 1.285 | 1.773 | +0.488 |
+| 最大回撤 | −11.51% | −11.18% | +0.33pp |
+| 门禁 `t_stat` | 0.678 | 0.788 | +0.110 |
+
+**差值序列（E40 − E0，124 天配对）**：日均 **+0.040093%**、年化 **+9.7828%**、
+`SE(日)=0.049163%`、HAC（lags=5）**t=+0.82** ⇒ **判不动**（`|t|<2`，纪律 289 / §70.25）。
+
+### 三、怎么读
+
+1. **这是「方向有据、量级不可裁决」的第二个同类样本**（第一个是 §70.42 的负侧切点）。
+   40 日 embargo 只把训练窗口从 18 个月里削掉约 5%，却让点估计动了 9.78pp —— 与
+   §70.241 的「参数敏感性 ≫ 效应量」同构：**训练集边界的一点位移就能压过整个 alpha 假设**。
+   ⇒ 判读组合层读数前必须先固定 `train_months/step_months/purge/embargo` 四件套，
+   跨这四件套的 `excess_annual` 不可同表（这正是 `scripts/diff_run_caliber.py` 的用途）。
+2. **不许把 +9.78pp 当「embargo 有用」**：`SE(日)` 0.049% × √124 ≈ 0.55pp 的日噪声
+   在 124 天上累积成 ±7pp 年级别的不确定度，+9.78pp 只有 0.82 个标准误。要判这一项
+   需要约 **6 倍**的配对天数（≈740 天 ≈ 3 年），而现有面板的诚实样本外上限是 2.00 年
+   （§70.239）⇒ **这一维在现有数据上永远判不动**，只能作为「不许跨口径比较」的理由记录。
+3. **本次不产生任何默认值改动**：`--embargo-days` 缺省仍为 0，`required` 仍按
+   `max(生效 purge, embargo)` 计算，两臂 `satisfied=True` 各自成立。
+
+### 四、复现
+
+```powershell
+# 两臂（各约 16 分钟，BelowNormal 优先级后台跑），末尾只改 --embargo-days 0 或 40
+.venv\Scripts\python.exe scripts\train_ml_composite.py --eval-mode tuning --isolation strict --modes technical fundamental --scheme ml --model both --label-days 5 --train-months 18 --step-months 6 --purge-days 5 --warmup-days 250 --max-corr 0.6 --split-models --blend-weight icir --include-ml-increment --no-write-pred --gate-top-n 10 --gate-amount-q 0 --embargo-days 40
+
+# 对照
+.venv\Scripts\python.exe testtmp\embargo_ab.py artifacts\alphaagent\stacking\ab_embargo_E0 artifacts\alphaagent\stacking\ab_embargo_E40
+```
+
+`testtmp\embargo_ab.py` 的守卫：两臂 `nav` 索引 / `label_days` / `score_smooth` /
+`folds_effective` 必须逐项相同，任一臂 `embargo_noop=True` 直接退 2，且**从不比较 `z`**
+（E0 用旧代码训练，`report` 缺 HAC 那几格 —— 这正是本节要说的口径差）。

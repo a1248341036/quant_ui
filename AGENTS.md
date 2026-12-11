@@ -257,7 +257,7 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.4k 行，§1–§70.244）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（33.6k 行，§1–§70.246）。
   **读之前先看索引**，别从第一行读。
 - **样本外读数要有「池对象」，不能只有标量（§70.239，缺陷 NC）**：`train_ml_composite` 的
   `_blended_oos_ic` **本来就是跨折池化**（按 `dts>=first_oos` 掩码一次算逐日截面相关），
@@ -382,6 +382,38 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   不许原地覆盖又不留痕，也不许旧名进判读路径，且两个口径跨判据线时必须打可见告警。
   回归 `tests/test_stacking_ic_significance.py`（**16 项**），含「脚本里不得再有第二份
   `mean/std·√n`」的结构锁。
+- **逐日 IC 序列落盘，HAC 的 `z` 从此可逐位回算（§70.245，清 §70.244 的欠账）**：修前「回算
+  `z`」做不到——`oos_pool.parquet` 只有分数没有标签，另取标签重新成组会改参与天数
+  （同一批分数上 run 内 **361 天** vs 探针重算 **307 天**，`点估计逐位一致: False`）；
+  问题不在算术，在**被算的那个对象没落盘**（纪律 281 第二问）。**处置**：`_pool_daily_ic` 抽成
+  唯一实现（`_pool_ic` 一行委托，`daily_spearman_ic(` 全脚本只剩 3 处）+ `oos_pool_ic_frame`
+  （`date, fold_id, ic, n_codes`，`fold_id=-1` 为池化行）+ `_write_oos_pool_ic` 在**两个 report
+  分支各调一次**（分频 `blended_label` / 非分频 `dataset.label`，落盘与读数必须同一标签数组，
+  已写成结构锁）+ `scripts/recompute_ic_significance.py <run|--all>`
+  （**0=可审计 / 1=不一致 / 2=口径未知**，缺序列或缺 `label_days` 一律不出数）。
+  **实测**（`ab_embargo_E40`，`label_days=5`）：从 5.4KB 的 parquet 单独回算，五个键与
+  `report.json` 对到 `1e-9`，`n_days` **119 = 119**，`z=+4.6568`（HAC）vs `z_iid=+8.4204`
+  ⇒ 放大 1.81 倍，与 §70.244 记的 h=5 倍数一致；VIF **3.2696** 与另一条路径的 3.29 同量级
+  ⇒ 落盘对象带的是同一套物理。全语料 8 个 run：**可审计 1 / 不一致 0 / 口径未知 7**，存量不回填。
+  只新增产物 + 只读 CLI，训练/折切/净值链一行未动 ⇒ §70.53 四窗不用重跑。
+  **纪律 292**：凡要「回算」的读数必须先把它的**输入**落成产物——「重跑一遍能算出来」≠可审计
+  （重跑会带新门槛/新成组边界/新数据版本，量出来的东西换了主语），且落盘对象要**按消费者取形**
+  （存 `(date, fold_id, ic, n_codes)`，不是原始 `values/label` 两条大数组）；
+  **纪律 293**：同一函数的两套输入（分频/非分频标签）必须**逐个分支**写落盘点，并让回归锁住
+  「落盘与读数带同一个参数」。回归 `tests/test_oos_pool_ic_series.py`（**14 项**）。
+- **首次「embargo 真的生效」的 A/B：点估计 +9.78pp、HAC t=+0.82，仍然判不动（§70.246）**：
+  同代码同面板同窗口（OOS 2024-07-02~2024-12-31、124 个配对交易日），只改 `--embargo-days`
+  （0 vs 40，两臂 `fold_gap.actual_min` 20 → 40、`embargo_noop=False` ⇒ 变量真的动了；
+  **若按「+20 天差不多」用 `--embargo-days 20`，两臂训练集逐折逐位相同**，会得到「embargo
+  无影响」的假结论——这正是 §70.243 那条纪律的第一次实战）。读数：池化 IC 0.074908 → 0.084232、
+  超额年化 +12.04% → **+23.14%**（+9.78pp）、超额夏普 1.285 → 1.773；差值序列日均 +0.040093%、
+  `SE(日)=0.049163%`、**HAC t=+0.82 ⇒ 判不动**。⇒ 40 日 embargo 只削掉 18 个月训练窗口的约 5%
+  却让点估计走 9.78pp，与 §70.241「参数敏感性 ≫ 效应量」同构：**判读组合层读数前必须固定
+  `train_months/step_months/purge/embargo` 四件套，跨这四件套的 `excess_annual` 不可同表**；
+  要坐实这一维需 ≈740 个配对交易日（≈3 年），而诚实样本外上限是 2.00 年 ⇒ **在现有数据上永远
+  判不动**，只作「不许跨口径比较」的理由记录。缺省 `--embargo-days` 仍为 0，无默认值改动。
+  复现 `testtmp/embargo_ab.py`（守卫：两臂 nav 索引/`label_days`/`score_smooth`/`folds_effective`
+  逐项相同、任一臂 `noop=True` 退 2、从不比较 `z`）。
 - `docs/alphaagent_maturity_gap_vs_oss_20261212.md` — 与 **qlib / mlfinlab / vectorbt /
   alphalens** 的能力差距盘点：P0 五项（真样本外池、`N_eff`（已落码）、embargo（已落码）、样本重叠权重（已落码）、
   敏感性表，前三项会改判读结论）、P1 六项工程差距、**四条已被本仓库实测否掉、不要以
