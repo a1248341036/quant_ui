@@ -259,6 +259,26 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
 - `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.9k 行，§1–§70.269）。
   **读之前先看索引**，别从第一行读。
+- **「最优规模 k」是在 12 个点估计里挑出来的最大，而且那个「全量」不是报告里的全量（§70.270，缺陷 OE，2026-12-12 已修）**：
+  `train_ml_composite.py` 的 ⑦b 块（`--subset-curve`）修前五行内联代码三个病：①`valid` 空而
+  `risk_valid` 非空 ⇒ 引 `best['k']` 抛 `NameError`，**崩在一次 24 次重训的长跑末尾**；
+  ②`r.get("blended") is not None` 放 `NaN` 过去 ⇒ `max()` 返回第一个元素，印伪造的
+  「最优规模 k=1」；③`full = valid[-1]` 把「最大的有读数的 k」当全量。**最要命的是口径**：
+  曲线 docstring 写「IC 统一口径 = 主训练 `_blended_oos_ic`」，但融合是**跨模型等权 `nanmean`**，
+  报告 headline 走 `--blend-weight`（ICIR）+ 分数平滑 ⇒ 真实语料 `20260907_221540`（97 份里
+  **唯一**跑过曲线的 run）全量 k=12 `blended` = **0.04215** vs 同 run `oos_ic_blended.ic_mean`
+  = **0.03989**，**相对差 +5.65%**；而「最优 k=11 = 0.04857」对全量只高 **+0.00642**，
+  当行没有 `n_days`、没有 HAC `z` ⇒ 噪声还是信号读不出来。本语料 0/12 行缺读数、0 次崩溃
+  ⇒ 记**潜伏但可达**。**处置**：常量 `SUBSET_CURVE_BLEND_RULE` + 每行下发
+  `blended_ic_ir`/`blended_z`/`blended_n_days`（`_ic` 拆出 `_ic_sig`，走
+  `dataset.ic_significance`，**均值逐位不变**）+ 读侧唯一实现
+  `model.summarize_subset_curve` / `format_subset_curve`（`_finite_num` 三态、`full_k` 按 k 最大、
+  并列取小 k、`inference="none_unpaired"` 明写「未配对，不得据此删因子」）+ 两个 report 分支
+  同键 `subset_curve_summary`。回归 `tests/test_subset_curve_summary.py`（**32 项**，含
+  `NameError` 格与四条结构锁）+ 相关组 **181 项**全绿；复现 `testtmp/probe_oe_subset_curve.py`。
+  **纪律 351**：多候选取极大前必须先答「每个候选项在几个样本上算的、峰值高出基线那截有没有
+  分辨力」；**纪律 352**：两条融合口径必须各自带口径名、不许同表（同族 306/309/343）；
+  **纪律 353**：长任务的读侧收尾不许裸引用条件分支里的变量，收尾必须对「一个读数都没有」有出口。
 - **「衰减保留」那格印的是没有分母的平均：38/95 个 run 显示 >100%、最高 254%（§70.269，缺陷 OD，2026-12-12 已修）**：
   §70.261 把保留比算对了（`decay_usable` 三态 + 可读/全量两格），**但读侧没接**——
   `MlOpsPanel.vue` 训练历史那格写死 `t.decay_retention * 100`，无条件印全量均值、把

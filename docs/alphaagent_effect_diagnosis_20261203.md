@@ -35916,3 +35916,121 @@ p90 0.0860、**最小 3.0e-3**，其中 `|base_ic| < 0.01` 的 **6 组**、`< 0.
 拍板（同族 306 / 309）。
 **350**：三态取值的判据**只能由产出方给出**（`display_caliber`），组件只做搬运与排版；
 每个新页面对同一批数据各挑一格，就是纪律 309 在展示层的复发。
+
+## §70.270 「最优规模 k」是在 12 个点估计里挑出来的最大，且那个「全量」不是报告里的全量（缺陷 OE，2026-12-12 已修）
+
+### 一、量级
+
+`scripts/train_ml_composite.py` 的 ⑦b 块（`--subset-curve`，可选）修前只有五行内联代码：
+
+```python
+valid = [r for r in subset_curve if r.get("blended") is not None]
+if valid:
+    best = max(valid, key=lambda r: r["blended"])
+    full = valid[-1]["blended"]
+    print(f"最优规模 k={best['k']}：blended OOS IC={best['blended']}（全量 {full}，…")
+risk_valid = [r for r in subset_curve if r.get("oos_sharpe") is not None]
+if risk_valid:
+    best_r = max(risk_valid, key=lambda r: r["oos_sharpe"])
+    print(f"Sharpe 峰值 k={best_r['k']}：…（IC 峰值 k={best['k']}，…")
+```
+
+真实语料（`artifacts/alphaagent/stacking/*/report.json`，**97 份**）里 `--subset-curve` 是
+opt-in 开关，**只有 1 份带 `subset_curve`**：`20260907_221540`（12 个特征 → 12 个 k 行，
+每行都有 `blended`，无缺读数）。这份唯一的证据给出三个读数：
+
+- **口径冒充**：`cumulative_subset_curve` 的 docstring 修前写的是「IC **统一口径** = 主训练
+  `_blended_oos_ic`」。掩码（`date ≥ first_oos` + `pred/label` 有限）确实同源，但**融合规则不同**：
+  曲线里是「可用各模型预测逐行等权 `nanmean`」（`np.nanmean(column_stack(usable), axis=1)`），
+  报告 headline 吃的是 `--blend-weight`（默认 ICIR 加权）**再加分数平滑**。同一份预测上实测：
+  全量 k=12 的 `blended` = **0.04215**，同 run `report["oos_ic_blended"]["ic_mean"]` = **0.03989**
+  ⇒ **相对差 +5.65%**。两个数不同基，却都叫「OOS IC」，还同屏可对照。
+- **在 12 个点估计里挑最大**：修前会印「最优规模 k=11：0.04857（全量 0.04215）」，
+  差 **+0.00642**；而每行的 `n_days`（在几天上算的）与 HAC `z`（这个均值有没有分辨力）
+  **一个都没下发、也没印** ⇒ 读侧拿到的是一个没有分母、没有不确定性的极大值。
+- **崩溃与错标（潜伏但可达）**：`best` 只在 `valid` 非空时存在，而 `risk_valid` 是另一套判据、
+  可以独立非空 ⇒ 两条退化路径都能走到它：
+  ①日内截面 Spearman 全 `NaN`（某天预测全并列）时 `ic.mean()` 是 `NaN`，而 `nan is not None`
+  为真 ⇒ `NaN` 进 `max()`，`max` 遇 `NaN` 返回**第一个**元素 ⇒ 印伪造的「最优规模 k=1」；
+  ②一天 IC 都没测出（`len(ic)==0`）⇒ `blended=None`，而 `_portfolio_risk_metrics` 不看 IC、
+  照常返回数值 Sharpe ⇒ `valid` 空、`risk_valid` 非空 ⇒ 打印行引 `best['k']` 抛
+  `NameError`，**且崩在一次要跑 `2×n_features` 次拟合的长跑末尾**（12 个特征 × 2 模型 = 24 次
+  重训全白跑）。
+  本语料 **0/12 行缺读数、0 次崩溃** ⇒ 记**潜伏但可达**，不得写成「印错了 N 次最优规模」。
+
+**诚实边界**：曲线里的 `blended` / `oos_sharpe` / `oos_max_drawdown` 数值**一位没动**（`ic.mean()`
+算式与 `round(...,5)` 位数都没改，只是同一份 `ic` 序列顺带取走 `n_days`/`z`）；变的是
+「这个极大值带不带母体与分辨力、那个『全量』取哪一行、以及两个融合口径叫不叫同一个名字」。
+
+### 二、处置
+
+- **口径名落到数据里**：`model.py` 新增模块常量 `SUBSET_CURVE_BLEND_RULE =
+  "equal_weight_nanmean_across_kinds"`，每个 k 行都带 `blend_rule`；docstring 里那句
+  「统一口径」改成「掩码同源、**融合不同源**」并写进实测差值 +5.65%。
+- **行内下发母体与显著性**：`_ic` 拆成 `_ic`（对外仍是 `float | None`，数值逐位不变）
+  + `_ic_sig`（返回 `{ic_mean, ic_ir, z, n_days, z_method}`，走 `dataset.ic_significance`，
+  HAC 滞后按 `label_horizon`）；每个 k 行新增 `blended_ic_ir` / `blended_z` / `blended_n_days`
+  （三态：`None` = 没测到）。progress 行同时印「N 天、z=…」。
+- **读侧唯一实现**：`summarize_subset_curve(curve, *, full_k=None)` → 一份 dict
+  （`caliber ∈ {ic, risk_only, none, empty}`、`best_*`、`full_*`、`best_is_full`、
+  `delta_best_vs_full`、`risk_best_*`、`n_ic_measured/n_ic_missing`、`inference="none_unpaired"`、
+  `flags`）+ `format_subset_curve(summary)` → 打印行。脚本那五行删掉，只留
+  `summarize → for line in format(...)`。
+- **「全量」按 k 最大那一行取**（`full_k` 显式给定优先），取不到 IC 就 `full_measured=False`
+  并印「全量基线取不到 ⇒ 本 run 无法回答精简问题」——不再用 `valid[-1]` 顶替。
+- **`best` 只在有限值里挑、并列取小 k**（`_finite_num`：`bool` 先判、`NaN`/`inf`/非数值 ⇒ `None`，
+  真 `0.0` 原样保留），`best_z` 与 `best_n_days` 随 `best_k` 一起给出；`|z|<2` 打
+  `best_z_below_2` 标记。
+- **不给裁决权**：差值行固定印「**未配对检验**，只能记录，不得据此删因子
+  （`inference=none_unpaired`）」。配对检验（同一批 OOS 日上的逐日 IC 差序列）属于单独一轮。
+- **落盘**：两个 report 分支（split / 非 split）同键新增 `subset_curve_summary`；
+  `subset_summary` 与 `subset_curve` 一起初始化成 `None`（没跑 ⇒ `None`，不是 `{}`）。
+
+### 三、验证
+
+- 回归 `tests/test_subset_curve_summary.py`（**32 项**）：`_finite_num` 11 组取值（含
+  `True`/`False` 不许变 `1.0`/`0.0`、真 `0.0` 必须保留）、空/`None` 曲线不崩、
+  全缺印「不是 IC 为零」、**修前的 `NameError` 格**（`valid` 空 + `risk_valid` 非空 ⇒
+  只印风险口径、不许印 IC 峰值）、`NaN`/`inf` 进不了 `max`（含 `oos_sharpe` 的 `NaN`）、
+  `full_k` 取最大 k 而不是 `valid[-1]`（末行缺读数时 `delta` 必须为 `None`、且不许印差值行）、
+  `full_k` 显式给定优先、两个口径各自的 tie-break 都取小 k、真实 run 格
+  （`best_k=11`/`delta=+0.00642`/`full 0.04215` 对 headline `0.03989` 相对差 >5%）、
+  `format` 首行必印口径且含 `--blend-weight`、必印母体计数、`best_is_full` 时印「没有可精简的空间」，
+  以及四条结构锁（脚本里 `valid = [r for r in subset_curve`/`max(valid, key=`/`best['k']`
+  必须消失；`summarize_subset_curve` 全仓只许一份；曲线行必须下发 `blended_z`/`blended_n_days`/
+  `blended_ic_ir`/`blend_rule`；两个 report 分支同键）。
+- 相关组（`test_stacking` / `test_stacking_ic_significance` / `test_stacking_ic_width` /
+  `test_stacking_oos_pool` / `test_stacking_ops` / `test_stacking_feature_weights` /
+  `test_stacking_contribution_rel` / `test_stacking_decay_table` /
+  `test_decay_retention_display` / `test_stacking_sensitivity` / `test_stacking_groups` /
+  `test_stacking_blend_legs` + 本节新增）**181 项全绿**。
+- 语料重放（只读、不加载面板）：把 `20260907_221540` 的 12 行曲线喂给修后的 helper，
+  印出「修前那五行会印什么 / 修后印什么」的对照——修前 `最优规模 k=11：0.04857（全量 0.04215）`
+  一句话，修后是口径行 + 最优行（带 `n_days`/`z`）+ 全量行 + 差值行（带「未配对」）+ 风险行。
+
+### 四、顺带否证与未动
+
+- **未做（明确记账）**：最优 k 与全量的**配对检验**（逐日 IC 差序列的 HAC z）。
+  要它得把每个 k 的逐日 IC 序列也落盘（现在只落均值），属于单独一轮；在此之前
+  「最优规模」只能当**记录量**。
+- **未动**：曲线里的融合规则保持等权 `nanmean`——改成 `--blend-weight` 会让 `blended` 与
+  报告 headline 同基，但也会让曲线多跑一遍平滑/权重估计，并要求重跑全部历史（1 份）；
+  现在只把口径写成常量下发，**不换算式**。
+- **未动**：存量 96 份没有 `subset_curve` 的 report 与那 1 份 `20260907_221540`
+  都不回填（旧的 k 行没有 `blended_z`/`blended_n_days`/`blend_rule`）。
+- **顺带否证**：`_risk` 与 `_ic` 用的是同一个 `_mask`（`mask.sum()<20` 同进同出）
+  ⇒ 「掩码不一致」不是这里的病；病只在「IC 有第三态（去重后 0 天）、风险没有」这一处。
+- **顺带记录**：`--subset-curve` 的代价是 `2 × n_features` 次重训（12 特征 = 24 次，
+  `collect_diagnostics=False`），所以在 97 份语料里只被用过 1 次——**这份读数从来不是
+  决策依据**，本节的价值是把「将来真用它挑 k」时的三个坑堵上。
+
+### 五、纪律
+
+**351**：多候选取极大（最优 k、最优超参、最优 arm）之前必须先答「每个候选项是在几个样本上
+算的、峰值高出次优/基线的那一截有没有分辨力」；只印极大值 = 造一个没有分母的假基线
+（同族 317/319 的读侧对应条）。
+**352**：同一批预测存在两条融合口径时（等权 `nanmean` vs 加权+平滑），两条读数必须各自
+带口径名落盘、且不许同表；「统一口径」这四个字只有在算式真共用时才能写（同族 306/309/343）。
+**353**：长任务的读侧收尾不许裸引用条件分支里的变量——一次几百次拟合最后崩在打印上，
+等于把全部证据一起丢掉；收尾函数必须对「一个读数都没有」也有明确出口。
+
