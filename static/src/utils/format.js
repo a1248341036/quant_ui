@@ -696,11 +696,15 @@ export function trainHorizonMixNote(rows) {
  * 真实语料 97 份里 2 份）印成「未过」，把「没测」读成「没通过」（纪律 307/349）。
  * 唯一实现，两处都搬这一份。
  *
+ * 读法是两级：训练行由后端摊平成 `gate_passed`；report 详情里门在 `gate.passed`
+ * 嵌一层（`MlPanel` 的 headline 卡读的就是它，缺陷 OO / §70.279 之前那一处漏改）。
+ *
  * @returns {{ text: string, state: 'passed'|'failed'|'missing', title: string, warn: boolean }}
  */
 export function gateCell(row) {
   const r = row || {};
-  const raw = r.gate_passed;
+  const nested = (r.gate && typeof r.gate === 'object') ? r.gate.passed : undefined;
+  const raw = r.gate_passed !== undefined ? r.gate_passed : nested;
   if (raw === true || raw === false) {
     return raw
       ? { text: '通过', state: 'passed', warn: false, title: '样本外门禁已跑，通过' }
@@ -714,6 +718,92 @@ export function gateCell(row) {
       + '⇒ 是「没跑过门禁」，不是「没通过」（未测 ≠ 未过）',
   };
 }
+
+/**
+ * 「折数」那一格：**有效折数**才是 OOS IC 的样本量（缺陷 OO / §70.279）。
+ *
+ * 修前页面直接印 `report["folds"]`，那是**切出来的折数**——`walk_forward_splits` 在数据
+ * 右端会切出退化折（OOS 只有 1 个交易日、标签未成熟、`skipped` 不出任何预测）。真实语料
+ * 97 份 report 里 **38 份**的切出折数高于有效折数（30 份是 2→1），而 `min_folds>=2`
+ * 这条准入线要剔除的**正是**这一档（§50.3：folds=1 的折级 IC 中位 −0.0310、1/8 为正）。
+ *
+ * 判据与 `alphaagent/core/fold_counts.py` 同源，后端随详情下发 `fold_counts`；
+ * 本函数只搬运 + 排版，`effective` 缺席一律印「未测」而不是回落成切出折数。
+ *
+ * @param {{fold_counts?: object}} row report 详情（带 `fold_counts`）
+ * @returns {{ text: string, effective: number|null, generated: number|null,
+ *             source: string, warn: boolean, title: string }}
+ */
+export function foldCountsText(row) {
+  const r = row || {};
+  const c = (r.fold_counts && typeof r.fold_counts === 'object') ? r.fold_counts : {};
+  const eff = numOrNull(c.effective);
+  const fromLegacy = c.generated === undefined || c.generated === null;
+  const gen = fromLegacy ? numOrNull(r.n_folds) : numOrNull(c.generated);
+  const source = c.source ? String(c.source) : (gen === null ? 'none' : 'generated');
+  const srcNote = source === 'effective'
+    ? '训练时数出来并落盘的 `folds_effective`'
+    : (source === 'derived'
+      ? '由盘上的逐折条目（`skipped` / `n_oos`）事后反推，判据与训练侧同源'
+      : (fromLegacy && gen !== null
+        ? '只有旧字段 `n_folds`（切出折数），**有效折数未知**'
+        : (source === 'generated' ? '只有切出折数，**有效折数未知**' : '连切出折数都读不出')));
+  const why = c.note === 'derived_mismatch_generated'
+    ? '（逐折条目数与 `report["folds"]` 对不上 ⇒ 反推被拒，宁可印未测）'
+    : '';
+  const tail = `${srcNote}${why}`;
+  if (eff === null) {
+    return {
+      text: gen === null ? '折数未测' : `${gen} 折（有效未测）`,
+      effective: null,
+      generated: gen,
+      source,
+      warn: true,
+      title: `有效折数读不出：${tail}。有效折数才是 OOS IC 的样本量；`
+        + '切出折数含不出任何 OOS 预测的退化折（未测 ≠ 0）',
+    };
+  }
+  const over = gen !== null && gen > eff;
+  return {
+    text: over ? `有效 ${eff} 折（切出 ${gen}）` : `有效 ${eff} 折`,
+    effective: eff,
+    generated: gen,
+    source,
+    warn: over,
+    title: over
+      ? `有效折数 ${eff} < 切出折数 ${gen}：差额是退化折（OOS 只有 1 个交易日或标签未成熟，`
+        + '没有任何 OOS 预测）。OOS IC 的样本量是有效折数；准入门槛 `min_folds>=2` '
+        + `要剔除的正是「切出 2 折、实际 1 折」这一档。来源：${tail}`
+      : `有效折数 ${eff}（切出 ${gen === null ? '未知' : gen}）。来源：${tail}`,
+  };
+}
+
+/**
+ * headline 卡「特征 · 折数」：**两个计数，不是一个比值**（缺陷 OO / §70.279）。
+ *
+ * 修前是 `(feature_names||[]).length / folds` —— 分母是切出折数，且用 `/` 把两个不同
+ * 母体的数拼成比值形状（12 个特征除以 2 折没有含义）。现在分开写，折数走
+ * `foldCountsText` 的三态。
+ *
+ * @param {{feature_names?: string[], fold_counts?: object}} report
+ * @returns {{ text: string, nFeatures: number|null, fold: object, warn: boolean, title: string }}
+ */
+export function featureFoldText(report) {
+  const r = report || {};
+  const names = Array.isArray(r.feature_names) ? r.feature_names : null;
+  const nf = names === null ? null : names.length;
+  const fold = foldCountsText(r);
+  const fText = nf === null ? '特征数未测' : `${nf} 特征`;
+  return {
+    text: `${fText} · ${fold.text}`,
+    nFeatures: nf,
+    fold,
+    warn: fold.warn,
+    title: `${nf === null ? '没有 `feature_names`' : `入选特征 ${nf} 个`}；`
+      + `折数：${fold.title}`,
+  };
+}
+
 
 /**
  * 「OOS IC 有多显著」那一格（缺陷 ON / §70.278）。

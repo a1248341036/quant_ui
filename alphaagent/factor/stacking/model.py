@@ -16,6 +16,8 @@ from typing import Callable, Literal, Sequence
 import numpy as np
 import pandas as pd
 
+from alphaagent.core.fold_counts import fold_counts_from_lists, fold_entry_ok
+
 from .dataset import daily_spearman_ic, ic_significance
 
 ModelKind = Literal["ridge", "lgbm"]
@@ -280,25 +282,11 @@ OOS 预测），但它的折级 IC 标准误大到不该单独读。调大 ⇒ �
 def _fold_entries_ok(entries: Sequence[dict]) -> tuple[bool, int, int]:
     """一个折序位上的判据：返回 (是否有效, 最好那一天的 n_days, 最大 n_train)。
 
-    有效 = 至少一个条目 `not skipped and n_oos > 0`。这里是**唯一一处**折有效性
-    判据（缺陷 LE）：`count_effective_folds` 与 `count_effective_from_reports`
-    都走它，免得「训练时数一遍、事后从 report 反推又数一遍」两把尺子飘。
+    有效 = 至少一个条目 `not skipped and n_oos > 0`。判据的**真源**已经搬到
+    `alphaagent/core/fold_counts.py::fold_entry_ok`（缺陷 OO / docs §70.279）：训练侧、
+    准入门控与页面三处各写过一遍，页面那处整条判据缺席。这里退成薄别名。
     """
-    any_ok = False
-    best_days = 0
-    max_n_train = 0
-    for e in entries:
-        if not isinstance(e, dict):
-            continue
-        max_n_train = max(max_n_train, int(e.get("n_train") or 0))
-        if e.get("skipped"):
-            continue
-        n_oos = int(e.get("n_oos") or 0)
-        if n_oos <= 0:
-            continue
-        any_ok = True
-        best_days = max(best_days, int(e.get("n_days") or 0))
-    return any_ok, best_days, max_n_train
+    return fold_entry_ok(entries)
 
 
 def count_effective_from_reports(
@@ -311,31 +299,15 @@ def count_effective_from_reports(
     `folds_effective` 反推出来——前提是条目真的在（缺席时返回 None，不猜 0；
     纪律 163：没记 ≠ 记了且是）。
 
-    语义与 `count_effective_folds` 完全同源（同走 `_fold_entries_ok`），区别只在
+    语义与 `count_effective_folds` 完全同源（同走 `fold_entry_ok`），区别只在
     折序位取自「报告条目的最大长度」而不是 `folds`，因此没有 `oos_start/oos_end`
     可填（位序对齐由「每折一条、跳过也记一条」的写入契约保证）。
 
     返回 `{"generated", "effective", "degenerate": [1-based index...], "n_lists"}`。
+    实现已搬到 `alphaagent/core/fold_counts.py::fold_counts_from_lists`（同一份判据
+    给读侧共用，`alphaagent.core` 零依赖，后端热路径能直接 import）。
     """
-    lists = [list(lst) for lst in report_lists if lst is not None and len(lst)]
-    if not lists:
-        return None
-    n = max(len(lst) for lst in lists)
-    degenerate: list[int] = []
-    effective = 0
-    for i in range(n):
-        entries = [lst[i] for lst in lists if i < len(lst)]
-        ok, _days, _ntrain = _fold_entries_ok(entries)
-        if ok:
-            effective += 1
-        else:
-            degenerate.append(i + 1)
-    return {
-        "generated": n,
-        "effective": effective,
-        "degenerate": degenerate,
-        "n_lists": len(lists),
-    }
+    return fold_counts_from_lists(report_lists)
 
 
 def count_effective_folds(

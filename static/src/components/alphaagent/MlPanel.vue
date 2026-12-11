@@ -47,7 +47,7 @@
             <span class="status-dot" :class="runStatusClass(t)"></span>
             <div class="session-copy">
               <strong>{{ fmtTrainId(t.train_id) }} <i v-if="t.status === 'running'" class="ml-tag-running">运行中</i></strong>
-              <small>{{ schemeBadge(t) }} · {{ formatOos(t) }} · {{ t.n_folds ?? '—' }}折</small>
+              <small>{{ schemeBadge(t) }} · {{ formatOos(t) }} · {{ foldText(t).text }}</small>
             </div>
           </div>
         </div>
@@ -388,12 +388,12 @@
               <span>IC 显著性（重叠感知）</span>
             </div>
             <div class="metrics-card">
-              <b :class="activeReport.gate?.passed ? 'ic-pos' : 'ic-neg'">{{ activeReport.gate?.passed ? '通过' : '未过' }}</b>
+              <b :class="{ 'ic-neg': reportGate.warn }" :title="reportGate.title">{{ reportGate.text }}</b>
               <span>engine_gate</span>
             </div>
             <div class="metrics-card">
-              <b>{{ (activeReport.feature_names || []).length }}/{{ activeReport.folds }}</b>
-              <span>特征 / 折数</span>
+              <b :class="{ 'ic-neg': reportFold.warn }" :title="reportFold.title">{{ reportFold.text }}</b>
+              <span>特征 · 折数</span>
             </div>
           </div>
 
@@ -633,7 +633,7 @@ import { api } from '../../utils/api.js'
 import { chart } from '../../utils/charts.js'
 // 读侧口径唯一实现（缺陷 OF / §70.271、缺陷 OG / §70.272）：衰减 Top20 的挑行、曲线峰值、
 // 「多样性增益」的口径判据都写在 format.js，组件只搬，不再自己 abs()/reduce()/Math.max() 重算。
-import { compositeIcText, diversityGainText, gateCell as gateCellOf, icSignificanceText, numOrNull, pickDecayRows, subsetPeakText, trainHorizonText } from '../../utils/format.js'
+import { compositeIcText, diversityGainText, featureFoldText, foldCountsText, gateCell as gateCellOf, icSignificanceText, numOrNull, pickDecayRows, subsetPeakText, trainHorizonText } from '../../utils/format.js'
 
 const AXIS_LABEL = { color: '#8494b5', fontSize: 10 }
 const SEG_LABELS = [
@@ -745,6 +745,27 @@ export default {
      */
     reportIcSig() {
       return icSignificanceText(this.activeReport || {})
+    },
+    /**
+     * headline「engine_gate」那张卡（缺陷 OO / §70.279）。修前是裸两态
+     * `gate.passed ? '通过' : '未过'`——2/97 份 report 没有 gate 块，
+     * 印成「未过」；同一判据的另外两处早已改走 `gateCell`（§70.274），这一处漏改。
+     */
+    reportGate() {
+      return gateCell(this.activeReport || {})
+    },
+    /**
+     * headline「特征 · 折数」那张卡（缺陷 OO / §70.279）。修前印 `特征数/folds`：
+     * `folds` 是**切出折数**，真语料 38/97 份高于有效折数（30 份 2→1）。
+     */
+    reportFold() {
+      return featureFoldText(this.activeReport || {})
+    },
+    /**
+     * 侧栏每一行的折数（缺陷 OO / §70.279）。修前印 `t.n_folds ?? '—'`，那是切出折数。
+     */
+    foldText(row) {
+      return foldCountsText(row)
     },
     activeTitle() {
       if (!this.activeTrain) return 'ML 组合智能体'
@@ -873,8 +894,11 @@ export default {
       parts.push(({ ml: 'ML学习加权', equal: '等权1/N', icir: 'ICIR', hrp: 'HRP' })[t.scheme || 'ml'] || 'ML')
       // 持有周期走唯一实现（缺陷 OI / §70.274）：修前 `t.label_days ?? 5` 把「读不出」
       // 印成「持有5d」，把口径未知伪装成已知（纪律 212）。
-      parts.push(`持有${trainHorizonText(t).text}`)
-      parts.push(`${t.n_folds ?? '—'}折`)
+      const hz = trainHorizonText(t)
+      parts.push(hz.horizon === null ? '持有周期未测' : `持有${hz.horizon}d`)
+      // 折数走唯一实现（缺陷 OO / §70.279）：修前 `t.n_folds ?? '—'` 印的是**切出折数**，
+      // 真语料 38/97 份高于有效折数（30 份 2→1），副标题也是同一个错的第二个读点。
+      parts.push(foldCountsText(t).text)
       return parts.join(' · ')
     },
     fmtNum(v) {

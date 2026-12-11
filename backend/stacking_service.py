@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from alphaagent.core.fold_counts import fold_counts_of_report
 from alphaagent.core.label_horizon import HORIZON_KEY, horizon_of
 from alphaagent.factor.mining.memory.constants import LEGACY_ENGINE_TURNOVER_KEY
 from backend.ic_significance_view import ic_significance_readout
@@ -210,6 +211,10 @@ def list_trainings(limit: int = 30) -> list[dict[str, Any]]:
                     # 被作废的 iid 尺子。归一化只有一份实现（backend.ic_significance_view）。
                     item["oos_ic_sig"] = ic_significance_readout(blended)
                     item["n_folds"] = report.get("folds")
+                    # 折数的三态读数（缺陷 OO，§70.279）：`n_folds` 是**切出折数**，
+                    # 真语料 38/97 份高于有效折数（30 份 2→1），而侧栏就印在那一行上。
+                    # 判据在 `alphaagent/core/fold_counts.py`，`n_folds` 保留原义供兼容。
+                    item["fold_counts"] = fold_counts_of_report(report)
                     item["n_features"] = len(report.get("feature_names") or [])
                     item["gate_passed"] = gate.get("passed")
                     item["time_isolation"] = report.get("time_isolation")
@@ -328,6 +333,11 @@ def get_training(train_id: str, *, tail_lines: int = 40) -> dict[str, Any]:
             report["oos_ic_sig"] = ic_significance_readout(
                 report.get("oos_ic_blended") or {}
             )
+            # 折数读数（缺陷 OO，§70.279）：headline 卡过去直接印 `report["folds"]`，
+            # 那是**切出来的折数**，含不出任何 OOS 预测的退化折。真语料 38/97 份的
+            # 有效折数低于切出折数（30 份 2→1），而 `min_folds>=2` 要剔除的正是这一档。
+            # 判据在 `alphaagent/core/fold_counts.py`（准入、训练、页面共用一份）。
+            report["fold_counts"] = fold_counts_of_report(report)
             out["report"] = report
         else:
             out["report_error"] = "report.json 读取失败（编码/格式损坏）"

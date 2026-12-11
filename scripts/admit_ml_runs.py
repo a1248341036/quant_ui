@@ -97,6 +97,12 @@ from alphaagent.factor.stacking.caliber import (  # noqa: E402
     caliber_label,
     engine_caliber,
 )
+# 折数的**单一真源**（缺陷 OO，docs §70.279）。放在 `alphaagent/core/` 是因为
+# `alphaagent.factor.stacking` 的 `__init__` 会拖 numba/pandas 进 FastAPI 热路径。
+from alphaagent.core.fold_counts import (  # noqa: E402
+    fold_counts_of_report,
+    fold_report_lists,
+)
 
 # 准入的最低折数。2 的依据见 docs §50.3 的六行折数表和 IC 断崖：
 #   folds=1  IC 中位 -0.0310（1/8 为正）  <- 单期 29~63 个交易日，SE ≈ 0.13
@@ -115,52 +121,18 @@ DEFAULT_REBALANCES = 52.0
 def _fold_report_lists(rep: dict[str, Any]) -> list[list[dict]]:
     """把 `fold_metrics` 摊平成「每折一条」的报告列表集合。
 
-    历史形状有两种：整模型 `{"ridge": [...], "lgbm": [...]}`，以及分频模式
-    `per_frequency[组]["fold_metrics"]`。两种都收，同一折序位「任一组任一条有产出
-    即有效」——与 `count_effective_folds` 的判据同源（见该函数的 docstring）。
-
+    真源在 `alphaagent/core/fold_counts.py::fold_report_lists`（缺陷 OO / docs §70.279）：
+    同一份「怎么从 report 里取逐折条目」过去这里与后端各写一遍，页面那侧干脆没有。
     **只认 `fold_metrics` 这个键下的列表**（不认整份 report 里任何长得像折条目的
     list）：`fold_diag` 的 `degenerate` / `thin` 明细也带 `oos_start`，混进来会把
     有效折数压低。另外带 `reason` 键的条目是诊断明细，一律排除。
     """
-    out: list[list[dict]] = []
+    return fold_report_lists(rep)
 
-    def _add(node: Any) -> None:
-        """`{"ridge": [...], "lgbm": [...]}` 或直接一条列表。"""
-        if isinstance(node, dict):
-            for v in node.values():
-                _add(v)
-            return
-        if not isinstance(node, list):
-            return
-        rows = [r for r in node if isinstance(r, dict)]
-        if rows and any(("oos_start" in r) or ("skipped" in r) for r in rows):
-            if not any("reason" in r for r in rows):
-                out.append(rows)
 
-    def _walk_fm(node: Any) -> None:
-        """`fold_metrics` 的子结构里也分层（按频率/按模型再嵌一层）。"""
-        _add(node)
-        kids = node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
-        for v in kids:
-            if isinstance(v, (dict, list)):
-                _walk_fm(v)
-
-    def _find(node: Any) -> None:
-        """在任意层里找 `fold_metrics` 键（分频模式挂在 `per_frequency[组]` 下）。"""
-        if isinstance(node, dict):
-            if "fold_metrics" in node:
-                _walk_fm(node["fold_metrics"])
-            for k, v in node.items():
-                if k != "fold_metrics" and isinstance(v, (dict, list)):
-                    _find(v)
-        elif isinstance(node, list):
-            for r in node:
-                _find(r)
-
-    _walk_fm(rep.get("fold_metrics"))
-    _find(rep.get("per_frequency"))
-    return out
+def _fold_counts(rep: dict[str, Any]) -> dict[str, Any]:
+    """一份 report 的折数读数（形状恒定，见 `fold_counts.fold_counts_of_report`）。"""
+    return fold_counts_of_report(rep)
 
 
 def _folds_derived(rep: dict[str, Any]) -> int | None:
@@ -171,19 +143,12 @@ def _folds_derived(rep: dict[str, Any]) -> int | None:
 
     - 拿不到逐折条目（94 个旧 run 里 27 个没有）；
     - 条目数 ≠ `report["folds"]`（位序对齐不成立，宁可标「按旧口径计入」）；
-    - `alphaagent` 导入失败（读侧工具不该因为缺依赖就崩）。
+    - 反推本身读不出（缺依赖等）。
+
+    这三条守卫现在都在 `fold_counts_of_report` 里判一次（`note` 写明是哪一条）。
     """
-    try:
-        from alphaagent.factor.stacking.model import count_effective_from_reports
-    except Exception:  # noqa: BLE001
-        return None
-    diag = count_effective_from_reports(_fold_report_lists(rep))
-    if diag is None:
-        return None
-    declared = _folds_generated(rep)
-    if declared is not None and int(diag["generated"]) != declared:
-        return None
-    return int(diag["effective"])
+    c = _fold_counts(rep)
+    return c["effective"] if c["source"] == "derived" else None
 
 
 def _folds(rep: dict[str, Any]) -> int | None:
@@ -199,35 +164,20 @@ def _folds(rep: dict[str, Any]) -> int | None:
     `folds` 数的是**切出来的折**：数据右端切出的退化折（OOS 只 1 个交易日、标签
     未成熟、不出任何预测）会把它抬高，于是「实际 1 折」的 run 顶着 `min_folds=2`
     混进干净池。
+
+    这是**门槛口径**（必须有个数才能与阈值比），不是「有效折数」；页面要印的是
+    `effective`，两者在真语料上有 38/97 份不等（缺陷 OO）。
     """
-    v = rep.get("folds_effective")
-    if not isinstance(v, bool) and isinstance(v, (int, float)) and v == int(v):
-        return int(v)
-    d = _folds_derived(rep)
-    if d is not None:
-        return d
-    return _folds_generated(rep)
+    return _fold_counts(rep)["count_for_threshold"]
 
 
 def _folds_generated(rep: dict[str, Any]) -> int | None:
-    v = rep.get("folds")
-    if isinstance(v, bool):
-        return None
-    if isinstance(v, int):
-        return v
-    if isinstance(v, float) and v == int(v):
-        return int(v)
-    return None
+    return _fold_counts(rep)["generated"]
 
 
 def _folds_source(rep: dict[str, Any]) -> str:
     """`effective`（训练时数）/ `derived`（从逐折条目反推）/ `generated`（切出折数）。"""
-    v = rep.get("folds_effective")
-    if not isinstance(v, bool) and isinstance(v, (int, float)) and v == int(v):
-        return "effective"
-    if _folds_derived(rep) is not None:
-        return "derived"
-    return "generated"
+    return _fold_counts(rep)["source"]
 
 
 def _turnover(rep: dict[str, Any]) -> float | None:
