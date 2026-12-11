@@ -384,6 +384,10 @@
               <span>OOS ICIR</span>
             </div>
             <div class="metrics-card">
+              <b :class="{ 'ic-neg': reportIcSig.warn }" :title="reportIcSig.title">{{ reportIcSig.text }}</b>
+              <span>IC 显著性（重叠感知）</span>
+            </div>
+            <div class="metrics-card">
               <b :class="activeReport.gate?.passed ? 'ic-pos' : 'ic-neg'">{{ activeReport.gate?.passed ? '通过' : '未过' }}</b>
               <span>engine_gate</span>
             </div>
@@ -573,13 +577,14 @@
         <div class="ml-drawer-body">
           <table class="lib-table">
             <thead>
-              <tr><th>名称</th><th>方案</th><th>OOS IC</th><th>持有周期</th><th>gate</th><th>资产属性</th></tr>
+              <tr><th>名称</th><th>方案</th><th>OOS IC</th><th :title="'IC 有没有离开 0：只认重叠感知的 HAC z；带 * 的是 iid z（= ICIR × √天数），label_days>1 时系统性偏大，不参与判读'">显著性</th><th>持有周期</th><th>gate</th><th>资产属性</th></tr>
             </thead>
             <tbody>
               <tr v-for="c in compositeList" :key="c.id" :class="{ active: compositeSelected === c.id }" @click="viewComposite(c.id)">
                 <td><strong>{{ c.name }}</strong></td>
                 <td>{{ c.scheme_label }}</td>
                 <td :class="icClass(c.oos_ic)">{{ fmtNum(c.oos_ic) }}</td>
+                <td :class="{ 'mlv-warn': icSig(c).warn }" :title="icSig(c).title">{{ icSig(c).text }}</td>
                 <td :class="{ 'mlv-warn': compositeIc(c).warn }" :title="compositeIc(c).title">{{ compositeIc(c).text }}</td>
                 <td :title="gateCell(c).title">{{ gateCell(c).text }}</td>
                 <td>
@@ -628,7 +633,7 @@ import { api } from '../../utils/api.js'
 import { chart } from '../../utils/charts.js'
 // 读侧口径唯一实现（缺陷 OF / §70.271、缺陷 OG / §70.272）：衰减 Top20 的挑行、曲线峰值、
 // 「多样性增益」的口径判据都写在 format.js，组件只搬，不再自己 abs()/reduce()/Math.max() 重算。
-import { compositeIcText, diversityGainText, gateCell as gateCellOf, numOrNull, pickDecayRows, subsetPeakText, trainHorizonText } from '../../utils/format.js'
+import { compositeIcText, diversityGainText, gateCell as gateCellOf, icSignificanceText, numOrNull, pickDecayRows, subsetPeakText, trainHorizonText } from '../../utils/format.js'
 
 const AXIS_LABEL = { color: '#8494b5', fontSize: 10 }
 const SEG_LABELS = [
@@ -733,6 +738,13 @@ export default {
     },
     activeReport() {
       return this.ml.detail?.report || null
+    },
+    /**
+     * headline「IC 显著性」那张卡（缺陷 ON / §70.278）。后端详情已把归一化块挂在
+     * `report.oos_ic_sig` 上（存量 report 里根本没有 `z`），这里只搬结果。
+     */
+    reportIcSig() {
+      return icSignificanceText(this.activeReport || {})
     },
     activeTitle() {
       if (!this.activeTrain) return 'ML 组合智能体'
@@ -890,6 +902,10 @@ export default {
     // Gate 那一格：修前 `c.gate_passed ? '通过' : '未过'` 把「门没跑」印成「未过」（§70.274）。
     gateCell(row) {
       return gateCellOf(row)
+    },
+    // 显著性那一格（缺陷 ON / §70.278）：只搬后端归一化结果，不从 `ic_ir·√n` 自己反解。
+    icSig(row) {
+      return icSignificanceText(row)
     },
     selectTrain(trainId) {
       this.ml.selected = trainId

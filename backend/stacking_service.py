@@ -16,6 +16,7 @@ from typing import Any
 
 from alphaagent.core.label_horizon import HORIZON_KEY, horizon_of
 from alphaagent.factor.mining.memory.constants import LEGACY_ENGINE_TURNOVER_KEY
+from backend.ic_significance_view import ic_significance_readout
 
 ROOT = Path(__file__).resolve().parents[1]
 STACKING_ROOT = ROOT / "artifacts" / "alphaagent" / "stacking"
@@ -204,6 +205,10 @@ def list_trainings(limit: int = 30) -> list[dict[str, Any]]:
                     gd = gate.get("diagnostics") or {}
                     item["oos_ic_mean"] = blended.get("ic_mean")
                     item["oos_ic_ir"] = blended.get("ic_ir")
+                    # 显著性（缺陷 ON，§70.278）：修前这里只搬 ic_mean/ic_ir，把 §70.244
+                    # 已经算好的重叠感知 `z` 丢在半路 ⇒ 页面只剩「ICIR 自己乘 √n」那把
+                    # 被作废的 iid 尺子。归一化只有一份实现（backend.ic_significance_view）。
+                    item["oos_ic_sig"] = ic_significance_readout(blended)
                     item["n_folds"] = report.get("folds")
                     item["n_features"] = len(report.get("feature_names") or [])
                     item["gate_passed"] = gate.get("passed")
@@ -317,6 +322,12 @@ def get_training(train_id: str, *, tail_lines: int = 40) -> dict[str, Any]:
     if report_path.is_file():
         report = _read_report_json(report_path)
         if report is not None:
+            # 显著性读数（缺陷 ON，§70.278）：`MlPanel` 的 headline 读的是
+            # `report.oos_ic_blended` 原块，而原块里的 `z` 在存量报告里根本不存在。
+            # 读侧归一化只做一次、随详情一起下发，前端不再自己从 `ic_ir·√n` 反解。
+            report["oos_ic_sig"] = ic_significance_readout(
+                report.get("oos_ic_blended") or {}
+            )
             out["report"] = report
         else:
             out["report_error"] = "report.json 读取失败（编码/格式损坏）"

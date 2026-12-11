@@ -281,6 +281,8 @@ def test_save_composite_factor_auto_ingest_and_dedup(tmp_path, monkeypatch):
             "panel_end": "2024-12-31",
             "feature_names": ["f1", "f2"],
             "gate": {"passed": True, "metrics": {"excess_annual": 0.12}},
+            "label_days": 5,
+            "args": {"label_days": 5},
             "oos_ic_blended": {"ic_mean": 0.035, "ic_ir": 0.38},
         }),
         encoding="utf-8",
@@ -296,6 +298,8 @@ def test_save_composite_factor_auto_ingest_and_dedup(tmp_path, monkeypatch):
     assert items[0]["name"] == "组合测试_v1"
     assert items[0]["eval_mode"] == "tuning"
 
+    # 三份 report 必须带同口径 `label_days`：§70.273（缺陷 OH）之后「周期读不出」的
+    # 比较一律走第三态 `caliber_unknown`（不覆盖），而本条要测的是「同周期下弱的不覆盖」。
     # 第二次相同搭配入库（IC 0.030 弱于已有 0.035）：被跳过
     out_dir_inferior = tmp_path / "run_combo_2"
     out_dir_inferior.mkdir(parents=True, exist_ok=True)
@@ -307,6 +311,8 @@ def test_save_composite_factor_auto_ingest_and_dedup(tmp_path, monkeypatch):
             "eval_mode": "tuning",
             "mining_end": "2022-12-31",
             "feature_names": ["f1", "f2"],
+            "label_days": 5,
+            "args": {"label_days": 5},
             "oos_ic_blended": {"ic_mean": 0.030},
         }),
         encoding="utf-8",
@@ -326,6 +332,8 @@ def test_save_composite_factor_auto_ingest_and_dedup(tmp_path, monkeypatch):
             "eval_mode": "tuning",
             "mining_end": "2022-12-31",
             "feature_names": ["f1", "f2"],
+            "label_days": 5,
+            "args": {"label_days": 5},
             "oos_ic_blended": {"ic_mean": 0.045},
         }),
         encoding="utf-8",

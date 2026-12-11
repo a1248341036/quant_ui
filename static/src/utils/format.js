@@ -716,6 +716,77 @@ export function gateCell(row) {
 }
 
 /**
+ * 「OOS IC 有多显著」那一格（缺陷 ON / §70.278）。
+ *
+ * 修前两个面板只把 `oos_ic_mean` / `oos_ic_ir` 平铺在列里，把后端已经算好的重叠感知
+ * `z` 整块丢掉 ⇒ 读者唯一能自己算的显著性量是 `ic_ir·√n_days`，而那正是**被作废的
+ * iid 尺子**（`label_days>1` 时日 IC 强自相关，实测 `z_iid/z_hac` 在 1/3/10/20 日
+ * 分别是 1.10 / 1.49 / 2.57 / 3.75 倍，过不过 2 这条线会翻转）。
+ *
+ * 唯一实现：判据只在后端（`backend/ic_significance_view.py`）产一次，本函数只搬运 +
+ * 排版，四态一一对应 `verdict`：
+ *   `significant` → `z +5.96`（有 HAC z 且在噪声外）
+ *   `judged_flat` → `z +1.60 判不动`
+ *   `iid_only`    → `iid z 7.60*`（**不判读**：重叠未校正，`*` + 告警）
+ *   `unmeasured`  → `未测`（未测 ≠ 0 也 ≠ 不显著）
+ *
+ * @param {{oos_ic_sig?: object}} row 训练行 / 库条目 / report 详情（都带 `oos_ic_sig`）
+ * @returns {{ text: string, verdict: string, judged: boolean, warn: boolean, title: string }}
+ */
+export function icSignificanceText(row) {
+  const r = row || {};
+  const s = (r.oos_ic_sig && typeof r.oos_ic_sig === 'object') ? r.oos_ic_sig : {};
+  const z = numOrNull(s.z);
+  const zIid = numOrNull(s.z_iid);
+  const nDays = numOrNull(s.n_days);
+  const vif = numOrNull(s.variance_inflation);
+  const nEff = numOrNull(s.n_eff_overlap);
+  const lags = numOrNull(s.z_lags);
+  const method = s.z_method ? String(s.z_method) : (z === null ? null : 'hac');
+  const nText = nDays === null ? '天数未知' : `${nDays} 天`;
+  const vifText = vif === null ? '' : `、方差膨胀 ${vif.toFixed(2)}×`;
+  const base = `${nText}${vifText}`;
+  if (z !== null) {
+    const judged = Math.abs(z) >= 2;
+    const head = `z ${z >= 0 ? '+' : ''}${z.toFixed(2)}`;
+    return {
+      text: judged ? head : `${head} 判不动`,
+      verdict: s.verdict || (judged ? 'significant' : 'judged_flat'),
+      judged,
+      warn: !judged,
+      title: `重叠感知（HAC/Bartlett${method ? `，${method}` : ''}`
+        + `${lags === null ? '' : `，lags=${lags}`}）显著性：${head}`
+        + (nEff === null ? '' : `，有效样本 ≈${nEff.toFixed(1)} 天`)
+        + `；${base}`
+        + '。判读只认这个数，不认 `ICIR × √天数`（后者是 iid 假设，'
+        + '`label_days>1` 时系统性偏大）',
+    };
+  }
+  if (zIid !== null) {
+    return {
+      text: `iid z ${zIid >= 0 ? '+' : ''}${zIid.toFixed(2)}*`,
+      verdict: 'iid_only',
+      judged: false,
+      warn: true,
+      title: `这条记录没有重叠感知的 z（§70.244 之前落的盘）⇒ 只能给出内部一致假设下的`
+        + ` z = ICIR × √天数 = ${zIid.toFixed(2)}（${nText}）`
+        + (s.z_iid_derived ? '，由 `ic_ir·√n_days` 反解' : '')
+        + '。**这不是可判读的显著性**：日 IC 序列在 `label_days>1` 时强自相关，'
+        + '同一语料实测真实 HAC z 只有它的 1/1.1 ~ 1/3.8，过不过 2 会翻转'
+        + '（标记 `*`，不参与「显著 / 不显著」的任何判断）',
+    };
+  }
+  return {
+    text: '未测',
+    verdict: 'unmeasured',
+    judged: false,
+    warn: true,
+    title: '这条记录连 `ic_ir` / `n_days` 都没有 ⇒ 显著性**未测**'
+      + '（未测 ≠ 不显著，也 ≠ 0；纪律 348）',
+  };
+}
+
+/**
  * 「最新名单」头部那句话：一手合计 + **分母**（缺陷 OL / §70.276）。
  *
  * 修前后端是 `fillna(0).sum()`，页面上 `{{ fmt(total_lot_amount) }} 元` 于是把

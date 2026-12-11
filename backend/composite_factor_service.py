@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from alphaagent.core.label_horizon import horizon_of, horizon_token
+from backend.ic_significance_view import ic_significance_readout
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "artifacts" / "alphaagent" / "composite_factors.db"
@@ -710,6 +711,10 @@ def list_composite_factors(limit: int = 50) -> list[dict[str, Any]]:
             # `label_days=None` 是**第三态**（存量条目读不出），不是 0。
             "label_days": _horizon_of(caliber),
             "caliber": caliber,
+            # 显著性（缺陷 ON，§70.278）：库表也只搬 ic_mean/ic_ir/n_days，把
+            # `oos_ic_blended` 里的重叠感知 `z` 丢掉 ⇒ 页面只能 `ic_ir·√n` 读显著。
+            # 唯一实现见 backend.ic_significance_view（与训练历史同一份）。
+            "oos_ic_sig": ic_significance_readout(blended),
             "note": row["note"],
         })
     return out

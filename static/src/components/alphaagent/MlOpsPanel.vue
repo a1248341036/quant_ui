@@ -123,7 +123,7 @@
         <div class="card sub">
           <h4>训练历史 <span class="muted">（详见 AlphaAgent → ML 组合面板）</span></h4>
           <table v-if="ops.trainings?.length">
-            <thead><tr><th>训练</th><th>方案</th><th>特征/折</th><th :title="'这条训练的 OOS IC / ICIR 是按几日的前向标签算的（`--label-days`）。不同持有周期的 IC 不是同一把尺子，不可同列比大小；读不出印「周期未知」，不回落 5 日'">持有周期</th><th>OOS IC</th><th>ICIR</th><th :title="'保留比 = 样本外 IC / 挖掘段 IC。可读子集优先；带 * 的是旧口径全量均值（含分母近零的行，>100% 不代表增强）'">衰减保留</th><th>Gate</th><th>状态</th></tr></thead>
+            <thead><tr><th>训练</th><th>方案</th><th>特征/折</th><th :title="'这条训练的 OOS IC / ICIR 是按几日的前向标签算的（`--label-days`）。不同持有周期的 IC 不是同一把尺子，不可同列比大小；读不出印「周期未知」，不回落 5 日'">持有周期</th><th>OOS IC</th><th>ICIR</th><th :title="'IC 有没有离开 0：只认重叠感知的 HAC z；带 * 的 iid z（= ICIR × √天数）是 iid 假设下的读数，label_days>1 时系统性偏大，不参与判读'">显著性</th><th :title="'保留比 = 样本外 IC / 挖掘段 IC。可读子集优先；带 * 的是旧口径全量均值（含分母近零的行，>100% 不代表增强）'">衰减保留</th><th>Gate</th><th>状态</th></tr></thead>
             <tbody>
               <tr v-for="t in ops.trainings" :key="t.train_id" :class="{ current: t.train_id === ops.score?.source_train_id }">
                 <td>{{ t.train_id }}</td>
@@ -136,6 +136,10 @@
                 <td>{{ num(t.oos_ic_mean) }}</td>
                 <td>{{ num(t.oos_ic_ir) }}</td>
                 <td
+                  :class="{ neg: icSig(t).warn }"
+                  :title="icSig(t).title"
+                >{{ icSig(t).text }}</td>
+                <td
                   :class="{ neg: decayRetention(t).warn }"
                   :title="decayRetention(t).title"
                 >{{ decayRetention(t).text }}</td>
@@ -144,6 +148,7 @@
               </tr>
             </tbody>
           </table>
+          <p v-if="icSigMix.text" class="muted warn-line">{{ icSigMix.text }}</p>
           <p v-if="horizonMix.text" class="muted warn-line">{{ horizonMix.text }}</p>
           <p v-else-if="!ops.trainings?.length" class="muted">暂无训练记录</p>
           <p v-else class="muted">训练记录按落盘时间倒序；同一持有周期才可横向比 IC。</p>
@@ -156,8 +161,8 @@
 <script>
 import { api } from '../../utils/api.js'
 import {
-  decayRetentionText, gateCell as gateCellOf, trainHorizonMixNote, trainHorizonText,
-  affordableLotCell, watchlistLotText, lowPriceFilterText,
+  decayRetentionText, gateCell as gateCellOf, icSignificanceText, trainHorizonMixNote,
+  trainHorizonText, affordableLotCell, watchlistLotText, lowPriceFilterText,
 } from '../../utils/format.js'
 
 export default {
@@ -169,6 +174,33 @@ export default {
     /** 表里混了几种持有周期的提示（缺陷 OI / §70.274；纪律 357 的读侧落地）。 */
     horizonMix() {
       return trainHorizonMixNote(this.ops?.trainings || [])
+    },
+    /**
+     * 「显著性」那一列的整表提示（缺陷 ON / §70.278）。全表一列都没有 HAC `z` 时必须说话：
+     * 那种情况下每个格子都是 `iid z …*`，读者很容易把 `*` 当成脚注而不是「不可判读」。
+     */
+    icSigMix() {
+      const rows = this.ops?.trainings || []
+      const cells = rows.map(r => icSignificanceText(r))
+      const withHac = cells.filter(c => c.verdict === 'significant' || c.verdict === 'judged_flat').length
+      const iidOnly = cells.filter(c => c.verdict === 'iid_only').length
+      if (!rows.length) return { text: '', warn: false }
+      if (withHac > 0) {
+        return {
+          text: `表内 ${withHac}/${rows.length} 行有重叠感知 z（可判读），`
+            + `${iidOnly} 行只有 iid z（带 *，不参与判读）`,
+          warn: false,
+        }
+      }
+      if (iidOnly > 0) {
+        return {
+          text: `表内 ${iidOnly}/${rows.length} 行只有 iid z（= ICIR×√天数，带 *）：`
+            + '这些 run 落在 §70.244 之前，落盘时没有重叠感知的显著性'
+            + ' ⇒ 本列**判不动**，不能读成「显著」也不能读成「不显著」',
+          warn: true,
+        }
+      }
+      return { text: `表内 ${rows.length} 行都没有 IC 显著性读数（未测 ≠ 不显著）`, warn: true }
     },
     /** 「最新名单」头部那句话走唯一实现（缺陷 OL / §70.276：合计必须带分母）。 */
     lotHeadline() {
@@ -209,6 +241,10 @@ export default {
     /** 「Gate」那一格走唯一实现（未测 ≠ 未过）。 */
     gateCell(row) {
       return gateCellOf(row)
+    },
+    /** 「显著性」那一格走唯一实现（缺陷 ON / §70.278：不认 `ICIR×√天数`）。 */
+    icSig(row) {
+      return icSignificanceText(row)
     },
     /** 「≤预算元/手」那一格走唯一实现（缺陷 OL / §70.276：没价 ≠ 买不起）。 */
     affordableCell(it) {
