@@ -35,6 +35,7 @@ from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
 from backend.logging_decorators import log_function_call
 from backend.logging_config import backtest_logger
 from core import factor_categories, trading_config
+from core.jsonutil import json_safe
 from core.store import ALL_A_UNIVERSE
 from backend.services import (
     SessionManager,
@@ -3092,8 +3093,8 @@ def backtest_factor(
         "nav": nav_points,
         "bench": bench_points,
         "drawdown": dd_points,
-        "holdings": holdings.to_dict(orient="records"),
-        "trades": res["trades"].to_dict(orient="records"),
+        "holdings": json_safe(holdings.to_dict(orient="records")),
+        "trades": json_safe(res["trades"].to_dict(orient="records")),
         "last_signal_date": str(res["last_signal_date"].date()) if res["last_signal_date"] else None,
         "config": {
             "universe": universe,

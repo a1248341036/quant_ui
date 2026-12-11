@@ -26,6 +26,7 @@ from core.data import load_signal_panel
 from core.engine import latest_signals, run_backtest
 from core.engine.config import BacktestConfig
 from core.engine.simulate import VECTOR_DEAD_KNOBS
+from core.jsonutil import json_safe
 from core import trading_config
 from core.event_engine import run_event_backtest
 from core.fund_engine import FUND_STOCK_ONLY_CALIBERS, run_fund_backtest
@@ -1482,8 +1483,8 @@ def backtest(req: BacktestRequest):
         nav=nav_points,
         bench=bench_points,
         drawdown=dd_points,
-        holdings=holdings.to_dict(orient="records"),
-        trades=res["trades"].to_dict(orient="records"),
+        holdings=json_safe(holdings.to_dict(orient="records")),
+        trades=json_safe(res["trades"].to_dict(orient="records")),
         summary={
             "strategy": req.strategy, "universe": req.universe,
             "start": req.start, "end": req.end, "freq": req.freq,
@@ -1536,8 +1537,8 @@ def backtest(req: BacktestRequest):
         "nav": nav_points,
         "bench": bench_points,
         "drawdown": dd_points,
-        "holdings": holdings.to_dict(orient="records"),
-        "trades": res["trades"].to_dict(orient="records"),
+        "holdings": json_safe(holdings.to_dict(orient="records")),
+        "trades": json_safe(res["trades"].to_dict(orient="records")),
         "last_signal_date": last_signal,
         "factor_quality": quality,
         "screener_log": res.get("screener_log", []),
@@ -1784,8 +1785,8 @@ def backtest_compare(req: CompareRequest):
             "cost": _cost_payload(res.get("cost")),
             "nav": services.series_to_points(res["nav"]),
             "drawdown": services.series_to_points(res["drawdown"]),
-            "holdings": holdings.to_dict(orient="records"),
-            "trades": res["trades"].to_dict(orient="records"),
+            "holdings": json_safe(holdings.to_dict(orient="records")),
+            "trades": json_safe(res["trades"].to_dict(orient="records")),
             # 因子质量（`analyze=True`）：修前对比页只有引擎收得到、item 里没有这个键
             # ⇒ 打开开关后页面一位不变（缺陷 KF / 纪律 63）。降序策略翻符号。
             "factor_quality": _quality_payload(
@@ -2275,7 +2276,7 @@ def _compute_signals(universe, strategy, top_n, composite_weights=None,
     nm = services.get_name_map()
     if _is_fund(universe):
         nm = {**nm, **services.get_fund_name_map()}
-    items = sig.to_dict(orient="records")
+    items = json_safe(sig.to_dict(orient="records"))
     for it in items:
         it["name"] = nm.get(str(it["code"]), "")
     return {

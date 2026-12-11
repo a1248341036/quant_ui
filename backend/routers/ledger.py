@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from backend import services
 from core.ledger import (add_deposit, add_transaction, compute_equity,
                          current_positions, load_deposits, load_transactions)
+from core.jsonutil import json_safe
 
 
 router = APIRouter()
@@ -56,7 +57,7 @@ class DepositRequest(BaseModel):
 @router.get("/transactions")
 def transactions():
     nm = services.get_name_map()
-    rows = load_transactions().to_dict(orient="records")
+    rows = json_safe(load_transactions().to_dict(orient="records"))
     for r in rows:
         if not r.get("name"):
             r["name"] = nm.get(str(r.get("code", "")), "")
@@ -72,7 +73,7 @@ def add_tx(req: TransactionRequest):
 
 @router.get("/deposits")
 def deposits():
-    return load_deposits().to_dict(orient="records")
+    return json_safe(load_deposits().to_dict(orient="records"))
 
 
 @router.post("/deposits")
@@ -88,14 +89,17 @@ def equity():
     if eq.empty:
         return {"items": [], "summary": None}
     return {
-        "items": eq[["date", "cash", "market_value", "equity", "pnl", "pnl_pct"]]
-                  .to_dict(orient="records"),
+        # 缺价（停牌/退市/面板切片不含该票）时 compute_equity 的 market_value 是
+        # NaN ⇒ 修前 response 直接 500；数值一律走 json_safe，summary 走 _to_float。
+        "items": json_safe(
+            eq[["date", "cash", "market_value", "equity", "pnl", "pnl_pct"]]
+            .to_dict(orient="records")),
         "summary": {
-            "latest_equity": float(eq["equity"].iloc[-1]),
-            "cash": float(eq["cash"].iloc[-1]),
-            "market_value": float(eq["market_value"].iloc[-1]),
-            "pnl": float(eq["pnl"].iloc[-1]),
-            "pnl_pct": float(eq["pnl_pct"].iloc[-1]),
+            "latest_equity": services._to_float(eq["equity"].iloc[-1]),
+            "cash": services._to_float(eq["cash"].iloc[-1]),
+            "market_value": services._to_float(eq["market_value"].iloc[-1]),
+            "pnl": services._to_float(eq["pnl"].iloc[-1]),
+            "pnl_pct": services._to_float(eq["pnl_pct"].iloc[-1]),
         },
     }
 

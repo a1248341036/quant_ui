@@ -19,6 +19,7 @@ from backend.logging_decorators import log_function_call, log_data_operation
 
 # 保持原有导入不变
 from core import boards
+from core.jsonutil import json_safe
 from core.data import (data_status, load_etf, load_etf_panel, load_fund,
                        load_fund_nav, load_fund_panel, load_index, load_panel,
                        load_tech, load_universe)
@@ -333,16 +334,14 @@ def series_to_points(s: pd.Series) -> list[dict]:
 
 
 def clean_records(records: list[dict]) -> list[dict]:
-    out = []
-    for rec in records:
-        item = {}
-        for k, v in rec.items():
-            if isinstance(v, float) and (np.isnan(v) or np.isinf(v)):
-                item[k] = None
-            else:
-                item[k] = v
-        out.append(item)
-    return out
+    """把 records 清成 JSON 安全形态（缺陷 NN / §70.253）。
+
+    修前这里**只看顶层 Python `float`**：嵌套 `dict`/`list` 里的 `NaN`、
+    `np.float32` 的 `NaN`、`np.int64` 的标量全部漏过 ⇒ 响应体仍带 `NaN`
+    或编码器异常 ⇒ 整条请求 500。实现已收口到 `core.jsonutil.json_safe`，
+    本函数只保留名字与调用面（约 20 处调用不必改）。
+    """
+    return [json_safe(rec) for rec in records]
 
 
 @log_function_call(logger=data_logger)

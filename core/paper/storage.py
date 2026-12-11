@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from .. import sqldb as pg
+from ..jsonutil import json_safe
 from ..store import DATA_DIR, normalize_universe
 from .. import trading_config
 
@@ -315,24 +316,13 @@ def _acc_row(r: Any) -> dict:
 
 
 def _jsonable(obj: Any) -> Any:
-    """把 numpy/日期等类型转成可 JSON 序列化的原生类型。"""
-    if isinstance(obj, dict):
-        return {str(k): _jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_jsonable(v) for v in obj]
-    if isinstance(obj, (np.integer,)):
-        return int(obj)
-    if isinstance(obj, (np.floating,)):
-        return float(obj)
-    if isinstance(obj, (np.bool_,)):
-        return bool(obj)
-    if isinstance(obj, (pd.Timestamp, datetime)):
-        return obj.isoformat()
-    if hasattr(obj, "isoformat") and not isinstance(obj, str):
-        return obj.isoformat()
-    if isinstance(obj, float) and (np.isnan(obj) or np.isinf(obj)):
-        return None
-    return obj
+    """把 numpy/日期等类型转成可 JSON 序列化的原生类型。
+
+    缺陷 NN（§70.253）：修前本函数自己实现一套，且 `np.floating` 先被
+    `float(obj)` 提前返回 ⇒ **`np.float32(nan)` 直接漏成 `nan`**（永远走不到
+    末尾那行 `isnan` 兜底）。实现已收口到 `core.jsonutil.json_safe`。
+    """
+    return json_safe(obj)
 
 
 def _load_module(path: str):

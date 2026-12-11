@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from core import trading_config
+from core.jsonutil import json_safe
 
 
 def load_module(path: str):
@@ -126,8 +127,8 @@ def main() -> int:
                 "nav": points(res["nav"]),
                 "bench": points(res["bench"]),
                 "drawdown": points(res["drawdown"]),
-                "holdings": holdings.to_dict(orient="records"),
-                "trades": res["trades"].to_dict(orient="records"),
+                "holdings": json_safe(holdings.to_dict(orient="records")),
+                "trades": json_safe(res["trades"].to_dict(orient="records")),
                 "last_signal_date": (
                     str(res["last_signal_date"].date())
                     if res["last_signal_date"] else None

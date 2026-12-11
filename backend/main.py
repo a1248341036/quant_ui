@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.logging_config import api_logger, main_logger, setup_root_logger
+from backend.responses import SafeJSONResponse
 from backend.routers import (alphaagent, backtest, code, data, ledger, paper,
                              sentiment, stock, strategy_pool)
 
@@ -18,7 +19,11 @@ from backend.routers import (alphaagent, backtest, code, data, ledger, paper,
 # 设置根日志器
 setup_root_logger()
 
-app = FastAPI(title="quant_ui API", version="0.2.1")
+# 缺陷 NN（§70.253）：出口统一清洗。Starlette 的 JSONResponse 用
+# allow_nan=False 渲染，响应体里一个 NaN/inf 就 ValueError ⇒ 整条请求 500，
+# 而这在展示层应该是「没有读数」⇒ 全部路由走 SafeJSONResponse 转 null。
+app = FastAPI(title="quant_ui API", version="0.2.1",
+              default_response_class=SafeJSONResponse)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

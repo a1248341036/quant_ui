@@ -6,6 +6,7 @@ from pathlib import Path
 from fastapi import APIRouter
 
 from core import sentiment_store
+from core.jsonutil import json_safe
 
 router = APIRouter(prefix="/api/sentiment", tags=["sentiment"])
 
@@ -61,7 +62,7 @@ def sentiment_ic():
             "error": "暂无舆情 IC 结果，先运行 scripts/sentiment_backtest.py",
         }
     return {
-        "items": df.to_dict(orient="records"),
+        "items": json_safe(df.to_dict(orient="records")),
         "window": meta.get("window"),
         "panel_source": meta.get("panel_source"),
         "generated_at": meta.get("generated_at"),
