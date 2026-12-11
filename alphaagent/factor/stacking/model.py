@@ -222,6 +222,51 @@ def walk_forward_splits(
     return folds
 
 
+def fold_gap_report(
+    folds: Sequence[WalkForwardFold],
+    *,
+    purge_days: int,
+    label_days: int,
+    embargo_days: int,
+    effective_purge_days: int | None = None,
+) -> dict:
+    """train/OOS 间隔读数（§70.238 缺陷 NB 的读数形状 + §70.243 缺陷 NG 的修正）。
+
+    **缺陷 NG（§70.243）修什么**：`required_days` 旧写法只取
+    `max(purge_days, label_days, embargo_days)`，而分频模式的折上**实际** purge 是
+    「最慢组标签期」（本仓库实测 20 日）。于是 ①读数把真的要求 20 报成 5，
+    `satisfied` 因此恒为真；②`--embargo-days 20` 与 20 日组共存时
+    `max(20, 20) = 20` ⇒ **训练集逐位不变、读数完全不动**的静默空转
+    （纪律 284：调了一个参数 ≠ 换了一个策略）。
+
+    现在要求取 `max(effective_purge_days, embargo_days)`，并把
+    「真的多削了几天」（`embargo_extra_days`）与「是否空转」（`embargo_noop`）
+    随读数一起返回——**空转必须能被读出来，而不是靠人去比两个参数**。
+
+    `effective_purge_days` 不传时退化为 `max(purge_days, label_days)`
+    （非分频分支的真实口径）。
+    """
+    eff = (
+        max(int(purge_days), int(label_days))
+        if effective_purge_days is None
+        else int(effective_purge_days)
+    )
+    gaps = [int(f.gap_days) for f in folds]
+    extra = max(0, int(embargo_days) - eff)
+    return {
+        "required_days": max(eff, int(embargo_days)),
+        "purge_days_arg": int(purge_days),
+        "label_days": int(label_days),
+        "embargo_days_arg": int(embargo_days),
+        "effective_purge_days": eff,
+        "embargo_extra_days": extra,
+        "embargo_noop": bool(int(embargo_days) > 0 and extra == 0),
+        "actual_gap_days": gaps,
+        "actual_min_days": min(gaps) if gaps else None,
+        "satisfied": (min(gaps) >= max(eff, int(embargo_days))) if gaps else None,
+    }
+
+
 FOLD_THIN_OOS_DAYS = 20
 """「薄折」的 OOS 交易日门限（缺陷 LE，docs §70.202）。
 

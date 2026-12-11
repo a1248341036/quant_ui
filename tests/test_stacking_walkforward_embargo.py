@@ -16,6 +16,10 @@
    那个 purge 合并掉；
 6. 脚本层不空转：`--embargo-days` 有入口，且每一处折生成调用都把它传下去、
    两个 report 字典都把 `fold_gap` 落盘（「只改默认值不传参」是本仓库的既有坑型）。
+7. **缺陷 NG（docs §70.243）**：`fold_gap_report` 的「要求」必须含**折上实际生效的
+   purge**（分频模式 = 最慢组标签期 20 日），且 `embargo <= 生效 purge` 时必须报
+   `embargo_noop` —— 否则 `--embargo-days 20` 是「参数变了、训练集一字未动」的静默空转
+   （纪律 284）。
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ import pandas as pd
 import pytest
 
 from alphaagent.factor.stacking import EMBARGO_DAYS_DEFAULT, walk_forward_splits
-from alphaagent.factor.stacking.model import WalkForwardFold
+from alphaagent.factor.stacking.model import WalkForwardFold, fold_gap_report
 from alphaagent.factor.stacking.split_fusion import build_frequency_folds
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -215,6 +219,82 @@ def test_every_fold_generation_call_passes_embargo():
 def test_script_writes_fold_gap_into_both_reports():
     source = SCRIPT.read_text(encoding="utf-8")
     assert source.count('"fold_gap": fold_gap') == 2
-    assert "fold_gap = {" in source
-    for key in ("required_days", "actual_gap_days", "actual_min_days", "satisfied"):
-        assert f'"{key}"' in source
+    # 唯一实现在 model.fold_gap_report（纪律 258：重复实现要删掉、不要对齐）
+    assert "fold_gap = fold_gap_report(" in source
+    assert "fold_gap = {" not in source
+
+
+# ── 5. 缺陷 NG（§70.243）：「要求」必须含折上生效的 purge ───────────────────
+def _handmade(n_oos: int = 3, gap_days: int = 20) -> list[WalkForwardFold]:
+    d = pd.bdate_range("2024-01-01", periods=60)
+    return [WalkForwardFold(train_dates=d[:30], oos_dates=d[50:50 + n_oos],
+                            gap_days=gap_days)]
+
+
+def test_required_days_includes_effective_purge():
+    rep = fold_gap_report(_handmade(), purge_days=5, label_days=5,
+                          embargo_days=0, effective_purge_days=20)
+    # 修前是 max(5, 5, 0) = 5 ⇒ 把真的要求 20 报小，satisfied 恒真
+    assert rep["required_days"] == 20
+    assert rep["effective_purge_days"] == 20
+    assert rep["satisfied"] is True
+
+
+def test_embargo_at_effective_purge_is_flagged_as_noop():
+    rep = fold_gap_report(_handmade(), purge_days=5, label_days=5,
+                          embargo_days=20, effective_purge_days=20)
+    assert rep["embargo_extra_days"] == 0
+    assert rep["embargo_noop"] is True
+
+
+def test_embargo_above_effective_purge_is_not_noop():
+    rep = fold_gap_report(_handmade(gap_days=40), purge_days=5, label_days=5,
+                          embargo_days=40, effective_purge_days=20)
+    assert rep["embargo_extra_days"] == 20
+    assert rep["embargo_noop"] is False
+    assert rep["required_days"] == 40
+    assert rep["satisfied"] is True
+
+
+def test_embargo_zero_is_never_noop():
+    rep = fold_gap_report(_handmade(), purge_days=5, label_days=5,
+                          embargo_days=0, effective_purge_days=20)
+    assert rep["embargo_noop"] is False
+    assert rep["embargo_extra_days"] == 0
+
+
+def test_effective_purge_defaults_to_max_purge_label():
+    rep = fold_gap_report(_handmade(gap_days=5), purge_days=5, label_days=5,
+                          embargo_days=0)
+    assert rep["effective_purge_days"] == 5
+    assert rep["required_days"] == 5
+
+
+def test_unsatisfied_gap_is_reported_not_silently_passed():
+    rep = fold_gap_report(_handmade(gap_days=3), purge_days=5, label_days=5,
+                          embargo_days=40, effective_purge_days=20)
+    assert rep["satisfied"] is False
+    assert rep["actual_min_days"] == 3
+
+
+def test_empty_folds_give_no_satisfied_claim():
+    rep = fold_gap_report([], purge_days=5, label_days=5, embargo_days=0,
+                          effective_purge_days=20)
+    assert rep["actual_min_days"] is None
+    assert rep["satisfied"] is None
+
+
+def test_frequency_folds_really_are_identical_below_group_purge():
+    """空转的**证明**：embargo <= 最慢组标签期时训练集逐位不变。"""
+    common = dict(
+        isolation="strict", panel_start=pd.Timestamp("2020-01-01"),
+        mining_end=pd.Timestamp("2021-01-01"), group_label_days=[5, 20],
+        train_months=12, step_months=6, purge_days=5,
+    )
+    a = build_frequency_folds(DTS, embargo_days=0, **common)
+    b = build_frequency_folds(DTS, embargo_days=20, **common)
+    assert len(a) == len(b)
+    for fa, fb in zip(a, b):
+        assert fa.train_dates.equals(fb.train_dates)
+        assert fa.oos_dates.equals(fb.oos_dates)
+        assert fa.gap_days == fb.gap_days

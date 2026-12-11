@@ -1031,12 +1031,17 @@ def main() -> None:
     holdout_mode = args.isolation == "holdout"
     wf_train_start = panel_start if holdout_mode else mining_end
     base_months = max(3, int((mining_end - panel_start).days / 30.44))
+    # 折上**实际生效**的 purge（缺陷 NG，§70.243）：分频模式统一放宽到最慢组标签期，
+    # 其余分支用 max(purge_days, label_days)。`--embargo-days` 与这里比大小才知道是否
+    # 真的多削了训练尾巴——`walk_forward_splits` 取 `max(purge, embargo)`。
+    effective_purge_days = max(int(args.purge_days), int(args.label_days))
     if args.split_models:
         from alphaagent.factor.stacking.split_fusion import build_frequency_folds
 
         assert split_state is not None
         group_label_days = [int(k[:-1]) for k in split_state["group_datasets"]]
         max_purge = max(args.purge_days, *group_label_days)
+        effective_purge_days = int(max_purge)
         folds = build_frequency_folds(
             dts,
             isolation=args.isolation,
@@ -1093,25 +1098,34 @@ def main() -> None:
             embargo_days=args.embargo_days,
         )
     print(f"walk-forward 折数：{len(folds)}")
-    # ── train/OOS 间隔读数（§70.238，缺陷 NB）────────────────────────────────────
-    # `max(purge_days, embargo_days)` 是**要求**的间隔，`fold.gap_days` 是**实际**间隔。
-    # 只打印要求不看实际，等于把「配置了 embargo」当成「embargo 生效了」——所以这里
-    # 逐折取实际值，并把 (要求, 实际最小值) 一起落盘到 report["fold_gap"]。
-    fold_gap_req = max(int(args.purge_days), int(args.label_days), int(args.embargo_days))
-    fold_gap_days = [int(f.gap_days) for f in folds]
-    fold_gap = {
-        "required_days": fold_gap_req,
-        "purge_days_arg": int(args.purge_days),
-        "label_days": int(args.label_days),
-        "embargo_days_arg": int(args.embargo_days),
-        "actual_gap_days": fold_gap_days,
-        "actual_min_days": min(fold_gap_days) if fold_gap_days else None,
-        "satisfied": (min(fold_gap_days) >= fold_gap_req) if fold_gap_days else None,
-    }
+    # ── train/OOS 间隔读数（§70.238 缺陷 NB；要求口径 §70.243 缺陷 NG）────────────
+    # `max(生效 purge, embargo)` 是**要求**的间隔，`fold.gap_days` 是**实际**间隔。
+    # 只打印要求不看实际，等于把「配置了 embargo」当成「embargo 生效了」；而要求里
+    # 不含「折上实际生效的 purge」（分频模式 = 最慢组标签期）则会 ①把真要求报小、
+    # ②让 `--embargo-days 20` 在与 20 日组共存时静默空转。唯一实现在
+    # `stacking.model.fold_gap_report`（纪律 258：重复实现要删掉、不要对齐）。
+    from alphaagent.factor.stacking.model import fold_gap_report
+
+    fold_gap = fold_gap_report(
+        folds,
+        purge_days=args.purge_days,
+        label_days=args.label_days,
+        embargo_days=args.embargo_days,
+        effective_purge_days=effective_purge_days,
+    )
+    fold_gap_req = fold_gap["required_days"]
+    fold_gap_days = fold_gap["actual_gap_days"]
+    if fold_gap["embargo_noop"]:
+        print(
+            f"⚠ embargo 空转：--embargo-days {args.embargo_days} <= 折上生效 purge "
+            f"{fold_gap['effective_purge_days']} ⇒ 训练集与不传 embargo 时**逐位相同**，"
+            f"本次读数不能当作「embargo 的效果」"
+        )
     if fold_gap_days:
         print(
             f"train/OOS 间隔：要求 >= {fold_gap_req} 交易日"
-            f"（purge {args.purge_days} / label {args.label_days} / embargo {args.embargo_days}），"
+            f"（purge {args.purge_days} / label {args.label_days} / embargo {args.embargo_days}"
+            f" / 生效 purge {fold_gap['effective_purge_days']}），"
             f"实际 {min(fold_gap_days)}~{max(fold_gap_days)}"
             f"（逐折 {fold_gap_days}）⇒ {'OK' if fold_gap['satisfied'] else '不满足！'}"
         )
