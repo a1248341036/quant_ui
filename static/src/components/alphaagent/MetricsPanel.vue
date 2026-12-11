@@ -36,7 +36,9 @@
         <div class="summary-panel">
           <div class="summary-panel-head"><h3>汇总（{{ data.summary.n_runs ?? 0 }} 个 run 的成本 · 因子评估/提交/入库为研究记忆库全库口径）</h3></div>
           <div class="metrics-cards">
-            <div class="metrics-card"><b>{{ fmt(data.summary.total_wall_minutes ?? 0) }}<i>min</i></b><span>总时长</span></div>
+            <!-- 缺陷 NF（§70.242）：墙钟是三态——一个 run 都没测到跨度时印 `-`，
+                 不印 `0 min`（那会被读成「这些 run 一共没花时间」）。 -->
+            <div class="metrics-card"><b>{{ data.summary.n_wall_measured > 0 ? fmt(data.summary.total_wall_minutes) : '-' }}<i>min</i></b><span>总时长</span><em v-if="data.summary.n_wall_unmeasured > 0" class="metrics-card-hint">{{ data.summary.n_wall_unmeasured }} 个 run 未测到</em></div>
             <div class="metrics-card"><b>{{ fmt(data.summary.total_input_k_tokens ?? 0) }}<i>K</i></b><span>输入 tokens</span></div>
             <div class="metrics-card"><b>{{ fmt(data.summary.total_output_k_tokens ?? 0) }}<i>K</i></b><span>输出 tokens</span></div>
             <div class="metrics-card"><b>{{ data.summary.total_cache_hit_rate == null ? '-' : (data.summary.total_cache_hit_rate * 100).toFixed(0) }}<i>%</i></b><span>缓存命中率</span></div>
@@ -295,7 +297,7 @@
               <tr v-for="r in formattedRuns" :key="r.run_id">
                 <td style="white-space: nowrap; font-size: 11px;">{{ r.time_str }}</td>
                 <td class="metrics-run-id" :title="r.run_id">{{ r.run_id.slice(0, 8) }}</td>
-                <td>{{ fmt(r.wall_minutes ?? 0) }}m</td>
+                <td>{{ wallText(r.wall_minutes) }}</td>
                 <td :title="r.bench_note || ''" style="max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ r.bench_note || r.bench_commit || '-' }}</td>
                 <td>{{ (r.n_eval ?? 0) + (r.n_eval_val ?? 0) }}</td>
                 <td>
@@ -790,6 +792,12 @@ export default {
       const n = Number(rate)
       return isNaN(n) ? String(rate) : (n * 100).toFixed(1) + '%'
     },
+    // 缺陷 NF（§70.242）：墙钟三态——有分钟数印 `90m`，没测到印 `—`。
+    // `Number(v || 0)` 会把「没测到」印成 `0m`，那是本缺陷的第一现场。
+    wallText(v) {
+      const n = v == null ? NaN : Number(v)
+      return isNaN(n) ? '—' : n.toFixed(0) + 'm'
+    },
     calSliceText(rate, label, n) {
       if (rate == null) return `${label}: —（n=${n == null ? 0 : n}）`
       return `${this.pctText(rate)}（n=${n == null ? '-' : n}）`
@@ -1059,7 +1067,7 @@ export default {
             const note = r.bench_note || r.bench_commit || ''
             const valFormatted = this.formatMetricVal(spec, val)
             return `<b>${r.run_id}</b><br/>`
-              + `开始时间: ${times[idx]} (时长 ${Number(r.wall_minutes || 0).toFixed(0)}m)<br/>`
+              + `开始时间: ${times[idx]} (时长 ${this.wallText(r.wall_minutes)})<br/>`
               + `${spec.name}: <b>${valFormatted}</b> (Δ上一有值run: ${deltaStr}${gapNote})`
               + (note ? `<br/>说明: ${note}` : '')
           },

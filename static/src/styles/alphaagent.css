@@ -803,6 +803,8 @@ textarea.lab-input { resize:vertical; font:12px/1.5 var(--font-mono); }
 .metrics-card b { display:block; font-size:20px; color:#91d4ac; }
 .metrics-card b i { font-style:normal; font-size:11px; color:var(--muted); margin-left:2px; }
 .metrics-card span { font-size:11px; color:var(--muted); }
+/* 缺陷 NF（§70.242）：读数缺测时的附注——「总时长」这类卡必须说清有几个 run 没测到跨度。 */
+.metrics-card em.metrics-card-hint { display:block; font-style:normal; font-size:10px; color:var(--muted); opacity:.75; margin-top:2px; }
 .metrics-funnel { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .metrics-funnel-step { border:1px solid var(--line); border-radius:9px; padding:8px 14px; text-align:center; min-width:74px; }
 .metrics-funnel-step b { display:block; font-size:18px; color:#8ab4d8; }
