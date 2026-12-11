@@ -35729,3 +35729,108 @@ card 与新 card 不可比），存量 4 份 card 与历史 pred **不回填**�
 并列值在切点附近时，名次由**输入顺序**决定，而池子/报表的行序通常来自并发 append。
 凡「按值取前 k / 后 k」的判定必须带确定性 tie-break（值 + 唯一名），并把切点处的并列行数
 随判定落盘（同族 317 / 319）。
+
+## §70.268 「因子贡献榜」的百分比没有分母：组合平均 IC 落到 0.004 时，一个噪声因子被印成驱动了 637% 的组合 IC（缺陷 OC，2026-12-12 已修）
+
+### 一、量级
+
+`fit_predict_walkforward` 的置换贡献表是「哪些因子在真正驱动这个组合」的唯一读数（前端
+「因子实验室 → 置换贡献」、`report.json → feature_contribution`、`_emit_event` 的
+`ml_fold_progress` 三处消费），其中 `ic_drop_rel = ic_drop / base_ic` 的 `base_ic` 是**组合
+平均日频截面 IC**，于是这个比值被当成「该因子驱动的组合 IC 份额」写进了 docstring 与前端。
+
+**问题不在公式，在于分母从不露面。** 97 份 `stacking/*/report.json`（64 份带
+`feature_contribution`、**3717 行**）实测：**带 `base_ic` 的行 0/3717** ⇒ 读数侧拿到一个
+百分比，却没有任何办法知道它是拿 0.08 还是 0.004 除出来的。把
+`ic_drop / ic_drop_rel` 反解回分母（每 run×model 取中位）得 126 组：中位 **0.0678**、
+p90 0.0860、**最小 3.0e-3**，其中 `|base_ic| < 0.01` 的 **6 组**、`< 0.005` 的 **2 组**。
+
+那 6 组恰好就是比值最难看的那几组：
+
+| run / 模型 | `ic_drop_rel` 最大绝对值 | 反解 `base_ic` | 该 run 的 `oos_ic_blended.ic_mean` |
+|---|---|---|---|
+| `20261028_101923` / lgbm | **6.374**（= 637%） | 0.004184 | +0.003921 |
+| `baseline_blind_20261030` / lgbm | **4.589** | 0.003019 | **−0.001011** |
+| `20261028_101923` / ridge | 2.710 | 0.023739 | +0.003921 |
+| `20260909_clean12_*` / lgbm（4 份同源） | 1.478 | 0.009545 | +0.016878 |
+
+全样本比值分布：`|ic_drop_rel|` 中位 0.0260、p90 0.2474、p99 0.9953、**最大 6.3742**；
+`|rel| > 0.5` **129 行**、`> 1` **37 行**、`> 2` **15 行**、`> 5` **1 行**。第二行那组尤其
+说明问题：那个 run 的组合 IC 是**负的**（−0.0010），`ic_drop_rel` 连「份额」的符号语义都不成立
+——正向贡献的因子会印成「拖后腿 x%」。
+
+算子自身的守卫是 `abs(base_ic) > 1e-12`：它只挡得住**除零**，挡不住**分母是噪声**。OOS 段
+`n_days` 约 60~120 天、日频截面 IC 的标准幅约 0.10 ⇒ 均值的标准误
+`≈ 0.10/√60 ≈ 0.013`，即**分母自身的相对标准误就有 90%~130%**，比值可以任意大。
+
+**第二处病（同一张表，同一轮修）**：置换后「一天 IC 都没测出」时
+`drops[name] = base_ic − 0.0`，等于宣布「这个因子贡献了组合 IC 的**全部**」，而它在跨折聚合里
+又原样参与平均；聚合层再把「所有折都没测到」写成 `ic_drop = 0.0`，排序键 `-x["ic_drop"]` 于是
+把**没测到**的行排成「测过且零贡献」。存量语料无法反查这一点（旧行不带判据），因此记
+**结构缺口**，不得写成「污染了 N 行」。
+
+### 二、处置
+
+- **单一实现** `model.contribution_rel(ic_drop, base_ic) -> (rel, usable, note)`，返回三态：
+  - `rel`：分母过 `1e-12` 就照算，**数值与旧实现逐位相同**（存量报表可比）；分母不可用 /
+    `ic_drop` 缺失 ⇒ `None`。
+  - `usable`：`rel` 能不能当「份额」读——要求 `0 < base_ic` 且 `|base_ic| ≥ CONTRIB_REL_MIN_BASE_IC`。
+  - `note` ∈ {`ok`, `denominator_near_zero`, `denominator_negative`, `no_base_ic`,
+    `ic_drop_missing`}：**每个不可读侧都有自己的名字**（纪律 336 同族）。
+- **阈值真源** `CONTRIB_REL_MIN_BASE_IC = 0.01`（模块常量 + 说明性 docstring，不是散落在
+  `if` 里的字面量）：1% 是「分母自身相对标准误 ≈ 100%」的位置（`0.10/√60 ≈ 0.013`），
+  与本地语料里 6/126 组的落点重合。**调大** ⇒ 更多行失去判读权（只会少读，不会错读）；
+  **调小** ⇒ 637% 那类读数重新变成「份额」。
+- **行内新增** `base_ic`（分母随比值落盘，纪律 333）、`ic_drop_rel_usable`（`None`=比值没算出 /
+  `False`=算出但不可读 / `True`=可读）、`rel_note`、`n_perm_measured` / `n_folds` /
+  `n_folds_no_perm`（这条读数是在几个折上算的，纪律 317）。
+- **假零全部改三态**：逐折 `drops[name]`、聚合 `ic_drop` 缺值一律 `None`；跨折均值只平均
+  **有读数**的折并随行下发参与折数；排序键改成
+  `(ic_drop is None, -ic_drop)` ⇒ 缺值行排最后（纪律 319）。
+- `scripts/train_ml_composite.py` 的控制台 Top5 对 `ic_drop is None` 印「未测到」（原来
+  `f"{None:+.4f}"` 会直接抛 `TypeError`），并接 `_contrib_rel_note(rows)`——**只在真有不可读行 /
+  缺测行时**追加一行告警（分母数值、不可读行数、缺测行数），全可读时不刷屏。
+- **没动**：`ic_drop_rel` 的数值、排序主键（仍是 `ic_drop` 降序）、`sharpe_drop`/`dd_impact`
+  的算法、净值链与训练链一行未动；存量 64 份 report 的不回填（分母不可反推的只有
+  `base_ic` 一侧，但回填等于给历史读数补一个「现在才知道」的判据）。
+
+### 三、验证
+
+- 回归 `tests/test_stacking_contribution_rel.py`（**12 项**）：`contribution_rel` 取值表
+  （正常 / 真 0.0 保留 / 637% 那组数值保留但 `usable=False` / 阈值两边 / 负分母 / 9 种缺值形态）、
+  真跑一折的行结构（`base_ic` 与比值同源、`n_folds` 与 report 里可算折数一致、
+  `n_perm_measured == n_folds`、缺值全排最后）、两条结构锁
+  （不许复活 `if len(ic_p) else 0.0` 与 `ic_drop ... else 0.0`；不许复活裸
+  `abs(base_ic) > 1e-12`）。
+- 相关组（`test_stacking_feature_weights` / `test_stacking_blend_legs` /
+  `test_stacking_veto_quantile` / `test_stacking_decay_table` / `test_stacking_oos_pool` /
+  `test_stacking_resolution` / `test_served_blend_diag`）**109 项全绿**——含既有断言
+  `ic_drop` 降序与 `ic_drop_rel > 0.3`（有限值池上逐位不变）。
+- 控制台助手实跑（`testtmp/probe_oc_note.py`）：全可读 ⇒ `''`；含 1 行分母 0.0042 + 1 行缺测
+  ⇒ `⚠ 份额不可读：组合平均 IC 只有 +0.0042（< 0.01），1/2 行 … ；1/2 行置换 IC 未测到…`。
+- 语料探针 `testtmp/probe_oc_ic_drop_rel.py`（只读 `artifacts/`，不加载面板）产出本节全部数字。
+
+### 四、顺带否证与未动
+
+- **否证**：`ic.abs().mean()`（`dataset.py` 的 mRMR `q_j`、`model.py` 的 `mrmr_rank_features`）
+  对量取绝对值**不是**缺陷——那里判的是「这条因子有没有信息量」，模型可以翻符号；
+  纪律 302 禁的是把 `abs()` 用在**择优**上（反向 IC 被判更强）。两处语境不同。
+- **否证**：`delivery_criteria.min_icir = 0.28` 与 `plugins.cross_sectional_core` 的日频 `icir`
+  单位一致（`ic.icir_caliber` 明确写 `daily`），不是「年化 vs 日频」口径错配。
+- **否证**：`screening.null_importance_scores` 的 `-inf`（早前已记，不再重报）与
+  `min_icir` 无关；该函数的 `n_valid < 200` 分支是诚实三态，不动。
+- **未动（记账）**：`model.py:469` 的 `sqrt(252/horizon_days)` 是 `alphaagent/` 里最后一处
+  252（仓真源 244），一年化抬 **+1.63%**（`√(252/244)`），且对 `k` 一致 ⇒ `max(oos_sharpe)`
+  排名不变；它与门禁夏普同屏可相减（纪律 322 风险），但改它等于改存量全部 `subset_curve` /
+  `scheme_compare` 读数，须单独一轮 A/B。
+- **未动**：`docs/alphaagent_effect_diagnosis_20261203.md` 早前各节引用的「因子贡献份额」表述
+  保留原文（那是当时的读数），本节是口径边界。
+
+### 五、纪律
+
+**347**：凡落盘「份额 / 占比 / 贡献比例」，**分母必须随比值一起落盘**，且「分母小到不能读」
+必须是**第三态**（`usable=False` + 原因词），不是删行、不是改数、不是拿
+`abs(x) > 1e-12` 冒充守卫（同族 333 / 334 / 341）。
+**348**：派生读数里的「没测到」不许以 `0.0` 参与**聚合与排序**——置换贡献的缺值曾被写成
+「贡献全部 IC」，又在均值里被当成一条观测、在排序里被当成「零贡献」。缺值必须保持 `None`、
+聚合必须随行下发**参与样本数**、排序必须把缺值排到最后（同族 307 / 318 / 319）。

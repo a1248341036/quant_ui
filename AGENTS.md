@@ -251,14 +251,32 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **308 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **309 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.7k 行，§1–§70.267）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（35.8k 行，§1–§70.268）。
   **读之前先看索引**，别从第一行读。
+- **「因子贡献榜」的百分比没有分母（§70.268，缺陷 OC，2026-12-12 已修）**：
+  `fit_predict_walkforward` 的 `ic_drop_rel = ic_drop / base_ic` 被当「该因子驱动的组合 IC 份额」
+  用，而 `base_ic`（组合平均日频截面 IC）**从不落盘**（97 份 report / 3717 行带 `base_ic` **0 行**），
+  守卫只有 `abs(base_ic) > 1e-12` ⇒ 反解分母最小的 6 组（`|base_ic|` 3.0e-3~9.5e-3）恰好就是
+  比值最难看的：`20261028_101923/lgbm` **6.374（637%）**、`baseline_blind_20261030/lgbm` 4.589
+  而其组合 IC 是**负**的（−0.0010，份额无符号语义）；全样本 `|rel|>1` **37 行**、`>2` **15 行**。
+  同表第二病：置换后「一天 IC 都没测出」写成 `base_ic − 0.0`（= 该因子贡献全部 IC），聚合再
+  写成 `ic_drop = 0.0` 并按它排序（没测到 = 零贡献）。**处置**：唯一实现
+  `model.contribution_rel()` 三态 + 常量 `CONTRIB_REL_MIN_BASE_IC = 0.01`（1% 处分母自身相对
+  标准误已 ≈100%）；行内下发 `base_ic` / `ic_drop_rel_usable` / `rel_note`
+  （`ok`/`denominator_near_zero`/`denominator_negative`/`no_base_ic`/`ic_drop_missing`）/
+  `n_perm_measured`/`n_folds`/`n_folds_no_perm`；缺值一律 `None`、均值只平均有读数的折、
+  排序缺值排最后；控制台 Top5 对 `None` 印「未测到」并接 `_contrib_rel_note` 告警。
+  **`ic_drop_rel` 数值逐位不变**、净值/训练链未动 ⇒ §70.53 四窗基线不用重跑；存量 64 份 report
+  不回填。**纪律 347**：份额/占比必须随比值落盘分母，且「分母不能读」是第三态而非删行改数；
+  **纪律 348**：派生读数里的「没测到」不许以 `0.0` 参与聚合与排序（要带参与样本数）。
+  回归 `tests/test_stacking_contribution_rel.py`（**12 项**）+ 相关组 **109 项**全绿；
+  复现 `testtmp/probe_oc_ic_drop_rel.py`、`testtmp/probe_oc_note.py`。
 - **DT 否决的切点：`nan` 通过 `isinstance((int,float))` 门槛、并列由行序定（§70.267，缺陷 OB，2026-12-12 已修）**：
   修前 `veto.build_veto_set` 的门是 `isinstance(r.get(field),(int,float))`，而 `nan`/`inf` 是
   `float` 的实例、`True` 是 `int` 的实例 ⇒ 6/6 全通过，只有 `None` 被「缺失 ≠ 差」救下；
