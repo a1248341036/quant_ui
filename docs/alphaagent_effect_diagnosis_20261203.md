@@ -36505,3 +36505,141 @@ purge_days, max_corr)` 与 `_HORIZON_KEY = "label_days"`；`_caliber_from_report
 要检查 id / 主键 / 文件名是不是**按秒 / 按天**生成的，否则新行为一上线就撞键抛错
 （本轮次生缺陷即此）。
 
+
+## §70.274 训练历史把 1/3/5/10/20 日的 OOS IC 并排成一列，读不出的还印成「持有5d」（缺陷 OI，2026-12-12 已修）
+
+§70.273 修的是**库**那一侧的跨周期比较（`overwrite` 判定 + 指纹）。同一根骨头在**另一张表**上
+还在：`MlOpsPanel` 的「训练历史」（`stacking_ops_service.list_trainings(limit=10)` 的消费端）。
+这张表读的是 `oos_ic_mean` / `oos_ic_ir`——同样由 `--label-days` 决定口径——而修前它
+**连一列持有周期都没有**，页面首屏又是多周期并排，于是「表里最好的那次训练」纯由节拍决定。
+
+一、量级
+--------
+
+**(a) 首屏 10 行里就有 4 种持有周期，而表内最大的 IC 属于唯一一条 10 日。** 共享语料
+`D:\Quant\quant_ui\artifacts\alphaagent\stacking` 现有 **134 个目录、97 份可读
+`report.json`**，按 `list_trainings` 的 mtime 倒序取前 10 行，`label_days` 是
+**`[5, 5, 无 report, 10, 3, 5, 1, 5, 5, 5]`**（6 条 5 日、10/3/1 日各 1 条、1 条没有 report）。
+带 IC 的 9 行跨 **1/3/5/10 四种周期**，而**表内 IC 最大的那行 `20261206_130000` 的
+`ic = 0.0958` 正是唯一一条 10 日**，第二名 `0.0835`（`20261206_121740`）是 5 日
+⇒ 页面读起来是「最好的训练是 0.0958」，实际是「那行预测的是 10 日后向收益」。
+
+**(b) 全语料周期分布。** `ld=5` ×90、`ld=20` ×4、`ld=10` ×1、`ld=3` ×1、`ld=1` ×1（合计 97，
+**全部可读**）。另有 **37 个目录没有 `report.json`**（`status=unknown`，多为跑挂或正在跑）
+⇒ 这些行**一个周期读数都没有**，是第三态而不是「5 日」。
+
+**(c) 「读不出」在页面上被印成已知。** `MlPanel.vue::paramSummary` 修前是
+`` `持有${t.label_days ?? 5}d` ``：首屏那条 `20261206_133208`（无 report）就会印
+**「持有5d」**——一个从未被记录过的入参被显示成已知事实（纪律 212：脚本默认值 ≠ 这条老 run
+当年用的值）。同一句在 `MlPanel` 的选中行摘要里对**每一条历史训练**生效。
+
+**(d) `args` 今天一份都没有。** 97 份 report 里 `report["args"]` **0 份**（该键 §70.264 才落盘，
+而这批 run 全在那之前）⇒ `_train_horizon` 的「args 优先」在本语料上今天始终走顶层兜底；
+它是**潜伏但可达**的（§70.264 之后的新 run 一旦落 `args`，顶层就退为兜底），不是当前读数来源。
+
+**(e) 同一张表的「Gate」也是双态。** 97 份里 **2 份**没有布尔 `gate.passed`（`report["gate"]`
+缺失或没有 `passed` 键），`MlOpsPanel` 与 `MlPanel` 两处都写
+`gate_passed ? '通过' : '未过'` ⇒ 那 2 行印「未过」，把「门没跑」读成「没通过」。
+首屏 10 行里今天 **0 行**命中，量级小，但它和 (c) 是同一个病（缺值被印成某个确定值），
+所以同一轮一起修。
+
+**(f) 排序这一半不是缺陷，必须说清。** `list_trainings` 按目录 **mtime 倒序**，那是**时间序**
+不是质量序 ⇒ 它没有「跨口径排序」的问题，本缺陷**纯在读侧**。这与 §70.273 有本质差别：
+那边周期驱动了 `overwrite` 决策（会真的丢数据），这边一行判定都不受影响。⇒ 处置是
+**加列 + 加提示**，不是过滤、不是重排、不是重新打分。
+
+二、处置
+--------
+
+**(1) 归一化只有一份实现，放在 `alphaagent/core/label_horizon.py`。** 新增模块（零重依赖，
+只 import `math` / `typing`）：`HORIZON_KEY = "label_days"`、内部 `_to_days(value)`（布尔先挡、
+`float()` 失败 / 非有限 / **非整数** / `<1` 一律 `None`）、公开 `horizon_of(caliber)`（吃口径块
+或裸值）与 `horizon_token(value)`（指纹/身份用的串，读不出 ⇒ `""`，不冒充 5）。
+放 `alphaagent/core/` 而不是 `alphaagent/factor/stacking/` 是硬要求：`alphaagent.core.__init__`
+只拉 `paths`/`types`，而 `alphaagent.factor.stacking.__init__` 会连带 dataset → numba/pandas
+进 FastAPI 热路径（服务层对 stacking 一律函数内懒导入）。测试用 AST 钉住这条前提。
+
+**(2) 库侧那份改成薄别名。** `composite_factor_service._horizon_token` / `_horizon_of` 名字保留
+（结构锁要求 `_horizon_token(` 出现在 `compute_combo_fingerprint` 里）、函数体改为委托模块；
+§70.273 的指纹与判定行为逐位不变（`compute_combo_fingerprint('ml',['f1','f2'],'2026-06-30',
+label_days=5)` 仍是 `1397d62d59469f2b`，legacy 仍是 `1ea89f7b7ec19aca`）。
+
+**(3) 训练列表同时下发周期与它的口径。** `backend/stacking_service.py` 新增
+`_train_horizon(report)`（**`report["args"]` 优先，缺则顶层**，读不出返回 `None`——
+**绝不回落 5**）；`list_trainings` 里原来那句 `item["label_days"] = report.get("label_days")`
+换成三键：
+`label_days`（归一化后的周期）、`oos_ic_label_days`（这个 OOS IC 是按几日标签算的）、
+`oos_ic_caliber` ∈ {`label_days`, `unknown`}（纪律 359：结论与口径同一条记录下发）。
+
+**(4) 前端判据也只有一份。** `static/src/utils/format.js`：
+- `horizonCell(raw, spec)`（模块内私有）是**唯一**三态判据——布尔先挡（JS 里 `Number(true) === 1`
+  会变成「1 日」），非整数（`1.5`）不算；`compositeIcText`（§70.273）与 `trainHorizonText`
+  都变成它的两个文案壳，**判据不再有第二份**；
+- `trainHorizonText(row)` → `{text, horizon, title, warn}`：可读印 `20d`，读不出印 **`周期未知`**
+  + 告警 + 标题写明「不回落 5 日（脚本默认值不等于这条老 run 当年的入参）」；
+- `trainHorizonMixNote(rows)` → `{text, warn, horizons, n_unknown, n_rows}`：同一口径返回空串；
+  **混口径**与**全表都未知**各给一句（后者写「全部读不出 ⇒ 无法横向比较」，不许静默——
+  「只有一种口径」与「一处口径都没有」不是同一件事）；
+- `gateCell(row)` → `{text, state, title, warn}`：`passed`/`failed`/`missing` 三态，
+  `missing` 印 **`未测`** 而不是「未过」。
+
+**(5) 组件只搬。** `MlOpsPanel.vue`：`<thead>` 在「特征/折」与「OOS IC」之间插
+**`<th>持有周期</th>`**（带 title 说明「不可同列比大小」），单元格走 `horizonCell(t)`
+（`warn` 上红）；表下加混口径提示行（`.warn-line`，橙色），同口径时退化为一句
+「训练记录按落盘时间倒序；同一持有周期才可横向比 IC」；Gate 单元格改走 `gateCell(t)`（含 state 判定）。
+`MlPanel.vue`：`paramSummary` 的 `?? 5` 删掉改 `持有${trainHorizonText(t).text}`，
+库表 Gate 列改走 `gateCell(c)`（导入侧别名 `gateCellOf`，避免 method 与 import 同名自递归）。
+
+三、验证
+--------
+
+- 新增 `tests/test_training_horizon_caliber.py`（**73 项**）：Python 三态（含 `True`/`1.5`/`NaN`/
+  `inf`/`"5d"`/`[5]`/`{"x":1}` 共 20 组）、`horizon_token` 身份形态、模块零重依赖（AST 扫 import）、
+  `_train_horizon` args 优先与 6 组坏值、`list_trainings` 三键下发（真落一份 tmp report）、
+  JS 三态与混口径提示（真跑 `node`）、`gateCell` 三态、五条结构锁、两条真语料不变式
+  （首屏必须混口径且 ≥2 种；首屏 IC 最大行的同周期行数 == 1；任何 report 的周期不许读成 0 或负数）。
+- 相关组全绿：`test_composite_library_caliber` 43 / `test_mlpanel_read_side` 16 /
+  `test_mlpanel_diversity_gain` 15 / `test_decay_retention_display` 9 /
+  `test_composite_ingest_comparison` 24 / `test_stacking_decay_table` 11 /
+  `test_composite_repro_command` 28 / 本轮 73 ⇒ **合计 219 项**。
+- `MlOpsPanel.vue` 与 `MlPanel.vue` 都过 `@vue/compiler-sfc` 解析 + `compileScript`（0 error）；
+  `backend.stacking_service` 顶层导入耗时 **0.0s**（薄别名没有把重依赖拖进服务热路径）。
+- 结构锁钉住的四件事：①组件里（去掉 `//` 注释后）不许再出现 `label_days ?? 5` / `|| 5`；
+  ②不许再出现 `gate_passed ? '通过' : '未过'`；③`持有周期` 表头与 `trainHorizonMixNote` 必须被消费；
+  ④`trainHorizonText` / `trainHorizonMixNote` 只许在 `format.js` 出现 `export function`，
+  任何 `.vue` 里不许出现同名 `function`。
+- 复现：`testtmp/probe_oi_train_horizon.py`（把探针的 `STACKING_ROOT` 指向共享语料，否则量到的是
+  worktree 自己那 8 个目录）。
+
+四、顺带否证与未动
+------------------
+
+- **否证「`list_composite_factors` 也有跨口径排序」**：它 `ORDER BY created_at`，没有任何 IC
+  排序（`backend/composite_factor_service.py:695`）⇒ 库列表的**行序**不带质量语义，无需处置。
+- **否证「因子贡献榜的 `ic_drop_rel`（§70.268）跨口径」**：那两个键在本面板**根本不渲染**
+  （`contribMetrics` 只取 `ic_drop`/`name`）⇒ 没有读侧跨口径问题。
+- **否证「`MlOpsPanel` 的 `a.pnl_pct ?? 0`」今天可达**：本机 0 个 pred 因子驱动的模拟盘账户，
+  那段表格不渲染（同类写法留作潜在项，已在 §70.251 记过）。
+- **不重排、不过滤 run 列表**：mtime 是时间序，加一层「按周期分组」或「只显示 5 日」会让
+  「最近跑过什么」这个本来正确的问题失去答案；缺陷在展示，修法也在展示。
+- **存量 97 份 report 不回填**：`label_days` 本来就只在顶层（`args` 0 份），归一化是读侧行为，
+  写回等于伪造「当时就落过这个键」。
+- **37 个无 `report.json` 的目录保持 `status=unknown`**：它们的周期是第三态，页面印 `周期未知`，
+  不许因为「多数是 5 日」而补一个值。
+- **口径断层照旧**：这 97 份的时间跨度是 2026-09-10 → 2026-12-11，横跨 §70.43/§70.44 的引擎修复
+  ⇒ 即使**同周期**，跨 2026-12-06 的两侧也不是同一把尺子（与 §70.273 四、(f) 同一条）。
+- **未动**：`MlOpsPanel` 的 `vee`/列宽等纯样式；`paramSummary` 里 `${t.n_folds ?? '—'}折`
+  （`'—折'` 读起来怪但那是 `—` 的通用约定，不属本轮口径问题）；`score_smooth` 与 `label_days`
+  不等时的语义仍只在 title 里说明（今天 97 份里无一例可分）。
+
+五、纪律
+--------
+
+**361**：读一个读数之前先答「它是在什么口径上算的」，且这个口径**读不出时必须印未知**——
+默认值不许代替未知值（纪律 212 的读侧落地版：212 说的是「别拿脚本默认值当历史入参」，
+这里说的是「别把读不出印成那个默认值」）。
+**362**：混口径检测器在**全表都未知**时也必须说话。「只有一种口径」与「一处口径都没有」
+在双态实现里同形，而后者恰恰是最不能横向比较的那种表。
+**363**：同一判据出现在两种语言、两个消费层时，只能有一份逻辑源，另一侧要么是薄包装
+（Python 的 `_horizon_*` 别名）、要么只搬结果（Vue 组件）；两侧各判一次的文字对齐必然漂开
+（纪律 304/309 的跨语言版）。

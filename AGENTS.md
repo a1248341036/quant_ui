@@ -251,14 +251,47 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **314 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **315 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（36.5k 行，§1–§70.273）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（28.0k 行，§1–§70.274）。
   **读之前先看索引**，别从第一行读。
+- **训练历史把 1/3/5/10/20 日的 OOS IC 并排成一列，读不出的还印成「持有5d」（§70.274，缺陷 OI，2026-12-12 已修）**：
+  §70.273 修的是**库**那侧的跨周期比较（`overwrite` 判定 + 指纹），同一根骨头在 `MlOpsPanel`
+  的「训练历史」上还在：它读的 `oos_ic_mean`/`oos_ic_ir` 同样由 `--label-days` 决定口径，
+  而修前**连一列持有周期都没有**。真实语料（134 目录 / 97 份可读 report）按 mtime 倒序首屏
+  10 行 `label_days = [5,5,无report,10,3,5,1,5,5,5]`，带 IC 的 9 行跨 **1/3/5/10 四种周期**，
+  而**表内最大的 `ic=0.0958` 正是唯一那条 10 日**（第二名 0.0835 是 5 日）⇒ 页面读成
+  「最好的训练是 0.0958」，实际是「那行预测 10 日后向收益」。全语料 `ld` 分布
+  **5×90 / 20×4 / 10×1 / 3×1 / 1×1**（97 全可读），另有 **37 个目录没有 report**
+  ⇒ 那些行的周期是第三态。第二病：`MlPanel.vue::paramSummary` 写
+  `` `持有${t.label_days ?? 5}d` ``，首屏那条无 report 的 `20261206_133208` 就印
+  **「持有5d」**——从未记录过的入参被显示成已知（纪律 212 的读侧版）。第三病（同族）：
+  两处 `gate_passed ? '通过' : '未过'` 把 `report["gate"]` 缺失的 **2/97** 印成「未过」。
+  **处置**：归一化只有一份实现 `alphaagent/core/label_horizon.py`（`_to_days`/`horizon_of`/
+  `horizon_token`；布尔先挡、非整数不截断、读不出 ⇒ `None`，**绝不回落 5**；放 `core/`
+  是因为 `alphaagent.factor.stacking.__init__` 会拖 numba/pandas 进 FastAPI 热路径），
+  库侧 `_horizon_token`/`_horizon_of` 退为薄别名（指纹读数逐位不变）；`stacking_service`
+  新增 `_train_horizon`（**args 优先**，§70.264 之后入参才随 run 落盘——本语料 97/97 无 `args`，
+  故核心路径今天走顶层兜底，args 优先**潜伏但可达**）并下发
+  `label_days`/`oos_ic_label_days`/`oos_ic_caliber`（纪律 359）；前端判据收进
+  `format.js::horizonCell`（`compositeIcText` 与 `trainHorizonText` 都成它的文案壳）+
+  `trainHorizonMixNote`（混口径与**全表都未知**各给一句，后者不许静默）+ `gateCell` 三态；
+  `MlOpsPanel` 加「持有周期」列与橙色提示行，`MlPanel` 库表 Gate 与 `paramSummary` 改走同一实现。
+  **排序那一半不是缺陷**：`list_trainings` 按 mtime 倒序（时间序不是质量序）⇒ 本缺陷纯在读侧，
+  处置是加列加提示，**不过滤、不重排、不重新打分**（与 OH 的本质差别：那边周期驱动 `overwrite`
+  决策会真的丢数据）。只动读侧 ⇒ §70.53 四窗基线不用重跑；存量 97 份不回填；37 个无 report
+  目录保持 `status=unknown`；口径断层（2026-09-10→12-11 横跨 EC/ED 修复）照旧不可换算。
+  回归 `tests/test_training_horizon_caliber.py`（**73 项**，真跑 node 对账 + 五条结构锁 +
+  两条真语料不变式），相关组 **219 项**全绿；复现 `testtmp/probe_oi_train_horizon.py`。
+  **纪律 361**：读读数前先答「它在什么口径上算的」，**读不出必须印未知**而不是印默认值；
+  **纪律 362**：混口径检测器在「全表都未知」时也要说话（「只有一种口径」与「一处口径都没有」
+  不是同一件事，双态实现会把后者静默）；**纪律 363**：同一判据跨语言/跨消费层时只能有一份
+  逻辑源，另一侧要么薄包装要么只搬结果（304/309 的跨语言版）。
+
 - **组合因子库把不同预测周期的 OOS IC 当成同一个数（§70.273，缺陷 OH，2026-12-12 已修）**：
   `compute_combo_fingerprint` 的身份只有「方案 + 特征集合 + 挖掘终点」，**没有 `label_days`**，
   而 `--label-days` 决定标签怎么造、重叠期与惩罚期 —— 同特征同终点只改持有周期的两次 run
