@@ -36815,3 +36815,135 @@ out["filter_low_price"] = bool((low <= 10.0).all())
 一个可信的分母错位（`0.896`）比一个空值（`—`）危害大得多，因为前者会被写进复盘。
 **纪律 366**：「不可判定」是一等结论，必须在 UI 上**占位**（徽章 + 一句为什么 + 最接近的候选），
 不许用裸 `—` 混过去——读者分不清「没算」与「算了但没有唯一答案」。
+
+## §70.276 最新名单的一手合计把「没有价」算成 0 元、把「不知道价」印成「买不起」（缺陷 OL，2026-12-12 已修）
+
+`backend/stacking_ops_service.py::_latest_watchlist` 是运营总览页那张「最新主板名单」的唯一数据源。
+修前它在同一个函数里叠了三个病，全部落在**同一条执行链**上：
+
+```python
+p = load_panel_from_cne(start=str(last.date()), end=str(last.date()),
+                        include_fundamentals=False)      # ①只求分数日那一天
+...
+total_lot_amount = float(top["lot_amount"].fillna(0).sum())          # ②缺价按 0 元计入
+affordable_700 = bool(pd.notna(c) and c * 100 <= 700)                # ③NaN ⇒ False
+```
+
+### 一、量级（真实语料，只读实测）
+
+语料：`data/stock/pred_demo.parquet` 1,043,479 行 / 586 个日期 / 2024-07-01~**2026-11-27**；
+面板缓存 `artifacts/panel/cache/panel_v11_d0ce05c81aeb1493_all.parquet`。
+
+**①「只求那一天」在面板滞后时必然取空。** 这份 pred 的最新分是 **2026-11-27**，而共享面板的数据
+止于 **2026-11-25**（窗口切片 5,216 行、最大日 11-25）⇒ `p.xs(2026-11-27, level="datetime")` 抛
+`KeyError`（不是返回空表），被 `except Exception` 吞成 `snap_panel=None`。后果是**名单 10 只
+全部无价**：`close` 全 `None`。而**价格本身是有的**：pred 的 2,077 个代码里 **2,075 个在
+2026-11-25 有收盘价**（覆盖率 99.90%），只是差了两个日历日。
+
+**②`fillna(0).sum()` 把「缺价」印成「0 元」。** 走 ① 那条路时页面头部就是
+**`top10 一手合计 0 元`** —— 10 只股票「一共只要 0 元」这个读数在任何口径下都荒谬，但它长得像
+一个正常读数；部分缺价时更坏：静默少算几只，而且**不给分母**，读者无法知道少了多少。
+
+**③`bool(pd.notna(c) and ...)` 把「不知道」印成「买不起」。** `NaN` 一路 `False`，于是整列
+`≤700元/手` 印满 **✗**（红色徽章「买不起一手」）。语义上这是**第三态被折叠成否定态**
+（纪律 307/349 同族）：真实情况是「这只今天没有价，一手要多少钱未知」，不是「一手超过 700」。
+同一处还写了**魔法数 700**——它既不在统一配置中心，也不随读数下发，页面上的 ✗ 既无价格也无预算
+可复核（统一配置中心纪律的违反）。
+
+**修后同语料、同分数日的读数**（`testtmp/probe_ol_watchlist_final.py`，只读 parquet 切片、不加载面板）：
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| 价格日期 | 无（`xs(2026-11-27)` 抛 KeyError） | **2026-11-25**（`price_note` 明写） |
+| 名单 10 只的收盘价 | 全部 `None` | 全部有价（`close_coverage = 1.0`） |
+| 一手合计 | **0 元**（`fillna(0)`） | **4,490 元**（`lot_amount_priced = 10`） |
+| ≤700 元/手 | **10 × ✗** | **8 ✓ / 2 ✗ / 0 未测** |
+| 可买池 | 1,642 只（`board` 剔 435） | 同左（掩码未动） |
+
+名单逐只（2026-11-25 收盘 / 一手金额 / 是否 ≤700）：`000011` 6.23/623 ✓、`000712` 7.38/738 ✗、
+`600281` 3.74/374 ✓、`600721` 7.68/768 ✗、`601778` 2.62/262 ✓、`600325` 1.67/167 ✓、
+`600403` 5.06/506 ✓、`002682` 3.54/354 ✓、`600792` 3.33/333 ✓、`600149` 3.65/365 ✓。
+⇒ 页面从「一手合计 0 元、10 只全买不起」变成「一手合计 4,490 元、8 只买得起、价格取 11-25」。
+
+### 二、处置
+
+**（1）请求窗口而不是「那一天」。** 新增 `WATCHLIST_PRICE_LOOKBACK_DAYS = 20`（日历天），
+`start = 分数日 − 20d`、`end = 分数日`；新增 `_price_day(panel, day)` 取
+**「不晚于 `day` 的最后一个交易日」**的截面，并把**实际用的那一天**回传。读数新增
+`price_date` 与 `price_note`：`price_date != score_date` 时页面单独印一行
+「收盘价取 2026-11-25（不晚于分数日 2026-11-27 的最后一个交易日）」——**没有日期主语的收盘价
+无法复核**（纪律 364 的读侧落地）。同时传 `keep_columns=("close", "is_st")`（内存红线；
+`is_st` 是掩码的 ST 判定要读的列，缺了会静默退回「不剔 ST」）。
+
+**（2）合计只加有价的，并把分母一起下发。** 新增唯一实现 `_lot_block(top, close_map, lot_size, budget)`
+→ `(rows, agg)`，`agg` 一次给出 `total_lot_amount`（**一只都没价时是 `None`，不是 0.0**）/
+`lot_amount_priced` / `lot_amount_unknown` / `close_coverage` / `lot_size` / `lot_budget`。
+部分覆盖时 `caliber["not_delivered"]` 追加
+`close（1/2 只有收盘价：其余 1 只的一手金额与可负担判定缺）`（纪律 79：口径随读数返回）。
+
+**（3）可负担改三态，预算进配置中心。** 每行字段 `affordable_700` → **`affordable_lot`**：
+`True` / `False` / **`None`（没价，不判）**；预算真源是新增的
+`core/trading_config.WATCHLIST_LOT_BUDGET_YUAN = 700.0`（带「含义/单位/为什么 700/调大调小后果/
+影响范围只有展示列」的注释），`_watchlist_lot_budget()` 读它并把「读不出 / 非有限 / ≤0」一律折成
+`None`（此时**不许**给出 True/False，并写进 `caliber`）。整手股数取 `trading_config.LOT_SIZE`，
+不再写字面量 `100`。
+
+**（4）读侧唯一实现。** `static/src/utils/format.js` 新增
+`watchlistLotText(w)` → `{text, state: full|partial|none, warn, title}`
+（`一手合计 4,490 元` / `一手合计 623 元（只含 1/2 只有价的）` / `一手合计 未测`）与
+`affordableLotCell(it, budget)` → `{text, state: ok|bad|unknown, cls, title}`（`✓` / `✗` / `未测`）。
+`MlOpsPanel.vue` 只搬运：头部走 `lotHeadline` 计算属性、列头印 `≤{{ lot_budget }}元/手`
+（跟着配置中心走，不再写死 700）、格子走 `affordableCell(it)`、有告警时补一行橙色提示。
+
+### 三、验证
+
+- `tests/test_ops_watchlist_price.py`（**27 项**）：
+  `_price_day` 四形态（取最后一个交易日 / 恰好同日 / 面板全晚于分数日 ⇒ `None` / 指数归一去重）；
+  `_lot_block` 六形态（全覆盖正常求和 / **一只都没价 ⇒ `None` 不是 0** / 部分覆盖只加有价的且给分母 /
+  预算不可用 ⇒ 全 `None` / 整手股数按 `lot_size` / 三态值域只有 `bool` 与 `NoneType`）；
+  预算五形态（默认 700 / `0`、负数、`nan`、`inf`、`None`、非数值 ⇒ `None` / 属性缺失 ⇒ `None`）；
+  端到端六项（**请求的是窗口不是单日**、`keep_columns` 与 `include_fundamentals` 形状、
+  用了哪一天随读数下发、一只都没价时 `caliber` 明写原因、加载失败时**点名异常类型**、
+  部分覆盖写 `1/2`、预算不可用写 `lot_budget`、**ST 掩码没被带坏**）。
+- 结构锁两项：`_latest_watchlist` 源码里不许再出现 `affordable_700` / `fillna(0)` / `700`；
+  `MlOpsPanel.vue` 不许再出现 `affordable_700`，且必须经由 `affordableLotCell` / `watchlistLotText`。
+- 相关组 `tests/test_ops_pred_source.py`（12）、`test_ops_watchlist_masks.py`、`test_stacking_ops.py`、
+  `test_training_horizon_caliber.py` 全绿。
+- `format.js` 的两个助手在 `node` 下逐一取值核对（`full` / `none` / `partial` 三条文案与三态类名）。
+- 复现：`testtmp/probe_ol_watchlist_final.py`（§70.276 一 的全部数字，只读 parquet 切片 +
+  monkeypatch 加载器，**不加载面板**）。
+
+### 四、顺带否证与未动
+
+**否证**：
+
+1. **「面板没有这一天」不等于「面板没有价」**：2,075/2,077 个 pred 代码在滞后两个日历日的
+   2026-11-25 都有收盘价 ⇒ 此前的「全部无价」是**取数方式**造成的，不是数据缺口。
+2. **`except Exception: snap_panel = None` 不是「安全降级」**：它把一个 `KeyError`（口径错）
+   与「真没数据」压成同一种状态，而下游用 `fillna(0)` 把它变成一个**看起来正常**的 0 元读数。
+   这是纪律 79「降级必须可见」的第三次命中。
+
+**未动**：
+
+- **掩码口径一行未改**：`signal_universe_mask` 的板块/ST/停牌/低价四道判据、`price_ceiling=0.0`
+  的「不启用低价池」决定、`pool_size` 的含义全部保持。本轮只改「价格怎么取、怎么算、怎么印」。
+- **`pred_demo.parquet` 与面板缓存一行未改**；存量产物不回填。
+- **`WATCHLIST_PRICE_LOOKBACK_DAYS = 20` 是窗口宽度不是口径阈值**：它只决定「最多往回找几天」，
+  取到的仍是「≤ 分数日的最后一个交易日」，不改变任何数值语义；20 天覆盖国庆/春节长假
+  （A 股最长连续休市 9 个自然日）且远小于一个季度。
+- 只动读侧 ⇒ §70.53 的四窗对账基线不用重跑。
+- 面板缓存版本从 `v11` 升到 `v12`（今日 PIT 修复 `a4a213c5` / §70.249 的有意失效）⇒
+  本机此刻任何 `load_panel_from_cne` 都会全量重建；这条与本节无关，是**故意不变**的现状，
+  不要记成缺陷。
+
+### 五、纪律
+
+**纪律 367**：**读数的主语必须包含「在哪一天测的」**。任何价格/市值/金额类读数随产物落盘时，
+日期不是可选项——`price_date != score_date` 时必须同屏印出实际日期，否则「收盘价 6.23」是一个
+无法复核的数（364 的量化版：364 说的是「别信元数据」，367 说的是「你自己给的数也要带时间」）。
+**纪律 368**：**缺测读数不许借道数值类型的零值或布尔的否定值**。`fillna(0)` 造的是「免费」，
+`bool(NaN 参与的比较)` 造的是「买不起」——两者都比 `None` 更像真读数，因此危害更大；
+派生读数的第三态必须在**产出方**就成型（`_lot_block`），读侧只搬运。
+**纪律 369**：**展示层用到的每一个阈值都必须在配置中心有名字。** 判定表达式里出现字面量
+（`700`）意味着「页面上的 ✗」没有任何可追溯的口径，也意味着改一次预算要改代码；
+预算/上限/门槛一律走 `core/trading_config.py`，且**读不出时降级为「未测」而不是某个默认值**。

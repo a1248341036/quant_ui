@@ -251,14 +251,43 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **316 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **317 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（36.8k 行，§1–§70.275）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（36.9k 行，§1–§70.276）。
   **读之前先看索引**，别从第一行读。
+- **最新名单的一手合计把「没有价」算成 0 元、把「不知道价」印成「买不起」（§70.276，缺陷 OL，2026-12-12 已修）**：
+  `stacking_ops_service._latest_watchlist` 三病同源：①`load_panel_from_cne(start=end=分数日)` 只求
+  那一天 ⇒ 面板比 pred 晚一天就整份取空（真实语料 pred 最新分 **2026-11-27**、共享 v11 面板止于
+  **2026-11-25** ⇒ `xs(2026-11-27)` 抛 `KeyError` 被 `except` 吞成 `snap_panel=None`），而价格其实
+  有 —— pred 的 2,077 个代码里 **2,075 个在 11-25 有收盘价**；②`total_lot_amount = fillna(0).sum()`
+  把缺价印成 **`一手合计 0 元`**、部分缺价静默少算且无分母；③`affordable_700` 对 NaN 走
+  `bool(... and ...)` ⇒ **False** ⇒ 整列印 **✗「买不起一手」**（不知道价 ≠ 买不起），且 `700` 是
+  写在判定里的魔法数（违反统一配置中心纪律）。**修后同语料同日的实测**：`price_date=2026-11-25`
+  （`price_note` 明写）、名单 10 只 `close_coverage=1.0`、一手合计 **4,490 元**
+  （`lot_amount_priced=10`）、**8 ✓ / 2 ✗ / 0 未测**（逐只 623 ✓ 738 ✗ 374 ✓ 768 ✗ 262 ✓ 167 ✓
+  506 ✓ 354 ✓ 333 ✓ 365 ✓）；修前同页是 **0 元 / 10 只全 ✗**。**处置**：常量
+  `WATCHLIST_PRICE_LOOKBACK_DAYS=20`（窗口宽度，不是阈值；覆盖最长 9 天连休）+ `_price_day`
+  取「≤ 分数日的最后一个交易日」并回传**实际用的那一天** + `_lot_block` 唯一实现（`total_lot_amount`
+  一只都没价时是 **`None` 不是 0**，另给 `lot_amount_priced`/`lot_amount_unknown`/`close_coverage`
+  /`lot_size`/`lot_budget`）+ 行内 `affordable_700` 改 **`affordable_lot` 三态**（`True`/`False`/
+  `None`）+ 预算真源新增 `core/trading_config.WATCHLIST_LOT_BUDGET_YUAN = 700.0`（`_watchlist_lot_budget()`
+  把读不出/非有限/≤0 折成 `None` ⇒ 不许再给 ✓/✗）+ 请求带 `keep_columns=("close","is_st")`
+  （内存红线；`is_st` 缺了会静默不剔 ST）。读侧唯一实现 `format.js::watchlistLotText` /
+  `affordableLotCell`，`MlOpsPanel.vue` 只搬运（列头跟着配置中心走，不再写死 700）。**未动**：
+  `signal_universe_mask` 的板块/ST/停牌/低价四道判据与 `price_ceiling=0.0`、`pool_size` 语义、
+  `pred_demo` 与面板缓存、§70.53 四窗基线（只动读侧）。**注意**：面板缓存 `v11→v12` 是今日 PIT
+  修复 `a4a213c5` 的有意失效，与本缺陷无关，不要记成缺陷。回归
+  `tests/test_ops_watchlist_price.py`（**27 项**，含「一只都没价 ⇒ `None` 不是 0」「预算读不出 ⇒
+  全 `None`」「`_latest_watchlist` 请求的是窗口不是单日」三条结构锁），相关组全绿；
+  复现 `testtmp/probe_ol_watchlist_final.py`（只读 parquet 切片 + monkeypatch 加载器，**不加载面板**）。
+  **纪律 367**：读数的主语必须包含「在哪一天测的」（`price_date != score_date` 必须同屏印出）；
+  **纪律 368**：缺测读数不许借道数值零值或布尔否定值（`fillna(0)` 造「免费」、`bool(NaN 比较)`
+  造「买不起」，第三态必须在**产出方**成型）；**纪律 369**：展示层用到的每个阈值都必须在配置
+  中心有名字（判定里的字面量 = 页面上的徽章没有可追溯口径）。
 - **运营总览的「来源训练」按 mtime 猜、行数比拿两个母体相除（§70.275，缺陷 OJ，2026-12-12 已修）**：
   `stacking_ops_service._score_source_run()` 修前拿 `scores.parquet` 的 **mtime 最新**当「这份
   `pred_demo` 是哪个 run 推的」，再拿它的行数当 `rows_ratio` 分母。真实语料（pred 1,043,479 行 /
