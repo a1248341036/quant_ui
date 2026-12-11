@@ -112,6 +112,59 @@ def _mean_col(rows: pd.DataFrame, key: str, scale: float = 1.0) -> float | None:
     return float(vals.mean() * scale)
 
 
+def _measured(rows: pd.DataFrame, key: str) -> pd.Series:
+    """列里**真有读数**的折（非 NaN / 非 ±inf）；缺列 ⇒ 空序列。
+
+    扫描汇总的每一个统计量都必须先回答「这一列有几折有读数」（缺陷 NQ，
+    §70.256）：修前 `mean_sharpe` 走 pandas 的 NaN 跳过语义（母体 = 有读数的折），
+    而同一行的 `win_rate` 走 `(total > 0).mean()`（母体 = **全部折**，且 NaN 与
+    0.0 都算「没赢」）⇒ 同一张表两列分母不同，且「没测到」被记成一票失败。
+    """
+    if rows is None or key not in rows.columns:
+        return pd.Series(dtype=float)
+    vals = pd.to_numeric(rows[key], errors="coerce").astype(float)
+    return vals[np.isfinite(vals.to_numpy())]
+
+
+def _col_stat(rows: pd.DataFrame, key: str
+              ) -> tuple[float | None, float | None, float | None, int]:
+    """(均值, 中位, 标准差, 有读数的折数)。
+
+    三态：一折都没读数 ⇒ 三个值全 `None`；**只有一折 ⇒ `std=None`**（修前写
+    `0.0`，与「所有折完全一致」同形，纪律 315）。标准差用 ddof=1。
+    """
+    vals = _measured(rows, key)
+    n = int(len(vals))
+    if not n:
+        return None, None, None, 0
+    std = float(vals.std(ddof=1)) if n > 1 else None
+    return float(vals.mean()), float(vals.median()), std, n
+
+
+def _outcome_counts(rows: pd.DataFrame) -> dict:
+    """跨折胜负的**三态**母体：赢 / 亏 / 平（收益恰为 0）/ 没测到。
+
+    修前是「按 total > 0 逐折判真假再取均值」：NaN 比较恒 `False`、「不交易」
+    的平盘折（`total == 0.0`）也是 `False` ⇒ 两者都被记成**亏损票**，胜率被
+    系统性压低，且分母含没测到的折。修后 `win_rate` 的分母只有**可裁决**的折
+    （赢 + 亏），平盘与没测到各自单独计数、都能落库；一个可裁决折都没有时
+    返回 `None`（"没测到"不是"0% 胜率"）。
+    """
+    totals = _measured(rows, "total")
+    n_all = int(len(rows)) if (rows is not None and "total" in rows.columns) else 0
+    wins = int((totals > 0).sum())
+    losses = int((totals < 0).sum())
+    ties = int((totals == 0).sum())
+    decisive = wins + losses
+    return {
+        "win_n": wins,
+        "loss_n": losses,
+        "tie_n": ties,
+        "unmeasured_n": n_all - int(len(totals)),
+        "win_rate": (wins / decisive) if decisive else None,
+    }
+
+
 def _metrics_row(fold: int, ws: str, we: str, res: dict) -> dict:
     m = res["metrics"]
     row = {
@@ -207,18 +260,30 @@ def walk_forward_factor(
 
 
 def _rolling_summary(windows: pd.DataFrame) -> dict:
-    """滚动训练-测试的汇总行。"""
+    """滚动训练-测试的汇总行。
+
+    母体与三态见 `_col_stat` / `_outcome_counts`（缺陷 NQ，§70.256）：`mean_*` 只
+    在有读数的折上取，`std_*` 单折回落 `None`，`win_rate` 只除以可裁决折，并把
+    赢/亏/平/没测到四类计数随行下发。
+    """
+    mean_sharpe, median_sharpe, _, n_sharpe = _col_stat(windows, "sharpe")
+    mean_total, _, _, n_total = _col_stat(windows, "total")
+    totals = _measured(windows, "total")
+    n_windows = int(len(windows))
     return {
         "mode": "rolling",
-        "n_windows": int(len(windows)),
+        "n_windows": n_windows,
         "trained_windows": int(windows["trained"].sum())
         if "trained" in windows else 0,
-        "mean_sharpe": float(windows["sharpe"].mean()),
-        "median_sharpe": float(windows["sharpe"].median()),
-        "win_rate": float((windows["total"] > 0).mean()),
-        "mean_total": float(windows["total"].mean()),
-        "worst_total": float(windows["total"].min()),
-        "best_total": float(windows["total"].max()),
+        "mean_sharpe": mean_sharpe,
+        "median_sharpe": median_sharpe,
+        **_outcome_counts(windows),
+        "mean_total": mean_total,
+        "worst_total": float(totals.min()) if len(totals) else None,
+        "best_total": float(totals.max()) if len(totals) else None,
+        "n_total_measured": n_total,
+        "n_sharpe_measured": n_sharpe,
+        "partial_measure": bool(n_total < n_windows or n_sharpe < n_windows),
         # 缺陷 HP（§70.141）：汇总行也必须带成本与换手（纪律 139 的汇总版）
         "mean_fee_annual_pct": _mean_col(windows, "fee_annual_pct"),
         "mean_turnover_annual": _mean_col(windows, "turnover_annual"),
@@ -401,19 +466,35 @@ def rolling_train_test_event(
 
 
 def _aggregate(windows: pd.DataFrame, params: dict) -> dict:
+    """单组参数跨折汇总。
+
+    三处母体修正在此收口（缺陷 NQ，§70.256）：`mean_total` / `mean_sharpe` /
+    `mean_mdd` 只在**有读数的折**上取，`std_total` / `std_sharpe` 单折回落
+    `None`（修前写 `0.0`＝"完全稳定"），`win_rate` 只除以**可裁决折**（修前把
+    没测到的 NaN 与平盘折都记成亏损）。`n_*_measured` / `partial_measure` 随行
+    下发，保证「均值夏普 1.5」这句话能被追问「它是在几折上算的」。
+    """
+    mean_total, median_total, std_total, n_total = _col_stat(windows, "total")
+    mean_sharpe, median_sharpe, std_sharpe, n_sharpe = _col_stat(windows, "sharpe")
+    mean_mdd, _, _, _ = _col_stat(windows, "mdd")
+    totals = _measured(windows, "total")
+    n_windows = int(len(windows))
     return {
         **params,
-        "n_windows": int(len(windows)),
-        "mean_total": float(windows["total"].mean()),
-        "median_total": float(windows["total"].median()),
-        "std_total": float(windows["total"].std(ddof=1)) if len(windows) > 1 else 0.0,
-        "mean_sharpe": float(windows["sharpe"].mean()),
-        "median_sharpe": float(windows["sharpe"].median()),
-        "std_sharpe": float(windows["sharpe"].std(ddof=1)) if len(windows) > 1 else 0.0,
-        "mean_mdd": float(windows["mdd"].mean()),
-        "worst_total": float(windows["total"].min()),
-        "best_total": float(windows["total"].max()),
-        "win_rate": float((windows["total"] > 0).mean()),
+        "n_windows": n_windows,
+        "mean_total": mean_total,
+        "median_total": median_total,
+        "std_total": std_total,
+        "mean_sharpe": mean_sharpe,
+        "median_sharpe": median_sharpe,
+        "std_sharpe": std_sharpe,
+        "mean_mdd": mean_mdd,
+        "worst_total": float(totals.min()) if len(totals) else None,
+        "best_total": float(totals.max()) if len(totals) else None,
+        **_outcome_counts(windows),
+        "n_total_measured": n_total,
+        "n_sharpe_measured": n_sharpe,
+        "partial_measure": bool(n_total < n_windows or n_sharpe < n_windows),
         # 缺陷 HP（§70.141）：参数网格汇总也带成本与换手，否则「均值夏普」高
         # 到底是赚来的还是「不交易」来的，在这一页看不出来（纪律 139）。
         "mean_fee_annual_pct": _mean_col(windows, "fee_annual_pct"),
@@ -441,7 +522,10 @@ def golden_cross_sweep(
     """双均线金叉参数网格 walk-forward 扫描。
 
     返回 (summary, heatmap, windows)：
-    - summary：每个参数组合的跨窗口汇总指标，按 mean_sharpe 降序
+    - summary：每个参数组合的跨窗口汇总指标，**先按读数覆盖度（`partial_measure`
+      升序）再按 `mean_sharpe` 降序**——缺陷 NQ（§70.256）：修前只按 `mean_sharpe`
+      排，而每个组合的均值可以来自**不同数量的折**，于是「只在 1 折上测到」的参数
+      能凭一次好读数排到「4 折都测到」的组合前面（纪律 285 同族：单点估计不配排序）。
     - heatmap：short x long 的均值夏普透视表
     - windows：逐参数逐窗口明细
     """
@@ -473,7 +557,9 @@ def golden_cross_sweep(
     summary = pd.DataFrame(summaries)
     if len(summary):
         summary = summary.sort_values(
-            ["mean_sharpe", "mean_total"], ascending=[False, False]
+            ["partial_measure", "mean_sharpe", "mean_total"],
+            ascending=[True, False, False],
+            na_position="last",
         ).reset_index(drop=True)
     heatmap = (summary.pivot_table(index="short", columns="long",
                                    values="mean_sharpe")

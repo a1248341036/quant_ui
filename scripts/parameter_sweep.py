@@ -124,10 +124,14 @@ def main() -> int:
             trades=windows.to_dict(orient="records"),
             data_version=str(panel["date"].max().date()),
         )
+        # 缺陷 NQ（§70.256）：`win_rate` 的母体是「可裁决折」（平盘/没测到的折不进
+        # 分母），`n_total_measured / n_windows` 是这一行的读数覆盖度 ⇒ 必须同屏，
+        # 否则「均值夏普 1.5、胜率 100%」可能只是在 1 折上测到的。
         cols = ["short", "long", "mean_sharpe", "median_sharpe", "std_sharpe",
-                "mean_total", "worst_total", "win_rate", "mean_mdd"]
-        pd.set_option("display.width", 160)
-        print("\n===== 参数组合稳健性 Top10（按均值夏普） =====")
+                "mean_total", "worst_total", "win_rate", "n_total_measured",
+                "mean_mdd"]
+        pd.set_option("display.width", 200)
+        print("\n===== 参数组合稳健性 Top10（按均值夏普，缺折组合排后） =====")
         print(summary[cols].head(10).to_string(index=False,
               float_format=lambda x: f"{x:.3f}"))
         print(f"\n输出目录: {out}/")

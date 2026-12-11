@@ -225,6 +225,7 @@
             <th class="sortable" @click="sortSweep('mean_total')">均值收益{{swArrow('mean_total')}}</th>
             <th class="sortable" @click="sortSweep('worst_total')">最差窗口{{swArrow('worst_total')}}</th>
             <th class="sortable" @click="sortSweep('win_rate')">胜率{{swArrow('win_rate')}}</th>
+            <th class="sortable" @click="sortSweep('n_total_measured')">读数折{{swArrow('n_total_measured')}}</th>
             <th class="sortable" @click="sortSweep('mean_mdd')">均值回撤{{swArrow('mean_mdd')}}</th>
             <!-- 缺陷 HP（§70.141）：净额高不代表赚得多，也可能是「几乎不交易」。
                  成本与换手必须与净值同屏（纪律 139），否则这一页选出来的参数
@@ -236,7 +237,8 @@
             <td>{{r.short}}</td><td>{{r.long}}</td>
             <td>{{fmt(r.mean_sharpe)}}</td><td>{{fmt(r.median_sharpe)}}</td>
             <td>{{fmt(r.std_sharpe)}}</td><td>{{pct(r.mean_total)}}</td>
-            <td>{{pct(r.worst_total)}}</td><td>{{Math.round((r.win_rate||0)*100)}}%</td>
+            <td>{{pct(r.worst_total)}}</td><td>{{winRateText(r.win_rate, r)}}</td>
+            <td>{{measureText(r)}}</td>
             <td>{{pct(r.mean_mdd)}}</td>
             <td>{{feeAnnualText(r.mean_fee_annual_pct)}}</td>
             <td>{{turnoverText(r.mean_turnover_annual)}}</td>
@@ -247,11 +249,12 @@
       <div class="card" v-if="(sweepResult.mode==='rolling' || sweepResult.mode==='rolling_event') && sweepResult.summary && sweepResult.summary.length">
         <h3>滚动训练-测试汇总</h3>
         <div class="table-wrap"><table>
-          <tr><th>窗口数</th><th>已训练窗口</th><th>均值夏普</th><th>中位夏普</th><th>胜率</th><th>均值收益</th><th>最差窗口</th><th>最好窗口</th><th>均值年成本</th><th>均值换手(单边/年)</th></tr>
+          <tr><th>窗口数</th><th>已训练窗口</th><th>均值夏普</th><th>中位夏普</th><th>胜率</th><th>读数折</th><th>均值收益</th><th>最差窗口</th><th>最好窗口</th><th>均值年成本</th><th>均值换手(单边/年)</th></tr>
           <tr v-for="(r,i) in sweepResult.summary" :key="i">
             <td>{{r.n_windows}}</td><td>{{r.trained_windows}}</td>
             <td>{{fmt(r.mean_sharpe)}}</td><td>{{fmt(r.median_sharpe)}}</td>
-            <td>{{Math.round((r.win_rate||0)*100)}}%</td>
+            <td>{{winRateText(r.win_rate, r)}}</td>
+            <td>{{measureText(r)}}</td>
             <td>{{pct(r.mean_total)}}</td><td>{{pct(r.worst_total)}}</td><td>{{pct(r.best_total)}}</td>
             <td>{{feeAnnualText(r.mean_fee_annual_pct)}}</td>
             <td>{{turnoverText(r.mean_turnover_annual)}}</td>
@@ -301,7 +304,7 @@
 <script>
 import { store } from '../store/index.js'
 import { api, getTradingDefaults, getWindowDefaults } from '../utils/api.js'
-import { fmt, pct, sign, stock, metricText, sortCompare, fmtAmt, turnoverText, feeAnnualText, numOrNull } from '../utils/format.js'
+import { fmt, pct, sign, stock, metricText, sortCompare, fmtAmt, turnoverText, feeAnnualText, numOrNull, winRateText, measureText } from '../utils/format.js'
 import { today } from '../utils/format.js'
 import { renderLine, renderMonthlyHeatmap } from '../utils/charts.js'
 
@@ -359,6 +362,9 @@ export default {
     fmtAmt,
     turnoverText,
     feeAnnualText,
+    // 缺陷 NQ（§70.256）：胜率的分母是「可裁决折」，缺值不许落成 0%。
+    winRateText,
+    measureText,
     /**
      * 成本读数（缺陷 HM 的后端 → HN 的前端消费者，§70.139）。
      *

@@ -143,6 +143,39 @@ export function toNum(x) {
   return n === null ? 0 : n;
 }
 
+/**
+ * 跨折胜率（缺陷 NQ / §70.256）。
+ *
+ * 修前页面写 `Math.round((r.win_rate||0)*100) + '%'`：`win_rate` 在引擎侧是
+ * **可裁决折**上的比例（平盘与没测到的折都不进分母），一个可裁决折都没有时为
+ * `null` ⇒ `null||0` 把它印成 **`0%`**，与「每折都亏」同形（纪律 307 同族）。
+ *
+ * 这里的三态：
+ *  - `null`/`undefined` ⇒ 「未测」；
+ *  - 有值 ⇒ 百分比，并在**存在此消彼长的折**时把母体一起印出来
+ *    （`50.0% (1/2)`：2 个可裁决折里 1 胜），否则读者无法判断
+ *    「75%」是 4 折里 3 胜还是 3 折里 2 胜之外的什么。
+ */
+export function winRateText(rate, row) {
+  const n = numOrNull(rate);
+  if (n === null) return '未测';
+  const txt = (n * 100).toFixed(1) + '%';
+  const decisive = numOrNull(row && (row.win_n + row.loss_n));
+  const missing = numOrNull(row && row.unmeasured_n) || 0;
+  const ties = numOrNull(row && row.tie_n) || 0;
+  if (decisive === null) return txt;
+  return (missing > 0 || ties > 0) ? `${txt} (${numOrNull(row.win_n)}/${decisive})` : txt;
+}
+
+/** 「这一组的均值是在几折上算的」——`4/4` 或 `1/4`（缺陷 NQ）。 */
+export function measureText(row) {
+  if (!row) return '-';
+  const n = numOrNull(row.n_windows);
+  const m = numOrNull(row.n_total_measured);
+  if (n === null || m === null) return '-';
+  return `${m}/${n}`;
+}
+
 export function sortCompare(x, y, dir) {
   const nx = numOrNull(x), ny = numOrNull(y);
   if (nx !== null && ny !== null) return (nx - ny) * dir;
