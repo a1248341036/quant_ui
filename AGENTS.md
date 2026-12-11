@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **319 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **320 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.2k 行，§1–§70.278）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.3k 行，§1–§70.279）。
   **读之前先看索引**，别从第一行读。
 - **IC 的尺子换了两轮，读侧一格都没搬：页面唯一能读的显著性还是作废的 iid 版（§70.278，缺陷 ON，2026-12-12 已修）**：
   §70.244（NH）已把「IC 是否离开 0」从 `ic_ir·√n` 换成重叠感知的 HAC `z`，`_blended_oos_ic` 也把

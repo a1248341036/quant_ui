@@ -37181,3 +37181,133 @@ affordable_700 = bool(pd.notna(c) and c * 100 <= 700)                # ③NaN �
 **纪律 373**：第三态（`iid_only` / `unmeasured`）必须在文案里带**为什么不可判读**，
 一个光秃秃的 `*` 会被当成脚注跳过；**纪律 374**：反解出来的量必须自报来源
 （`z_iid_derived`），否则下一个人分不清「落盘的读数」与「现算的近似」。
+
+## §70.279 headline 卡的三个数都印错了主语：没跑过门禁的印「未过」、退化折当有效折、两个母体拿斜杠拼成比值（缺陷 OO，2026-12-12 已修）
+
+### 一、量级
+
+`MlPanel.vue` 的 headline（模板第 377–398 行）三张卡 + 侧栏每一行，修前各有一处「读数的主语不是
+那个数」：
+
+| 位置 | 修前写法 | 真实语料上的后果 |
+|---|---|---|
+| `engine_gate` 卡 | `activeReport.gate?.passed ? '通过' : '未过'` | **2/97** 份 report 没有 `gate` 块（`20260909_hrp_2023rolling`、`20260909_scheme_multi`），把「没跑过门禁」印成**未过 + 标红** |
+| `特征 / 折数` 卡 | `(feature_names\|\|[]).length / folds` | `folds` 是**切出来**的折数，含不出任何 OOS 预测的退化折 ⇒ **38/97** 份虚高（36 份 `2→1`、2 份 `3→2`） |
+| 特征那一半 | 12 个特征除以 2 折 | 两个不同母体的计数用 `/` 拼成**比值形状**，12 除以 2 没有任何含义 |
+| 侧栏训练行 | `t.n_folds ?? '—'` 折 | 同一个错的第二个读点（纪律 372） |
+| 副标题 `paramSummary` | `` `${t.n_folds ?? '—'}折` `` | 第三个读点，同上 |
+
+**为什么「切出折数」在这里是有害的主语**：一条 fold 会退化的原因全是「数据右端 OOS 只剩 1 个
+交易日 / 标签未成熟 / 显式 `skipped`」，这些折**产不出 OOS 预测**，也就不该进 OOS IC 的分母。
+真语料 97 份报告的折数三态（`alphaagent/core/fold_counts.py` 读出）：
+
+| 口径 | 分布 |
+|---|---|
+| 切出折数 `generated` | 1 折×11、2 折×48、3 折×7、4 折×26、5 折×2、8 折×1、11 折×2 |
+| 有效折数 `effective` | 1 折×**43**、2 折×14、3 折×5、4 折×24、5 折×2、8 折×1、11 折×2、**读不出×6** |
+| 反推不可用（无 `fold_metrics`） | 6/97（页面印「未测」） |
+
+⇒ **43/97 个 run 的 OOS IC 只建立在 1 个有效折上**，而其中 **36 份**页面印的是「2 折」。
+这不是排版问题：`DEFAULT_MIN_FOLDS = 2` 这条准入线存在的理由正是 §50.3 的实测——`folds=1` 的
+折级 IC 中位 **−0.0310**、**1/8** 为正，而 `folds>=2` 是 **+0.0683**、**84/86** 为正
+⇒ 「有 2 折」与「有 1 折」是两种不同质量的读数，页面把前者印在后者身上。
+
+**顺带查出的第四个病（同一次清点发现，数值零变化）**：`fold_report_lists` 的摊平会**两次**看到同
+一条列表（外层 `_add` 摊平一次、`_walk_fm` 再逐层下钻一次），而 `n_lists` = 「反推在几个列表上做的」
+是随读数下发的，修前**恒为真实列表数的两倍**。真语料实测（修后）：2 条列表 68 份、6 条 20 份、
+1 条 2 份、0 条 6 份；修前全部翻倍。
+
+### 二、处置
+
+**判据只有一份**：新增 `alphaagent/core/fold_counts.py`（零依赖，不 import numpy/pandas——放
+`alphaagent/core/` 是因为 `alphaagent.factor.stacking.__init__` 会拖 numba/pandas 进 FastAPI 热路径，
+与 `label_horizon.py` 同一先例）。导出：
+
+- `fold_entry_ok(entries) -> (any_ok, best_days, max_n_train)`：一个折序位的有效性判据，
+  **有效 ⇔ 至少一个条目 `not skipped and n_oos > 0`**；条目缺席、全 `skipped`、`n_oos` 读不出
+  都不算有效。
+- `fold_counts_from_lists(report_lists) -> {generated, effective, degenerate, n_lists}`，
+  一份列表都没有 ⇒ `None`（不猜 0）。同一折序位「任一列表任一条有产出即有效」——分频/分模型的
+  折是同一份 `folds`。
+- `fold_report_lists(rep)`：从 `admit_ml_runs` 原样搬来，只认 `fold_metrics` 键下的列表
+  （`fold_diag` 的诊断明细也带 `oos_start`，混进来会把有效折数压低），带 `reason` 的条目一律排除，
+  并按**原列表对象身份**去重（上面那个 `n_lists` 双计）。
+- `fold_counts_of_report(rep)` → 形状恒定的
+  `{generated, effective, source, count_for_threshold, degenerate, n_lists, written, note}`，
+  `source ∈ {effective, derived, generated, none}`（训练时落盘的 `folds_effective` → 条目反推 →
+  只有切出折数 → 什么都没有），`note ∈ {stored_effective, derived_from_fold_metrics,
+  derived_mismatch_generated, generated_only, no_fold_count}`。
+  **`effective` 未知就是 `None`，绝不回落到 `generated`**；`count_for_threshold` 是专门给准入门控
+  的门槛口径回落，两条口径各自有名字、不许互换。
+
+**三处消费全部改成薄包装**：
+
+| 消费点 | 修后 |
+|---|---|
+| `alphaagent/factor/stacking/model.py` | `_fold_entries_ok` / `count_effective_from_reports` 退成 `return fold_entry_ok(...)` / `return fold_counts_from_lists(...)` |
+| `scripts/admit_ml_runs.py` | `_fold_report_lists` → `fold_report_lists`；新增 `_fold_counts` → `fold_counts_of_report`；`_folds` 取 `count_for_threshold`（**门槛口径**，docstring 里写明它不是有效折数）、`_folds_derived` 只取 `source=="derived"` 的 `effective`（顺手摘掉那次懒 import，脚本不再为几个整数拉 numba/pandas） |
+| `backend/stacking_service.py` | 两个下发点都挂形状恒定的 `fold_counts`：`list_trainings` 每项 `item["fold_counts"]`、`get_training` 的 `report["fold_counts"]`；`item["n_folds"]` 保留**切出折数**原义供兼容读者 |
+
+**读侧只有一份实现**（`static/src/utils/format.js`）：
+
+- `foldCountsText(row)` → `{text, effective, generated, source, warn, title}`：
+  `有效 4 折` / `有效 1 折（切出 2）`（`warn`）/ `4 折（有效未测）`（`warn`）/ `折数未测`；
+  旧后端只有 `n_folds` 时印 `2 折（有效未测）`——**不许借旧字段冒充有效折数**。
+  `title` 带「为什么」（退化折含义、`min_folds` 那条线的来历、反推对不上的原因）。
+- `featureFoldText(report)` → `12 特征 · 有效 1 折（切出 2）`，**不再用 `/`**。
+- `gateCell(row)` 扩成两级读：`r.gate_passed !== undefined ? r.gate_passed : r.gate?.passed`
+  （扁平键优先，扁平调用点一个不改）。
+- `MlPanel.vue` 只搬运：headline 两张卡改 `reportGate` / `reportFold`，侧栏行改 `foldText(t)`，
+  副标题 `paramSummary` 改 `foldCountsText(t).text`，四个旧写法全部消失。
+
+**口径收紧一处（有意）**：`_int_count` 拒绝负数 / `NaN` / `inf` / `bool`，而旧的
+`_folds_generated` 接受任何整数值浮点（`3.0 → 3` 仍收）。真语料 0 份受影响，是纪律 301/307 的统一。
+
+### 三、验证
+
+- 新增 `tests/test_fold_counts_readside.py`（**17 项**），五层各钉一遍：
+  判据三态（`skipped` / `n_oos=0` / 非 dict / `True` / `n_oos` 读不出）、同折序位任一列表有效、
+  `count_effective_from_reports` 与模块逐位一致、条目数与 `folds` 对不上时**拒绝反推但留痕**
+  （`derived_mismatch_generated`）、`bool`/`1.5`/负/`nan`/`inf` 都不是读数、两种历史
+  `fold_metrics` 形状（整模型与 `per_frequency`）、准入侧四个 helper 与模块逐位一致、
+  `model.py` 只剩薄别名、`admit_ml_runs` 不再 import 重栈、两个服务都下发 `fold_counts`、
+  真跑 node 对账四态文案与 title（`lag` 的 title 必须点出「退化折」与 `min_folds`）、
+  `featureFoldText` 里不许出现 `/`、`gateCell` 读嵌套 `gate.passed` 且扁平优先、
+  三条结构锁（`activeReport.gate?.passed` / `(activeReport.feature_names || []).length` /
+  `{{ t.n_folds` 一个都不许回来）。
+- 真语料不变式两项：**有效折数 ≤ 切出折数**（97/97）、**两个入口逐位一致**
+  （`admit_ml_runs._folds` / `_folds_source` 与模块对同一份 report 完全相同），
+  并冻结基线 `derived 91 / generated 6 / 切出>有效 38`。
+- 重构成唯一实现前后逐位对撞（`testtmp/_probe_fold_parity.py`）：`_folds_source`
+  `{derived: 91, generated: 6}`、`note` `{derived_from_fold_metrics: 91, generated_only: 6}`、
+  `generated` / `effective` 分布、`切出 != 反推: 38/97`、`两入口不一致份数: 0` —— **全部与重构前
+  逐位相同**，即「搬判据」没有改数值。
+- 真跑 node 六态：`有效 4 折` / `有效 1 折（切出 2）` / `4 折（有效未测）` /
+  `2 折（有效未测）` / `折数未测` / 旧字段 `2 折（有效未测）`；`gateCell` 四态
+  `通过` / `未过` / `未测` / 扁平优先。
+- 相关回归组（`fold` / `ic_sig` / `horizon` / `mlpanel` / `decay` / `contribution` /
+  `composite` / `veto` / `blend` / `resolution` / `repro` / `ops` / `subset` / `engine` /
+  `admit` / `caliber` / `isolation` 共 **25 个测试文件全绿**，含本轮新增 17 项）。
+
+### 四、顺带否证与未动
+
+- **否证「切出折数就是有效折数」这个隐含假设**：97 份里 38 份不成立，其中 36 份是 `2→1`
+  ⇒ 页面上的「2 折」有 79%（36/46）是虚的，不是边角情形。
+- **否证「`folds=1` 也能用」**：43/97 有效折只有 1，它们的 OOS IC 是单折读数；§50.3 的折级读数
+  （1 折中位 −0.0310、1/8 为正）正是 `DEFAULT_MIN_FOLDS = 2` 的来源 ⇒ 本轮**只改显示主语，
+  不动准入线**，该被谁拦住仍由准入侧拦。
+- **未动**：`count_effective_folds`（训练侧「门槛口径」，用 `FOLD_THIN_OOS_DAYS = 20` 判薄折，
+  与「有效折数」不是同一个量，保持原义）；`admit_ml_runs._folds` 仍带回落的门槛口径；
+  `report["folds"]` 的产出；存量 97 份 report 与 17 条库记录不回填（`folds_effective` 97/97 不存在
+  ⇒ 只能靠反推，落盘真值要等新 run）；页面排序与过滤。
+- **诚实边界**：本轮全程只读 `report.json`，**没有加载面板**（缓存版本与全量重建红线），
+  也没有任何净值/训练重跑 ⇒ §70.53 四窗基线不用重跑。
+
+### 五、纪律
+
+**纪律 375**：一个量有「生成口径」与「有效口径」两版时，页面必须印**有效**那版并同屏给出生成
+那版；有效那版读不出时印「未测」，**不许回落到生成口径**（349 / 371 的折数版：`None` 一旦回落，
+页面就再也分不清「2 折都有效」与「切 2 折只成 1 折」）。
+**纪律 376**：解读数前先答「这个数的分母是切出来的还是真的用过的」——退化折是「生成了但没产出」，
+与「产出为 0」不是一回事，把前者当后者会让样本外读数虚高。
+
