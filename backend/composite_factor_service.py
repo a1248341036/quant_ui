@@ -208,7 +208,10 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
     entry_name = name or f"{default_name} · OOS{str(report.get('panel_start', ''))[:7]}起"
 
     decay = report.get("decay_table") or []
-    ratios = [float(r["decay_ratio"]) for r in decay if isinstance(r.get("decay_ratio"), (int, float))]
+    # 懒导入：stacking 包带 numba，服务层的热路径不该在 import 时就付这笔成本
+    from alphaagent.factor.stacking.dataset import decay_retention_summary
+
+    decay_summary = decay_retention_summary(decay)
     gate = report.get("gate") or {}
 
     features = {
@@ -226,7 +229,20 @@ def save_composite_factor(out_dir: str | Path, *, name: str | None = None,
         "oos_ic_blended": report.get("oos_ic_blended"),
         "gate_passed": gate.get("passed"),
         "gate_fail_reasons": gate.get("fail_reasons") or [],
-        "decay_retention_mean": round(sum(ratios) / len(ratios), 4) if ratios else None,
+        # 保留比：全量均值（旧口径）+ 只含可读行的均值（缺陷 NV，§70.261）。
+        # 两格必须同时下发：单行 |ratio|>50（分母 ~1e-3）能占掉全量均值的一半以上。
+        "decay_retention_mean": (
+            round(decay_summary["retention_all_mean"], 4)
+            if decay_summary["retention_all_mean"] is not None
+            else None
+        ),
+        "decay_retention_usable_mean": (
+            round(decay_summary["retention_usable_mean"], 4)
+            if decay_summary["retention_usable_mean"] is not None
+            else None
+        ),
+        "decay_retention_usable_n": decay_summary["n_usable"],
+        "decay_retention_n": decay_summary["n_total"],
         "decay_table": decay,
         # 对齐候选因子库详情：铺全 gate 完整对象（metrics/diagnostics/thresholds/窗口/选股参数）
         "gate": gate,

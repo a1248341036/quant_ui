@@ -1516,13 +1516,14 @@ def main() -> None:
             for row in decay_table(
                 group_rows, panel, ds.label,
                 mining_end=mining_end, decay_months=args.decay_months,
+                horizon_days=gr.label_days,
             ):
                 row["frequency"] = key  # 该因子的衰减对照按本组 label horizon 计
                 decay.append(row)
         for row in decay:
             print(f"  [{row['frequency']}] {row['name']:28s} "
                   f"mining={_fmt(row['ic_mining'])} oos={_fmt(row['ic_oos'])} "
-                  f"保留比={_fmt(row['decay_ratio'])}")
+                  f"保留比={_fmt(row['decay_ratio'])}{_decay_note(row)}")
     else:
         materialized_for_decay = []
         for entry in dataset.entries:
@@ -1534,10 +1535,11 @@ def main() -> None:
         decay = decay_table(
             materialized_for_decay, panel, dataset.label,
             mining_end=mining_end, decay_months=args.decay_months,
+            horizon_days=args.label_days,
         )
         for row in decay:
             print(f"  {row['name']:32s} mining={_fmt(row['ic_mining'])} oos={_fmt(row['ic_oos'])} "
-                  f"保留比={_fmt(row['decay_ratio'])}")
+                  f"保留比={_fmt(row['decay_ratio'])}{_decay_note(row)}")
 
     # ⑦ engine_gate 裁决（OOS 段，周调仓口径）
     gate_result = None
@@ -2716,6 +2718,24 @@ def oos_pool_summary(
 
 def _fmt(v) -> str:
     return "None" if v is None else f"{v:.4f}"
+
+
+def _decay_note(row: dict) -> str:
+    """衰减行的可读性注记（缺陷 NV，§70.261）。
+
+    ``decay_usable`` 三态：``None`` = 比值没算出来、``False`` = 算出来但不可读、
+    ``True`` = 可读。**只加后缀，不改任何数字**——保留下来的行数一个不少。
+    """
+    usable = row.get("decay_usable")
+    if usable is True:
+        return ""
+    detail = row.get("decay_note") or ""
+    n_m = row.get("n_mining_days")
+    n_o = row.get("n_oos_days")
+    span = f" [{n_m}/{n_o} 天]"
+    if usable is None:
+        return f"{span}（保留比未算出：{detail}）"
+    return f"{span}（保留比不可读：{detail}）"
 
 
 if __name__ == "__main__":

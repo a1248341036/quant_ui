@@ -224,11 +224,23 @@ def list_trainings(limit: int = 30) -> list[dict[str, Any]]:
                             worst = min(ics) if worst is None else min(worst, min(ics))
                     item["model_ic"] = model_ics
                     item["worst_fold_ic"] = worst
-                    ratios = [
-                        float(r["decay_ratio"]) for r in (report.get("decay_table") or [])
-                        if isinstance(r.get("decay_ratio"), (int, float))
-                    ]
-                    item["decay_retention"] = round(sum(ratios) / len(ratios), 4) if ratios else None
+                    # 保留比两格同出（缺陷 NV，§70.261）：全量均值 + 只含可读行的均值。
+                    # 懒导入理由同 composite_factor_service（numba 不进服务热路径）。
+                    from alphaagent.factor.stacking.dataset import decay_retention_summary
+
+                    decay_summary = decay_retention_summary(report.get("decay_table") or [])
+                    item["decay_retention"] = (
+                        round(decay_summary["retention_all_mean"], 4)
+                        if decay_summary["retention_all_mean"] is not None
+                        else None
+                    )
+                    item["decay_retention_usable"] = (
+                        round(decay_summary["retention_usable_mean"], 4)
+                        if decay_summary["retention_usable_mean"] is not None
+                        else None
+                    )
+                    item["decay_retention_usable_n"] = decay_summary["n_usable"]
+                    item["decay_retention_n"] = decay_summary["n_total"]
                     item["n_dropped"] = len(report.get("dropped") or [])
                     item["scheme"] = report.get("scheme") or "ml"
                     item["scheme_label"] = report.get("scheme_label")

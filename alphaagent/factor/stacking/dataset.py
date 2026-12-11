@@ -18,6 +18,12 @@ from numba import njit
 from alphaagent.factor.zoo.catalog import FactorCatalog
 from core.factor_categories import candidate_dir, production_dir
 
+# `MIN_ABS_Z` 是「这条读数与 0 可不可区分」的判据线，全仓一份。decay_table 的分母
+# 检验用的是同一个问题（见 `_decay_usability`），所以直接引用它而不是再写一个 2.0
+# （纪律 309：同一语义写两份，改一份等于没改）。resolution.py 不 import 本模块，
+# 这条依赖是单向的。
+from .resolution import MIN_ABS_Z
+
 
 @dataclass(frozen=True)
 class FactorEntry:
@@ -443,6 +449,13 @@ MIN_CROSS_SECTION = 3
 #: 有 1/3 概率取到 ``|IC| = 1.0``）。这些天**不丢**，但必须随读数报出来
 #: （``ic_significance`` 的 ``n_below_readable`` / ``readable_ratio``）。
 READABLE_CROSS_SECTION = 10
+
+#: 衰减读数（``decay_table``）的最小可读天数：默认 mining 窗 12 个月 ≈ 244 个交易日，
+#: 这个线是它的 8%。低于它的窗里「日均 IC」只是十几天（甚至个位数）的均值，而保留比
+#: ``ic_oos / ic_mining`` 的两端都落在自身标准误的量级上——一个 3 天的均值去当一个
+#: 244 天窗口的分母，读出来的「衰减 10 倍」没有任何含义（§70.261 / 缺陷 NV）。
+#: **只用来标记 ``decay_usable``，不删行、不改比值**——比值本身仍照原样给出。
+MIN_DECAY_DAYS = 20
 
 
 @njit(cache=True)
@@ -1156,6 +1169,39 @@ def build_stacking_dataset(
     return dataset
 
 
+def _decay_usability(
+    ratio: float | None, sig_mining: dict, sig_oos: dict
+) -> tuple[bool | None, str | None]:
+    """保留比能不能读（三态，§70.261 / 缺陷 NV）。
+
+    - ``None``：比值**没算出来**（某一窗没有 IC，或分母恰为零）——不是「衰减到零」；
+    - ``False``：算出来了，但两端至少有一端撑不起这个比值（原因写在 ``note``）；
+    - ``True``：可读。
+
+    两种降级原因都**不改比值**：``decay_ratio`` 照原样给出，这里只回答「能不能读」。
+    """
+    if ratio is None:
+        if sig_mining.get("ic_mean") is None:
+            return None, "no_mining_ic"
+        if sig_oos.get("ic_mean") is None:
+            return None, "no_oos_ic"
+        return None, "zero_mining_ic"
+    reasons: list[str] = []
+    for tag, sig in (("mining", sig_mining), ("oos", sig_oos)):
+        n = int(sig.get("n_days") or 0)
+        if n < MIN_DECAY_DAYS:
+            reasons.append(f"thin_{tag}_days={n}")
+    t_mining = sig_mining.get("z")
+    if t_mining is None:
+        reasons.append("mining_t=None")
+    elif abs(float(t_mining)) < MIN_ABS_Z:
+        # 分母与 0 不可区分 ⇒ 比值等于把分母的噪声放大 1/|ic_mining| 倍
+        reasons.append(f"mining_t={float(t_mining):+.2f}")
+    if reasons:
+        return False, "、".join(reasons)
+    return True, None
+
+
 def decay_table(
     factor_values: Iterable[tuple[FactorEntry, np.ndarray]],
     panel: pd.DataFrame,
@@ -1163,20 +1209,50 @@ def decay_table(
     *,
     mining_end: pd.Timestamp,
     decay_months: int = 12,
+    horizon_days: int = 1,
 ) -> list[dict]:
-    """幸存者偏差量化：每因子 mining 窗口日均 IC vs OOS（mining_end 后）日均 IC。"""
+    """幸存者偏差量化：每因子 mining 窗口日均 IC vs OOS（mining_end 后）日均 IC。
+
+    三列老读数（``ic_mining`` / ``ic_oos`` / ``decay_ratio``）与旧口径**逐位相同**：
+    同一条 ``daily_spearman_ic_with_width`` 的第 0 个返回值、同一个 ``>= 20`` 行数门槛、
+    同一个 ``abs(ic_mining) > 1e-12`` 分母守卫。新增的是「这个比值能不能读」（§70.261）：
+
+    - ``n_mining_days`` / ``n_oos_days``：两个窗口**实际产出 IC 的天数**（宽度低于
+      ``MIN_CROSS_SECTION`` 的天已被剔除，不计入）；
+    - ``mining_t`` / ``oos_t``：``ic_significance`` 的 HAC z；``horizon_days`` 必须由
+      调用方按该因子所用标签的节拍给（重叠标签不打通，均值噪声会被当成独立观测，
+      §70.244）；
+    - ``width_mining_median`` / ``width_oos_median``：截面宽度中位数（§70.260，只报不丢）；
+    - ``decay_usable`` / ``decay_note``：三态。**降级只标记，不删行**。
+
+    为什么这层不能省：语料 3435 行实测保留比中位 0.942、p95 1.584，但 ``|比值| > 10``
+    有 42 行、``> 50`` 有 11 行、最大 **109.83**——那些行的 ``|ic_mining|`` 落在 1e-3
+    量级（110/3435 行的 ``|ic_mining| < 0.01``），旧读法里它们与「真的衰减到 1/10」
+    长得一模一样，而旧口径连天数都没报。
+    """
     dts = pd.DatetimeIndex(panel.index.get_level_values("datetime"))
     mining_start = _coerce_naive(mining_end) - pd.DateOffset(months=decay_months)
     mining_end = _coerce_naive(mining_end)
+    empty_ic = pd.Series(dtype=np.float64)
+    empty_w = pd.Series(dtype="int64")
     rows: list[dict] = []
     for entry, raw in factor_values:
         m_mask = (dts <= mining_end) & (dts >= mining_start)
         o_mask = dts > mining_end
-        ic_m = daily_spearman_ic(raw[m_mask], label[m_mask], dts[m_mask]) if m_mask.sum() >= 20 else pd.Series(dtype=float)
-        ic_o = daily_spearman_ic(raw[o_mask], label[o_mask], dts[o_mask]) if o_mask.sum() >= 20 else pd.Series(dtype=float)
+        if m_mask.sum() >= 20:
+            ic_m, w_m = daily_spearman_ic_with_width(raw[m_mask], label[m_mask], dts[m_mask])
+        else:
+            ic_m, w_m = empty_ic, empty_w
+        if o_mask.sum() >= 20:
+            ic_o, w_o = daily_spearman_ic_with_width(raw[o_mask], label[o_mask], dts[o_mask])
+        else:
+            ic_o, w_o = empty_ic, empty_w
         ic_m_mean = float(ic_m.mean()) if len(ic_m) else None
         ic_o_mean = float(ic_o.mean()) if len(ic_o) else None
         decay = (ic_o_mean / ic_m_mean) if (ic_m_mean and ic_o_mean is not None and abs(ic_m_mean) > 1e-12) else None
+        sig_m = ic_significance(ic_m, horizon_days=horizon_days, widths=w_m)
+        sig_o = ic_significance(ic_o, horizon_days=horizon_days, widths=w_o)
+        usable, note = _decay_usability(decay, sig_m, sig_o)
         rows.append(
             {
                 "name": entry.name,
@@ -1184,6 +1260,64 @@ def decay_table(
                 "ic_mining": ic_m_mean,
                 "ic_oos": ic_o_mean,
                 "decay_ratio": decay,
+                "n_mining_days": int(sig_m.get("n_days") or 0),
+                "n_oos_days": int(sig_o.get("n_days") or 0),
+                "mining_t": sig_m.get("z"),
+                "oos_t": sig_o.get("z"),
+                "width_mining_median": sig_m.get("width_median"),
+                "width_oos_median": sig_o.get("width_median"),
+                "decay_usable": usable,
+                "decay_note": note,
             }
         )
     return rows
+
+
+def decay_retention_summary(rows: Iterable[dict]) -> dict:
+    """把逐行保留比压成一条汇总读数（三态 + 母体，纪律 317/318）。
+
+    两个均值**同时给、都不单出**：
+
+    - ``retention_all_mean``：旧口径，全部有限比值等权平均（跨版本可比，留着对账）；
+    - ``retention_usable_mean``：只平均 ``decay_usable is True`` 的行。
+
+    为什么必须分两格：真实语料里单行 ``|ratio| = 109.83``（分母 ``ic_mining = 6.6e-4``）
+    能占掉整条均值的 **56.8%**（``ml_update_blind_20261108_171954``：全量均值 2.5449，
+    剔掉那一行是 1.1145）；另一条 ``b2h_holder_avg_value_ind`` 的 ``ic_mining = −8e-4``
+    （分母是负的小数，比值 59.12 连符号含义都没有）。旧读法把这两条与
+    「真的衰减到 1.1」放进同一个平均里。
+
+    ``n_not_measured`` 是**没有可读性读数**的行——2026-12-12 之前落盘的 run 全都
+    落在这里。它们既不算「不可读」也不算「可读」，**不参与任何一个均值**。
+    """
+    all_ratios: list[float] = []
+    usable_ratios: list[float] = []
+    n_unreadable = 0
+    n_not_measured = 0
+    for row in rows or ():
+        ratio = row.get("decay_ratio")
+        finite = isinstance(ratio, (int, float)) and np.isfinite(float(ratio))
+        if finite:
+            all_ratios.append(float(ratio))
+        flag = row.get("decay_usable")
+        if flag is True:
+            if finite:
+                usable_ratios.append(float(ratio))
+        elif flag is False:
+            n_unreadable += 1
+        else:
+            n_not_measured += 1
+    return {
+        "retention_all_mean": (
+            float(np.mean(all_ratios)) if all_ratios else None
+        ),
+        "retention_usable_mean": (
+            float(np.mean(usable_ratios)) if usable_ratios else None
+        ),
+        "n_total": len(all_ratios),
+        "n_usable": len(usable_ratios),
+        "n_unreadable": n_unreadable,
+        "n_not_measured": n_not_measured,
+    }
+
+

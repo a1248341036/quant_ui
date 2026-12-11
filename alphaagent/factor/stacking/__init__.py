@@ -9,6 +9,7 @@ groups 子模块：面感知分组与组合（候选因子按数据源组分层�
 """
 from .dataset import (
     MIN_CROSS_SECTION,
+    MIN_DECAY_DAYS,
     READABLE_CROSS_SECTION,
     FactorEntry,
     StackingDataset,
@@ -18,10 +19,10 @@ from .dataset import (
     collect_factor_entries,
     daily_spearman_ic,
     daily_spearman_ic_with_width,
+    decay_retention_summary,
     decay_table,
     forward_return_label,
-    ic_significance,
-    materialize_entries,
+    ic_significance,    materialize_entries,
     transform_factor_values,
 )
 from .groups import (
@@ -79,8 +80,10 @@ __all__ = [
     "daily_spearman_ic",
     "daily_spearman_ic_with_width",
     "MIN_CROSS_SECTION",
+    "MIN_DECAY_DAYS",
     "READABLE_CROSS_SECTION",
     "decay_table",
+    "decay_retention_summary",
     "ic_significance",
     "forward_return_label",
     "materialize_entries",
