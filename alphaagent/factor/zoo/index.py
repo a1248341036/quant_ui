@@ -196,7 +196,11 @@ class RowIndex:
     ) -> RowIndex:
         from alphaagent.data.adapters.cnequity import is_cne_source, load_panel_from_cne
         if is_cne_source(panel_path):
-            panel = load_panel_from_cne(universe_mask=False)
+            # 只需要索引（datetime, instrument）：`_panel_to_index_frame` 完全
+            # 不读数值列。不传 keep_columns = 全量 232 列 ≈ 3.4GB，而这笔内存
+            # 在每次 `init_library` / 因子提交时都要付一遍。系统必需列由
+            # `_ALWAYS_KEEP_COLUMNS` 自动补齐，`("close",)` 只是触发裁剪的下界。
+            panel = load_panel_from_cne(universe_mask=False, keep_columns=("close",))
         else:
             panel = load_panel(panel_path)
         return cls.build_from_panel(

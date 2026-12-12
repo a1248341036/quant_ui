@@ -180,6 +180,7 @@ def _eval_alpha_factor(factor_id: str, library: str,
     from backend.alphaagent_service import get_factor_detail
     from alphaagent.data.adapters.cnequity import load_panel_from_cne
     from alphaagent.dsl import eval_factor
+    from alphaagent.dsl.eval import referenced_column_names
     from alphaagent.factor.align import align_series_to_panel
 
     # 1. 获取 DSL 表达式
@@ -191,7 +192,11 @@ def _eval_alpha_factor(factor_id: str, library: str,
         raise ValueError(f"因子 {factor_id} 无 DSL 表达式")
 
     # 2. 从 CNE 数据湖加载 AlphaAgent 格式面板
-    cne_panel = load_panel_from_cne(start=start, end=end, universe_mask=False)
+    # 按需取列：只物化表达式 `$col` 实际引用的列（系统必需列自动补齐）。
+    # 不传 keep_columns = 全量 232 列，回测每跑一次就要为无关列付内存与 IO。
+    keep_cols = tuple(referenced_column_names(expr))
+    cne_panel = load_panel_from_cne(start=start, end=end, universe_mask=False,
+                                    keep_columns=keep_cols or None)
     cne_panel = cne_panel.sort_index()
 
     # 3. DSL 求值
@@ -2579,6 +2584,7 @@ def alpha_signals(factor_id: str, library: str = "candidate", top_n: int = 10,
     from backend.alphaagent_service import get_factor_detail
     from alphaagent.data.adapters.cnequity import load_panel_from_cne
     from alphaagent.dsl import eval_factor
+    from alphaagent.dsl.eval import referenced_column_names
     from alphaagent.factor.align import align_series_to_panel
     from core.strategy_types import from_dsl_factor
     import datetime as _dt
@@ -2600,7 +2606,11 @@ def alpha_signals(factor_id: str, library: str = "candidate", top_n: int = 10,
     end = _dt.date.today().isoformat()
     start = (_dt.date.today() - _dt.timedelta(days=400)).isoformat()
     try:
-        cne_panel = load_panel_from_cne(start=start, end=end, universe_mask=False)
+        # 按需取列（内存红线）：只物化表达式 `$col` 引用的列 —— 只要最新一日的截面，
+        # 却为 232 列付全窗口的加载代价没有必要。
+        keep_cols = tuple(referenced_column_names(expr))
+        cne_panel = load_panel_from_cne(start=start, end=end, universe_mask=False,
+                                        keep_columns=keep_cols or None)
         cne_panel = cne_panel.sort_index()
     except Exception as exc:
         return {"error": f"CNE 面板加载失败: {exc}"}

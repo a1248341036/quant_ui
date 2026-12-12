@@ -2946,6 +2946,7 @@ def _eval_factor_matrix(
     import time as _time
     import numpy as np
     from alphaagent.dsl import eval_factor
+    from alphaagent.dsl.eval import referenced_column_names
     from alphaagent.factor.align import align_series_to_panel
     from backend.logging_config import get_logger
     _log = get_logger("alphaagent_service")
@@ -2954,8 +2955,18 @@ def _eval_factor_matrix(
     if panel is None:
         _log.info("[_eval_factor_matrix] panel=None, loading from CNE...")
         from alphaagent.data.adapters.cnequity import load_panel_from_cne
-        panel = load_panel_from_cne(start=calc_start, end=end, universe_mask=False)
+
+        # 按需取列（内存红线，AGENTS.md）：本函数在每次因子回测请求里物化面板，
+        # 不传 keep_columns 就是全量 232 列（实测 819 万行 × 232 列 ≈ 3.4GB / 单次）。
+        # DSL 只通过 `$col` 引用面板列，`referenced_column_names` 给出表达式实际
+        # 用到的列；系统必需列（is_trade/not_st/adjfactor/float_cap/行业/风格…）
+        # 由 `_ALWAYS_KEEP_COLUMNS` 自动补齐，不需要在这里罗列。
+        # 表达式没有任何 `$` 引用时返回空 tuple ⇒ 传 None ⇒ 回退全量（与修前一致）。
+        keep_cols = tuple(referenced_column_names(multi_line_expr))
+        panel = load_panel_from_cne(start=calc_start, end=end, universe_mask=False,
+                                    keep_columns=keep_cols or None)
         panel = panel.sort_index()
+        _log.info("[_eval_factor_matrix] keep_columns=%s", keep_cols or "ALL")
         _log.info("[_eval_factor_matrix] CNE panel loaded: shape=%s in %.2fs",
                   panel.shape, _time.perf_counter() - _t0)
     else:
