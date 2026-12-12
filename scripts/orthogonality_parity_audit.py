@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import sys
 import time
 from datetime import datetime
@@ -246,6 +247,88 @@ def counts(rows: list[dict]) -> dict:
     return c
 
 
+# ── registry 存量 similarity 体检（缺陷 PI，docs §70.299）─────────────────
+STORED_SIM_BASIS = "entries_in_registry"
+STORED_SIM_MEASURED_BASIS = "entries_with_measured_max_abs_corr"
+
+
+def _stored_note(n: int, n_measured: int, n_pos: int, n_unmeasured: int,
+                 reasons: dict, measured_all_zero: bool | None, p50: float | None) -> str:
+    """结论随读数走（纪律 420）：一个字的「恒 0」都只能从计数里长出来。"""
+    reason_txt = "/".join(f"{k}={v}" for k, v in sorted(reasons.items())) or "无"
+    if n == 0:
+        return ("空库：registry 里一条存量都没有 ⇒ 这件事没有读数。"
+                "（旧实现 `all([])` 会给 True，把「没东西可看」印成「全是 0」。）")
+    if n_measured == 0:
+        return (f"全部 {n} 条都没测到（{reason_txt}）⇒ 存量 similarity 不能作为重筛 corr 判决依据，"
+                f"rescreen 用它判定 = 该判据对存量整体失效（分母 {STORED_SIM_BASIS}={n}）。")
+    if measured_all_zero:
+        return (f"{n_measured}/{n} 条测到且全为 0（另 {n_unmeasured} 条没测到：{reason_txt}）"
+                f"⇒ 存量 similarity 对该批名字是恒 0，不能作为重筛判决依据。")
+    return (f"{n_measured}/{n} 条测到（其中正相关 {n_pos} 条、中位 {p50:.4f}，"
+            f"分母 {STORED_SIM_MEASURED_BASIS}={n_measured}）⇒ 存量 similarity 对这批名字**可用**；"
+            f"不能作依据的只是没测到的那 {n_unmeasured} 条（{reason_txt}）。")
+
+
+def stored_similarity_readout(registry: dict) -> dict:
+    """存量 `similarity` 的三态体检（唯一实现在 `delivery_checker.corr_readout`）。
+
+    修前三处病（§70.299）：①`all_zero` 用 `(v or 0) == 0` 读，`None`/缺键/`False` 全被
+    折成 0 ⇒ 「一条都没测到」与「全部测到且都是 0」同形；空库更直接 `all([]) == True`。
+    ②`note` 是**硬编码结论**（「存量 similarity 恒 0 / 该判据对存量失效」），与读数无关地
+    落盘 —— 盘上三份报告 `all_zero=False`（n=3/35/35）都带着这句，真实候选库 137/152
+    测到正相关（p50 0.3573）也照样印。③没有分母，读不出「几成存量可作判决依据」。
+    """
+    from alphaagent.factor.mining.delivery.delivery_checker import corr_readout
+
+    pairs: list[dict] = []
+    reasons: dict[str, int] = {}
+    measured: list[float] = []
+    bases: set[str] = set()
+    for fid, entry in (registry or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        sim = entry.get("similarity") if isinstance(entry.get("similarity"), dict) else {}
+        read = corr_readout(sim)
+        if sim:
+            bases.add(str(sim.get("basis")))
+        if read["measured"]:
+            measured.append(float(read["value"]))
+        else:
+            key = read["unmeasured_reason"] or "unknown"
+            reasons[key] = reasons.get(key, 0) + 1
+        pairs.append({
+            "factor_id": fid,
+            "stored_max_abs_corr": read["declared_value"],
+            "stored_measured": read["measured"],
+            "stored_value": read["value"],
+            "stored_unmeasured_reason": read["unmeasured_reason"],
+            "stored_basis": sim.get("basis"),
+        })
+
+    n = len(pairs)
+    n_measured = len(measured)
+    n_pos = sum(1 for v in measured if v > 0.0)
+    measured_all_zero: bool | None = None if n_measured == 0 else (n_pos == 0)
+    p50 = round(statistics.median(measured), 6) if measured else None
+    return {
+        "n": n,
+        "n_measured": n_measured,
+        "n_unmeasured": n - n_measured,
+        "unmeasured_reasons": reasons,
+        "basis": STORED_SIM_BASIS,
+        "measured_basis": STORED_SIM_MEASURED_BASIS,
+        "measured_min": round(min(measured), 6) if measured else None,
+        "measured_p50": p50,
+        "measured_max": round(max(measured), 6) if measured else None,
+        "measured_all_zero": measured_all_zero,
+        "declared_all_zero": all((p["stored_max_abs_corr"] or 0) == 0 for p in pairs),
+        "bases": sorted(bases),
+        "pairs": pairs,
+        "note": _stored_note(n, n_measured, n_pos, n - n_measured, reasons, measured_all_zero, p50),
+    }
+
+
 # ── 主流程 ──────────────────────────────────────────────────────────────
 
 
@@ -377,17 +460,8 @@ def main() -> int:
                 d_bc.append(float(c - b))
     res["parity"] = {"A_vs_C_delta": dist_stats(d_ac), "B_vs_C_delta": dist_stats(d_bc)}
 
-    # ── registry 存量 similarity 陈旧性 ──
-    stored = [{"factor_id": fid, "stored_max_abs_corr": ((e or {}).get("similarity") or {}).get("max_abs_corr"),
-               "stored_basis": ((e or {}).get("similarity") or {}).get("basis")}
-              for fid, e in registry.items()]
-    res["stored_similarity_audit"] = {
-        "n": len(stored),
-        "all_zero": all((s["stored_max_abs_corr"] or 0) == 0 for s in stored),
-        "bases": sorted({str(s["stored_basis"]) for s in stored}),
-        "note": "候选入库时正式库为空 -> 存量 similarity 恒 0，不能作为重筛判决依据；"
-                "rescreen 用它做 corr 判定 = 该判据对存量失效",
-    }
+    # ── registry 存量 similarity 陈旧性（缺陷 PI，§70.299）──
+    res["stored_similarity_audit"] = stored_similarity_readout(registry)
     res["elapsed_s"] = round(time.perf_counter() - t0, 1)
 
     out_dir = data_root / "artifacts/alphaagent/reports"
