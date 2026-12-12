@@ -39120,3 +39120,87 @@ scorecard 漏斗同步：`unique_train_evaluated=214`、`unique_train_source=off
 是**两个量共用一个名字**，量出的差会被读成测量噪声。
 **纪律 412**：分母的错法有方向——凡把「被拦住 / 没跑起来」算进分母，率就被系统性抬高；
 发现两个数不一时先问「哪个母体更大、为什么更大」，而不是先怀疑计算 bug。
+
+## §70.295 同一个「每 100k token 产出几个候选」有两个基座，输出基座乐观 10.7~71.8 倍（缺陷 PE，2026-12-13 已修）
+
+**症状**：报表上 `summary.token_factor_yield` 写着「每个 100k token 产出 0.31~2.34 个候选」，
+而同一个 run 的 bench 可判定指标 `cost.cost_per_candidate_k_tokens` 写着「每个候选要
+1,638.9~11,495.9 千 token」。这两个数**互为倒数关系**，却对不上：把后者取倒数再乘 100，
+得到的是 **0.005~0.061**，比前者小一到两个数量级。一个 run 的成本效率不可能同时是
+「每 10 万 token 产 0.31 个候选」和「每个候选要 469 万 token」。
+
+**根因（两处，同一个病）**：
+
+1. **基座不同**（÷ 分母的口径分叉）：`run_metrics.py:834`（修前）
+   `token_factor_yield = round(cand_stored / (output_k / 100.0), 2)` —— 分母是**输出 token**；
+   而 `bench/extended_metrics.py:951`（修前）`tot_k = round(out_k + in_k, 1)`、
+   `cost_per_cand_k = tot_k / cand_stored` —— 分母是**输入 + 输出**。同一个量、两个名字、
+   两个基座，而两个都没有在自己的键名/字段说明里声明基座。
+2. **第三态塌陷**：`extended_metrics.py:949-950`（修前）
+   `out_k = float(bm.get("output_k_tokens") or 0.0)` / `in_k = float(bm.get("input_k_tokens") or 0.0)`。
+   `output_k_tokens` / `input_k_tokens` 是**三态**量（§70.292 起 `usage_missing` ⇒ `None`），
+   `or 0.0` 把「没测到」折成 `0`，于是 `tot_k = 0.0`、`cost_per_candidate_k_tokens = 0.0`
+   —— 成本类指标里**最好的一格**（纪律 403 的又一次实例）。
+   同族第三处：`cost_of_first_pass_k_tokens` 走
+   `sum(tok for t, tok in tokens_by_turn.items() if t <= first_pass_turn)`，而 `tokens_by_turn`
+   只由逐轮 `usage` 事件填充 ⇒ 事件全缺时 `sum(空) = 0`，印出「首个过线候选是免费的」。
+
+**真语料一手读数**（只读 `*.jsonl` 的 `usage_total` 事件与 `run_summary.json` 的
+`candidate_funnel`）：
+
+* 139 个带 `usage_total` 的 run：**输入/输出 token 比** p10 **7.10** / p50 **13.78** /
+  p90 **38.18** / max **93.74** ⇒ 「输出基座」在任何 run 上都不是小幅近似。
+* 12 个 `candidate_stored > 0` 的 run（只有这些才有 yield 读数）：两种基座差
+  **10.7×~71.8×**。逐个复算（run 副本 `testtmp/r53_runs`，`generate_scorecard` 现算）：
+
+  | run | 候选 | 总量基座（修后主键） | 输出基座（修前主键） | `cost_per_candidate_k_tokens` | 倍数 |
+  |---|---|---|---|---|---|
+  | `2601a1d04e3e` | 1 | **0.02** | 0.31 | 4,695.6 | 14.8× |
+  | `cd579834a596` | 2 | **0.01** | 0.61 | 11,495.9 | 61.3× |
+  | `fad2964dbf5f` | 1 | **0.06** | 2.34 | 1,638.9 | 39.0× |
+
+  修后主键与 `cost_per_candidate_k_tokens` 互为倒数（100/4695.6 = 0.0213 → 0.02、
+  100/11495.9 = 0.0087 → 0.01、100/1638.9 = 0.061 → 0.06），两个量第一次互相印证。
+* 第三态塌陷在当前语料上**不可达**（`usage_missing` 的 run 全都 `candidate_stored = 0`），
+  记**潜伏但可达**：只要有一次「token 采集失败 + 进了候选」，成本读数就会印 0.0。
+
+**处置**：
+
+* `alphaagent/factor/mining/run_metrics.py`：新增唯一实现
+  `token_yield_per_100k(cand_stored, token_k, *, digits=TOKEN_YIELD_DIGITS)`（三态：
+  分母缺测/非有限/`<=0` ⇒ `None`；分母测到、候选真为 0 ⇒ `0.0`；`bool` 不是读数），
+  常量 `TOKEN_YIELD_BASIS_TOTAL = "total_in_out"` / `TOKEN_YIELD_BASIS_OUTPUT = "output_only"` /
+  `TOKEN_YIELD_DIGITS = 2`。母体改成 `input_k_tokens + output_k_tokens`（任一缺测即 `None`，
+  不许拿输出侧单独顶上）；主键 `token_factor_yield` = 总量基座，输出基座的历史读数改名
+  `output_token_factor_yield` 留档（跨版本对账用），并新增
+  `token_factor_yield_basis`（键的**定义**，不随这次测没测到而变）+
+  `token_factor_yield_unmeasured`（`candidate_stored_unmeasured` / `tokens_unmeasured` /
+  `tokens_zero` 三种具名理由）。
+* `alphaagent/factor/mining/bench/extended_metrics.py`：成本段改三态
+  （`_out_k`/`_in_k` 任一 `None` ⇒ `tot_k = None` ⇒ 两个 cost 指标 `None`）；
+  `cost_of_first_pass_k_tokens` 只在「首过轮及之前确实有逐轮 token 读数」时出数，
+  否则 `None`（真语料 13,971 条 `usage` 事件里 `input_tokens == 0` 的 **0 条** ⇒
+  有调用必有消耗，量不到就是没测到）。
+* `scripts/benchmark_agent_run.py`：报表那一行改印「候选因子 / 100k Token（输入+输出，
+  与 bench 的 cost_per_candidate_k_tokens 同源）」，尺子直接写在读数旁边。
+
+**回归** `tests/test_token_yield_basis.py`（**17 项**：`token_yield_per_100k` 8 格真值表 /
+scorecard 三种状态 / 主键与 cost 指标互为倒数 / 「测到、真为 0」仍是 `0.0` /
+成本段 token 缺测 ⇒ `None` / 首过轮无逐轮读数 ⇒ `None`、有读数 ⇒ 4.0 /
+两条源码结构锁（`cand_stored / (output_k / 100.0)` 与 `bm.get("output_k_tokens") or 0.0`
+都不许再出现））。`tests/test_summary_rate_mother_population.py` 一条既有用例**改口径**
+并写明倍数（`200.0` → 主键 `100.0` + 输出基座 `200.0`），相关组
+（20 个 bench / run_metrics 测试文件）**345 项全绿**。
+
+**未动**：存量 174 份 `run_summary.json` 与 263 份 `scorecard.json` 不回填（输出基座
+与总量基座都可现算，没有回填必要）；`METRIC_SPECS` 里 `cost_per_candidate_k_tokens` 的
+`det: True` 与阈值；`extended_metrics` 里 `cand_stored = int(bm.get("stored_candidate") or 0)`
+的「计数被 `bool` 覆写」潜伏问题（`agentscope_run.py` 救援路径，本语料 0 次可达，
+仍记下一轮候选）；判定链、门槛、`rescue` 默认值一个没动 ⇒ **§70.53 四窗基线不用重跑**。
+
+**纪律 413**：两个互为倒数的量必须能互相印证——报「每个单位 token 产几个」与「每个产
+几个 token 花多少」，拿一个的倒数去乘 100 必须落在另一个的舍入位上；对不上就是基座或
+母体不同，不是舍入。
+**纪律 414**：派生率的分母如果是三态量，`or 0.0` 一定要换成第三态——成本、耗时、开销
+这类「越小越好」的指标上，把缺测折成 `0` 等于把最差的采集故障印成最好的成绩。
+

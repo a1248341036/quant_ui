@@ -251,14 +251,42 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **335 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **336 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.9k 行，§1–§70.293）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（39.2k 行，§1–§70.295）。
   **读之前先看索引**，别从第一行读。
+- **同一个「每 100k token 产出几个候选」有两个基座：输出基座乐观 10.7~71.8 倍（§70.295，缺陷 PE，2026-12-13 已修）**：
+  `summary.token_factor_yield` 的分母是**输出 token**（`cand_stored / (output_k / 100.0)`），
+  bench 可判定指标 `cost.cost_per_candidate_k_tokens` 的分母是**输入 + 输出**
+  ⇒ 同一个 run 的两个数**不互为倒数**。真语料 139 个带 `usage_total` 的 run：输入/输出比
+  p10 **7.10** / p50 **13.78** / p90 **38.18** / max **93.74**；12 个 `candidate_stored > 0`
+  的 run 上两种基座差 **10.7×~71.8×**（`2601a1d04e3e` 0.02 vs 0.31、`cd579834a596` 0.01 vs 0.61、
+  `fad2964dbf5f` 0.06 vs 2.34），而 `cost_per_candidate_k_tokens` 分别是 4,695.6 / 11,495.9 /
+  1,638.9 千 token ⇒ **成本效率一直被读好了 1~2 个数量级**。第二病（同族）：bench 成本段
+  `float(bm.get("output_k_tokens") or 0.0)` + `float(bm.get("input_k_tokens") or 0.0)` 把
+  「token 没测到」折成 `0` ⇒ `cost_per_candidate_k_tokens = 0.0`（成本指标里最好的一格，
+  纪律 403 第三实例）；`cost_of_first_pass_k_tokens` 用 `sum(空) = 0` 印出「首个过线候选
+  免费」。**处置**：唯一实现 `run_metrics.token_yield_per_100k(cand, token_k)`（三态：分母
+  缺测/非有限/`<=0` ⇒ `None`；候选真为 0 ⇒ `0.0`；`bool` 不是读数）+ 常量
+  `TOKEN_YIELD_BASIS_TOTAL`/`TOKEN_YIELD_BASIS_OUTPUT`/`TOKEN_YIELD_DIGITS`；主键改总量基座，
+  输出基座留档 `output_token_factor_yield`，并落 `token_factor_yield_basis` +
+  `token_factor_yield_unmeasured`（`candidate_stored_unmeasured`/`tokens_unmeasured`/`tokens_zero`）；
+  bench 成本段改三态（任一 token 侧 `None` ⇒ 两个 cost 指标 `None`），首过轮成本只在
+  「首过轮及之前确有逐轮 `usage` 读数」时出数（13,971 条 `usage` 事件里 `input_tokens == 0`
+  的 **0 条**）；`benchmark_agent_run.py` 把「输入+输出、与 bench 同源」印在读数的同一行。
+  **修后同语料**：主键 **0.02 / 0.01 / 0.06** 与 `cost_per_candidate_k_tokens` 互为倒数
+  （100/4695.6=0.0213、100/11495.9=0.0087、100/1638.9=0.061），两个量第一次互相印证。
+  回归 `tests/test_token_yield_basis.py`（17 项，含两条源码结构锁），
+  相关组（20 个 bench / run_metrics 测试文件）**345 项全绿**；一条既有用例按新口径改并写明倍数。
+  **未动**：存量 174 份 `run_summary.json` / 263 份 `scorecard.json` 不回填（两基座都可现算）、
+  `METRIC_SPECS` 的 `det: True` 与阈值、`cand_stored` 的 `bool` 覆写潜伏问题；判定链与门槛
+  一个没动 ⇒ §70.53 四窗基线不用重跑。**纪律 413**：两个互为倒数的量必须能互相印证——拿一个的
+  倒数去乘 100 必须落在另一个的舍入位上；**纪律 414**：派生率的分母是三态量时 `or 0.0` 必须换
+  成第三态（成本/耗时/开销这类「越小越好」的指标上，缺测折成 0 等于把采集故障印成最好的成绩）。
 - **「训练过线未提交」审计清单 3,876 条全是 null：读得出个数、读不出是谁（§70.293，缺陷 PC，2026-12-13 已修）**：
   `run_summary.json` 的 `unsubmitted_promising` 单条取的是 `r.get("arguments_raw")`，而 `tool_call_rows`
   上**没有这个键**（行上叫 `expression`，值来自解析后的 `multi_line_expr`）⇒ 174 份 run_summary 里
