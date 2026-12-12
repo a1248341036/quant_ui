@@ -630,9 +630,15 @@ class FactorSubmitService:
 
         原 submit() 中两处相同的 FileNotFoundError→init_library 块收敛于此，
         避免 LLM 对未初始化 production 目录反复碰壁。
+
+        走 `FactorZoo.open_cached`（按 manifest/rows.parquet/factors.parquet 的文件戳复用）：
+        大库索引 `index/rows.parquet` 实测 77MB / 14.3M 行，单次解析 2~4s、常驻 ~1GB RSS，
+        而本方法**每次 submit 都被调用**；12 路并发跑同一批 submit 时 ≈ 12GB 纯重复解析。
+        缓存命中的语义与 `open` 相同（入库后 factors.parquet 变动即失效重开），
+        所以「刚入库的因子看不到」不会发生。
         """
         try:
-            return FactorZoo.open(self.factorlib_path)
+            return FactorZoo.open_cached(self.factorlib_path)
         except FileNotFoundError:
             # 因子库未初始化（首次使用新 research_mode 的 production 目录）。
             # 用会话域 panel 自动初始化，避免 LLM 反复碰壁。
@@ -656,7 +662,7 @@ class FactorSubmitService:
                 n_sample_rows=200_000,
                 max_factors=2048,
             )
-            return FactorZoo.open(self.factorlib_path)
+            return FactorZoo.open_cached(self.factorlib_path)
 
     @property
     def candidate_factorlib_path(self) -> Path:

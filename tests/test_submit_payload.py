@@ -70,8 +70,11 @@ def submit_service(tmp_path: Path, monkeypatch) -> FactorSubmitService:
             ),
         ))
 
+    # submit 链路走 FactorZoo.open_cached（按文件戳复用实例，见 tests/test_zoo_open_cache.py），
+    # 假库两个入口都要给，测试不关心缓存语义、只要拿到同一个 FakeZoo。
     monkeypatch.setattr(submit_module, "FactorZoo", SimpleNamespace(
-        open=lambda root: FakeZoo()))
+        open=lambda root: FakeZoo(),
+        open_cached=lambda root, **kw: FakeZoo()))
     monkeypatch.setattr(submit_module, "SimilarityMatrix", lambda *a, **k: SimpleNamespace(
         cross_sectional_neighbor_report=lambda *aa, **kk: None))
     monkeypatch.setattr(

@@ -25,6 +25,36 @@ from alphaagent.factor.zoo.types import (
 # 多个 FactorZoo 实例打开（`delivery/submit.py` 每轮 submit 都重开一次）。
 _APPEND_LOCK = threading.RLock()
 
+# `FactorZoo.open` 会整份读 `index/rows.parquet`（大库实测 77MB / 14.3M 行，
+# 解析 2~4s、常驻 ~1GB RSS）与 `factors.parquet`。挖掘链路里**每次 submit**
+# 都要打开一次同一份库，12 并发 ≈ 12GB ⇒ 必须复用。
+#
+# 复用必须带失效判据：库会被别的进程/实例写入（submit 自己就在写），
+# 光凭路径缓存会把「刚入库的因子」判成不存在，也让 catalog 的
+# `factor_id 已存在` 校验失效。这里用三个文件的 (mtime_ns, size) 当戳：
+# manifest（建库/扩容）、rows.parquet（索引重建）、factors.parquet（入库）。
+# `sample_summary_meta` 不参与——它每次入库都变，而列号映射由 catalog 决定。
+_ZOO_OPEN_LOCK = threading.RLock()
+_ZOO_OPEN_CACHE: dict[tuple[str, bool], tuple[tuple[int, int, int, int, int, int], "FactorZoo"]] = {}
+_ZOO_OPEN_CACHE_MAX = 4
+
+
+def _file_stamp(path: Path) -> tuple[int, int]:
+    """(mtime_ns, size)；文件不存在给 (-1, -1)（不等于任何真实戳）。"""
+    try:
+        st = path.stat()
+    except OSError:
+        return (-1, -1)
+    return (int(st.st_mtime_ns), int(st.st_size))
+
+
+def _library_stamp(paths: FactorLibraryPaths) -> tuple[int, int, int, int, int, int]:
+    return (
+        *_file_stamp(paths.manifest),
+        *_file_stamp(paths.rows_parquet),
+        *_file_stamp(paths.factors_parquet),
+    )
+
 
 def _load_manifest(path: Path) -> LibraryManifest:
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -108,6 +138,30 @@ class FactorZoo:
         except Exception:  # noqa: BLE001  检测失败不阻断打开
             pass
         return cls(paths, manifest, index, catalog)
+
+    @classmethod
+    def open_cached(cls, root: Path, *, verify_hash: bool = True) -> FactorZoo:
+        """按文件戳复用的 `open`：同一份未变动的库只解析一次。
+
+        语义与 `open` 完全一致（含 FileNotFoundError），差别只在命中缓存时不重新
+        读 `rows.parquet` / `factors.parquet`。三个文件任一变动（manifest 建库/扩容、
+        rows.parquet 重建索引、factors.parquet 入库）即视为新库重新打开 ⇒
+        「刚入库的因子看不到」与 `factor_id 已存在` 校验失效这两个坑都不会出现。
+        """
+        paths = FactorLibraryPaths(root=Path(root).expanduser().resolve())
+        if not paths.manifest.is_file():
+            raise FileNotFoundError(f"因子库未初始化: {paths.manifest}")
+        key = (str(paths.root), bool(verify_hash))
+        stamp = _library_stamp(paths)
+        with _ZOO_OPEN_LOCK:
+            hit = _ZOO_OPEN_CACHE.get(key)
+            if hit is not None and hit[0] == stamp:
+                return hit[1]
+            zoo = cls.open(paths.root, verify_hash=verify_hash)
+            if len(_ZOO_OPEN_CACHE) >= _ZOO_OPEN_CACHE_MAX:
+                _ZOO_OPEN_CACHE.pop(next(iter(_ZOO_OPEN_CACHE)))
+            _ZOO_OPEN_CACHE[key] = (stamp, zoo)
+            return zoo
 
     def _ensure_sample_summary_files(self) -> None:
         memmap_path = self.paths.resolve_sample_summary_memmap()
@@ -196,15 +250,18 @@ class FactorZoo:
             meta["n_factors"] = len(col_map)
             self._save_sample_summary_meta(meta)
 
-        self.catalog.append(
-            factor_id=factor_id,
-            name=name,
-            expr=expr,
-            col_idx=col_idx,
-            status=status,
-            finite_count=_finite_count(values),
-            extra=extra,
-        )
+            # catalog.append 是「内存 concat + 整份 parquet 重写」，同样必须串行：
+            # 并发时后写者用旧内存快照覆盖文件 ⇒ 丢行（且与上面分配列号必须是同一次
+            # 临界区，否则列号与 catalog 行可以来自两次不同快照）。
+            self.catalog.append(
+                factor_id=factor_id,
+                name=name,
+                expr=expr,
+                col_idx=col_idx,
+                status=status,
+                finite_count=_finite_count(values),
+                extra=extra,
+            )
         return col_idx
 
     def overwrite_factor(
