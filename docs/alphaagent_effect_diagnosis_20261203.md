@@ -37713,3 +37713,141 @@ docstring 与 class 注释都写着「val 窗口无数据时跳过本阶段」�
 **纪律 383**：**`>=` 型门槛的缺测默认值必须让缺测可见。** 修前它是「借一个合法读数
 （`0.0`）搭便车」，修后是「`None` + 具名理由 + 分母」。判据不是「代码里有 `is None`」，
 而是「喂进一个空参照集，能拿到那份带理由的报告」——本轮的 31 项里至少四条就是喂这个输入。
+
+## §70.283 门读的是 train 窗覆盖率、档案里存的是混合窗：11/152 条候选的存档值低于它自己过的那道门（缺陷 OS，2026-12-13 已修）
+
+### 一、量级
+
+交付门的覆盖率判定与档案里那一格**不是同一个窗口上的读数**，而且这件事在记录里完全看不出来。
+
+- **门读 train 窗**：`submit.py` 先 `stage_one_policy = IngestPolicy.from_context(ctx, …)`，再
+  `metrics_train = _ingest_metrics_cached(dataclasses.replace(stage_one_policy, val_end=ctx.train_end))`
+  ⇒ `StageOneStats` 拿到的 `coverage` 覆盖的是 `train_start ~ train_end`。
+- **档案存混合窗**：同函数后面 `metrics = _ingest_metrics_cached(stage_one_policy)`（注释写着
+  「与历史 registry 口径一致」）⇒ 存下去的 `coverage` 覆盖 `train_start ~ val_end`。语料佐证：
+  152/152 条 `metrics.eval_start = 2020-01-01`、`eval_end = 2024-12-31`。
+- **比值型指标早就有分解，覆盖率没有**：`train_ic` / `train_icir` / `train_rank_ic` 以及
+  `val_*` / `test_*` 在 152/152 条里都在，**`train_coverage` 存在 0/152**。
+- **后果可读数**：**11/152（7.2%）条候选的存档覆盖率低于它自己过的那道 0.85**：
+
+| 因子 | 存档 coverage |
+|---|---|
+| `m_unlock_v20_ret5` | 0.4525 |
+| `m_dvttm_v20_ret5` | 0.6658 |
+| `m_wschg20_v20_ret5` | 0.7185 |
+| `m_expeps_v20_ret5` | 0.4845 |
+| `m_unlockdays_v20_ret5` | 0.7674 |
+| `m_ssdays_v20_ret5` | 0.8031 |
+| `m_expdays_v20_ret5` | 0.4851 |
+| `m_btdays_v20_ret5` | 0.5906 |
+| `m_dtdays_v20_ret5` | 0.7019 |
+| `m_regdays_v20_ret5` | 0.2983 |
+| `m_t30r10_divdays` | 0.2618 |
+
+  这 11 条 `source` 全是 `submit_stage_one`、状态只有 `pending_recheck` / `stage_two_failed`，
+  所以「它们在盘上」这件事没被动摇；动摇的是**可审计性**：任何一个后来的人打开 registry，
+  看到的是 11 条「覆盖率明显不够、却写着过门」的记录，而**放它们过去的那一个数不在盘上的任何地方**。
+  三条取证同时成立：**0/152 条带 `resid_ic`**（增量轨救援的痕迹一条都没落）；
+  **0/11 条有 `submit.stage_one_stats` 日志行**（533 个 `.log` 文件里 0 命中）⇒ 连日志都取不回来。
+
+第二病是**证据在两层被吞掉**，与上面同源：
+
+- `submit.py` 只取 `self.checker.stage_one_stats(...).fail_reasons`，`StageResult.extra` 整段丢弃；
+- `DeliveryChecker.stage_one_stats` 自己也只 `reasons.extend(stage.run(...).fail_reasons)`，
+  子阶段的 `extra` 从不外传；`StageOneStats.run` 通过时的返回更是**根本没有** `extra`
+  （`return StageResult(passed=True)`）。
+
+⇒ 「raw 门本来就过」与「raw 门没过、靠增量轨捞回来」在档案里、在日志里、在返回值里**同形**。
+
+第三病在**重筛脚本**上：`rescreen_candidate_pool.py::_evidence` 用 `train_ic` / `train_icir`
+（train 窗）+ `coverage`（混合窗）拼一个证据字典，一个 dict 里两种窗口；而它开头写着
+「判定直接复用 `DeliveryChecker`（提交路径同一套代码 = 零口径漂移）」——这句话是假的。
+
+**键名普查（顺带定案一个悬了两轮的问题）**：152 条 `metrics` 里 `coverage` 152/152、
+`factor_coverage` **0/152**。两个名字各有产出方，`coverage` 出自 `metrics/ic.py` 的
+`_cs_ic_summary`（`"coverage": coverage(values)`），`factor_coverage` 出自
+`evaluation/plugins.py` 的 `cross_sectional_core`；`evaluate_on_panel` 与
+`compute_ingest_metrics` 都不改名 ⇒ 纪律 380（键名去问产出方）在本仓的第二个实例。
+
+**顺带否证（别重做）**：把门换到混合窗、或把存档换到 train 窗，都不会改变任何 IC/ICIR 准入
+——「headline `|ic| ≥ 0.020` 但 `train |ic| < 0.020`」是 **0 行**，「`|icir| ≥ 0.28` 但
+`train |icir| < 0.28`」也是 **0 行**；窗口差只翻覆盖率这一格。另一条相关读数只记录不背书：
+低覆盖那组 `|IC|` 均值 0.06182 vs 其余 0.04587，**Spearman(coverage, |IC|) = −0.3596，p=1e-05**
+⇒ 候选池富集了「高 IC / 低覆盖」的因子，这既可能是机会也可能是缺失值结构造成的，本轮不动它。
+
+### 二、处置
+
+1. `delivery_checker.py` 新增 `COVERAGE_KEYS = ("coverage", "factor_coverage")` 与
+   **唯一读数实现** `coverage_of(metrics) -> (value, key)`：按序找**第一个在场**的键，`_finite_float`
+   归位，**不用 `or` 回落**，并把实际读到的键名一起返回。键名在场但值不可用（`None` / `NaN` /
+   `inf` / `bool` / 不可解析）⇒ `(None, key)`，即「没测到」但键名如实。
+2. `StageOneStats.run` 换成 `coverage_of`，并新增 `gate_numbers`
+   （`ic` / `icir` / `coverage` / `coverage_key` / `min_abs_ic` / `min_icir` / `min_coverage`），
+   **通过态与失败态都带**；增量轨救援路径在此基础上再合 `increment_track` / `raw_gate_failed` /
+   `raw_ic` / `resid_ic` / `increment`。
+3. `DeliveryChecker.stage_one_stats` 用 `setdefault` 合并各子阶段的 `extra`（先写者优先），
+   末态 `StageResult` 一并返回。
+4. `submit.py` 四处：绑定 `stage_one_result` / `stage_one_extra`；`submit.stage_one_stats` 日志加
+   `coverage_key` / `increment_track` / `raw_gate_failed`；存档新增 `train_coverage` /
+   `val_coverage` / `train_coverage_key` / `val_coverage_key` / `coverage_key` / `metrics_window`
+   （含 `gate_window` 与两个 `caliber` 标记）/ `stage_one_precheck`；
+   `delivery_check["stage_one"]["extra"]` 在**两个出口**（预检失败 / 正常）都写。
+5. `scripts/rescreen_candidate_pool.py` 新增 `_coverage_evidence()`：先读 `train_coverage`，
+   读不到才回落 `coverage`/`factor_coverage` 并标 `blended_legacy`；结果行与普查行把
+   `cov=值(键:口径)` 印出来；删掉文档里那句假的「零口径漂移」。
+6. **裁决零变化**：本语料 `coverage` 键 152/152 在场，`_coverage_evidence` 读到的值与修前的
+   `.get("coverage", …)` 逐位相同 ⇒ dry-run 的「不通过 43 条」与修前一致。两处**有意分歧**已写进
+   测试并注明：`{"coverage": 0.0, "factor_coverage": 0.95}` 修前按 0.95 放行、修后按 0.0 拒；
+   `{"coverage": None, "factor_coverage": 0.95}` 修前按 0.95 放行、修后按「没测到」拒
+   （纪律 342 / 368 / 377）。两条在本语料都不可达（`coverage` 非有限值 0/152、显式 `None` 0/152），
+   但它们**在测试语料里可达**（`test_alphaagent_smoke` 的 `_m()` 就是只有 `coverage` 的形状），
+   所以必须钉死。
+
+### 三、验证
+
+- 新增 `tests/test_coverage_caliber.py`（**30 项**）：`coverage_of` 真值表 15 格（缺键 / 单键 /
+  双键 / 测到 0 / 显式 `None` / `NaN` / `inf` / `bool` / 不可解析 / 数值字符串 / 非 dict）、
+  键名顺序锁、`0.0` 与 `None` 不许借第二键、`factor_coverage`-only 照旧放行、
+  `<= 0.85` 边界逐位不变、两态 `extra` 齐全、增量轨救援可见、`setdefault` 先写者优先、
+  `submit.py` 两条源码结构锁（`train_coverage` / `metrics_window` / `stage_one_precheck` 在位，
+  且 `"extra": stage_one_extra` 出现**恰好 2 次**）、`rescreen` 六格口径、
+  真语料不变式（每条记录的覆盖率口径必须可判定，且只可能是那两种）。
+- 相关回归组 **314 项**（`test_corr_three_state` / `test_delivery_blind_test_days` /
+  `test_delivery_val_retention_days` / `test_alphaagent_smoke` / `test_decile_collapse_guard` /
+  `test_bench` / `test_cold_track` / `test_stage_two_dual_ruler` / `test_engine_gate_delivery_entry` /
+  `test_submit_payload` / `test_funnel_headline_source` / `test_dispatch_blind_isolation`）全绿；
+  另按关键字 `delivery or submit or rescreen or stage_one or coverage` 扫全 `tests/`，**498 项**全绿。
+  `tests/test_stage_two_dual_ruler.py` 的 `extra == {}` 那一行未改继续绿（它量的是 stage_two）。
+- `rescreen_candidate_pool.py` dry-run 实测（只读 JSON）：`候选 152 条 | promoted 跳过 2 条 |
+  当前门槛不通过 43 条 | 存活 107 条` + **`覆盖率口径: blended_legacy=150`**；
+  明细行形如 `cov=0.9254…(coverage:blended_legacy)`。
+- **不作数的部分**：没重跑任何因子，存量 152 条 `train_coverage` **不回填**（train 窗覆盖率
+  不可反推，只能重跑），因此 §70.53 的四窗基线不用重跑。
+
+### 四、顺带否证与未动
+
+- 键名起源定案（见一、末段）：`coverage` = 入库链路、`factor_coverage` = 评估引擎，两条链路
+  各产一个名字，且在 `_dispatch.py` / `diagnostics` / `memory/schema.py` / `agentscope_run.py` /
+  `factor_reviewer.py` 里**偏好顺序还相反**（多数地方先读 `factor_coverage`）。本轮只统一了
+  **判定那条链**，读侧的分歧仍是待办。
+- 门槛方向与数值不动：`cov_v <= min_coverage` 仍是 `<=`（`ic`/`icir` 是 `<`），`min_coverage=0.85`
+  不动，`to_prompt_text()` 渲染的 `Coverage > 0.85` 与它一致；测度为零，只记录。
+- `_finite_float` 接受数值字符串（`"0.3"` → `0.3`）是历史兼容行为，保留。
+- 未动：`factor_reviewer.py` 的 `1e-9` 保留比守卫与 `factor_coverage`-only 读法、
+  `REPLACEMENT_CORR_TRIGGER` 与阶段二阈值、`StageTwoStats` 的 `max_abs_corr` 缺键当 0、
+  存量日志与 registry 回填、任何因子重跑。
+
+### 五、纪律
+
+**纪律 384**：**门比过的那个数，必须就是档案里存的那个数**（同一窗口、同一口径、同一个键）。
+「11/152 条记录的存档值低于它自己的门」之所以是缺陷而不是「另一把尺子」，就在于**没有任何
+一条记录能自证这件事**——所以三件事必须同源落地：判定窗口、门槛数值、读数键名。
+**纪律 385**：**比值的分母与比值的分子要一起出门（379），而比值的「窗口」也要一起出门。**
+`train_ic` / `train_icir` 早就有窗口前缀，`coverage` 没有，于是唯一漏掉的那一个恰好是门读的那个。
+凡能按判定窗口单独取出来的量，存档里都必须能单独取出来；`metrics_window` 这种「窗口主语」字段
+要比数本身更先落盘。
+**纪律 386**：**只取 `.fail_reasons` 的调用点会把「通过时的证据」整段丢掉。**
+判据不是「返回值里有没有 `extra`」，而是「同一条记录里能不能分辨『本来就过』与『被救援放行』」；
+两层（阶段自身 / 聚合层）各丢一次，修的时候就要两层都补，并且用 `setdefault` 而不是 `update`
+——先写者才是那个阶段自己的读数。
+

@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **323 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **324 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.7k 行，§1–§70.282）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.9k 行，§1–§70.283）。
   **读之前先看索引**，别从第一行读。
 - **交付门的「val 保留比」读错了量纲：空窗第三态写了却从不可达（§70.280，缺陷 OP，2026-12-12 已修）**：
   `StageOneValRetention.run` 开头 `val_metrics.get("n_days") or val_metrics.get("n_instruments")` 用 `or`
@@ -329,6 +329,55 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `StageOneStats` 的 `or` 双键回落（同量纲同结论）、`factor_reviewer.py` 的第三份 `1e-9` 守卫、
   存量 661 条裁决（662 行日志）与 152 条 registry 不回填（`n_days` 不可反推）、盲测段没重跑任何因子
   ⇒ §70.53 四窗基线不用重跑。
+- **门读的是 train 窗覆盖率、档案里存的是混合窗：11/152 条候选的存档值低于它自己过的那道门（§70.283，缺陷 OS，2026-12-13 已修）**：
+  交付门的覆盖率与档案里那一格**不是同一个窗口上的读数**：门走
+  `_ingest_metrics_cached(dataclasses.replace(stage_one_policy, val_end=ctx.train_end))`（**train 窗**），
+  存档走 `_ingest_metrics_cached(stage_one_policy)`（`train_start~val_end`，152/152 条
+  `eval_start=2020-01-01` / `eval_end=2024-12-31`）。比值型指标早就有窗口分解
+  （`train_ic`/`train_icir`/`val_*`/`test_*` 152/152 齐），**`train_coverage` 存在 0/152** ⇒
+  **11/152（7.2%）条候选的存档覆盖率低于它自己过的 0.85**（`m_regdays_v20_ret5` 0.2983、
+  `m_t30r10_divdays` 0.2618、`m_unlock_v20_ret5` 0.4525、`m_expeps_v20_ret5` 0.4845、
+  `m_expdays_v20_ret5` 0.4851、`m_btdays_v20_ret5` 0.5906、`m_dvttm_v20_ret5` 0.6658、
+  `m_dtdays_v20_ret5` 0.7019、`m_wschg20_v20_ret5` 0.7185、`m_unlockdays_v20_ret5` 0.7674、
+  `m_ssdays_v20_ret5` 0.8031），而**放它们过去的那一个数不在盘上任何地方**：
+  **0/152 带 `resid_ic`**、**0/11 有 `submit.stage_one_stats` 日志行**（533 个 `.log` 0 命中）。
+  第二病是证据在两层被吞：`submit.py` 只取 `.fail_reasons`、`DeliveryChecker.stage_one_stats`
+  只 `extend` 子阶段 `fail_reasons`，`StageOneStats.run` 通过态**根本没有 `extra`** ⇒
+  「本来就过」与「增量轨救援放行」在档案/日志/返回值里同形。第三病 `rescreen_candidate_pool.py`
+  的 `_evidence` 用 `train_ic`/`train_icir`（train 窗）+ `coverage`（混合窗）拼一个 dict，
+  而 docstring 写着「零口径漂移」——假的。**键名普查顺带定案**：152 条 `coverage` 152/152、
+  `factor_coverage` **0/152**（前者出 `metrics/ic.py::_cs_ic_summary`，后者出
+  `evaluation/plugins.py::cross_sectional_core`，两条链路各产一个名字 = 纪律 380 第二实例）。
+  **顺带否证**：窗差**只翻覆盖率**——「headline `|ic|≥0.020` 但 train `|ic|<0.020`」= 0 行、
+  「`|icir|≥0.28` 但 train `|icir|<0.28`」= 0 行。**处置**：`delivery_checker.py` 新增
+  `COVERAGE_KEYS` + 唯一读数实现 `coverage_of(metrics) -> (value, key)`（按序找第一个**在场**
+  的键、`_finite_float` 归位、**不用 `or` 回落**、键名与读数一起返回）；`StageOneStats.run`
+  两态都下发 `gate_numbers`（`ic`/`icir`/`coverage`/`coverage_key`/三个门槛），救援路径再合
+  `increment_track`/`raw_gate_failed`/`raw_ic`/`resid_ic`/`increment`；`stage_one_stats` 用
+  `setdefault` 合并子阶段 `extra`（先写者优先）；`submit.py` 存档新增 `train_coverage`/
+  `val_coverage`/`*_coverage_key`/`coverage_key`/`metrics_window`（含 `gate_window` 两个
+  `caliber`）/`stage_one_precheck`，`delivery_check["stage_one"]["extra"]` **两个出口**都写；
+  `rescreen_candidate_pool.py` 新增 `_coverage_evidence()`（先 `train_coverage`，读不到才回落
+  并标 `blended_legacy`），普查行印 `覆盖率口径: blended_legacy=150`、明细行印
+  `cov=值(键:口径)`。**裁决零变化**（语料 `coverage` 152/152 在场 ⇒ 读到的值逐位相同，
+  dry-run「不通过 43 条」与修前一致）；两处**有意分歧**写进测试：`{"coverage":0.0,
+  "factor_coverage":0.95}` 修前按 0.95 放行→修后拒，`{"coverage":None, ...}` 同理（纪律
+  342/368/377），语料不可达但测试语料可达（`test_alphaagent_smoke` 的 `_m()` 就是单键形状）。
+  回归 `tests/test_coverage_caliber.py`（**30 项**：`coverage_of` 15 格真值表 / 键名顺序锁 /
+  测到 0 与显式 None 不许借第二键 / `factor_coverage`-only 照旧放行 / `<=0.85` 边界逐位不变 /
+  两态 `extra` / 救援可见 / `setdefault` 先写者优先 / `submit.py` 两条结构锁
+  （`"extra": stage_one_extra` 恰好 2 次）/ rescreen 六格口径 / 真语料不变式「口径必须可判定」），
+  相关组 **314 项** + 关键字扫全 `tests/` **498 项**全绿；复现 `testtmp/_probe_os_cov.py`、
+  `_probe_os_prod.py`、`_probe_os_logs.py`、`_probe_os_ic.py`、`_probe_os_window.py`（只读
+  JSON/`.log`，不加载面板）。**纪律 384**：门比过的那个数必须就是档案里存的那个数
+  （同窗口/同口径/同一个键）；**纪律 385**：比值的分子分母要同源（379），**比值的窗口也要
+  同源**——`metrics_window` 这类「窗口主语」要比数本身更先落盘；**纪律 386**：只取
+  `.fail_reasons` 的调用点会把「通过时的证据」整段丢掉，判据是「同一条记录里能不能分辨
+  『本来就过』与『被救援放行』」。**未动**：`coverage` vs `factor_coverage` 的偏好分歧
+  （`_dispatch.py`/`diagnostics`/`memory/schema.py`/`agentscope_run.py`/`factor_reviewer.py`
+  各读各的、多数还偏好 `factor_coverage`）、`min_coverage=0.85` 与 `<=`/`<` 边界、
+  `factor_reviewer.py` 的 `1e-9` 守卫、存量 152 条不回填（train 窗覆盖率不可反推）、没重跑任何
+  因子 ⇒ §70.53 四窗基线不用重跑。
 - **冗余门的操作数是「没有可比对象」的哨兵：15/152 条候选凭一个 0.0 过门（§70.282，缺陷 OR，2026-12-12 已修）**：
   `max_abs_corr` 是两阶段交付里唯一判断「这个因子别人做过没有」的读数（候选门 0.50 / 正式门 0.40，
   两道都是「`>= 阈值` 才拒」），修前它有三条坍缩路径全把「一个可比对象都没有」写成数值零：
