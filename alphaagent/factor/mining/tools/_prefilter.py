@@ -135,6 +135,23 @@ _AUX_KEY_ALIASES = {
 _STRIP_OPS = _NORMALIZE_OPS | _SMOOTHING_OPS | {"NEG", "ABS"}
 
 
+def _resolve_var_chain(node, var_table, seen: set[str]):
+    """回溯中间变量到赋值表达式的 AST，``seen`` 由**整条回溯链共享**。
+
+    环保护必须跨"剥外层 + 回溯变量"两个阶段：``rot = EMA(rot, 15)`` 这类自引用
+    赋值（全库 193/68,584 = 0.281%）会让外层 while 每轮都拿到同一个
+    ``EMA(rot, 15)`` 无限循环。历史缺陷 EF（``dsl/core/ast.py``）同型已修，
+    本文件的副本漏掉了——一旦命中，``evaluate``/``submit`` 前预过滤会永久挂死
+    工具线程，12 路并发全挂表现为 run 假死。
+    """
+    while node is not None and node.type == "var" and node.value in var_table:
+        if node.value in seen:
+            return None  # 环：自引用定义没有有限信号根，按"无指纹"处理
+        seen.add(node.value)
+        node = parse_ast(var_table[node.value])
+    return node
+
+
 def _ast_signal_fingerprint(expr: str) -> str:
     """基于 AST 的信号根指纹（归一化结构字符串）。
 
@@ -170,21 +187,13 @@ def _ast_signal_fingerprint(expr: str) -> str:
         return ""
     var_table = _parse_var_table(expr) if "\n" in expr else {}
 
-    def _resolve_var(node):
-        """回溯中间变量到赋值表达式的 AST。"""
-        seen: set[str] = set()
-        while node is not None and node.type == "var" and node.value in var_table:
-            if node.value in seen:
-                return None
-            seen.add(node.value)
-            node = parse_ast(var_table[node.value])
-        return node
+    seen_vars: set[str] = set()
 
     # 剥外层归一化/平滑/基础运算（NEG/ABS），找信号根子树
     signal_node = ast
     while signal_node is not None and signal_node.is_call() and signal_node.op.upper() in _STRIP_OPS:
         signal_node = signal_node.args[0] if signal_node.args else None
-        signal_node = _resolve_var(signal_node)
+        signal_node = _resolve_var_chain(signal_node, var_table, seen_vars)
     if signal_node is None:
         return ""
 
@@ -268,14 +277,7 @@ def _outer_transform_signature(expr: str) -> str:
         return ""
     var_table = _parse_var_table(expr) if "\n" in expr else {}
 
-    def _resolve_var(node):
-        seen: set[str] = set()
-        while node is not None and node.type == "var" and node.value in var_table:
-            if node.value in seen:
-                return None
-            seen.add(node.value)
-            node = parse_ast(var_table[node.value])
-        return node
+    seen_vars: set[str] = set()
 
     parts: list[str] = []
     node = ast
@@ -288,7 +290,7 @@ def _outer_transform_signature(expr: str) -> str:
         else:
             parts.append(op)
         node = node.args[0] if node.args else None
-        node = _resolve_var(node)
+        node = _resolve_var_chain(node, var_table, seen_vars)
     return "|".join(parts)
 
 
