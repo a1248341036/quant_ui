@@ -39569,3 +39569,94 @@ metrics_panel / token_yield / unsubmitted / rescue）**750 项全绿**（2 skip�
 config_no_drift）**333 项全绿**（3 skip）。
 复现 `testtmp/_r56_probe_readside.py`（174 份语料的状态/判决归属）、
 `testtmp/_r56_probe_e2e.py`（副本上重算 scorecard）、`testtmp/_r56_probe_bench.py`（四路文案）。
+
+## §70.299 存量相似度体检把结论写死在代码里：「存量 similarity 恒 0、该判据已失效」在 137/152 条测到正相关的库里印了三份（缺陷 PI，2026-12-13 已修）
+
+`scripts/orthogonality_parity_audit.py` 回答的是「三套正交口径对不对得上、隔离收窄翻了多少存量结论」，
+它顺手还要回答一个更基础的问题：**registry 里存着的 `similarity.max_abs_corr` 到底可信吗**。
+这一段叫 `stored_similarity_audit`，落进 `artifacts/alphaagent/reports/orthogonality_parity_<ts>.json`。
+把它拿去对真语料和盘上既有报告，三处病同时在：
+
+**病 1（结论是硬编码字符串）：note 与读数无关。** 原文
+
+```python
+"note": "候选入库时正式库为空 -> 存量 similarity 恒 0，不能作为重筛判决依据；"
+        "rescreen 用它做 corr 判定 = 该判据对存量失效",
+```
+
+是一句**写死的断言**，不读任何计数。盘上现存的 **3 份**报告
+（`orthogonality_parity_20260925_122945.json` n=3、`_124205.json` n=35、`_125355.json` n=35）
+**`all_zero` 全是 `False`**，三份都照样带着这句话 —— 同一份文件里「不是全零」和「恒 0」并排。
+今天的候选库更直接：`candidate_main` **152 条**记录里 **137 条测到正相关**
+（min **0.0136** / 中位 **0.3573** / max **0.4985**），note 仍然说「恒 0 / 该判据对存量失效」。
+如果有人按这句话放弃用 registry 的 corr 做重筛判据，他放弃掉的是一条**在 90% 记录上活着**的判据。
+
+**病 2（布尔量把「没测到」折成 0）：`all_zero` 的读法是把缺测当零。** 原文
+
+```python
+"all_zero": all((s["stored_max_abs_corr"] or 0) == 0 for s in stored),
+```
+
+`(v or 0) == 0` 对 `None`（键在、值空）、缺键（`or {}` 兜出来的空 dict）、`False` **一律为真** ⇒
+「一条都没测到」与「全部测到、而且都是 0」输出同一个 `True`；空库更直接 `all([]) == True`，
+于是一个**刚建的空 registry** 会得到「存量 similarity 恒 0」这个结论。今天 152 条里缺测 **0 条**
+（潜伏），但只要写侧哪天写一个 `max_abs_corr: null` 或整个 `similarity` 缺席，这条就活了 ——
+而且它活的方向是「错误的结论 + 一句错得一模一样的 note」，读的人没有任何线索。
+
+**病 3（没有分母）：读不出「几成存量可作判决依据」。** 段里只有 `n` 与 `bases`，没有
+「测到几条 / 没测到几条 / 没测到的原因分布」 ⇒ §70.288 那个「15 条哨兵」的结论在盘上无法复算，
+只能靠人另写探针。
+
+### 一 处置
+
+1. **读数只走唯一实现**：新函数 `stored_similarity_readout(registry)` 对每条记录调
+   `delivery_checker.corr_readout(similarity)`（§70.282 / §70.288 的那一份），**不再自己判 0.0**。
+   `0.0` 是合法读数的前提与原处一致（有分母或邻居清单）；键在、值 `0.0`、无分母、邻居为空 ⇒
+   `unmeasured_reason="legacy_zero_sentinel_no_neighbor"`，进第三态。
+2. **判决改三态 + 结论随计数走**：`all_zero` 换成 `measured_all_zero`（`True` / `False` / **`None`**，
+   `n_measured == 0` 时只能是 `None`）；旧公式的读数留档成 `declared_all_zero`（可对比、不再当结论）。
+   `note` 由 `_stored_note()` 从计数生成，四种情形四种话（空库 / 全没测到 / 测到且全 0 / 测到且可用），
+   并把**原因分布、分子分母、中位数**写进同一句。
+3. **分母与逐条出处一起下发**：`basis="entries_in_registry"`（`n`）、
+   `measured_basis="entries_with_measured_max_abs_corr"`（`n_measured`）、`n_unmeasured`、
+   `unmeasured_reasons`（原因计数）、`measured_min/p50/max`（真 median，不是上中位）、
+   `pairs` 每条带 `stored_measured` / `stored_value` / `stored_unmeasured_reason` / `stored_basis`。
+
+### 二 修后同语料读数
+
+| registry | 条数 | 测到 | 没测到 | 原因 | 中位 | 旧 `all_zero` | 新 `measured_all_zero` |
+|---|---|---|---|---|---|---|---|
+| `candidate_main` | **152** | **137** | **15** | `legacy_zero_sentinel_no_neighbor`=15 | **0.3573** | `False` | **`False`** |
+| `production_main` | **2** | **1** | **1** | 同上 =1 | 0.3995 | `False` | **`False`** |
+
+- 15 条哨兵与 §70.288 的结论**逐条对齐**（`m_comb_skew_std_kurt120_volg` 就是正式库里那一条，
+  它的真值 0.396096 在候选池同一因子的记录里）；
+- note 修后：「**137/152 条测到**（其中正相关 137 条、中位 0.3573，分母
+  `entries_with_measured_max_abs_corr=137`）⇒ 存量 similarity 对这批名字**可用**；不能作依据的只是
+  没测到的那 15 条（`legacy_zero_sentinel_no_neighbor=15`）。」—— 与病 1 那句正好相反，且每个数字都能在
+  同一份 JSON 里对到；
+- 空库（`{}`）修后 `measured_all_zero=None` 且 note 明说「空库：这件事没有读数」，
+  `declared_all_zero=True` 留档 —— 旧实现那个 `True` 从此只是个历史字段，不再是结论。
+
+### 三 未动
+
+阈值、`corr_readout` 的裁决、`stage_one` / `stage_two` 两档、盘上 3 份既有报告（`artifacts/` 不进 git，
+且它们早于本轮，无法证明写侧行为）一个没改；只改一个离线体检脚本的读侧与一段文案 ⇒
+**§70.53 四窗基线不用重跑**。
+
+**纪律 421**：**结论字符串不许写死**。凡是 `note` / `conclusion` / `verdict_text` 与读数同段并存的地方，
+那句话必须由计数生成；判据是「把读数改成相反值，这句话会不会跟着变」——不变的就是装饰，不是结论
+（§70.298 的纪律 420 管「结论与证据一起走」，本条管「结论必须由证据长出来」）。
+**纪律 422**：**空集上的 `all()` / `any()` 不是判定**。`all([]) == True`、`any([]) == False` 是语言默认值，
+不是读数；任何聚合前先数分母，分母为 `0` 只能回第三态（`None`）并说明「没有样本」，
+`(v or 0)` 这类兜底在聚合里一律禁止——它把「缺测」和「测到 0」合成同一个数。
+
+回归 `tests/test_orthogonality_parity_stored.py`（**19 项**）：三态判决 4 例（全 0 测到 / 有正读数 /
+全没测到 / 空库）、`declared_all_zero` 留档 2 例、缺 `similarity` 段与坏条目（非 dict）2 例、
+存量哨兵 2 例（无分母=未测到、有分母=真测量）、`bool` 不是读数 1 例、note 四态 3 例
+（有正读数时不许出现「恒 0」/ 全没测到时点名原因分布 / 部分缺测时只报那部分）、
+分母与逐条出处 3 例、源码结构锁 2 例（`stored_similarity_readout` 必须调 `corr_readout`、
+脚本里不再有 `"all_zero"` 与那句硬编码 note）。相关组（corr 三态 / 正式库体检 / 中位卫生 /
+stage_two 证据 / delivery_checker）**156 项全绿**。
+复现 `testtmp/_r57_verify.py`（两个 registry 的修后读数与 note 全文）、
+`testtmp/_r57_probe3.py`（修前 `all_zero` 与盘上 3 份报告的 `all_zero`/note 对照）。
