@@ -935,8 +935,23 @@ def build_dataset_from_values(
     启用后，因子值先按股票沿时间 ffill（慢频因子在相邻截面日保持同一值、
     缺口日取截面日前最近值），再按采样日切片——label 同样在全量前向收益上
     切片，保持无前视尾部 NaN 语义。0/1 = 日频全量（旧行为）。
+
+    **冗余过滤只看 mining 窗口**：`max_corr` 的贪心剔除属于**特征选择**，
+    只能用 `datetime <= mining_end` 的截面算相关性。原先直接把整份 panel
+    传进 `_sampled_corr`（含 val / OOS / 盲测段），等于让"哪些因子进模型"
+    这件事偷看了样本外——样本外高相关的两个因子会被剔掉一个，从而虚高
+    样本内外的可比性。`mining_end` 之后的行一个都不参与相关计算。
     """
     quality = ics_for_quality or {}
+
+    # 特征选择的时间边界（一次性算好，循环里只做数组切片）：
+    # 按日过滤后日块仍连续，`_sampled_corr` 的按日切片语义不变。
+    train_mask = _mining_window_mask(panel, mining_end)
+    mask_is_all = bool(train_mask.all())
+    panel_train = panel if mask_is_all else panel[train_mask]
+
+    def _minsub(arr: np.ndarray) -> np.ndarray:
+        return arr if mask_is_all else arr[train_mask]
 
     # 质量分降序贪心保留；最终按原始传入顺序输出，保证结果可复现
     names_in_order = [e.name for e, _ in factor_values]
@@ -954,7 +969,7 @@ def build_dataset_from_values(
         group = _entry_group(entry)
         redundant_with: str | None = None
         for kept_entry, _, kept_arr in kept_by_group.get(group, []):
-            corr = _sampled_corr(transformed, kept_arr, panel)
+            corr = _sampled_corr(_minsub(transformed), _minsub(kept_arr), panel_train)
             if corr is not None and abs(corr) > max_corr:
                 redundant_with = kept_entry.name
                 break
@@ -1042,6 +1057,17 @@ def _day_pairs_from_bounds(
         pairs_a.append(xa[ok])
         pairs_b.append(xb[ok])
     return pairs_a, pairs_b
+
+
+def _mining_window_mask(panel: pd.DataFrame, mining_end: pd.Timestamp) -> np.ndarray:
+    """`datetime <= mining_end` 的行掩码（特征选择的时间边界）。
+
+    冗余过滤是特征选择，不能用 mining 之后的截面——否则 val/OOS/盲测段
+    的相关性会决定「哪些因子进模型」，即前视。按**日**过滤，留下的日块
+    仍连续，`_sampled_corr` 的按日切片语义不变。
+    """
+    dts = panel.index.get_level_values("datetime")
+    return np.asarray(dts <= _coerce_naive(mining_end), dtype=bool)
 
 
 def _sampled_corr(a: np.ndarray, b: np.ndarray, panel: pd.DataFrame, stride: int = 5) -> float | None:
@@ -1335,5 +1361,3 @@ def decay_retention_summary(rows: Iterable[dict]) -> dict:
             else ("legacy_all_mean" if all_ratios else "none")
         ),
     }
-
-
