@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,13 @@ from alphaagent.factor.zoo.types import (
     LibraryManifest,
     RowSlice,
 )
+
+# `append_factor` 的列号分配是 read-modify-write（读 sample_summary_meta → 取 next_col_idx
+# → 写 memmap 列 → 回写 meta）。并发入库不互斥就会两次拿到同一个 col_idx：
+# 后写的因子静默覆盖前一列的样本值，而 meta 里两个 factor_id 指着同一个列号，
+# 相似度/覆盖率/占比全部算错且不报错。锁放在模块级而不是实例上——同一份库会被
+# 多个 FactorZoo 实例打开（`delivery/submit.py` 每轮 submit 都重开一次）。
+_APPEND_LOCK = threading.RLock()
 
 
 def _load_manifest(path: Path) -> LibraryManifest:
@@ -152,36 +160,41 @@ class FactorZoo:
         if len(values) != n_rows:
             raise ValueError(f"values 长度 {len(values)} != n_rows {n_rows}")
 
-        meta = self._load_sample_summary_meta()
-        col_map: dict[str, int] = {str(k): int(v) for k, v in meta.get("factor_id_to_col", {}).items()}
-        if factor_id in col_map:
-            raise ValueError(f"factor_id 已存在: {factor_id}")
+        # 整段是 read-modify-write（读 meta → 分配 col_idx → 写 memmap 列 → 回写 meta）。
+        # 无锁时并发入库会拿到同一个 col_idx：两个因子互相覆盖同一列，
+        # meta 里却记着两个不同 factor_id 指向同一列名 ⇒ 相似度/占比静默算错。
+        # 用模块级锁而不是实例锁：同一目录可能被多个 FactorZoo 实例打开（submit 每轮重开）。
+        with _APPEND_LOCK:
+            meta = self._load_sample_summary_meta()
+            col_map: dict[str, int] = {str(k): int(v) for k, v in meta.get("factor_id_to_col", {}).items()}
+            if factor_id in col_map:
+                raise ValueError(f"factor_id 已存在: {factor_id}")
 
-        col_idx = int(meta.get("next_col_idx", meta.get("n_factors", 0)))
-        if col_idx >= self.manifest.max_factors:
-            raise RuntimeError(
-                f"因子列数已达 max_factors={self.manifest.max_factors}，需扩容或 compact"
+            col_idx = int(meta.get("next_col_idx", meta.get("n_factors", 0)))
+            if col_idx >= self.manifest.max_factors:
+                raise RuntimeError(
+                    f"因子列数已达 max_factors={self.manifest.max_factors}，需扩容或 compact"
+                )
+
+            out_path = self.paths.factor_values_path(factor_id)
+            if out_path.is_file():
+                raise ValueError(f"全量存储文件已存在: {out_path}")
+            _create_memmap_1d(out_path, n_rows, values)
+
+            summary = _open_sample_summary_memmap(
+                self.paths.resolve_sample_summary_memmap(),
+                self.manifest.max_factors,
+                self.index.n_sample_rows,
+                mode="r+",
             )
+            summary[col_idx, :] = values[self.index.sample_row_ids]
+            summary.flush()
 
-        out_path = self.paths.factor_values_path(factor_id)
-        if out_path.is_file():
-            raise ValueError(f"全量存储文件已存在: {out_path}")
-        _create_memmap_1d(out_path, n_rows, values)
-
-        summary = _open_sample_summary_memmap(
-            self.paths.resolve_sample_summary_memmap(),
-            self.manifest.max_factors,
-            self.index.n_sample_rows,
-            mode="r+",
-        )
-        summary[col_idx, :] = values[self.index.sample_row_ids]
-        summary.flush()
-
-        col_map[factor_id] = col_idx
-        meta["factor_id_to_col"] = col_map
-        meta["next_col_idx"] = col_idx + 1
-        meta["n_factors"] = len(col_map)
-        self._save_sample_summary_meta(meta)
+            col_map[factor_id] = col_idx
+            meta["factor_id_to_col"] = col_map
+            meta["next_col_idx"] = col_idx + 1
+            meta["n_factors"] = len(col_map)
+            self._save_sample_summary_meta(meta)
 
         self.catalog.append(
             factor_id=factor_id,

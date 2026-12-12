@@ -185,6 +185,19 @@ def run_trajectory(
         if printer is not None:
             printer.assistant(msg.content, reasoning)
 
+        # 每轮只执行前 max_tool_calls_per_round 个调用，**必须**同步裁掉 assistant 消息里
+        # 其余的 tool_calls：OpenAI 兼容接口要求每个 tool_call 都有对应的 tool 响应，
+        # 截断而不裁列表 ⇒ 下一轮请求里存在孤儿 tool_call_id ⇒ 直接 400（整轮 run 当场死）。
+        tcs = list(msg.tool_calls or [])[:max_tool_calls_per_round]
+        if len(msg.tool_calls or []) > len(tcs):
+            tc_payload = tc_payload[: len(tcs)]
+            _emit("tool_calls_truncated", {
+                "turn": turn,
+                "total": len(msg.tool_calls or []),
+                "executed": len(tcs),
+                "limit": max_tool_calls_per_round,
+            })
+
         assistant_msg: dict[str, Any] = {"role": "assistant", "content": msg.content}
         if tc_payload:
             assistant_msg["tool_calls"] = tc_payload
@@ -201,7 +214,6 @@ def run_trajectory(
             break
 
         tool_call_rounds += 1
-        tcs = list(msg.tool_calls)[:max_tool_calls_per_round]
         rows = _dispatch_parallel(tools, tcs, max_workers=max_tool_workers)
         _emit("tool_results", {"turn": turn, "results": rows})
 
