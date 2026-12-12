@@ -108,6 +108,18 @@
 > 这两条都不改判定链与门槛（`dsr` 本就不进 `passed`），存量 `report.json` 不回填
 > （σ_SR 不可反推）⇒ §70.53 四窗基线不用重跑。
 
+### 1.10 `fix(paper)`: 明细写库失败不再静默改落 JSON
+
+| 位置 | 修前 | 修法 | 证据 |
+|---|---|---|---|
+| `core/paper/details.py` 的 `_add_order` / `_add_trade` / `_set_position` / `_add_snapshot` | `pg.configured()` 且 INSERT 失败 ⇒ 打一行 `[paper] SQLite xx写入失败`（文案还写成 SQLite，实际是 pg）**然后把记录写进 JSON**；而四处读路径（`account_orders` 等）只在 **SQL 读失败**时才回落 JSON ⇒ 那条被改道的记录 **SQL 读得通、页面上永远看不见**：订单凭空消失、估值曲线断点、持仓与净值对不上。更坏的是它把「存储层坏了」伪装成「今天没成交」——账户停在旧曲线上，`status` 仍是 `active` | 新增 `PaperWriteError(table, account_id, date)` + `_fail_write()`：`pg.configured()` 时写失败 = 真失败，先把 表名/account/日期/异常 记成一条 `error` 事件（`_add_event` 自己的 DB→JSON 降级是既有语义），再**抛**。JSON 只在 `not pg.configured()`（本地 JSON 模式）时写——那是另一套存储，不是降级。`unique/duplicate` 仍走幂等返回 0。`PaperWriteError` 从 `core/paper/__init__.py` 导出 | `tests/test_paper_details_write_guard.py`（11 项）：四条写路径各自「抛 + JSON 里不许出现该记录」；错误带 `table/account_id/date` 三上下文 + `date` 回落到 `signal_date`；失败留一条 `error` 事件且带 `table=`/`account_id=`；事件也写不动时不许掩盖原始异常；`duplicate` 仍幂等；JSON 模式四条照旧写 JSON；源码结构锁（`_fail_write` 恰好 5 处 = 4 调用 + 1 定义、四个旧 print 文案全消失）。**去掉修复即变红**（旧版会在 JSON 里留下订单） |
+
+> 落点正好对：`run_paper_trade` 的 per-account `try/except Exception`（缺陷 OU 那层）会把
+> `PaperWriteError` 转成 `_failed()` ⇒ 该账户 `processed="error"` + 事件带完整上下文，
+> 同批后面的账户照跑。**残留（未改）**：`_add_event` / `_update_account_dates` 仍保留
+> DB→JSON 降级（事件是诊断通路、且降级递归），以及 PG 逐语句自动提交 ⇒ 中途失败会留部分
+> 明细行；后者修前同样存在，只是修前连「失败了」都读不到。
+
 ---
 
 ## 2. 待修（按严重度）
@@ -115,7 +127,7 @@
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、
 > 全量加载 single-flight、截断 `tool_calls`、`append_factor` 无锁），§1.6 收掉
 > submit 每次重开因子库，§1.7 收掉冗余过滤前视，§1.8 收掉一字板判据（并证伪
-> `max_swaps` 少仓），§1.9 收掉 DSR 冒名，本节只留未修项。
+> `max_swaps` 少仓），§1.9 收掉 DSR 冒名，§1.10 收掉明细写失败改道，本节只留未修项。
 
 ### [高] `core/paper/rebalance.py` 模拟盘持仓由成交回放累加，不施除权股数缩放
 
@@ -125,11 +137,6 @@
 **不产生 trades 记录**；模拟盘从 trades 反推持仓 ⇒ 10 转 10 之后股数少一半，且每次全量重放
 都重犯（无法自愈）。最小修复：回放里同步维护 ratio 账（消费引擎 `corp_ratio`），
 或直接消费引擎 `positions_history`。
-
-### [中] `core/paper/details.py:166` 写库失败静默改写 JSON，读侧只读 SQL
-
-单行 `except` 后落 JSON ⇒ 订单/成交/估值一半在 SQL 一半在 JSON，页面读不到且只有一行 print。
-最小修复：写路径失败直接抛（或整段回滚），`except` 至少把 `account_id/表名/日期` 打进 `_add_event`。
 
 ### [中] `core/risk_model.py` / `core/engine/simulate.py` 预算分子分母不同日（低优先，量级小）
 

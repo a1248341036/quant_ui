@@ -61,6 +61,7 @@ from .details import (
     _add_snapshot,
     _add_event,
     _update_account_dates,
+    PaperWriteError,
     account_staleness,
     snapshot_calendar,
     snapshot_last_dates,

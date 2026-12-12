@@ -145,6 +145,45 @@ def _name_map() -> dict[str, str]:
 
 
 # ---------- 写入明细 ----------
+#
+# 写失败不许换介质（缺陷 OV，审记 §2）。修前四处写路径（订单/成交/持仓/估值）都是
+# 「pg 已配置但 INSERT 失败 ⇒ 打一行 print + 把记录写进 JSON」；而四处读路径只在
+# **SQL 读失败**时才回落 JSON ⇒ 那条被改道写进 JSON 的记录，SQL 读得通、页面上永远
+# 看不见：订单凭空消失、估值曲线断点、持仓与净值对不上，唯一的痕迹是一行 print
+# （而且文案还写着「SQLite」，实际是 pg）。
+#
+# 更坏的是它把「存储层坏了」伪装成「今天没成交」——账户停在旧曲线上，`status` 仍是
+# `active`。纪律 389：写失败不许换介质；换个地方存下去，等于用一个读不到的地方冒充成功。
+#
+# 现在的规矩：`pg.configured()` 时写失败就是真失败 ⇒ 先把上下文（表名/account/日期/
+# 异常）best-effort 记成一条 `error` 事件（`_add_event` 自己的 DB→JSON 降级是既有行为），
+# 然后抛 `PaperWriteError`，由上层整段回滚。JSON 只在 `not pg.configured()`（本地 JSON
+# 模式）时写——那是另一套存储，不是降级。
+
+
+class PaperWriteError(RuntimeError):
+    """明细写库失败。带上表名/account/日期，供上层整段回滚并如实报错。"""
+
+    def __init__(self, table: str, account_id, date, original: BaseException):
+        self.table = table
+        self.account_id = account_id
+        self.date = None if date is None else str(date)[:10]
+        self.original = original
+        super().__init__(
+            f"paper 明细写库失败: table={table} account_id={account_id} "
+            f"date={self.date} error={type(original).__name__}: {original}")
+
+
+def _fail_write(table: str, account_id, date, exc: BaseException):
+    """记一条带上下文的 error 事件，然后抛出——绝不改落 JSON。"""
+    err = PaperWriteError(table, account_id, date, exc)
+    print(f"[paper] {err}（不再改落 JSON：读侧只在 SQL 读失败时才看 JSON）", flush=True)
+    try:
+        _add_event(account_id, err.date or "", "error", str(err)[:2000])
+    except Exception:  # 事件本身也写不动时不再掩盖原始错误
+        pass
+    raise err
+
 
 def _add_order(account_id: int, order: dict) -> int:
     if pg.configured():
@@ -163,7 +202,8 @@ def _add_order(account_id: int, order: dict) -> int:
         except Exception as exc:
             if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
                 return 0  # 幂等：重复订单直接忽略
-            print(f"[paper] SQLite 订单写入失败: {exc}", flush=True)
+            _fail_write("paper_orders", account_id,
+                        order.get("exec_date") or order.get("signal_date"), exc)
     state = _json_state()
     oid = _json_next_id(state, "orders")
     order = dict(order)
@@ -187,7 +227,7 @@ def _add_trade(account_id: int, trade: dict) -> None:
                  trade.get("note")))
             return
         except Exception as exc:
-            print(f"[paper] SQLite 成交写入失败: {exc}", flush=True)
+            _fail_write("paper_trades", account_id, trade.get("exec_date"), exc)
     state = _json_state()
     trade = dict(trade)
     trade["id"] = _json_next_id(state, "trades")
@@ -213,7 +253,7 @@ def _set_position(account_id: int, code: str, shares: float,
                     (account_id, code, float(shares), float(avg_cost), date))
             return
         except Exception as exc:
-            print(f"[paper] SQLite 持仓写入失败: {exc}", flush=True)
+            _fail_write("paper_positions", account_id, date, exc)
     state = _json_state()
     pos = state.setdefault("positions", {}).setdefault(str(account_id), {})
     if shares <= 1e-6:
@@ -243,7 +283,7 @@ def _add_snapshot(account_id: int, snap: dict) -> None:
                  float(snap["pnl"]), float(snap["pnl_pct"])))
             return
         except Exception as exc:
-            print(f"[paper] SQLite 估值写入失败: {exc}", flush=True)
+            _fail_write("paper_equity_snapshots", account_id, snap.get("date"), exc)
     state = _json_state()
     snaps = state.setdefault("snapshots", {}).setdefault(str(account_id), {})
     snaps[str(snap["date"])] = dict(snap)
@@ -395,4 +435,3 @@ def account_staleness(account: dict,
         rec["staleness_note"] = (
             f"读数停在 {last}，落后 {behind} 个交易日（阈值 {rec['threshold_days']}）")
     return rec
-
