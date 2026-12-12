@@ -251,14 +251,50 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **328 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **329 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.4k 行，§1–§70.287）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.5k 行，§1–§70.288）。
   **读之前先看索引**，别从第一行读。
+- **「最不冗余」那个 0.0 在第三处读点上还活着，而撤销工具正靠它决定谁出库（§70.288，缺陷 OX，2026-12-13 已修）**：
+  `max_abs_corr` 在仓里有**三处读点**：stage_one（候选门 0.50）、stage_two（正式门 0.40）、
+  `scripts/audit_delivered_library.py`（**撤销正式库成员的唯一入口**，不可逆动作）。§70.282 修了产出方与
+  两道门的读侧，**第三处没修**；§70.284 给第二份实现装了 `STAGE_TWO_CRITERIA` + `_criteria_gap()`，
+  **第三份也没跟**。真实语料（`production_main` **2** 成员 / `candidate_main` **152** 条，只读 JSON）：
+  `m_comb_skew_std_kurt120_volg` 的正式库那份 `similarity` 只有四键
+  `{kind, basis, max_abs_corr: 0.0, top_neighbors: []}`（`similarity_recomputed_at=2026-12-04T22:21:34`，
+  比 §70.282 早八天）⇒ 修前哨兵；它的**真值 0.39609629791842216** 就在候选池同一因子的记录里
+  （`n_sample_rows=85678`、1 个邻居 `funda_ocfps_x_price_blend3p_cd5_ema3`），**离正式门 0.40 只差
+  0.0039**，而工具输出的是 `0.0` —— 分布里**最好的一格**。第二病 `val_ic_retention` 读存档值不现算
+  （2/2 成员不一致：`0.657000` vs `0.657036`、`1.198700` vs `1.198660`）；第三病指标只读
+  `entry["metrics"]`，而存量记录**三种格式并存**（顶层有 / 只有 `ingest_metrics` / 只有
+  `ingest_metrics` 且相似度重算过）⇒ 读空后每条门槛判 `None`，**假阳性会触发撤销**。
+  **处置**：相关性改走唯一实现 `corr_readout()` + 新增 `_corr_readout_pair()`（正式库那份 `measured`
+  就用它=交付口径，它是哨兵而候选池那份测到了就用后者，**来源回传** `delivered`/`candidate`/`None`）；
+  `delivery_checker` 新增 `CORR_UNMEASURED_LEGACY_SENTINEL` + `_has_entries()`，`corr_readout()` 每个
+  分支回**七个**键（含新键 `declared_value`）；**裁决逐位不变**（新理由不在 `_corr_strict_failure`
+  名单里 ⇒ 两道门都是「放行但记录」，与 §70.282 同构）；审计侧新增 `_CRITERION_SOURCE`（10 条逐条
+  声明）+ `_STAGE_ONE_EXTRA`（`val_sign_flip`）+ `_criteria_gap()`，**缺口非空时 `--revoke` `return 2`**，
+  补 `n_days`（只记录：`min_eval_days=None`）与 `val_sign_flip`（`train_ic * val_ic <= 0`）两行，
+  保留比现算（读不到才回落存档值并标 `archived`），结论分**合格 / 不合格 / 未测到（不作结论）**三档，
+  通过但相关性没测到 ⇒ `passed=True` 而 `judged=False`、**不进撤销名单**。**修后同语料 dry-run**：
+  判据覆盖 **10/10 缺口「无」**、`max_corr` **0.3961(candidate)**（修前 `0.0`）、
+  `m_thtop1_capind_v20_ret5` **0.3995(delivered)**、结论「合格 1 / 不合格 1 / 未测到 0」，
+  **撤销名单与修前一致**（0.3961 仍低于 0.40 的门）。**顺带否证**：`val_sign_flip` 与
+  `factor_reviewer.py` 的 `1e-9` 守卫是**潜伏**的（正式库 0/2、候选池 0/152 条符号翻转；
+  `|train_ic| < 1e-9` 的 0/152、区间 `[1e-12,1e-9)` 的 0）。回归
+  `tests/test_audit_delivered_library.py`（**26 项**）+ `test_corr_three_state.py` 真值表按**有意分歧**
+  补三格，相关组 **8 文件 261 项**全绿；`gen_defect_index.py --check` 329 编号一致。
+  **未动**：正式库两个成员一个都没撤（dry-run，留给人决定）、阈值 0.40/0.50 与 §70.28 定调、
+  `REPLACEMENT_CORR_TRIGGER=0.4`、`min_eval_days=None`、`StageOneStats` 的 `or` 双键回落、
+  存量 15 条候选哨兵与 2 条正式库哨兵不回填（`unmeasured_reason` 不可反推）；只动读侧与一个离线工具
+  ⇒ §70.53 四窗基线不用重跑。**纪律 398**：同一个量的**每一处**读点都要走唯一实现（判据是「grep 这个
+  键名，每一处命中都要能指到同一个读者」，不是「主要的几处改了」）；**纪律 399**：**不可逆动作的判据里，
+  「没测到」不许等同于「不合格」**——撤销/删除/降级只能由证伪的读数触发，缺测进第三档；
+  **纪律 400**：工具输出的读数必须带出处（`0.3961(candidate)`，不是 `0.3961`）。
 - **整夜监控面板只有两个真值，五种收尾全折成「空闲」，还顺手把「杀不掉」写成「已停止」（§70.287，缺陷 OW，2026-12-13 已修）**：
   `GET /overnight-monitor/status` 的状态词汇只有 `running`/`idle`：`_read_state()` 缺文件与坏 JSON
   **都** `return {"status":"idle"}`；`_proc_status()` 内存分支之外一律 `return "idle", None`

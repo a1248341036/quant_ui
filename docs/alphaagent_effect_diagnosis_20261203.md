@@ -38392,3 +38392,127 @@ v2 独有 6 个 argparse 开关（`--stall-warn-minutes` / `--stall-kill-minutes
 **纪律 397**：**失败的操作不许向上报告成功**。「杀不掉也标成 stopped，避免前端误判」这句话的方向
 是反的——前端误判的根源是事实层缺词，不是事实层太诚实；缺词就补词（`stop_failed_at` / `stop_error`），
 不要改事实。
+
+---
+
+## §70.288「最不冗余」那个 0.0 在第三处读点上还活着，而撤销工具正靠它决定谁出库（缺陷 OX，2026-12-13 已修）
+
+### 一、量级
+
+`max_abs_corr` 这个量在仓里有**三处读点**：stage_one（候选门 0.50）、stage_two（正式门 0.40）、
+以及 `scripts/audit_delivered_library.py`（撤销正式库成员的**唯一入口**，不可逆动作）。
+`§70.282` 修了产出方与两道门的读侧，**第三处没修**；而它读的那一批记录正是此前的哨兵。
+`§70.284` 又给第二份实现（`audit_promotion_consistency.py`）装了 `STAGE_TWO_CRITERIA` +
+`_criteria_gap()`，**第三份实现也没跟**。
+
+真实语料（`production_main` **2** 个成员 / `candidate_main` **152** 条，只读 JSON）：
+
+- `m_comb_skew_std_kurt120_volg` 的**正式库**那份 `similarity` 只有四个键
+  `{kind, basis, max_abs_corr: 0.0, top_neighbors: []}`，`similarity_recomputed_at=2026-12-04T22:21:34`
+  （比 `§70.282` 早八天）⇒ 典型的修前哨兵形状。它的**真值**就躺在候选池同一因子的记录里：
+  **0.39609629791842216**（`n_sample_rows=85678`，1 个邻居
+  `funda_ocfps_x_price_blend3p_cd5_ema3`）。**离正式门 0.40 只差 0.0039。**
+  修前工具把这份读成 `max_cs_corr=0.0`，也就是分布里**最好的一格**——`0.0 >= 0.40` 恒假，
+  一个 0.396 的因子被当成「一个对手方都没有」。
+- `m_thtop1_capind_v20_ret5`：正式库 **0.39953800105726994**、候选池 0.3802625718892323
+  ⇒ 跨来源取数必须自报出处，两个都测到时以交付口径那份为准（`§70.28` 定调未改）。
+- 哨兵在候选池的存量面：**15/152** 条 `max_abs_corr == 0.0` 且 `top_neighbors` 全空、
+  `similarity` 只有四个键，**全部落在入库序位 0–14**；两个正式库成员坐在序位 **59 / 90**。
+- 判据清单：修前 `_SPEC` **8 行** + `max_cs_corr` 内联 + `n_days` 只记录，对着
+  `STAGE_TWO_CRITERIA`(10) 数 ⇒ 缺口 `{n_days}`；stage_one 的 `val_sign_flip`
+  **一次都没查过**，全文没有 `_criteria_gap()` 那种闸门，却照样印「结论：合格 N 个」。
+
+第二病是**派生量读存档值**：`val_ic_retention` 是 `|val_ic|/|train_ic|` 的派生量，
+门比的是现算的那个，工具读的是存档那个。2/2 成员两者不一致
+（`0.657000` vs `0.657036`、`1.198700` vs `1.198660`）——量级小，但违反 `纪律 384`
+（门比过的数必须就是档案存的数，反之也一样：工具复算必须与门同源）。
+
+第三病是**假阳性**：指标读哪一层修前写死 `entry["metrics"]`，而正式库记录的格式实测
+**三种并存**（顶层有 `metrics` / 只有 `ingest_metrics` / 只有 `ingest_metrics` 且
+`similarity` 重算过）。读到空 dict 之后每条门槛都判 `None` ⇒ 全部「不合格」。
+这一条今天被 `_deep_merge` 逐路径补救了，但它是这个工具最危险的一条：
+**假阳性会触发撤销**。
+
+### 二、处置
+
+1. **相关性走唯一实现**。工具不再自己读键，改调 `delivery_checker.corr_readout()`
+   （`§70.282` 的唯一读者）；新增 `_corr_readout_pair(entry, cand_entry)`：
+   正式库那份 `measured` 就用它（交付口径），但它**没测到**而候选池那份测到了就用后者，
+   并把来源回传（`delivered` / `candidate` / `None`）。可以跨来源的理由是**同一个量的两次
+   计算**：入库当时算一次、交付时可能重算一次；「以交付时落盘为准」是给「两个都测到」
+   定的规矩，一边是哨兵时它根本不是读数。
+2. **存量哨兵归位**。`delivery_checker` 新增 `CORR_UNMEASURED_LEGACY_SENTINEL`
+   （`legacy_zero_sentinel_no_neighbor`）+ `_has_entries()`：`max_abs_corr == 0.0`
+   且无任何分母、`top_neighbors` 为空 ⇒ `measured=False` / `value=None` /
+   `declared_value=0.0`。判据是**结构性**的（一次相关系数测量必然有对手方），不是
+   按阈值猜。真测到的 0.0 有两条通路都仍然 `measured=True`：边上有邻居、或给了分母。
+   `corr_readout()` 的每个分支现在都回**七个**键（`measured`/`value`/`declared_value`/
+   `unmeasured_reason`/`source_key`/`n_compared`/`n_candidates`），键形状恒定。
+   **裁决逐位不变**：新理由不在 `_corr_strict_failure` 的名单里 ⇒ 两道门都是
+   「放行但记录」，与 `§70.282` 的 `unmeasured` 设计同构（真实语料 15/152 条候选靠这条通路过门，
+   把它们改成拒绝等于用缺测当不合格）。
+3. **判据清单对齐**。新增 `_CRITERION_SOURCE`（10 条，逐条声明覆盖方式）+
+   `_STAGE_ONE_EXTRA`（`val_sign_flip`）+ `_criteria_gap()`；缺口非空时 `--revoke`
+   **`return 2` 拒跑**（`§70.284` 的同一个闸门）。补 `n_days`（只记录：`min_eval_days=None`）
+   与 `val_sign_flip`（`train_ic * val_ic <= 0`）两条，`k20`/`mean_rho` 等 7 条仍走 `_SPEC`。
+4. **保留比现算**。`val_retention_ratio(train_ic, val_ic)` 优先，读不到才回落存档值并
+   标 `archived`；近零分母走助手返回 `None`，不返回天文数字。
+5. **结论分三档**：合格 / 不合格 / **未测到（不作结论）**。`judged` 与 `passed` 分开：
+   通过但相关性没测到 ⇒ `passed=True`、`judged=False`，进「未测到」档，
+   **不进撤销名单**（撤销是不可逆动作，只能由证伪的读数触发）。
+6. **指标读三层**：`_deep_merge(_deep_merge(entry.metrics, entry.ingest_metrics), cand.metrics)`
+   逐路径补，正式库那份优先、候选池只填缺失的叶子（`§70.32` 的同一个助手）。
+
+### 三、验证
+
+同一份真实语料、修前修后各跑一次 dry-run（`--data-root D:\Quant\quant_ui`，只读）：
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| 判据覆盖 | 8 行 `_SPEC`，无闸门 | **10/10，缺口「无」** |
+| `m_comb_skew_std_kurt120_volg` 的 `max_corr` | `0.0` | **0.3961(candidate)** |
+| 同一条的 `n_days` | 未印 | `30（只记录：min_eval_days=None）` |
+| `m_thtop1_capind_v20_ret5` 的 `max_corr` | `0.3995`（无出处） | `0.3995(delivered)` |
+| `val_retention` | 读存档 `0.6570` | **现算 `0.6570(recomputed)`** |
+| 结论 | 「合格 N 个」 | **合格 1 个 / 不合格 1 个 / 未测到 0 个（不作结论）** |
+
+**裁决零变化**：0.3961 仍低于 0.40 的门、`m_thtop1_capind_v20_ret5` 仍因三条引擎净值门
+不合格 ⇒ 撤销名单与修前一致（1 条）。变的只是**读数与出处**——修前那一格读的是分布里
+最好的一格，现在读的是真值，并且告诉你它来自候选池那份。
+
+回归测试：新增 `tests/test_audit_delivered_library.py`（**26 项**：判据覆盖锁 + 缺口点名 +
+`--revoke` 拒跑锁 / 相关性四格跨来源真值表 / 哨兵不再读成最好一格 / 真值越门必拒 /
+未测到不撤销但也不给结论 / `n_days` 不算缺口 / 保留比现算与存档回落两态 + 近零分母 /
+`val_sign_flip` 四格 / 三种指标层格式 / 引擎裁决缺失是硬失败 / 净值门 `None` 与数字两态）；
+`tests/test_corr_three_state.py` 真值表按**有意分歧**补三格（裸 `{0.0}` ⇒ 哨兵；
+`{0.0, top_neighbors:[…]}` 与 `{0.0, n_compared:5}` ⇒ 仍是测得的 0）并把
+`test_stage_one_measured_zero_passes_without_unmeasured_key` 的输入改成带邻居的真读数，
+另加 `test_stage_one_legacy_zero_sentinel_passes_but_records_unmeasured`。
+相关组 **8 文件 261 项**全绿；关键字扫 `corr|audit|deliver|stage_two|stage_one|promotion|orthogon|similarity|registry`
+**全绿**。
+
+### 四、顺带否证与未动
+
+- **否证**：「撤销工具读错了会让正式库多留几个烂因子」。反过来——它读的是**最好的一格**，
+  所以修后只会更严不会更松；今天恰好两个数都低于门，撤销名单一条都没变。
+- **否证**：`val_sign_flip` 与 `factor_reviewer.py` 的第三份 `1e-9` 守卫是**潜伏**的：
+  正式库 `0/2`、候选池 `0/152` 条存在符号翻转，`|train_ic| < 1e-9` 的 `0/152`、
+  区间 `[1e-12, 1e-9)` 的 `0` ⇒ 两条今天都不可达。补上的是判据，不是读数。
+- **未动 1**：正式库两个成员**一个都没撤**（dry-run）。撤销是不可逆动作，留给人按修后的
+  体检表决定；`--revoke` 会把被撤成员归档到 `mining_delivered_registry.revoked-<ts>.json`
+  并把候选池状态降为 `revoked_from_delivery`（可回捞）。
+- **未动 2**：阈值 0.40 / 0.50 与 `§70.28` 的定调、`REPLACEMENT_CORR_TRIGGER=0.4`、
+  `min_eval_days=None`、`StageOneStats` 的 `or` 双键回落、`factor_reviewer.py` 的第三份
+  `1e-9` 守卫，全部照旧。
+- **未动 3**：存量 15 条候选哨兵与 2 条正式库哨兵**不回填**（`unmeasured_reason` 不可反推），
+  它们今天以「未测到」呈现，正是诚实的读法；要让那一格有真值只能重算相似度。
+- **不重跑基线**：只动读侧与一个离线工具，`§70.53` 四窗基线一行不用重跑。
+
+**纪律 398**：**同一个量的每一处读点都要走唯一实现**。`max_abs_corr` 有产出方、三道门、
+一个撤销工具共五处；`§70.282` 修了产出方与两道门，第三处读点漏了整整一轮。
+判据是「grep 这个键名，每一处命中都要能指到同一个读者」，而不是「主要的几处改了」。
+**纪律 399**：**不可逆动作的判据里，「没测到」不许等同于「不合格」**。
+撤销 / 删除 / 降级只能由**证伪的读数**触发；缺测进第三档——不撤销、不作结论、点名。
+**纪律 400**：**工具输出的读数必须带出处**（`0.3961(candidate)`，不是 `0.3961`）。
+跨来源取数不自报来源，下一个人就分不清「这份档案自己的读数」与「从邻居那份借来的」，
+而这两个数在离门 0.0039 的位置上指向完全相反的结论。
