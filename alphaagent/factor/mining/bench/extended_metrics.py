@@ -946,12 +946,19 @@ def compute_extended_metrics(
     # ─────────────────────────────────────────────────────────────
     cand_stored = int(bm.get("stored_candidate") or 0)
     prod_stored = int(bm.get("stored_production") or 0)
-    out_k = float(bm.get("output_k_tokens") or 0.0)
-    in_k = float(bm.get("input_k_tokens") or 0.0)
-    tot_k = round(out_k + in_k, 1)
+    # 缺陷 PE（§70.295）：三个 token 量是三态的（`usage_missing` ⇒ `None`），
+    # 而 `or 0.0` 会把「没测到」折成 `0`，除以 `cand_stored` 之后印出
+    # `cost_per_candidate_k_tokens = 0.0` —— 成本类指标里**最好的一格**。
+    # 分母有读数、分子没读数 ⇒ `None`（纪律 379 的比值版），不是 0。
+    _out_k = bm.get("output_k_tokens")
+    _in_k = bm.get("input_k_tokens")
+    if _out_k is None or _in_k is None:
+        tot_k = None
+    else:
+        tot_k = round(float(_out_k) + float(_in_k), 1)
 
-    cost_per_cand_k = round(tot_k / cand_stored, 1) if cand_stored > 0 else None
-    cost_per_prod_k = round(tot_k / prod_stored, 1) if prod_stored > 0 else None
+    cost_per_cand_k = round(tot_k / cand_stored, 1) if (tot_k is not None and cand_stored > 0) else None
+    cost_per_prod_k = round(tot_k / prod_stored, 1) if (tot_k is not None and prod_stored > 0) else None
 
     # 首个通过海选线的轮次与消耗
     first_pass_turn = None
@@ -961,8 +968,14 @@ def compute_extended_metrics(
             first_pass_turn = a["turn"]
             break
     if first_pass_turn is not None:
-        c_tok = sum(tok for t, tok in tokens_by_turn.items() if t <= first_pass_turn)
-        cost_of_first_pass_k = round(c_tok / 1000.0, 1)
+        # 缺陷 PE（§70.295）：`tokens_by_turn` 只由逐轮 `usage` 事件填充，事件全缺时
+        # 旧写法 `sum(空) = 0` ⇒ 「首个过线候选是免费的」。只在**首过轮及之前确实
+        # 有逐轮 token 读数**时才出数（真语料 13,971 条 `usage` 事件里
+        # `input_tokens == 0` 的 0 条 ⇒ 有调用必有消耗，量不到就是没测到）。
+        _measured_turns = [t for t in tokens_by_turn if t <= first_pass_turn]
+        if _measured_turns:
+            c_tok = sum(tok for t, tok in tokens_by_turn.items() if t <= first_pass_turn)
+            cost_of_first_pass_k = round(c_tok / 1000.0, 1)
 
     # 延迟分布（P50 = statistics.median，P95 = 线性插值分位，同一把尺子；见缺陷 LJ）
     p50_lat = round(float(statistics.median(eval_wall_times)), 2) if eval_wall_times else None

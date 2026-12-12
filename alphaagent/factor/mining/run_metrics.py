@@ -290,6 +290,39 @@ def is_measured(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+# ── 缺陷 PE（§70.295）：同一个「每 100k token 产出几个候选」在仓里有两个基座 ──
+# `summary.token_factor_yield` 分母是**输出 token**，`bench` 的可判定指标
+# `cost_per_candidate_k_tokens`（以及同一格派生的「每候选 token」）分母是
+# **输入 + 输出**。真语料 139 个带 `usage_total` 的 run 实测 输入/输出 比
+# p10 **7.10** / p50 **13.78** / p90 **38.18** / max **93.74**；12 个真有候选的 run
+# 上，两种基座给出 **10.7×~71.8×** 的差距（`2601a1d04e3e`：输出基座 0.314、
+# 总量基座 0.021，同一个 run 同一格差 14.8 倍）。⇒ 一个基座不够，两个名字都留着，
+# 但**必须各说自己量的是什么**：`token_factor_yield` = 总量基座（与 bench 同源），
+# `output_token_factor_yield` = 输出基座（历史读数，用于跨版本对账）。
+TOKEN_YIELD_BASIS_TOTAL = "total_in_out"
+TOKEN_YIELD_BASIS_OUTPUT = "output_only"
+TOKEN_YIELD_DIGITS = 2
+
+
+def token_yield_per_100k(
+    cand_stored: int | float | None,
+    token_k: float | None,
+    *,
+    digits: int = TOKEN_YIELD_DIGITS,
+) -> float | None:
+    """每 100k token 产出几个候选（唯一实现，`token_k` 的基座由调用方声明）。
+
+    三态：分母缺测（`None`/非有限/`<=0`）⇒ `None`（不是 0）；分母测到、候选数
+    测到为 0 ⇒ `0.0`（真的一个都没产出）。
+    """
+
+    if not is_measured(cand_stored):
+        return None
+    if not is_measured(token_k) or not (float(token_k) > 0):
+        return None
+    return round(float(cand_stored) / (float(token_k) / 100.0), digits)
+
+
 def wall_totals(rows: list[dict], delivered: list[dict] | None = None) -> dict:
     """跨 run 的墙钟汇总：只累加**有读数**的行，`None` 不当 0、也不让 sum 抛。
 
@@ -798,7 +831,28 @@ def generate_scorecard(
     cf = s.get("candidate_funnel") or {}
     cand_stored = cf.get("candidate_stored") if cf.get("candidate_stored") is not None else (m.get("stored_candidate") or 0)
     prod_stored = cf.get("production_stored") if cf.get("production_stored") is not None else (m.get("stored_production") or 0)
-    token_factor_yield = round(cand_stored / (output_k / 100.0), 2) if (output_k and output_k > 0) else None
+    # 缺陷 PE（§70.295）：分母改读**总量**（输入 + 输出），与 bench 的
+    # `cost_per_candidate_k_tokens` 同源；输出基座改名留档（`output_token_factor_yield`），
+    # 两个名字各带 `token_factor_yield_basis` 声明自己量的是什么（纪律 411）。
+    # 三态：任一 token 侧缺测 ⇒ `None`，不许拿输出侧单独顶上。
+    _input_k_measured = is_measured(m.get("input_k_tokens"))
+    _total_k = (
+        float(m["input_k_tokens"]) + float(output_k)
+        if (_input_k_measured and output_k is not None)
+        else None
+    )
+    token_yield = token_yield_per_100k(cand_stored, _total_k)
+    output_token_yield = token_yield_per_100k(cand_stored, output_k)
+    # 基座是**键的定义**，不随这次测到没测到而变（`None` 的原因另给具名理由）。
+    token_yield_basis = TOKEN_YIELD_BASIS_TOTAL
+    if token_yield is not None:
+        token_yield_unmeasured = None
+    elif not is_measured(cand_stored):
+        token_yield_unmeasured = "candidate_stored_unmeasured"
+    elif _total_k is None:
+        token_yield_unmeasured = "tokens_unmeasured"
+    else:
+        token_yield_unmeasured = "tokens_zero"
     # 训练尝试分母口径：优先取离线轨迹解析（canonical_hash 去重，含 evaluate_factor
     # 与 eval_on_train_set 两类工具）；summary 的 candidate_funnel 仅在离线为 0 时兜底
     # ——历史 bug（2026-09-15）summary 只数 eval_on_train_set，LLM 全走
@@ -917,7 +971,12 @@ def generate_scorecard(
             "input_tokens": m.get("input_tokens"),
             "output_tokens": m.get("output_tokens"),
             "tokens_source": m.get("tokens_source"),
-            "token_factor_yield": token_factor_yield,
+            # 缺陷 PE（§70.295）：分母是**总量**（输入+输出），与 bench 的
+            # `cost_per_candidate_k_tokens` 同源；输出基座的历史读数另名留档。
+            "token_factor_yield": token_yield,
+            "token_factor_yield_basis": token_yield_basis,
+            "token_factor_yield_unmeasured": token_yield_unmeasured,
+            "output_token_factor_yield": output_token_yield,
             # 缺值原样透传（`or 0.0` 会把「没有 input token」印成「命中率 0%」）。
             "cache_hit_rate": m.get("cache_hit_rate"),
             # 缺陷 ML（§70.222）：`compute_utilization` 已被 `min(1.0, ·)` 夹过 ⇒ 换名 +

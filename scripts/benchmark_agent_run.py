@@ -94,7 +94,7 @@ def print_scorecard(sc: dict[str, Any]) -> None:
     print(f"  - 墙钟耗时:          {_cell(_metric_num(sm, 'wall_time_minutes'), 'num')} min")
     print(f"  - 工具耗时/墙钟:     {_pct_of_any(sm, _TOOL_TIME_KEYS)} (>100% = 并行工具调用)")
     print(f"  - LLM 缓存命中率:    {_pct_of(sm, 'cache_hit_rate')}")
-    print(f"  - Token 转化效率:    {_cell(_metric_num(sm, 'token_factor_yield'), 'num')} 候选因子 / 100k Token")
+    print(f"  - Token 转化效率:    {_cell(_metric_num(sm, 'token_factor_yield'), 'num')} 候选因子 / 100k Token（输入+输出，与 bench 的 cost_per_candidate_k_tokens 同源）")
     print(f"  - 语法自愈成功率:    {_pct_of(sm, 'valid_attempt_ratio')}")
 
     print("\n2. 质量漏斗转化 (Quality Funnel)")

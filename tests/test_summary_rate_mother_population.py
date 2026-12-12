@@ -141,7 +141,13 @@ def test_normal_case_still_computes_every_rate(tmp_path):
     assert sm["wall_time_minutes"] == 2.0
     assert sm["eval_throughput"] == 0.5  # 1 次评估 / 2 分钟
     assert sm["valid_attempt_ratio"] == 1.0  # 1 次工具调用、0 次错误 ⇒ 真的 1.0
-    assert sm["token_factor_yield"] == 200.0  # 2 候选 / (1k token / 100k) = 2 / 0.01
+    # 改口径（缺陷 PE / §70.295）：`token_factor_yield` 的分母从**输出 token**
+    # 改成**总量（输入+输出）**，与 bench 的 `cost_per_candidate_k_tokens` 同源。
+    # 这里 input 1000 + output 1000 = 2k ⇒ 2 / 0.02 = 100.0；旧口径（只算输出
+    # 1k）给 200.0，即同一格乐观 2 倍，真语料上这个倍数 p50 是 13.78 倍。
+    assert sm["token_factor_yield"] == 100.0
+    assert sm["output_token_factor_yield"] == 200.0
+    assert sm["token_factor_yield_basis"] == "total_in_out"
     assert sm["tool_time_ratio"] == 0.25
     assert sm["cache_hit_rate"] == 0.4
 
