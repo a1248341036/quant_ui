@@ -37566,3 +37566,150 @@ docstring 与 class 注释都写着「val 窗口无数据时跳过本阶段」�
 **纪律 380**：**读键名必须去问产出方，不能凭印象**。同一个「覆盖率」在评估引擎里叫
 `factor_coverage`、在入库链路里叫 `coverage`，混用一次的效果是**8 个月的日志里那一列全是
 `null`**，而且不会抛出任何异常 —— 缺键的读法（`.get(k)`）本身就是静默的。
+
+## §70.282 冗余门的操作数是「没有可比对象」的哨兵：15/152 条候选凭一个 `0.0` 过门（缺陷 OR，2026-12-12 已修）
+
+`max_abs_corr` 是两阶段交付里**唯一一处判断「这个因子是不是别人已经做过了」**的读数：
+`StageOneCorrelation` 用候选门槛 `0.50`、`StageTwoStats` 用正式门槛 `0.40`，两者都是
+「`>= 阈值` 才拒」。修前这个读数有三条坍缩路径，每一条都把「一个可比对象都没有」写成数值零：
+
+- 产出方 `zoo/similarity.py::_max_abs_corr_from_neighbors` 是 `max(vals) if vals else 0.0`；
+- `submit.py` 在拿不到相似度报告时手搓过 `{"max_abs_corr": 0.0, "top_neighbors": []}`；
+- 读侧两处 `.get("max_abs_corr", 0)`（`delivery_checker` 与 `ingest.py` 的 `max_corr = 0.0`），
+  正交召回那一路是 `(ortho.get("max_abs_corr") or 0) >= 阈值`。
+
+于是 `0.0 >= 0.40` 恒假 ⇒ **「没测到」等于「最不冗余」**，门在最该拦的情况下最宽松。
+
+### 一、量级
+
+- **真实候选库 152 条记录，`similarity` 152/152 存在、`basis` 152/152 是 `sample_row_ids`
+  ⇒ 不是缺字段，是字段里装了一个假读数。** 其中 `max_abs_corr` 恰为 `0.0` 的有
+  **15 条（15/152 = 9.9%）**，这 15 条的 `top_neighbors` **全部为空列表**，且它们的 `similarity`
+  键集合只有 `{kind, basis, max_abs_corr, top_neighbors}` 四个 —— **连分母都没有**
+  （没有 `n_compared`、没有 `n_candidates`、没有 `n_sample_rows`）。测过但相关恰为 0 的记录
+  会带邻居条目；这 15 条没有 ⇒ 它们不是读数，是哨兵。
+- **这 15 条全在 registry 最前 15 位（入库序位 0–14）**：`ov_gap_w20_q05_e3`、
+  `funda_oqual_x_lhbuy_gate_t90`、`conclvl_unstarted_diverge`、`conc_ent_piecewise`、
+  `conc_gate_volshrunk`、`ovdiv_vwap_wma20_noms`、`ovdiv_sub_szneut_wma20`、
+  `ovdiv_div17_wnsz_neut`、`peakclear_mom10_pw`、`holderlock_x_vol_ratio`、
+  `holder_conc_x_price_div_v5`、`vp_corr_x_roe_grouprank`、`predsurp_x_lowattn_gate`、
+  `gaprank60_x_turn120_w25_x_volume`、`funda_ocfps_x_price_blend3p_cd5_ema3`。
+- **参照集本身就极小，所以「空参照集」是常态不是边角**：本机 `production_main` 只有
+  **2 个成员**、`candidate_main` **0 个**（`FactorZoo.open(...).catalog.list_factor_ids()`）。
+  早期提交时库是空的 ⇒ 15 条里每一条都是「真的没有可比对象」，而它们的 `max_abs_corr`
+  装的是 `0.0`，读起来与「和库里所有因子都正交」逐位相同。
+- **`0.0` 混在分布里读不出来**：152 条里有限值的分布 min `0.0000` / p25 `0.2931` /
+  p50 `0.3480` / p75 `0.4044` / p95 `0.4716` / max `0.4985`，落在 `[0.40, 0.50)` 的
+  **43 条（28.3%）**——与 §70.28 记的 43/152 一致。哨兵那个 `0.0` 在这张分布里是**最好的
+  一格**，而它恰恰是唯一没有任何信息的一格。
+- **日志侧反而一个 `0.0` 都没有**：210 个 `.log` 里命中 `submit.stage_one` 且带
+  `max_corr=` 的行共 159 条，按「run + 因子」去重后 **82 条读数全部有限**
+  （min `0.1744` / p25 `0.3350` / p50 `0.4036` / max `0.5685`），`0.0` **0 条**。
+  原因正是本缺陷：哨兵与「测到 0」同形，写进日志也分不出，所以那 15 次命中在日志里
+  要么被当成正常读数、要么根本没记录 —— **一个把缺测写成合法读数的量，连取证都取不到**。
+- **第二病：显式 `None` 会崩、缺键静默当 0**。`_detect_replacement` 修前是
+  `float(similarity_report.get("max_abs_corr", 0))`：缺键 → `0.0` → 「不算替换」；键在但值为
+  `None` → `TypeError` 直接打断提交链路。同一格两种命运，取决于谁写的那份报告。
+- **第三病：正交召回把「尝试数」当「测到数」**。`agentscope_tools._orthogonality_check`
+  的 `compared_factors` 数的是「能列出几个可比较的因子」，而真实的`算出了几个有限相关`
+  （`measured_pairs`）**根本不存在** ⇒ 「库里没有可比因子」与「30 个对子全算失败」
+  在 payload 里同形，「0 个对子」还能顺着 `or 0` 一路放行。
+
+### 二、处置
+
+1. **产出方给第三态**（`alphaagent/factor/zoo/similarity.py`）：新增
+   `SIM_UNMEASURED_NO_NEIGHBOR` / `SIM_UNMEASURED_NO_SAMPLE_SUMMARY` /
+   `SIM_UNMEASURED_NO_FINITE_CORR` 三个理由常量与 `SIM_UNMEASURED_REASONS` 元组，新增
+   `similarity_unmeasured(*, reason, n_candidates=0, n_sample_rows=None)` 产出**键形状与正常
+   报告恒定**的未测量报告（`max_abs_corr: None` + `unmeasured_reason` + `n_compared` +
+   `n_candidates` + 可选 `n_sample_rows`）；`cross_sectional_neighbor_report` 的三条坍缩路径
+  各自给具名理由并**同时给出分母**（`NO_NEIGHBOR` 无分母、`NO_SAMPLE_SUMMARY` 带
+   `n_candidates`、`NO_FINITE_CORR` 带 `n_candidates` + `n_sample_rows`）；
+   `_max_abs_corr_from_neighbors([])` 返回 `None`；`max_cross_sectional_correlation` 的返回
+   注解改为 `float | None`（docstring 写明「没测到返回 `None`」）。
+2. **读值只留一份实现**（`delivery_checker.corr_readout(similarity)`）：返回
+   `{measured, value, unmeasured_reason, source_key, n_compared, n_candidates}`，把
+   「缺键（`key_absent`）/ 显式 `None`（`value_missing`，产出方申报了理由就优先用它的）/
+   非数值（`value_not_numeric`，含 `NaN`/`inf`/`bool`）/ 非法分母（负数、分数）」
+   一次性归位。`StageOneCorrelation` 与 `StageTwoStats` **都只读它**，不再各自 `.get`。
+3. **裁决逐位不变**：测到且 `>=` 阈值 ⇒ 拒（与修前完全相同，两道门都保留 `>=`）；
+   `value_not_numeric` ⇒ 仍拒（等价于旧代码 `float()` 抛错即崩，行为是保守的），额外落
+   `max_cs_corr_unusable`；未测量 ⇒ **放行**（与修前 `0.0` 的裁决一致）但必须落
+   `max_cs_corr_unmeasured`。`_corr_extra` 只在「测到且两个分母都是 `None`」时不发键，
+   所以 `tests/test_stage_two_dual_ruler.py::test_none_disables_ruler_without_extra_noise`
+   的 `assert res.extra == {}` **一行没改就继续绿**。
+4. **三个消费点改读三态**：`submit.py` 的手搓哨兵换成
+   `similarity_unmeasured(reason=SIM_UNMEASURED_NO_NEIGHBOR)`，`submit.stage_one` 日志新增
+   `max_corr_unmeasured` / `max_corr_n_compared` / `max_corr_n_candidates`（顺手把这三个数
+   与阈值一起进日志），`_detect_replacement` 改走 `corr_readout`（未测量 ⇒ `None`，
+   不再 `TypeError`）；`ingest.py` 的 `max_corr` 初值 `0.0` → `None`、门槛改
+   `if max_corr is not None and max_corr >= 阈值`、skip 消息与 `similarity=` 字段同源。
+5. **正交召回补分母并删掉 `or 0`**：`_orthogonality_check` 初始化
+   `max_abs_corr=None` / `unmeasured_reason=None` / `measured_pairs=0`，两个候选循环只
+   `append((factor_id, corr))`，尾部统一
+   `if corr_pairs: … else: max_abs_corr=None; unmeasured_reason = "no_comparable_factor" if not compared else "no_finite_pair"`，
+   `passed = max_abs_corr is None or max_abs_corr < 阈值`；`compared_factors` **语义保持不变**
+   （仍是尝试数，不重新定义既有键），新键 `measured_pairs` 才是测到数。调用方把
+   `(ortho.get("max_abs_corr") or 0) >= 阈值` 换成 `_mc is not None and _mc >= 阈值`，
+   并在 `elif similar:` 之外补一个三态 `else:` 分支。`mcp_server/tools.py` 里那句
+   「按 `max_abs_corr=0` fail-open」的注释同步订正为「现在上报 `max_cs_corr_unmeasured`」。
+
+### 三、验证
+
+- 新增 `tests/test_corr_three_state.py`（**31 项**），四层覆盖：
+  ①产出方——`similarity_unmeasured` 的形状恒定与负分母钳制；空库 ⇒ `no_neighbor_factor`、
+  只有自己且排除自己 ⇒ 同样 `no_neighbor_factor`；常数因子（一列有限相关都算不出）⇒
+  `no_finite_corr` + `n_candidates=1` + `n_sample_rows`；正常测到 ⇒ `unmeasured_reason is None`
+  且两个分母同屏；`_max_abs_corr_from_neighbors([])` ⇒ `None`、`[{"cs_corr":0.0}]` ⇒ `0.0`。
+  ②读值真值表 9 格（缺键 / `None` 无理由 / `None` 带理由 / `0.0` / `0.42` / `NaN` / `bool` /
+  不可解析 / 带分母）+ 非法分母钳制。
+  ③两道门——`stage_one` 未测量放行且落 `max_cs_corr_unmeasured`、缺键落 `key_absent`、
+  `0.0` 不放 `extra` 空壳、非数值仍拒且落 `max_cs_corr_unusable`、`0.5 >= 0.5` 拒且带两个分母；
+  `stage_two` 未测量不加理由、`0.4 >= 0.4` 拒、非数值拒、`StageTwoStats` 单独跑也出声。
+  ④其他读点——`submit.py` 不再有 `"max_abs_corr": 0.0`、`ingest.py` 不再有 `max_corr = 0.0`
+  且门槛是 `is not None and >=`、`agentscope_tools` 有 `measured_pairs` 且无 `or 0) >=`、
+  `_detect_replacement` 对 `None`/缺键/低相关三条都返回 `None` 而不抛错；外加一条真语料
+  不变式（152 条里 `max_abs_corr == 0.0` 的记录**不许同时申报 `unmeasured_reason`**）。
+- 相关回归组：`test_corr_three_state` + `test_delivery_checker` + `test_stage_two_dual_ruler` +
+  `test_alphaagent_smoke` + `test_delivery_val_retention_days` + `test_lab_save_review_hook` +
+  `test_delivery_blind_test_days` + `test_submit_payload` + `test_candidate_registry` +
+  `test_factor_freq_meta` + `test_reviewer_calibration_sources` + `test_similar_factor_recall` +
+  `test_novelty_corr_source` + `test_alphaagent_mcp_server` + `test_bench` +
+  `test_promotion_metrics_patch` + `test_submit_verdict` + `test_metric_precheck_evidence` +
+  `test_funnel_headline_source` ⇒ **19 文件 389 项：387 passed / 2 skipped / 0 failed**。
+- 复现：`testtmp/_probe_or_final.py`（registry 152 条的三态分布 + 15 条哨兵足迹 + 有限值分位）、
+  `testtmp/_probe_or_find3.py`（210 个 `.log` 去重后的 82 条 `stage_one` 读数）、
+  `testtmp/_probe_or_zoos.py`（两个库的成员数 2 / 0）。三者都只读 JSON / `.log` / 索引，
+  **不加载面板**。
+
+### 四、顺带否证与未动
+
+- **否证「15 条 `0.0` 说明这批因子真的很正交」**：这 15 条的 `top_neighbors` 是空的、
+  `similarity` 只有四个键、且集中在入库序位 0–14 —— 那是库里还没有可比对象的时期。
+  `0.0` 在这里是定义性结果，不是「和库里所有因子都不相关」的测量。
+- **否证「这一格影响通过率」**：修前放行、修后仍放行（等价性见三），变的只是可观测性。
+  真要让这道门拦住什么，得先有**有限邻居**——本机 `production_main` 只有 2 个成员，
+  今天大多数提交仍然走的是「没有可比对象」这条路径；本轮**没有**把「参照集太小」当缺陷修
+  （那是 §70.28 / 缺陷 DX 记的口径问题，阈值与定调都不动）。
+- **一条有意分歧**：修前显式 `None` 会 `float(None)` 抛 `TypeError`（提交链路崩），修后按
+  「未测量」放行。本语料里显式 `None` 的记录 **0 条**，所以这条分歧只在合成输入上可达；
+  而**非数值字符串/`NaN`/`bool` 仍然 fail-closed**（这是有意保留的严格侧）。
+- **未动**：`StageOneStats` 的 `or` 双键回落、`agent/factor_reviewer.py` 的第三份 `1e-9`
+  近零守卫、`REPLACEMENT_CORR_TRIGGER = 0.4` 的取值、两道门的阈值 `0.40 / 0.50`
+  （§70.28 定调「冗余本身就该拦，不是分位刻度问题」）、存量 15 条 registry 与 82 条日志
+  **不回填**（`unmeasured_reason` 不可反推，只能重跑）、没有重跑任何因子。
+- **诚实边界**：本轮只读 `artifacts/.../candidate_main/mining_candidate_registry.json`、
+  `logs/factor_mining/ui/**` 与两个库的索引，**没有加载面板**；只动判定读数与日志
+  ⇒ §70.53 四窗基线不用重跑。
+
+### 五、纪律
+
+**纪律 381**：**「距离类/相似度类」的量不允许用 `max(x, default=0)` 或 `or 0` 兜底。**
+0 在一个「越接近 0 越安全」的判据里是**最宽松的一格**，把「没有可比对象」塞进 0
+等于给最没信息的那条记录开最强的放行条。
+**纪律 382**：**门槛的「尝试数」与「测到数」必须分列。** 只报 `compared_factors` 时，
+「库里什么都没有」与「30 个对子全部算失败」在 payload 里长得一模一样；分母要落在
+同一处（纪律 379），而**两种不同的零要各自可分辨**。
+**纪律 383**：**`>=` 型门槛的缺测默认值必须让缺测可见。** 修前它是「借一个合法读数
+（`0.0`）搭便车」，修后是「`None` + 具名理由 + 分母」。判据不是「代码里有 `is None`」，
+而是「喂进一个空参照集，能拿到那份带理由的报告」——本轮的 31 项里至少四条就是喂这个输入。

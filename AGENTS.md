@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **322 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **323 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.6k 行，§1–§70.281）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.7k 行，§1–§70.282）。
   **读之前先看索引**，别从第一行读。
 - **交付门的「val 保留比」读错了量纲：空窗第三态写了却从不可达（§70.280，缺陷 OP，2026-12-12 已修）**：
   `StageOneValRetention.run` 开头 `val_metrics.get("n_days") or val_metrics.get("n_instruments")` 用 `or`
@@ -328,6 +328,41 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   而且 `.get(k)` 本身静默）。**未动**：`StageTwoStats` 的 `max_abs_corr` 缺键当 0、
   `StageOneStats` 的 `or` 双键回落（同量纲同结论）、`factor_reviewer.py` 的第三份 `1e-9` 守卫、
   存量 661 条裁决（662 行日志）与 152 条 registry 不回填（`n_days` 不可反推）、盲测段没重跑任何因子
+  ⇒ §70.53 四窗基线不用重跑。
+- **冗余门的操作数是「没有可比对象」的哨兵：15/152 条候选凭一个 0.0 过门（§70.282，缺陷 OR，2026-12-12 已修）**：
+  `max_abs_corr` 是两阶段交付里唯一判断「这个因子别人做过没有」的读数（候选门 0.50 / 正式门 0.40，
+  两道都是「`>= 阈值` 才拒」），修前它有三条坍缩路径全把「一个可比对象都没有」写成数值零：
+  `similarity._max_abs_corr_from_neighbors` 的 `max(vals) if vals else 0.0`、`submit.py` 手搓的
+  `{"max_abs_corr": 0.0, "top_neighbors": []}`、读侧 `.get("max_abs_corr", 0)` 与正交召回的
+  `(ortho.get("max_abs_corr") or 0)` ⇒ **`0.0 >= 0.40` 恒假，「没测到」等于「最不冗余」**。
+  语料实测：候选 registry **152 条 `similarity` 全在**（`basis` 全 `sample_row_ids`），其中
+  `max_abs_corr == 0.0` 的 **15 条（9.9%）`top_neighbors` 全为空**、`similarity` 只有
+  `{kind,basis,max_abs_corr,top_neighbors}` 四个键（**连分母都没有**），且**全在入库序位 0–14**
+  （`ov_gap_w20_q05_e3`…`funda_ocfps_x_price_blend3p_cd5_ema3`）；参照集本身就极小
+  （`production_main` **2** 个成员 / `candidate_main` **0**）⇒ 空参照集是常态不是边角。
+  有限值分布 p25 0.2931 / p50 0.3480 / p95 0.4716 / max 0.4985，`[0.40,0.50)` **43/152 = 28.3%**
+  （与 §70.28 一致），哨兵那个 `0.0` 恰好是分布里**最好的一格**却毫无信息。日志侧反证：
+  210 个 `.log` 去重后 **82 条 `submit.stage_one` 读数全有限**（p50 0.4036 / max 0.5685）、
+  `0.0` **0 条** —— 哨兵与「测到 0」同形，连取证都取不到。第二病
+  `_detect_replacement` 的 `float(...get("max_abs_corr", 0))`：缺键静默当 0、显式 `None` 直接
+  `TypeError` 打断提交。第三病正交召回只有「尝试数」`compared_factors`，没有「测到数」。
+  **处置**：产出方新增 `SIM_UNMEASURED_NO_NEIGHBOR / NO_SAMPLE_SUMMARY / NO_FINITE_CORR`
+  + `similarity_unmeasured()`（`max_abs_corr: None` + 理由 + `n_compared`/`n_candidates`/
+  `n_sample_rows`，键形状恒定），三条坍缩路径各给具名理由与分母；读侧唯一实现
+  `delivery_checker.corr_readout()`（缺键 / 显式 None / 非数值 / 非法分母一次归位），两道门只读它；
+  **裁决逐位不变**（测到 `>=` 照旧拒、非数值仍 fail-closed 并落 `max_cs_corr_unusable`、
+  未测量放行但落 `max_cs_corr_unmeasured`），`_corr_extra` 让
+  `test_stage_two_dual_ruler::test_none_disables_ruler_without_extra_noise` 的 `extra == {}` 一行未改继续绿；
+  `submit.py` 日志加 `max_corr_unmeasured`/`_n_compared`/`_n_candidates`，`ingest.py` 门槛改
+  `is not None and >=`，`_orthogonality_check` 补 `measured_pairs` 并删 `or 0`、`compared_factors`
+  语义保持不动。回归 `tests/test_corr_three_state.py`（**31 项**）+ **19 文件 389 项全绿**
+  （387 passed / 2 skipped）；复现 `testtmp/_probe_or_final.py`、`_probe_or_find3.py`、`_probe_or_zoos.py`
+  （只读 JSON / `.log` / 索引，**不加载面板**）。**纪律 381**：距离/相似度类量不得用
+  `max(x, default=0)` 或 `or 0` 兜底（0 在「越接近 0 越安全」的判据里是最宽松的一格）；
+  **纪律 382**：门槛的「尝试数」与「测到数」必须分列；**纪律 383**：`>=` 型门槛的缺测默认值
+  必须让缺测可见（别借合法读数搭便车）。**未动**：阈值 0.40/0.50 与 §70.28 的定调、
+  `REPLACEMENT_CORR_TRIGGER=0.4`、`StageOneStats` 的 `or` 双键回落、`factor_reviewer.py` 的 `1e-9` 守卫、
+  存量 15 条 registry 与 82 条日志不回填（`unmeasured_reason` 不可反推）、没重跑任何因子
   ⇒ §70.53 四窗基线不用重跑。
 - **IC 的尺子换了两轮，读侧一格都没搬：页面唯一能读的显著性还是作废的 iid 版（§70.278，缺陷 ON，2026-12-12 已修）**：
   §70.244（NH）已把「IC 是否离开 0」从 `ic_ir·√n` 换成重叠感知的 HAC `z`，`_blended_oos_ic` 也把
