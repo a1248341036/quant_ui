@@ -272,6 +272,14 @@ def deflated_sharpe(
     还是严了。``n_trials_effective > n_trials``（独立试验不可能多于总试验）⇒ 视作无证据、
     忽略，``n_trials_effective`` 回填 ``None``。
 
+    ``dsr_correction`` 声明这次到底有没有做校正（**三态**，不可省）：
+
+    - ``applied``：``N>1`` 且 ``sr_std_annual>0`` ⇒ ``dsr`` 是真正的多重比较校正；
+    - ``not_applicable_single_trial``：``N<=1`` ⇒ 没有「挑最好」这件事，``dsr == psr`` 是定义；
+    - ``unmeasured_sr_std``：``N>1`` 但跨试验夏普离散度没测到（或 <=0）⇒ ``E[max SR]`` 退化成
+      ``mean``、``dsr`` 就等于 ``psr``，**此时 ``dsr``/``dsr_at_raw_trials`` 一律 ``None``**，
+      不让「未校正的 PSR」挂 DSR 的名字（§70.54 `mean_SR=+0.950` 那种场景最危险）。
+
     退化：``t_years<=0`` 或分母非正 ⇒ 相关项 ``None``、``judged=False``。
     """
     eff = None
@@ -283,6 +291,21 @@ def deflated_sharpe(
         if eff is not None and (not (eff > 0) or (n_trials is not None and eff > float(n_trials))):
             eff = None
     n_used = eff if eff is not None else n_trials
+    # DSR 只有在「有跨试验离散度」时才真的做了多重比较校正。
+    # `expected_max_sharpe` 在 `sr_std_annual<=0` 时退回 `mean`（Bailey 式分子只剩均值），
+    # 于是 `dsr` 的基准 SR* 退化成 `mean`，N>1 时**等于没校正**——修前照样按 DSR 名义
+    # 打印/入库，读者会把「未校正的 PSR」当「已校正的 DSR」（这正是 §70.54 里
+    # `mean_SR=+0.950` 那种场景：`sr_std` 没测出来时最危险）。故显式分档：
+    #   - `n_used<=1`：本来就没有多重比较，`dsr` 与 `psr` 同值是对的；
+    #   - `n_used>1` 且 σ_SR 未测/非正：`dsr` 置 None + `dsr_correction` 标注，不猜。
+    _multi = n_used is not None and float(n_used) > 1.0
+    _std_ok = sr_std_annual is not None and float(sr_std_annual) > 0.0
+    if not _multi:
+        correction = "not_applicable_single_trial"
+    elif _std_ok:
+        correction = "applied"
+    else:
+        correction = "unmeasured_sr_std"
     out: dict = {
         "expected_max_sharpe": expected_max_sharpe(
             n_trials=n_used, sr_std_annual=sr_std_annual,
@@ -290,6 +313,7 @@ def deflated_sharpe(
         "psr": None,
         "dsr": None,
         "judged": False,
+        "dsr_correction": correction,
         "min_track_record_years": None,
         "n_trials": float(n_trials) if n_trials is not None else None,
         "n_trials_effective": eff,
@@ -302,15 +326,19 @@ def deflated_sharpe(
     out["psr"] = probabilistic_sharpe_ratio(
         sr_annual=sr_annual, t_years=t_years, sr_benchmark_annual=0.0,
         skew=skew, kurt=kurt, periods_per_year=periods_per_year)
-    out["dsr"] = probabilistic_sharpe_ratio(
-        sr_annual=sr_annual, t_years=t_years, sr_benchmark_annual=emax,
-        skew=skew, kurt=kurt, periods_per_year=periods_per_year)
+    out["dsr"] = (None if correction == "unmeasured_sr_std" else
+                  probabilistic_sharpe_ratio(
+                      sr_annual=sr_annual, t_years=t_years, sr_benchmark_annual=emax,
+                      skew=skew, kurt=kurt, periods_per_year=periods_per_year))
     out["judged"] = out["dsr"] is not None and out["dsr"] >= float(confidence)
     if eff is not None:
-        out["dsr_at_raw_trials"] = probabilistic_sharpe_ratio(
-            sr_annual=sr_annual, t_years=t_years,
-            sr_benchmark_annual=out["expected_max_sharpe_at_raw_trials"] or 0.0,
-            skew=skew, kurt=kurt, periods_per_year=periods_per_year)
+        # 同一条纪律套在「去重前的 N」上：σ_SR 未测时它同样只是 PSR，不能挂 DSR 的名。
+        out["dsr_at_raw_trials"] = (
+            None if correction == "unmeasured_sr_std" else
+            probabilistic_sharpe_ratio(
+                sr_annual=sr_annual, t_years=t_years,
+                sr_benchmark_annual=out["expected_max_sharpe_at_raw_trials"] or 0.0,
+                skew=skew, kurt=kurt, periods_per_year=periods_per_year))
         out["judged_at_raw_trials"] = (
             out["dsr_at_raw_trials"] is not None
             and out["dsr_at_raw_trials"] >= float(confidence))
@@ -327,7 +355,17 @@ def format_line(result: dict, *, label: str = "夏普显著性") -> str:
 
     emax = result.get("expected_max_sharpe")
     emax_txt = "  -  " if emax is None else f"{emax:.3f}"
-    verdict = "可判读" if result.get("judged") else "不显著（不得据此声称有正夏普）"
+    correction = result.get("dsr_correction")
+    if correction == "unmeasured_sr_std":
+        # σ_SR 没测到 ⇒ E[max SR] 退化成常数、DSR 等于 PSR ⇒ 不发布该数，也不给判决。
+        _n = result.get("n_trials_effective") or result.get("n_trials")
+        _n_txt = "?" if _n is None else f"{float(_n):.0f}"
+        verdict = (f"未做多重比较校正（σ_SR 未测到，N={_n_txt}）"
+                   f"⇒ 只能看 PSR，不得引用 DSR")
+    elif result.get("judged"):
+        verdict = "可判读"
+    else:
+        verdict = "不显著（不得据此声称有正夏普）"
     mtrl = result.get("min_track_record_years")
     mtrl_txt = "不可达" if mtrl is None else f"{mtrl:.2f}y"
     n_eff = result.get("n_trials_effective")

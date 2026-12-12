@@ -232,7 +232,10 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--dsr-sr-std", type=float, default=None,
         help="上述试验年化夏普的标准差（Bailey 框架的 σ_SR，年化口径）。"
-             "86 个历史 run 的实测值：超额夏普 0.8251、绝对夏普 1.0339。缺省按 0 处理（不退化为无校正）。")
+             "86 个历史 run 的实测值：超额夏普 0.8251、绝对夏普 1.0339。"
+             "**不给它就不出 DSR**：σ_SR<=0 时 E[max SR] 退化成常数、DSR 数值上等于 PSR，"
+             "修前会把这个未校正的 PSR 按 DSR 名义打印/落盘（审计 §2）。现在 "
+             "`dsr_correction='unmeasured_sr_std'`、`dsr=None`，只报 PSR 并明说未做校正。")
     ap.add_argument(
         "--dsr-mean-sharpe", type=float, default=None,
         help="上述试验年化夏普的均值（vectorbt 的 approx_exp_max_sharpe 会把均值加进 E[max]）。"
