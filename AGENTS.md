@@ -246,6 +246,9 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 ## 关键文档指针
 
 - `docs/alphaagent_architecture.md` — 核心流程（启动链路/挖掘循环/三层约束/认知层升级/评估引擎/入库两阶段/候选库管理/因子中台/研究记忆）、评估档位推断、REST API 全表、关键设计决策、聚宽 JQ Shim 兼容层。**改这些模块前先读它。**
+- `docs/disk_footprint_hygiene.md` — 磁盘占用卫生：真实占用口径（junction 会造成 124GB 假占用）、
+  四类可回收项、周清理流程与工具（`disk_report.py` / `clean_panel_cache.py` / `log_archive.py` /
+  `worktree.ps1`）、`git worktree remove` 留 junction 空壳等五个已踩的坑。**盘满或要做 worktree 前读它。**
 - `docs/specs/` — 各功能 spec（如 `alphaagent_mine_precheck_spec.md`、`alphaagent_prompt_contradictions_repair_spec_v2.md` 等）。
 - 门槛数值唯一真源在代码：`delivery_criteria.DeliveryCriteria`（由 research_spec 注入），prompt 渲染（`to_prompt_text()`）同源，杜绝口径漂移。
 
