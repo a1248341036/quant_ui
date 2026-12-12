@@ -26,6 +26,8 @@ from alphaagent.factor.mining.infra.registry_io import (
 )
 from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
 from alphaagent.factor.mining.submit_verdict import derive_submit_verdict
+# 缺陷 OY（§70.289）：缓存命中率读/写两侧的唯一实现（三份实现曾给出互斥的第三态）。
+from alphaagent.factor.mining.usage import cache_hit_rate
 
 LLM_TOKENS_PER_SECOND = 55.0  # 生成速度估计，用于把输出 tokens 折算成墙钟分钟
 MIN_COMBOS_PER_DAY = 30  # 保留给未来逐日指标用；此处仅占位语义对齐
@@ -200,8 +202,9 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     # 缺陷 ML（§70.222）：分母写 `or 1` 是「没喂过 token」的伪装——`0/1 = 0.0` 在报表上
     # 长得像「缓存一次都没命中」，而真相是「这次 run 没有 input token，命中率无从谈起」。
     # 母体为 0 ⇒ `None`（纪律 218/254）。
-    _in_tok = tot.get("input_tokens") or 0
-    m["cache_hit_rate"] = round((tot.get("cache_input_tokens") or 0) / _in_tok, 4) if _in_tok > 0 else None
+    # 缺陷 OY（§70.289）：这个量有三份实现、第三态互斥（读侧 `None`、两处写侧 `0.0`）⇒
+    # 统一走 `alphaagent.factor.mining.usage.cache_hit_rate`（唯一实现，纪律 398）。
+    m["cache_hit_rate"] = cache_hit_rate(tot)
     m["llm_gen_minutes_est"] = round((tot.get("output_tokens") or 0) / LLM_TOKENS_PER_SECOND / 60, 1)
     m["thinking_k_chars"] = round(sum(len(e.get("content") or "") for e in ev if e.get("event") == "agent_thinking") / 1000, 1)
 
@@ -494,10 +497,12 @@ def build_metrics_snapshot(state: dict[str, Any]) -> dict[str, Any]:
         "output_k_tokens": round(state["output_tokens"] / 1000, 1),
         "cache_input_tokens": state["cache_input_tokens"],
         # 缺陷 ML（§70.222）：`max(1, input_tokens)` 会把「没有 input token」印成命中率 0.0。
-        "cache_hit_rate": (
-            round(state["cache_input_tokens"] / state["input_tokens"], 4)
-            if state["input_tokens"] > 0
-            else None
+        # 缺陷 OY（§70.289）：唯一实现（读侧/写侧同一个函数，纪律 398）。
+        "cache_hit_rate": cache_hit_rate(
+            {
+                "input_tokens": state["input_tokens"],
+                "cache_input_tokens": state["cache_input_tokens"],
+            }
         ),
         "thinking_k_chars": round(state["thinking_chars"] / 1000, 1),
         "llm_gen_minutes_est": round(state["output_tokens"] / LLM_TOKENS_PER_SECOND / 60, 1),

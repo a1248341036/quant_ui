@@ -14,6 +14,8 @@ from agentscope.event import ConfirmResult, EventType, UserConfirmResultEvent
 from agentscope.message import UserMsg
 
 from alphaagent.factor.mining.console import ensure_utf8_stream
+# 缺陷 OY（§70.289）：缓存命中率唯一实现（读侧 run_metrics 与本文件同源）。
+from alphaagent.factor.mining.usage import cache_hit_rate
 
 _INDENT = "    "
 _USE_COLOR = sys.stdout.isatty()
@@ -295,7 +297,11 @@ class MiningStreamObserver:
                 "cache_input_tokens": cache_input,
                 "cache_creation_input_tokens": cache_creation,
                 # OpenAI 口径 prompt_tokens 已含 cached_tokens，命中率 = 命中 / 总 input
-                "cache_hit_rate": round(cache_input / input_tokens, 4) if input_tokens > 0 else 0.0,
+                # 缺陷 OY（§70.289）：`input_tokens == 0`（这一轮没有输入 token）时，
+                # 唯一实现回 `None`（没测到），不再写成 `0.0`（命中率最差的一格）。
+                "cache_hit_rate": cache_hit_rate(
+                    {"input_tokens": input_tokens, "cache_input_tokens": cache_input}
+                ),
             },
         )
         # ── 如果本轮 LLM 没有输出任何 thinking 或 text，但有 tool_call，

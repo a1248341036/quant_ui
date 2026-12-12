@@ -82,9 +82,18 @@ def test_observer_zero_when_no_bridge_and_no_event_fields():
 
 
 def test_cache_hit_rate_guard_zero_input():
-    """input=0 时不除零，命中率回落 0.0。"""
+    """input=0 不除零：回 **None**（「没测到」），不是 0.0（「命中率 0%」）。
+
+    缺陷 OY（docs §70.289）**改口径**：本用例修前断言 `== 0.0`，钉住的正是「把没测到
+    写成最差读数」那一侧；读侧 `run_metrics` 对同一个 `calls=0 / input_tokens=0` 的 run
+    一直给 `None` ⇒ 同一个量两份实现互斥（纪律 398）。现在两处都走
+    `alphaagent.factor.mining.usage.cache_hit_rate`，第三态统一为 `None`。
+    真零（分母测到、分子测到为 0）仍如实回 `0.0`，见下一条断言。
+    """
     from alphaagent.factor.mining.agent.agentscope_run import _cache_hit_rate
 
-    assert _cache_hit_rate({"input_tokens": 0, "cache_input_tokens": 0}) == 0.0
-    assert _cache_hit_rate({}) == 0.0
+    assert _cache_hit_rate({"input_tokens": 0, "cache_input_tokens": 0}) is None
+    assert _cache_hit_rate({}) is None
+    # 真零：这一轮确实有 input token、确实一次没命中 ⇒ 0.0 是读数，不是缺失。
+    assert _cache_hit_rate({"input_tokens": 500, "cache_input_tokens": 0}) == 0.0
     assert _cache_hit_rate({"input_tokens": 900, "cache_input_tokens": 300}) == round(300 / 900, 4)

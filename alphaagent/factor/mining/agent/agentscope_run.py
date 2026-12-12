@@ -31,6 +31,8 @@ from alphaagent.factor.mining.infra.jsonutil import json_safe
 from alphaagent.factor.mining.memory.constants import TRAIN_PASS_VERDICTS
 from alphaagent.factor.mining.schemas import SessionCreateRequest
 from alphaagent.factor.mining.service import StockEvalService
+# 缺陷 OY（§70.289）：缓存命中率唯一实现（读侧 run_metrics 与本文件同源）。
+from alphaagent.factor.mining.usage import cache_hit_rate
 from alphaagent.factor.mining.agentscope_tools import build_factor_eval_toolkit, context_to_openai_messages
 from alphaagent.factor.mining.cli_stream import MiningStreamObserver, stream_to_cli
 
@@ -131,12 +133,16 @@ def _is_compression_error(exc: BaseException) -> bool:
     return False
 
 
-def _cache_hit_rate(totals: dict[str, Any]) -> float:
-    """缓存命中率 = 命中 tokens / 总 input tokens（OpenAI 口径 prompt 含 cached）。"""
-    inp = int(totals.get("input_tokens") or 0)
-    if inp <= 0:
-        return 0.0
-    return round(int(totals.get("cache_input_tokens") or 0) / inp, 4)
+def _cache_hit_rate(totals: dict[str, Any]) -> float | None:
+    """缓存命中率（**唯一实现**在 `alphaagent.factor.mining.usage`，此处只做转发）。
+
+    缺陷 OY（docs §70.289）：修前这里自带一份实现，分母为 0 时返回 **`0.0`**，而读侧
+    `run_metrics` 对同一个真实情况返回 `None` —— 同一个量、同一个 run（`calls=0` /
+    `input_tokens=0`），`run_summary.json` 写「命中率 0%」、scorecard 写「没测到」。
+    真实语料 **36/174 个 run** 落在这一格（全部 `calls=0`，无一个是「跑过但零命中」）。
+    `0.0` 是命中率最差的一格，所以这不是保守，是把「没测到」写成「最坏读数」（纪律 381）。
+    """
+    return cache_hit_rate(totals)
 
 
 def _client_kwargs() -> dict[str, Any]:
