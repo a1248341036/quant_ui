@@ -39204,3 +39204,124 @@ scorecard 三种状态 / 主键与 cost 指标互为倒数 / 「测到、真为 
 **纪律 414**：派生率的分母如果是三态量，`or 0.0` 一定要换成第三态——成本、耗时、开销
 这类「越小越好」的指标上，把缺测折成 `0` 等于把最差的采集故障印成最好的成绩。
 
+
+
+## §70.296 候选漏斗最后一级的三处病：幽灵键、计数被写成 bool、跨母体比值（缺陷 PF，2026-12-13 已修）
+
+漏斗（`candidate_funnel`）的每一级都是一句话：「试了 N 个表达式，其中 M 个进了候选池，
+K 个进了正式库」。这一轮把最后两级拆开看，发现**三个独立的病叠在同一个字段上**，
+而它下游有五个消费者（`finalize_run` 的台账 `cand`/`prod`、`run_ablation_study` 的
+`ProdStored` 列、`patrol_report_mode` 的 `prod`、`benchmark_agent_run` 的三处读点、
+前端漏斗图）——任何一个都读不出「这一段到底转化了多少」。
+
+### 一 三处病根
+
+**病 1（幽灵键）：候选写入恒 0。** `rescue_unsubmitted_promising` 的回执读
+`out.get("candidate")`，而 `delivery/submit.py` 的回执**只写 `candidate_stored`**
+（`candidate_stored=False` 在 L1007 / L1105 / L1343，`candidate_stored=True` 在
+L1412 / L1594；正式库那条写的是 `stored=True`，L1821）。全仓没有任何一处写
+`candidate` ⇒ 兜底补交**就算真写进了候选池，计数也恒为 0**。这不是「概率性漏计」，
+是那个键**结构上不存在**（纪律 407 的第二次命中）。
+
+**病 2（计数被写成 bool）：int 字段在两条路径上类型翻转。**
+`agentscope_run.py` 收尾处原来是
+
+```python
+if _rescue_stat.get("stored"):
+    production_stored = True        # ← 修前
+```
+
+`production_stored` / `candidate_stored` 本身是 `sum(1 for row in submit_records ...)` 的
+**int 计数**，被这一行覆盖成 `True` ⇒ ①字段类型取决于「这一轮有没有走到补交」，
+`finalize_run` 台账与 `run_ablation_study` 的 `ProdStored` 列会印出 `"True"`、
+`benchmark_agent_run` 的 `_cell(..., "int")` 拿到 bool；②一次补交 3 条被压成 1；
+③`val_to_production_rate` 的分子变成 bool，比值跟着变成 bool。
+
+**病 3（跨母体比值）：分母是表达式数，分子是记录条数。**
+`production_stored` 数的是**提交记录条数**（同一个表达式可以提交多次），
+`len(val_attempts)` 数的是**去重表达式数**（`val_attempts` 是 dict 的键）⇒ 两个不同母体
+除出来的比值**可以 >1**，读起来却是一个标准转化率；而真正同母体的最后一级
+（候选记录 → 正式库记录）**根本没有字段**。
+
+### 二 真语料取证（只读 JSON / `steps.log`，不加载面板）
+
+175 份 `run_summary.json`：
+
+| 量 | 读数 |
+|---|---|
+| `candidate_stored` 类型 | **int 175/175**（bool 一次都没出现） |
+| `candidate_stored` 直方图 | `0: 163 / 1: 10 / 2: 2`（合计 **14** 条候选入库） |
+| `production_stored` 直方图 | `0: 175` ⇒ **补交分支在这批语料里一次都没走到** |
+| `val_to_production_rate` | 数值 115（**全部 `0.0`**，max `0.0`）、`None` 60 |
+
+246 份 `steps.log`：`auto_submit_rescue` 行 **69 条 / 27 个 run**，
+`stored=False candidate=False` **69/69**；`skipped=-` 69 条、`error=` 全是
+`stage_one_failed:<判据>`（最多 `avg_rebalance_side_turnover=1.54 > 0.50` 29 条、
+`icir` 11 条）⇒ 这 69 条**都是真的没过 stage_one**，补交本来就该 0 条入库。
+
+**所以病 1 是「潜伏但可达」，不是「正在漏计」**：当前语料里补交的候选写入本来就是 0，
+读错键碰巧给出正确答案。它的牙在**可达性**——补交走的是同一个
+`submit_factor` 通路（盲测 / stage_one / stage_two / engine gate 一个都不跳），
+只要有一个因子过了 stage_one，`candidate_stored` 就会是 `True`，而漏斗仍记 0。
+病 3 的牙**已经咬到了**：12 个 run 有候选入库（14 条）却**没有任何一个率覆盖这一段**：
+
+| run | val 表达式 | 候选 | 正式 | 新增 `val_to_candidate_rate` |
+|---|---|---|---|---|
+| `302689988f70` | 19 | 2 | 0 | 0.1053 |
+| `cd579834a596` | 90 | 2 | 0 | **0.0222** |
+| `2601a1d04e3e` | 6 | 1 | 0 | 0.1667 |
+| `7a8b106fc40a` | 16 | 1 | 0 | 0.0625 |
+| `84e2393bd0d1` | 36 | 1 | 0 | 0.0278 |
+| `92e7e00d3d38` | 15 | 1 | 0 | 0.0667 |
+| `9b6969d6bfcb` | 22 | 1 | 0 | 0.0455 |
+| `9bf3a9ad3df1` / `b2f3c460fffe` / `fad2964dbf5f` / `fc9bdcbd505b` / `fcc9a4618fe2` | 1 / 2 / 4 / 3 / 6 | 各 1 | 0 | 1.0 / 0.5 / 0.25 / 0.3333 / 0.1667 |
+
+最后一行那 5 个 run 的 `1.0` **不是「全都转化了」**：分母只有 1~6 个表达式，
+`1/1` 与 `1/2` 在小样本上是噪声的另一种写法——所以新字段落的是**率 + `*_basis`**，
+读的人能看见母体（纪律 400），而不是拿到一个干净的 `100%`。
+
+### 三 处置
+
+1. **唯一实现** `agentscope_run.funnel_rate(numerator, denominator, *, digits=4)`：
+   分母缺测 / `0` / 非有限 / `bool` ⇒ `None`；分子 `0` **如实返回 `0.0`**
+   （「测到且为零」与「没测到」必须分得开）；跨母体允许，但调用方必须同落 `*_basis`。
+   三个率全部走它（`train_to_val_rate` 是 int/int、同母体，保持原样）。
+2. **键名问产出方**：`rescue_unsubmitted_promising` 改读 `out.get("candidate_stored")`，
+   函数 docstring 写明这条历史，并在测试里钉一条「只带旧幽灵键 `candidate` 的回执
+   不许再被记成候选」。
+3. **计数改成累加**：`_rescue_counts`（`attempted`/`production`/`candidate`/`failed`）
+   一次落定四个数，`production_stored += ...`、`candidate_stored += ...`；
+   `auto_rescue` 整块进漏斗（`None` = 没走到补交，不是 0 条）。
+4. **补上缺的那一级 + 母体标签**：新增 `val_to_candidate_rate`（记录/去重表达式）与
+   `candidate_to_production_rate`（记录/记录，唯一同母体的一级），三个率各带
+   `*_basis`（`records_per_unique_val_expression` / `records_per_stored_candidate_record`，
+   模块级常量，可枚举=可断言）。
+
+### 四 修后读数
+
+同一批 175 份 `run_summary.json` 的存量字段重算（不回填，只验口径）：
+
+- 12 个 run 第一次有了 `val_to_candidate_rate`（上表），此前这一段**完全空白**；
+- `candidate_to_production_rate` 在 175 个 run 上全是 `None`（`candidate_stored=0` ⇒ 分母为 0），
+  这是正确读数：**没有候选就谈不上候选→正式库的转化率**，修前那种位置只能填 `0.0`（最差的一格）；
+- `production_stored` 五个消费者全部拿到 int（`_cell(..., "int")`、`Cell`、`cell_num` 都不再可能收到 bool）。
+
+### 五 未动
+
+存量 175 份 `run_summary.json` / 246 份 `steps.log` 不回填（旧字段的 `0` 是「读错键」与
+「真的没有」的混合，不可反推）；`auto_submit_unsubmitted_top` 默认值（3）、
+stage_one/stage_two/引擎门的阈值、补交的排名键 `|ICIR|` 一个没动 ⇒ **§70.53 四窗基线不用重跑**。
+`train_to_val_rate` / `train_to_val_rate_incl_auto` 保持内联（int/int，`if train_attempts else None`
+已是三态），`unique_*` 系数的判据标签沿用 §70.294 的 `unique_train_criterion`。
+
+**纪律 415**：计数型字段与布尔型字段不许共用一格——`sum(...)` 出来的量被 `= True` 覆盖，
+下游只能二选一（要么读到布尔、要么读到「全部压缩成 1」），而两种读法都在阈值比较里静默成立。
+**纪律 416**：一个字段名同时被两个母体解释时（记录条数 vs 去重个体数），要么补 `*_basis`
+并补齐同母体的下一级，要么不发布这个比值——`>1` 的转化率不是异常值，是母体标签缺失。
+
+回归 `tests/test_funnel_candidate_caliber.py`（**20 项**：15 格 `funnel_rate` 三态真值表 /
+「0 与 None 必须分得开」/ 四条源码结构锁：真键名与幽灵键不许回来、累加而非覆盖、
+三个率各带 `basis`、漏斗里不再有手搓除法）+ `tests/test_auto_submit_rescue.py` 改口径
+（夹具的 `candidate` → `candidate_stored`，另加一条幽灵键回归），
+相关组 `test_finalize_run` 一并绿（**35 项**）。复现 `testtmp/_probe_pf.py`（漏斗字段普查）、
+`testtmp/_probe_pf2.py`（69 条补交日志形态）、`testtmp/_probe_pf3.py`（失败判据分布）。

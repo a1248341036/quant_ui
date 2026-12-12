@@ -251,14 +251,39 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **336 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **337 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（39.2k 行，§1–§70.295）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（39.3k 行，§1–§70.296）。
   **读之前先看索引**，别从第一行读。
+- **候选漏斗最后一级三处病：幽灵键让「补交候选」结构性恒为 0、计数被写成 bool、比值跨母体（§70.296，缺陷 PF，2026-12-13 已修）**：
+  `rescue_unsubmitted_promising` 读的是 `out.get("candidate")`，而 `delivery/submit.py` 只写
+  `candidate_stored`（`stored=True` 在 L1821，其余五个出口 `candidate_stored=False`）⇒ 175 份
+  `run_summary.json` 里 `candidate_stored` **int 175/175、bool 0 次**，那个键**永远不在场**，
+  候选数结构性恒 `0`。第二病（同族，潜伏但可达）：调用处
+  `if _rescue_stat.get("stored"): production_stored = True` 把 `sum(...)` 的 int 计数器**写成 bool**
+  ⇒ N 次入库塌成 `True`，`val_to_production_rate` 的分子成了布尔量。第三病：`production_stored`
+  数的是**提交记录**、`len(val_attempts)` 数的是**唯一表达式** ⇒ 比值可以 **>1**；真正同母体的
+  那一级（候选 → 正式）**根本没有字段**。**真语料一手读数**：`production_stored` 直方图 `{0:175}`
+  ⇒ 救援分支从未真跑（潜伏）；`val_to_production_rate` 115 个是数值且**全部 `0.0`**、60 个 `None`；
+  `steps.log` 里 `auto_submit_rescue` **69 行 / 27 run**，`stored=False candidate=False` 69/69、
+  `skipped=-` 69、`error=` 全是 `stage_one_failed:<判据>`（`avg_rebalance_side_turnover=1.54 > 0.53` 29 次、
+  `icir` 11 次）；**12 个 run 有 14 条入库记录却没有任何率覆盖那一级**（新键
+  `val_to_candidate_rate`：`cd579834a596` 2/90=0.0222、`2601a1d04e3e` 1/6=0.1667、
+  `9bf3a9ad3df1` 1/1=1.0、`b2f3c460fffe` 1/2=0.5 …）。**处置**：唯一实现
+  `agentscope_run.funnel_rate(numerator, denominator, digits=4)`（分母缺测/`0`/非有限/`bool` ⇒ `None`；
+  分子真为 0 ⇒ `0.0`）+ 两条口径常量 `RATE_BASIS_RECORDS_PER_EXPR` / `RATE_BASIS_RECORD_TO_RECORD`；
+  救援侧键名改真、日志不变；调用处四个 int 累加（`production_stored += _rescue_counts["production"]`）；
+  漏斗三个率全部走 `funnel_rate` 且各带 `*_basis`、新增 `auto_rescue` 计数块。**判定/门槛一个没动**，
+  存量 175 份 `run_summary.json` 不回填（`candidate` 不可反推，只能重跑）。回归
+  `tests/test_funnel_candidate_caliber.py`（**20 项**：15 格真值表含 `(0,90)→0.0`、`(4,2)→2.0`、
+  `(1,0)/(1,None)/(True,10)/NaN/inf → None`，四条源码结构锁）+ `test_auto_submit_rescue.py`（**7 项**，
+  含新增「幽灵键不许被计数」），相关组 **35 项全绿**。**纪律 415**：计数字段与布尔字段不许共用一格
+  （`True` 是 `int` 的子类，写错类型不报错、只让 N 塌成 1）；**纪律 416**：一个字段名被两个母体解读
+  时，必须同时下发 `*_basis` 与同母体的上一级读数，否则不许发布这个数。
 - **同一个「每 100k token 产出几个候选」有两个基座：输出基座乐观 10.7~71.8 倍（§70.295，缺陷 PE，2026-12-13 已修）**：
   `summary.token_factor_yield` 的分母是**输出 token**（`cand_stored / (output_k / 100.0)`），
   bench 可判定指标 `cost.cost_per_candidate_k_tokens` 的分母是**输入 + 输出**
