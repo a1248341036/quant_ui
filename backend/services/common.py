@@ -33,10 +33,30 @@ from core.store import (ALL_A_UNIVERSE, DATA_DIR, ETF_FILE, ETF_PANEL_FILE,
 
 
 DATA_CACHE: dict[tuple, dict] = {}
+# DATA_CACHE 最多保留几个窗口（每份含全量 panel，别无限涨）
+LOAD_CACHE_MAX = 3
 UPDATE_STATE: dict[str, Any] = {"running": False, "progress": 0.0,
                                 "text": "", "result": None, "error": None}
 CONFIG_UPDATE_STATES: dict[str, dict[str, Any]] = {}
 _lock = threading.Lock()
+
+# 全量加载的 single-flight（每个缓存键一把锁）。
+#
+# 修前 `load_data` 的 miss 分支裸奔：`key` 含 start/end/codes ⇒ 两个不同窗口的并发
+# 请求必然各自 miss，两者同时触发全量 panel 物化（8M 行 × 232 列，重建峰值十几 GB），
+# 后到者还会在 `DATA_CACHE.clear()` 里把前者的缓存条目清掉 —— 于是「并发两次」等于
+# 「跑两遍重建、只留一份、可能谁都没留」。同一 key 的并发请求共用一把锁串行等待，
+# 等到的第一件事是重查缓存（double-check），命中就直接复用。
+_load_locks_guard = threading.Lock()
+_load_locks: dict[tuple, threading.Lock] = {}
+
+
+def _load_lock_for(key: tuple) -> threading.Lock:
+    with _load_locks_guard:
+        lock = _load_locks.get(key)
+        if lock is None:
+            lock = _load_locks[key] = threading.Lock()
+        return lock
 _config_update_lock = threading.Lock()
 ROOT = Path(__file__).resolve().parents[2]
 DATA_TASK_CATALOG = ROOT / "data_status" / "catalog.json"
@@ -107,37 +127,54 @@ def load_data(force: bool = False, start: str | None = None,
             and cached.get("mtimes") == m
             and time.time() - cached.get("ts", 0) < CACHE_TTL):
         return cached
-    panel = load_panel(start=start, end=end, codes=codes) if need_panel else None
-    uni = load_universe()
-    tech = load_tech()
-    index = load_index()
-    etf = load_etf()
-    fund = load_fund()
-    etf_panel = load_etf_panel(start=start, end=end) if need_heavy else pd.DataFrame(
-        columns=["date", "open", "close", "turnover", "amount", "code",
-                 "turn20", "am20", "volume"])
-    fund_nav = load_fund_nav(start=start, end=end) if need_heavy else pd.DataFrame(
-        columns=["date", "code", "nav"])
-    fund_panel = load_fund_panel(start=start, end=end) if need_heavy else pd.DataFrame(
-        columns=["date", "open", "close", "turnover", "amount", "code",
-                 "turn20", "am20", "volume"])
-    out = {
-        "loaded": True,
-        "ts": time.time(),
-        "panel": panel,
-        "universe": uni,
-        "tech": tech,
-        "index": index,
-        "etf": etf,
-        "etf_panel": etf_panel,
-        "fund": fund,
-        "fund_nav": fund_nav,
-        "fund_panel": fund_panel,
-        "mtimes": m,
-    }
-    if key not in DATA_CACHE:
-        DATA_CACHE.clear()
-    DATA_CACHE[key] = out
+    with _load_lock_for(key):
+        # double-check：等锁期间同一 key 的另一个请求可能已经加载完
+        cached = DATA_CACHE.get(key)
+        if (not force and cached is not None and cached.get("loaded")
+                and cached.get("mtimes") == _mtimes()
+                and time.time() - cached.get("ts", 0) < CACHE_TTL):
+            return cached
+        panel = load_panel(start=start, end=end, codes=codes) if need_panel else None
+        uni = load_universe()
+        tech = load_tech()
+        index = load_index()
+        etf = load_etf()
+        fund = load_fund()
+        etf_panel = load_etf_panel(start=start, end=end) if need_heavy else pd.DataFrame(
+            columns=["date", "open", "close", "turnover", "amount", "code",
+                     "turn20", "am20", "volume"])
+        fund_nav = load_fund_nav(start=start, end=end) if need_heavy else pd.DataFrame(
+            columns=["date", "code", "nav"])
+        fund_panel = load_fund_panel(start=start, end=end) if need_heavy else pd.DataFrame(
+            columns=["date", "open", "close", "turnover", "amount", "code",
+                     "turn20", "am20", "volume"])
+        out = {
+            "loaded": True,
+            "ts": time.time(),
+            "panel": panel,
+            "universe": uni,
+            "tech": tech,
+            "index": index,
+            "etf": etf,
+            "etf_panel": etf_panel,
+            "fund": fund,
+            "fund_nav": fund_nav,
+            "fund_panel": fund_panel,
+            "mtimes": m,
+        }
+        DATA_CACHE[key] = out
+        # 旧行为是「换窗口就整表清空」——并发下等于互相删对方的成果，而且每次 clear
+        # 之后正在用旧 dict 的线程仍持有引用，清空只省不了内存。改成保留最近 LOAD_CACHE_MAX
+        # 个窗口（LRU 语义），既限制内存又不误伤并发请求。
+        while len(DATA_CACHE) > LOAD_CACHE_MAX:
+            oldest = min(
+                (k for k in DATA_CACHE if k != key),
+                key=lambda k: DATA_CACHE[k].get("ts", 0.0),
+                default=None,
+            )
+            if oldest is None:
+                break
+            DATA_CACHE.pop(oldest, None)
     return out
 
 

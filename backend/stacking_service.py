@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import threading
 from datetime import datetime
@@ -47,9 +48,30 @@ def _now_id() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
-def _progress_log(train_id: str) -> Path:
-    d = ROOT / "artifacts" / "alphaagent" / "stacking_ui" / train_id
-    d.mkdir(parents=True, exist_ok=True)
+# train_id 的合法形状。**所有**对外入口都要先过这一关：
+# 修前 `GET /stacking/trainings/{train_id}` 直接把 path param 拼进路径并
+# `mkdir(parents=True)` ⇒ Windows 上 `\` 是分隔符、单段 path param 不被 `/` 阻断，
+# 一次读请求就能在任意目录建目录，再把该目录的 report.json/progress.log 当训练结果返回。
+#
+# 校验的是「能不能安全当单级目录名」，不是「是不是新 id」：生产 id 由 `_now_id()`
+# 产出 `YYYYMMDD_HHMMSS`，但 artifacts 下还有历史/实验用的 `ab_freq_A_daily` 之类
+# 命名，把格式锁死会让它们的详情页失效。所以只拒绝分隔符、点、盘符等路径元字符。
+TRAIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _resolve_train_id(train_id: str) -> str | None:
+    """校验 train_id 形状；非法返回 None（调用方回 404，不落盘、不建目录）。"""
+    tid = str(train_id or "").strip()
+    return tid if TRAIN_ID_RE.match(tid) else None
+
+
+def _progress_log(train_id: str, *, create: bool = True) -> Path:
+    tid = _resolve_train_id(train_id)
+    if tid is None:
+        raise ValueError(f"非法 train_id: {train_id!r}")
+    d = ROOT / "artifacts" / "alphaagent" / "stacking_ui" / tid
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d / "progress.log"
 
 
@@ -311,7 +333,13 @@ def get_training(train_id: str, *, tail_lines: int = 40) -> dict[str, Any]:
     """单个训练详情：状态 + 进度日志尾部 + 完成时的 report。"""
     status, cur = _proc_status()
     running_id = cur["train_id"] if cur else None
-    log_path = _progress_log(train_id)
+    # 读接口**一律不建目录**（修前这里有 mkdir(parents=True)）：非法 id 直接回 unknown。
+    tid = _resolve_train_id(train_id)
+    if tid is None:
+        return {"train_id": train_id, "status": "unknown", "progress_tail": [],
+                "error": f"非法 train_id: {train_id!r}（应形如 20261213_091500）"}
+    train_id = tid
+    log_path = _progress_log(train_id, create=False)
     tail: list[str] = []
     if log_path.is_file():
         lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -351,7 +379,10 @@ def get_training(train_id: str, *, tail_lines: int = 40) -> dict[str, Any]:
 
 def get_training_events(train_id: str) -> list[dict[str, Any]]:
     """读取训练的结构化事件列表；若无 events.jsonl 则从 report.json 合成兜底回放事件。"""
-    out_dir = STACKING_ROOT / train_id
+    tid = _resolve_train_id(train_id)
+    if tid is None:
+        return []
+    out_dir = STACKING_ROOT / tid
     events_file = out_dir / "events.jsonl"
     events: list[dict[str, Any]] = []
     if events_file.is_file():

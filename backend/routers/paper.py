@@ -212,6 +212,50 @@ def _event_strategies_from_source(src: str) -> list[str]:
     return out
 
 
+# 事件策略模块允许的两个根目录（与 `/paper/event-strategies` 的枚举范围同源）。
+_EVENT_MODULE_ROOTS: tuple[Path, ...] = (EVENT_MODULES_DIR, LABS_DIR)
+
+
+def _resolve_event_module(raw: str) -> Path | None:
+    """把请求体里的 `module` 收束到 `strategies/event/` 或 `labs/` 下的 `*.py`。
+
+    为什么必须收束：`module` 原样落进账户记录，调仓时
+    `core/paper/storage.py::_load_module` 用 `spec.loader.exec_module` 执行它
+    ⇒ 传任意本地 `.py` 路径就是任意代码执行（配合 `POST /api/code/save`
+    还能先写文件再执行）。
+
+    接受两种形态：①不带目录的文件名（自动在两个根里找，扩展名可省）；
+    ②路径形态，但解析后必须**直接位于**某个允许根内（`parent == root`，
+    子目录也不再放行）。返回解析后的绝对路径，非法/不存在返回 `None`。
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    target = Path(raw)
+    if target.suffix != ".py":
+        target = target.with_name(target.name + ".py")
+    if target.parent in (Path(""), Path(".")):
+        candidates = [root / target.name for root in _EVENT_MODULE_ROOTS]
+    else:
+        candidates = [target]
+    roots = []
+    for root in _EVENT_MODULE_ROOTS:
+        try:
+            roots.append(root.resolve())
+        except OSError:
+            continue
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved.suffix != ".py" or not resolved.is_file():
+            continue
+        if any(resolved.parent == root for root in roots):
+            return resolved
+    return None
+
+
 @router.get("/paper/event-strategies")
 def event_strategies():
     """列出代码实验室与内置事件策略模块, 供创建事件账户选择。"""
@@ -298,9 +342,10 @@ def account_create(req: AccountRequest):
                 return {"error": "事件账户需要选择代码模块"}
             if not req.event_strategy:
                 return {"error": "事件账户需要选择事件策略"}
-            mod_path = Path(req.module)
-            if not mod_path.is_file():
-                return {"error": f"代码模块不存在: {req.module}"}
+            mod_path = _resolve_event_module(req.module)
+            if mod_path is None:
+                return {"error": f"代码模块非法或不存在: {req.module}"
+                                 "（只允许 labs/ 与内置事件模块目录下的 .py）"}
             src = mod_path.read_text(encoding="utf-8")
             names = _event_strategies_from_source(src)
             if req.event_strategy not in names:

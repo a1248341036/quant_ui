@@ -325,10 +325,39 @@ def _jsonable(obj: Any) -> Any:
     return json_safe(obj)
 
 
+# `_load_module` 唯一允许的根目录：代码实验室与内置事件策略模块。
+# 这里是**最后一道**防线——账户记录里的 `module` 可能来自请求体（历史记录也可能
+# 是旧版本写进去的），只靠 API 层校验等于把任意 `.py` 执行权交给数据库字段。
+_MODULE_ROOTS: tuple[str, ...] = (
+    str(Path(__file__).resolve().parents[2] / "labs"),
+    str(Path(__file__).resolve().parents[2] / "strategies" / "event"),
+)
+
+
+def _assert_module_path(path: str) -> Path:
+    """校验模块路径落在允许根内，返回解析后的绝对路径；否则抛 PermissionError。"""
+    resolved = Path(str(path)).expanduser().resolve()
+    roots = []
+    for root in _MODULE_ROOTS:
+        try:
+            roots.append(Path(root).resolve())
+        except OSError:
+            continue
+    if resolved.suffix != ".py" or not resolved.is_file():
+        raise PermissionError(f"代码模块不存在或非 .py: {path}")
+    if not any(resolved.parent == root for root in roots):
+        raise PermissionError(
+            f"代码模块不在允许目录内: {resolved}（只允许 "
+            + " / ".join(str(r) for r in roots) + "）"
+        )
+    return resolved
+
+
 def _load_module(path: str):
     """加载用户代码模块（与代码实验室一致，支持 EVENT_STRATEGIES）。"""
     import importlib.util
     import sys
+    path = _assert_module_path(path)
     spec = importlib.util.spec_from_file_location("paper_strategy", str(path))
     if spec is None or spec.loader is None:
         raise ImportError(f"无法加载代码模块: {path}")
