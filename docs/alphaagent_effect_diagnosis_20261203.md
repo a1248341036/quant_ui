@@ -38988,3 +38988,135 @@ reason_normalize / bench / alphaagent_metrics）pytest 全绿，退出码 0。
 而计数器本来就不需要「清单」这个形状。
 **纪律 410**：同一个名字下并存两个口径时，**每个数都必须自带执法线**，并且要老实说清
 「N 倍的差距是口径，不是错误」——不写执法线的多口径，读者只能靠猜，猜错方向的两边都是错的。
+
+## §70.294 「训练窗评过多少个表达式」有两份实现、两个母体：174 个配对 run 里 171 个读数不等（缺陷 PD，2026-12-13 已修）
+
+### 一、现象
+
+同一个名字 `unique_train_evaluated` 在盘上有两处：
+
+| 落盘位置 | 写侧 | 读侧消费点 |
+|---|---|---|
+| `run_summary.json::candidate_funnel` | `agentscope_run.py` 运行期自数 | `mcp_server/tools.py:383`、`overnight_rotation_mine.py:127`、`patrol_report_mode.py:101`、`run_ablation_study.py:257` |
+| `scorecard.json::funnel` | `run_metrics.py` 读 JSONL 离线重数（优先自己那份 `unique_train_exprs_count`） | `scripts/bench.py:164`、`scripts/finalize_run.py:166`、`benchmark_agent_run.py:101/312` |
+
+两处都叫这个名字，**真实语料 174 个配对 run 里 171 个读数不等**：
+
+| run | scorecard（离线） | run_summary（写相） | 差 |
+|---|---|---|---|
+| `01a8013ff978` | 335 | 229 | 106 |
+| `8c58c6840a94` | 1514 | 1095 | 419 |
+| `887ccad5b091` | 1304 | 874 | 430 |
+| `060525a45ffd` | 208 | 174 | 34 |
+| `0234c633277d` | 1 | 0 | 1 |
+
+（`scorecard` 侧取落盘值，即修前那版判据——按工具名归口、不看 `ok`——的产物。）
+
+### 二、根因：不在去重方式，在**母体**
+
+一次 `evaluate_factor` / `eval_on_train_set` 调用，只有在真的进了评估引擎时才算「评过」。
+真实语料 58,439 条评估工具结果行里，**16,621 条整行没有 `split` 键**，其中 **16,353 条**
+`result` 形状是 `{"ok": False, "error": ..., "error_type": ...}`、余下 **268 条
+`result` 整体是 `null`**（工具调用没返回）——**16,621/16,621 全部 `ok: True` 的 0 条**，
+被记忆新意 / 预审 / 参数契约 / 交互契约拦住，从未产生任何评估读数：
+
+```
+memory_blocked_duplicate            9,051
+prediction_invalid (expected_*)     1,076
+profile_not_allowed_for_mining        435
+homogenization_smoothing_block        255
+homogenization / 交互契约 / 预审 / symbol 阶段失败 ……
+```
+
+反过来，**有 `split` 的行 41,818/41,818 都是 `ok: True`**（`split` 由引擎返回，引擎跑过才有）
+——`split 在场 ⟺ 引擎跑过` 在本语料上是逐行成立的不变式（已写成回归测试）。
+
+两份实现在这个母体上各错一半，**而且错法都不是笔误，是判据不同**：
+
+* 离线那份只按**工具名**归口（`name in ("evaluate_factor", "eval_on_train_set")`），
+  ⇒ 被拦住的 16,621 行**全部进分母**；
+* 写相那份按**工具名 + split** 归口（`eval_on_train_set` 不看 split、`evaluate_factor`
+  看 split），⇒ 被拦住的 `eval_on_train_set`（**2,764 行**）照样进分母，而被同样拦住的
+  `evaluate_factor` 不进 —— **同一件事，答案取决于 LLM 用了哪个工具名**。
+
+放大方向一致：分母越大，`stage_one_yield_pct` / `candidate_store_rate_pct` /
+`train_to_val_rate` 越好看。这不是保守，是把「被拦住的尝试」当成「测过的样本」。
+
+### 三、修法：判据收口到一个模块，两个写侧共用
+
+新增 `alphaagent/factor/mining/eval_counts.py`（**唯一实现**）：
+
+* `EVAL_TOOL_NAMES` / `TRAIN_TOOL_NAMES` / `VAL_TOOL_NAMES` / `TRAIN_SPLIT` / `VAL_SPLIT`
+  具名常量，`DEFAULT_SIDE` 写明「被拦住的行没有 split，按工具语义归训练侧」这条归口只准
+  出现在这里一次；
+* `evaluation_ran(row)`：`ok` 有两处落点（`result["ok"]` 绝大多数、行级 `ok` 少数），
+  **`True` 才算跑过**；`None` 不是 `False`，但同样不是证据；字符串 `"true"`、整数 `1` 不算；
+* `split_of(row)` / `row_expression_hash(row)`：`result["split"]` → 行级 `split`；
+  指纹 `expression_sha256` → `arguments_raw.multi_line_expr` → `expression`；
+* `is_train_eval` / `is_val_eval`：`evaluation_ran` **且**归口到该侧；
+* `eval_counts(rows)`：按指纹去重的四计数（`train_evaluated` / `val_evaluated` /
+  `train_blocked` / `val_blocked`）+ 判据名 `EVAL_CRITERION = "engine_ok"`，
+  **被拦住后又跑起来的表达式只算「评过」**（`blocked - evaluated`，否则「尝试过多少」
+  = 评过 + 被拦住 会重复计数）。
+
+三个落点：
+
+1. `run_metrics.py` 的离线重算改走 `is_train_eval`，另立 `blocked_train_exprs`，
+   落 `m["unique_train_blocked"]` / `m["unique_train_criterion"]`；
+2. `agentscope_run.py` 的 `_is_train_eval` / `_is_val_eval` 改成**只转发**，`train_attempts`
+   / `val_attempts` / `train_by_expr` / `val_by_expr` 的指纹改走 `row_expression_hash`
+   （修前直接用 `r.get("expression_sha256")`，无指纹的行会以 `None` 为键）；
+3. 两个 artifact 的漏斗都新增 `unique_train_criterion` / `unique_train_blocked`
+   （`candidate_funnel` 另有 `unique_val_blocked`）——**判据与兄弟计数随读数落盘**。
+
+**裁决零变化**：没有任何阈值、`TRAIN_PASS_VERDICTS`、`rescue` 默认值、gate 被改动；改的是
+分母母体与读数声明 ⇒ §70.53 四窗基线不用重跑。
+
+### 四、修后同语料（只读 JSONL 重算，177 个有评估尝试的 run 目录）
+
+| 项 | 修前分母 | 修后分母 | 变化 |
+|---|---|---|---|
+| 合计（不同表达式） | 49,850 | 38,055 | **−11,795（−23.7%）** |
+| p50 / max | 176 / 2,437 | 131 / 2,243 | — |
+| 读数发生变化的 run | — | — | **173 / 177** |
+| 单 run 放大倍数 p50 / max | — | — | **1.313 / 3.75** |
+
+写相那侧（`eval_on_train_set` 不看 ok）修前合计 42,845 → 修后 40,386（**−2,459**）。
+逐 run 端到端核对（`compute_run_metrics` 跑在 run 目录的**副本**上）：
+
+```
+01a8013ff978  unique_train_exprs_count=214  blocked=120  criterion=engine_ok  (旧 335)
+060525a45ffd  unique_train_exprs_count=155  blocked=52   criterion=engine_ok  (旧 208)
+0615b49844b8  unique_train_exprs_count=142  blocked=33   criterion=engine_ok  (旧 175)
+```
+
+scorecard 漏斗同步：`unique_train_evaluated=214`、`unique_train_source=offline`、
+`unique_train_criterion=engine_ok`、`unique_train_blocked=120`。
+
+### 五、回归
+
+`tests/test_eval_counts_caliber.py`（**31 项**）：`evaluation_ran` 8 格真值表（含
+`"true"` / `1` 不算）、`_side` + 两谓词 8 格（被拦住的行**有侧**但**不是**一次评估）、
+`is_eval_attempt` 5 格、`eval_on_train_set` 被拦住不算训练评估、指纹三种回落、
+`eval_counts` 去重与分侧、先拦后跑只算评过、空输入给 0 不给 `None`、两条源码结构锁
+（两个写侧都调同一个谓词、两处都不许再自带 `split == "train"`；两个 artifact 都带
+`unique_train_blocked` / `unique_train_criterion`）、一条真语料不变式
+（`split 在场 ⟺ 引擎跑过`，checked > 1000、bad = 0）。
+
+相关组（`test_run_metrics_turns` / `test_usage_token_totals` /
+`test_unsubmitted_promising_payload` / `test_run_metrics_reason_normalize` /
+`test_usage_cache_rate_three_state`）138 项 + `test_alphaagent_smoke` /
+`test_bench_config_identity` / `test_coverage_caliber` 85 项全绿。
+
+**未动**：存量 174 份 `run_summary.json` 与 263 份 `scorecard.json` 不回填（被拦住的行
+不可反推——盘上没有当年到底调过哪些表达式）；`n_eval` 仍是**调用次数**（它的名字就是
+调用，另立 `unique_train_blocked` 之后不再有人会把它读成「评过多少」）；
+`agentscope_run.py` 救援路径用 `True` 覆写 int 漏斗计数器的**潜伏**类型突变（本语料
+0 次可达，留作下一轮候选）；`min_eval_days=None`、`REPLACEMENT_CORR_TRIGGER`、
+`orthogonality_parity_audit.py:386` 的 `or 0` 仍待办。
+
+**纪律 411**：**同名量的两份实现必须共享同一个母体判据**——去重方式、指纹来源、
+键名写法都可以不同，但「什么算数」只能有一处；判据不同的两份实现不是「两种口径」，
+是**两个量共用一个名字**，量出的差会被读成测量噪声。
+**纪律 412**：分母的错法有方向——凡把「被拦住 / 没跑起来」算进分母，率就被系统性抬高；
+发现两个数不一时先问「哪个母体更大、为什么更大」，而不是先怀疑计算 bug。
