@@ -39451,3 +39451,121 @@ token 缺测时成本 `None` / 三条源码结构锁：`**_stage_block,` 必须�
 只能落到 `summary`）。相关组（scorecard / funnel / bench / run_metrics / extended /
 metrics_panel / token_yield / unsubmitted / rescue）**750 项全绿**（2 skip，5048 deselected）。
 复现 `testtmp/_r55_verify.py`（重算 174 份副本并逐格对照）。
+
+## §70.298 样本外过拟合审计只有一个硬编码状态词：「一条都没审到」在 174 个 run 里被印成 68 次「无嫌疑」（缺陷 PH，2026-12-13 已修）
+
+`run_summary.json` 的 `overfit_audit` 段是「这批因子的训练信号在验证窗里还活着吗」的唯一落盘面孔，
+评分卡、bench 报告、前端面板都从它取值。把它按 174 份语料普查一遍，三件事同时错位：
+**状态是一个硬编码字面量**、**判决是一个布尔量（于是「没审到」与「审过且干净」同形）**、
+**段里没有分母**。
+
+### 一 三处病根
+
+**病 1（状态词不存在）：`"status": "partial"` 是硬编码的。** 写侧 `agentscope_run.py` 直接写死
+`{"status": "partial", "note": "本轮仅记录 train/val 候选覆盖与结果；锁定测试集仍需独立盲测。"}`。
+真语料 **174/174** 份 `run_summary.json` 的这个字段全是同一个值 ⇒ 它读不出任何信息；
+它也不在任何词表里（没有模块能枚举合法取值），且**评分卡从不读它**（`run_metrics.py` 里
+`status` 零命中）——一个谁都不读、也不可能变的值，等于没有这个字段。
+
+**病 2（布尔量吞掉第三态）：68 个 run 印「无嫌疑」而实际一条都没审到。**
+`overfit_suspected` 由 `matched_candidates` 是否非空决定能不能算，但发布形态是 `bool`：
+
+| 形状 | run 数 | 读成什么 | 真相 |
+|---|---|---|---|
+| `matched_candidates` 非空 | 106 | `True` 30 / `False` 76 | 真审到了 |
+| 空 + `unique_val_evaluated == 0` | **59** | `False`（无嫌疑） | **验证窗一次都没评过，结构性不可能审计** |
+| 空 + val 有覆盖但指纹配不上 | **6** | `False`（无嫌疑） | 有验证读数，一条也没配上对 |
+| 空 + `unique_train_evaluated == 0` | **3** | `False`（无嫌疑） | 训练侧都没评过 |
+
+合计 **68/174 = 39.1%** 的 run 把「没测到」印成最乐观的那一侧（纪律 403：缺省值不许往坏侧落，
+但也不许往**好**侧落）。机制在真语料上可复现：`b2f3c460fffe` 有 **2 条** `eval_on_val_set`
+（一条 `ok:false` 无 `split`、一条 `ok:true` 且 `summary.ic=0.0263`）、训练侧评过 **327** 个表达式，
+却因为验证侧表达式文本没拿到训练侧的哈希伴侣，`matched_candidates` 为空 ⇒ 盘上写「无嫌疑」；
+`1ecd976f8bb6` 192/1、`20260925_192327_bench_3e24df8` 133/1、`5a9487d7a2c2` 48/2、
+`b2f3c460fffe` 327/2、`bc0090d8255b` 37/3、`d27d37aab8c9` 66/1 是同一批。
+
+**病 3（没有分母，覆盖率看不出来）：审计只覆盖训练母体的 1%。**
+`matched_candidates` 的长度孤零零挂着，段里没有任何计数与母体。按
+`matched / unique_train_evaluated` 算 134 个可算 run：min **0.0000**、p25 **0.0031**、
+**中位 0.0123（1.23%）**、max **0.1176** ⇒ 「有嫌疑 / 无嫌疑」这个 run 级结论建立在**约 1% 的
+覆盖**上，而盘上完全看不出来。`selection_bias_warning` 同病：它只数 `len(val_attempts) > 1`
+（104 `True` / 70 `False`），名字里的 "bias" 既没有偏差测量也没有次数（纪律 406）。
+
+### 二 处置
+
+1. **新建唯一实现 `alphaagent/factor/mining/overfit_audit.py`**（269 行，stdlib-only）：
+   - 状态词表 **5 值可枚举** `OVERFIT_STATUSES = audited / no_val_coverage /
+     no_train_val_overlap / ic_unmeasured / no_eval`，`resolve_status()` 顺序有意义
+     （先问「能不能审」：val 覆盖 → train 覆盖；再问「审到没有」：指纹交集 → IC 是否读得动）。
+   - 判决 **三态** `resolve_verdict()`：只有 `audited` 才给布尔量，其余一律 `None`；
+     `audited` 但既无落盘结论又无行 ⇒ 也是 `None`（不许折成 `False`）。
+   - 每个读数自带出处：`status_source` = `run_summary` / `derived_from_counts`；
+     `verdict_criterion`、`coverage_basis = audited_pairs_per_unique_train_expression`、
+     `thresholds.{min_train_abs_ic, min_val_abs_ic}` 随读数一起落盘（纪律 400/410）。
+   - `finite_float()` / `count_of()` 两个收口：`bool` 不是读数、`NaN`/`inf` 不可解析归 `None`、
+     **`0.0` 如实返回**；计数量必须是整值整数（`3.0` 落成 `3`，不是 `3.0`）。
+2. **写侧换成 `audit_row()` + `audit_block()`**（`agentscope_run.py`）：判据一字未改，只把
+   falsy 陷阱换成显式子句。修前四处潜伏病灶一并处置：`bool(train_ic and …)` / `not val_ic`
+   把真 `0.0` 当缺失（纪律 377）；`NaN` 能过 `isinstance(x, float)` 闸然后所有比较为 `False`
+   ⇒ 印「无嫌疑」，而 `round(val_ic/train_ic, 6)` 会把 `NaN` 写进 `run_summary.json`
+   （**非法严格 JSON**）；`bool` 是 `int` 子类也能过闸；`ic_retention` 在近零分母上放大浮点噪声
+   （`|train_ic| = 1e-9` 印出 `50000000.0`）——现在落 `RETENTION_MIN_ABS_TRAIN_IC = 1e-6` 以下
+   一律 `None`。**指纹配上了但 IC 读不动的配对计入 `n_ic_unmeasured`，不再静默丢行。**
+3. **读侧 `read_audit()` 当场反推，不回填共享语料**：存量 `"partial"` 不在词表里
+   ⇒ `status_source = derived_from_counts`，用 `candidate_funnel.unique_train_evaluated` /
+   `unique_val_evaluated` 与 `matched_candidates` 长度重算状态与三态判决。写过的合法状态直接采信
+   并标 `run_summary`。`run_metrics.py` 的漏斗段从 `bool(oa.get("overfit_suspected", False))`
+   换成 `audit["overfit_suspected"]`，并新增 `overfit_status` / `overfit_status_source` /
+   `overfit_audited` / `overfit_train_evaluated` / `overfit_val_evaluated` / `overfit_coverage_pct` /
+   `overfit_coverage_basis` / `overfit_verdict_criterion` 八个键。
+4. **`selection_bias_warning` 的值不许变（104/70 保持），但名字不许再撒谎**：新增
+   `selection_bias_n_val_attempts` 与 `selection_bias_basis = n_val_attempts_gt_1`。
+5. **展示侧补第四分支**（`scripts/benchmark_agent_run.py`）：原句是
+   `'是 [!] …' if fn.get('overfit_suspected') else '否 [OK]'` 二分。现在四路：
+   `是 [!] (…配对 N 条，覆盖率 X%)` / `否 [OK] (审计了 N 条配对，覆盖率 X%)` /
+   `—（未审计到：status=…，配对 0 / 训练表达式 N，val 表达式 M）` /
+   `N/A（旧评分卡无此读数，重算 scorecard 即得三态）`——最后一档专为存量 `scorecard.json`
+   而设：键根本不在时不许当「无嫌疑」（`fn.get()` 对缺键返回 `None`，与「确实未测到」同形）。
+
+### 三 修后读数（同一批 174 个 run，只读）
+
+- 状态分布：`audited` **106** / `no_val_coverage` **59** / `ic_unmeasured` **6** / `no_eval` **3**，
+  出处 **174/174** 全是 `derived_from_counts`（存量没有合法状态词，本来就该反推）；
+- 判决分布：`True` **30** / `False` **76** / `None` **68** ⇒ 那 68 个「假干净」全部翻成「未测到」，
+  按状态 **59 / 6 / 3** 逐一归属，与病 2 的表逐位吻合；**30 个真阳性一个没被吞**；
+- `matched_candidates` 行数合计仍 **618**，逐行重算 `audit_row` 与修前公式
+  （`bool(train_ic and abs(train_ic) >= thr and (not val_ic or abs(val_ic) < thr or sign flip))`）
+  对拍 **618/618 逐位相同（0 diff）**，`ic_retention` 也逐位相同 ⇒ 判据确实没动，动的是第三态；
+- 覆盖率：`n=134`，`min 0.00%` / `max 11.76%`（修前这个数根本不在盘上）；
+- 副本上重算 `scorecard.json`：`b2f3c460fffe` → `ic_unmeasured` / `None` / train 327 / val 2，
+  `1ecd976f8bb6` → 同形（192/1），`0234c633277d` / `29280efe14ff` → `no_val_coverage`，
+  `01a8013ff978` → `audited` / `False` / audited 2 / 覆盖率 `0.87%`；
+- bench 四路文案各印一次，`overfit_suspected=None` 不再落到「否 [OK]」。
+
+### 四 未动
+
+判据与门槛一个没改（`min_train_abs_ic=0.02`、`min_val_abs_ic=0.015`、「衰减到 90% 以下或符号翻转」），
+`matched_candidates` 的 618 行内容逐位不变；存量 **174 份** `run_summary.json` 与 **263 份**
+`scorecard.json` 一份不回填（`status` 可反推、`matched_candidates` 不可反推，且
+`generate_scorecard` 会写进 run 目录而共享语料只读）；`backend/alphaagent_service.py` 的
+`"overfit_audit": summary.get("overfit_audit", {})` 原样转发（它转发的是整段，新键自动到场）。
+只动写侧的段形状与两处读侧 ⇒ **§70.53 四窗基线不用重跑**。
+
+**纪律 419**：**可能「没测到」的量不许用布尔量发布**——布尔量只有两格，缺测必然被折进其中一侧；
+这里折进了「无嫌疑」，而这一侧恰好是读者最愿意相信的那一侧。发布形态必须是三态
+（`true` / `false` / `null`）**加一个可枚举的状态词**，且状态词要能说出「为什么没测到」。
+**纪律 420**：**结论字段与证据字段必须一起走**——`overfit_suspected` 与 `matched_candidates`
+本来就在同一段里，但读侧只读结论、从不看证据长度，于是「证据为空」这个事实推不翻结论。
+判据：**拿掉证据字段后这条结论还能不能重算**？不能，就必须在读侧现算，而不是信落盘值。
+
+回归 `tests/test_overfit_audit_status.py`（**65 项**：`finite_float` 15 格 / `count_of` 10 格真值表 /
+单行判据 12 例（含 `train_ic=0`、`val_ic=0`、`NaN`/`inf`/`True`/`"abc"` 六格缺测、
+近零分母、严格 JSON 可序列化）/ 状态词表 5 值与 `partial` 不在词表 / `resolve_status` 7 格 /
+三态判决 10 格 / `coverage_pct` 8 格 / 存量 `"partial"` 四种反推（含 `b2f3c460fffe` 形状）/
+合法状态采信并标 `run_summary` / 坏块不许当干净 / 读写两侧键形状恒定 /
+`selection_bias` 名字与次数 / 三条源码结构锁（写侧无 `"status": "partial"`、
+读侧无 `"overfit_suspected": bool(`、bench 有「未审计到」且不再二分））。
+相关组（scorecard / funnel / run_metrics / bench / token_yield / unsubmitted / reason_normalize /
+config_no_drift）**333 项全绿**（3 skip）。
+复现 `testtmp/_r56_probe_readside.py`（174 份语料的状态/判决归属）、
+`testtmp/_r56_probe_e2e.py`（副本上重算 scorecard）、`testtmp/_r56_probe_bench.py`（四路文案）。
