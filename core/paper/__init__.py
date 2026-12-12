@@ -61,6 +61,9 @@ from .details import (
     _add_snapshot,
     _add_event,
     _update_account_dates,
+    account_staleness,
+    snapshot_calendar,
+    snapshot_last_dates,
 )
 
 # ---------- rebalance.py ----------
@@ -105,6 +108,9 @@ __all__ = [
     "account_positions",
     "account_equity",
     "account_events",
+    "account_staleness",
+    "snapshot_calendar",
+    "snapshot_last_dates",
     "account_orders_with_names",
     "account_trades_with_names",
     # 调仓/日结

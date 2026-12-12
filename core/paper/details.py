@@ -10,6 +10,7 @@ from .storage import (
     _ensure_columns,
 )
 from .. import sqldb as pg
+from .. import trading_config
 
 
 # ---------- 明细读取 ----------
@@ -282,3 +283,116 @@ def _update_account_dates(account_id: int, processed: str | None,
         acc["last_processed_date"] = processed
         acc["last_rebalance_date"] = rebalance
         _json_save(state)
+
+
+# ---------- 滞后读数（缺陷 OU） ----------
+#
+# 模拟盘账户的 `status` 只有 `active/paused` 两态，而**回放失败不会改状态**：账户停在
+# 34 个交易日前的净值曲线上，页面照样给它标 `active`（真实语料：账户 6「模拟盘A」
+# 最后估值 2026-10-26，其余三个账户 2026-12-11）。读数本身早就存在（`last_processed_date`
+# / `paper_equity_snapshots`），只是**从来没有一个地方把它与「最近交易日」相减**。
+#
+# 纪律 388：裁决必须随身携带尺子——所以这里不返回一个裸布尔，而是连同
+# `asof`（尺子的最近交易日）、`calendar_basis`（这把尺子是什么）、`threshold_days`
+# 一起下发；三个键形状恒定的状态下，读侧不用猜这一格是 0 还是「没测到」。
+
+_STALE_BASIS_SNAPSHOT = "paper_snapshot_calendar"
+_STALE_BASIS_PANEL = "panel_trading_calendar"
+
+
+def snapshot_last_dates() -> dict[int, str]:
+    """每个账户最近一条估值日 {account_id: 'YYYY-MM-DD'}（只读）。"""
+    out: dict[int, str] = {}
+    if pg.configured():
+        try:
+            df = _q("SELECT account_id, MAX(date) AS d FROM paper_equity_snapshots"
+                    " GROUP BY account_id")
+            for r in df.to_dict(orient="records"):
+                if r.get("d") is None:
+                    continue
+                out[int(r["account_id"])] = str(r["d"])[:10]
+            return out
+        except Exception as exc:
+            print(f"[paper] 估值日读取失败，回退 JSON: {exc}", flush=True)
+    state = _json_state()
+    for aid, snaps in (state.get("snapshots") or {}).items():
+        if snaps:
+            try:
+                out[int(aid)] = max(str(d)[:10] for d in snaps)
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def snapshot_calendar() -> list[str]:
+    """本库所有账户估值日的并集（升序）——「相对别的账户我落后多少」的尺子。
+
+    它有一个**已知盲区**：整库一起停（调度器挂了、面板没更新）时这条尺子也停在原地，
+    所有账户都会读成 0 天。所以 `account_summary` 另用面板交易日历做尺子
+    （`calendar_basis=panel_trading_calendar`），两个尺子各自在字段里报名字。
+    """
+    dates: set[str] = set()
+    if pg.configured():
+        try:
+            df = _q("SELECT DISTINCT date FROM paper_equity_snapshots")
+            dates = {str(x)[:10] for x in df["date"].tolist() if x is not None}
+        except Exception as exc:
+            print(f"[paper] 估值日历读取失败，回退 JSON: {exc}", flush=True)
+    if not dates:
+        state = _json_state()
+        for snaps in (state.get("snapshots") or {}).values():
+            dates |= {str(d)[:10] for d in (snaps or {})}
+    return sorted(d for d in dates if d)
+
+
+def account_staleness(account: dict,
+                      calendar: list[str] | None = None,
+                      last_dates: dict[int, str] | None = None,
+                      basis: str = _STALE_BASIS_SNAPSHOT) -> dict:
+    """账户「读数停在哪一天、落后多少」的三态读数。
+
+    返回键形状恒定：
+
+    - ``last_snapshot`` / ``last_processed`` / ``asof``：三把日期，读不到是 ``None``；
+    - ``days_behind``：``asof`` 之后该账户缺的交易日数（``int``）或 ``None``（测不到）；
+    - ``stale``：``True`` 落后超过阈值 / ``False`` 在阈值内 / ``None`` 不可判读；
+    - ``threshold_days`` / ``calendar_basis`` / ``staleness_note``：尺子与理由。
+
+    ``stale=None`` 的三种来源必须能分辨（纪律 373）：没有估值记录、没有日历、
+    账户本身已暂停（暂停账户的滞后不是异常，`days_behind` 照样给出供人肉看）。
+    """
+    aid = int(account.get("id"))
+    cal = sorted({str(d)[:10] for d in (calendar if calendar is not None
+                                        else snapshot_calendar()) if d})
+    asof = cal[-1] if cal else None
+    last = (last_dates.get(aid) if last_dates is not None
+            else snapshot_last_dates().get(aid))
+    rec: dict = {
+        "last_snapshot": last,
+        "last_processed": (str(account["last_processed_date"])[:10]
+                           if account.get("last_processed_date") else None),
+        "asof": asof,
+        "calendar_basis": basis,
+        "threshold_days": int(trading_config.PAPER_STALE_TRADING_DAYS),
+        "days_behind": None,
+        "stale": None,
+        "staleness_note": None,
+    }
+    if last is None:
+        rec["staleness_note"] = "无估值记录，滞后不可测"
+        return rec
+    if asof is None:
+        rec["staleness_note"] = "无交易日历，滞后不可测"
+        return rec
+    behind = sum(1 for d in cal if d > last)
+    rec["days_behind"] = behind
+    status = str(account.get("status") or "")
+    if status != "active":
+        rec["staleness_note"] = f"账户已{('暂停' if status == 'paused' else status)}，滞后不判读"
+        return rec
+    rec["stale"] = bool(behind > rec["threshold_days"])
+    if rec["stale"]:
+        rec["staleness_note"] = (
+            f"读数停在 {last}，落后 {behind} 个交易日（阈值 {rec['threshold_days']}）")
+    return rec
+

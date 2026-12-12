@@ -16,7 +16,7 @@ from .account import (
 from .details import (
     account_orders, account_trades, account_positions, account_equity,
     _add_order, _add_trade, _set_position, _add_snapshot, _add_event,
-    _update_account_dates, _name_map,
+    _update_account_dates, _name_map, account_staleness,
 )
 from .. import trading_config
 from .. import boards as boards_mod
@@ -60,7 +60,18 @@ def run_paper_trade(
 
     out: list[dict] = []
     for acc in accounts:
-        out.append(_run_one(acc, panel, codes_by_universe, exec_ts, dry_run))
+        # 缺陷 OU：一个账户抛异常曾经会中断**整批**——`_run_one` 只兜住引擎调用那一段，
+        # 落库段（`_replay_event_positions`/`_align_shares_with_engine`/`_add_snapshot`）
+        # 抛出的异常会一路穿过 `run_paper_trade`：同批后面的账户一个都不跑，HTTP 层也只
+        # `except ValueError` ⇒ 500。账户之间必须隔离，且失败要落事件（见 `_failed`）。
+        try:
+            out.append(_run_one(acc, panel, codes_by_universe, exec_ts, dry_run))
+        except Exception as exc:
+            msg = f"回放中断: {type(exc).__name__}: {exc}"
+            print(f"[paper] 账户 {acc.get('id')} {msg}", flush=True)
+            out.append(_failed(int(acc["id"]), exec_ts,
+                               {"account_id": acc["id"], "name": acc.get("name"),
+                                "status": acc.get("status")}, msg))
     return {"run_date": exec_ts.date().isoformat(), "accounts": out}
 
 
@@ -187,6 +198,22 @@ def _align_shares_with_engine(
     return fixed
 
 
+def _failed(aid: int, exec_ts: pd.Timestamp, base: dict, msg: str,
+            *, level: str = "error") -> dict:
+    """回放失败：**先落一条事件**，再把错误返回给调用方（缺陷 OU）。
+
+    修前十个失败分支都只返回一个 `processed="error"` 的字典：数据库里
+    `paper_events` 只有成功那条 `info`（真实语料 42/42 全是 `info`）、账户 `status`
+    仍是 `active`、`last_processed_date` 停在原地 ⇒ 「还在跑」与「十天没动」在页面上
+    同形。失败必须留下与成功同一条链路上的痕迹。
+    """
+    try:
+        _add_event(aid, exec_ts.date().isoformat(), level, msg)
+    except Exception as exc:      # 事件写不进去也不许把错误本身吞掉
+        print(f"[paper] 失败事件写入失败：{type(exc).__name__}: {exc}", flush=True)
+    return {**base, "processed": "error", "message": msg}
+
+
 def _run_one_event(
     acc: dict,
     panel: pd.DataFrame,
@@ -198,7 +225,7 @@ def _run_one_event(
     aid = acc["id"]
     codes = codes_by_universe.get(acc["universe"])
     if not codes:
-        return {**base, "processed": "error", "message": f"未知股票池: {acc['universe']}"}
+        return _failed(aid, exec_ts, base, f"未知股票池: {acc['universe']}")
 
     last = acc.get("last_processed_date")
     if last and pd.Timestamp(last).date() >= exec_ts.date():
@@ -207,22 +234,20 @@ def _run_one_event(
     module_path = acc.get("module")
     event_name = acc.get("event_strategy")
     if not module_path or not event_name:
-        return {**base, "processed": "error",
-                "message": "事件策略账户缺少 module/event_strategy 配置"}
+        return _failed(aid, exec_ts, base,
+                       "事件策略账户缺少 module/event_strategy 配置")
     module_path = str(module_path)
     if not os.path.exists(module_path):
-        return {**base, "processed": "error",
-                "message": f"代码模块不存在: {module_path}"}
+        return _failed(aid, exec_ts, base, f"代码模块不存在: {module_path}")
     try:
         mod = _load_module(module_path)
     except Exception as exc:
-        return {**base, "processed": "error",
-                "message": f"加载代码模块失败: {type(exc).__name__}: {exc}"}
+        return _failed(aid, exec_ts, base,
+                       f"加载代码模块失败: {type(exc).__name__}: {exc}")
     event_strategies = getattr(mod, "EVENT_STRATEGIES", None) or {}
     strategy_class = event_strategies.get(event_name)
     if strategy_class is None:
-        return {**base, "processed": "error",
-                "message": f"模块中没有事件策略: {event_name}"}
+        return _failed(aid, exec_ts, base, f"模块中没有事件策略: {event_name}")
 
     risk = {**DEFAULT_RISK, **(acc.get("risk_config") or {})}
     # 缺陷 FV：`int(risk.get("warmup_days", 400) or 400)` 把显式 warmup_days=0
@@ -270,8 +295,8 @@ def _run_one_event(
             execution_profile=ETF_PROFILE if is_etf else STOCK_PROFILE,
         )
     except Exception as exc:
-        return {**base, "processed": "error",
-                "message": f"事件回放失败: {type(exc).__name__}: {exc}"}
+        return _failed(aid, exec_ts, base,
+                       f"事件回放失败: {type(exc).__name__}: {exc}")
 
     trades = [t for t in res.get("trades_detail", [])
               if pd.Timestamp(t["date"]).date() >= start_ts]
@@ -283,8 +308,8 @@ def _run_one_event(
             if float(sh) < -1e-9:
                 short_codes.append(str(c))
     if short_codes:
-        return {**base, "processed": "error",
-                "message": f"事件策略出现空头持仓 {short_codes[:8]}，模拟盘暂不支持空头"}
+        return _failed(aid, exec_ts, base,
+                       f"事件策略出现空头持仓 {short_codes[:8]}，模拟盘暂不支持空头")
 
     if dry_run:
         exec_dates = {t["date"] for t in trades}
@@ -378,7 +403,7 @@ def _run_one_factor(
 
     codes = codes_by_universe.get(acc["universe"])
     if not codes:
-        return {**base, "processed": "error", "message": f"未知股票池: {acc['universe']}"}
+        return _failed(aid, exec_ts, base, f"未知股票池: {acc['universe']}")
 
     risk = {**DEFAULT_RISK, **(acc.get("risk_config") or {})}
     # 缺陷 GI：生效调仓口径 + 与回测页默认的差异（随读数返回，见文件 `_run_one`）。
@@ -394,8 +419,8 @@ def _run_one_factor(
               f"候选 {len(_codes_all)} → {len(codes)} 只（剔除 "
               f"{len(_codes_all) - len(codes)} 只，缺陷 HF）", flush=True)
     if not codes:
-        return {**base, "processed": "error",
-                "message": f"可买板块 {caliber['board']} 下没有可用标的"}
+        return _failed(aid, exec_ts, base,
+                       f"可买板块 {caliber['board']} 下没有可用标的")
     if not caliber["matches_backtest_default"]:
         # 缺陷 GJ：差异可能是布尔/字符串键，不再硬编码 `:.2f` 两个键。
         _diff_txt = "、".join(
@@ -518,8 +543,8 @@ def _run_one_factor(
             execution_profile=ETF_PROFILE if is_etf else STOCK_PROFILE,
         )
     except Exception as exc:
-        return {**base, "processed": "error",
-                "message": f"因子回放失败: {type(exc).__name__}: {exc}"}
+        return _failed(aid, exec_ts, base,
+                       f"因子回放失败: {type(exc).__name__}: {exc}")
 
     trades = [t for t in res.get("trades_detail", [])
               if pd.Timestamp(t["date"]).date() >= start_ts]
@@ -713,10 +738,20 @@ def account_summary(account_id: int, panel: pd.DataFrame) -> dict | None:
     snaps = account_equity(account_id)
     eq = snaps[-1] if snaps else None
     pos = enrich_positions(account_id, panel)
+    # 缺陷 OU：账户摘要此前没有任何「读数停在哪一天」的字段 ⇒ 一条停在 34 个交易日前的
+    # 净值曲线与当天的曲线在 JSON 里同形。这里的尺子用**面板交易日历**（绝对时钟），
+    # 与 `list_accounts` 的 `paper_snapshot_calendar`（相对同库其他账户）分工不同、
+    # 各自在 `calendar_basis` 里报名。
+    cal = ([] if panel is None or panel.empty
+           else sorted({pd.Timestamp(d).date().isoformat()
+                        for d in panel["date"].unique()}))
+    staleness = account_staleness(acc, calendar=cal,
+                                  basis="panel_trading_calendar")
     return {
         "account": acc,
         "latest": eq,
         "positions": pos,
         "n_orders": len(account_orders(account_id)),
         "n_trades": len(account_trades(account_id)),
+        "staleness": staleness,
     }

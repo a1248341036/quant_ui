@@ -99,11 +99,38 @@ def list_accounts() -> list[dict]:
     if pg.configured():
         try:
             df = _q("SELECT * FROM paper_accounts ORDER BY id")
-            return [_acc_row(r) for r in df.to_dict(orient="records")]
+            rows = [_acc_row(r) for r in df.to_dict(orient="records")]
         except Exception as exc:
             print(f"[paper] SQLite 读取失败，回退 JSON: {exc}", flush=True)
-    state = _json_state()
-    return [_acc_row(a) for a in state["accounts"].values()]
+            state = _json_state()
+            rows = [_acc_row(a) for a in state["accounts"].values()]
+    else:
+        state = _json_state()
+        rows = [_acc_row(a) for a in state["accounts"].values()]
+    return _with_staleness(rows)
+
+
+def _with_staleness(rows: list[dict]) -> list[dict]:
+    """给账户行补上「读数滞后」三态字段（缺陷 OU）。
+
+    只读一次日历与一次「每个账户最近估值日」，N 个账户不放大成 N 次查询。
+    日历取本库自已的估值日（`paper_snapshot_calendar`）：它的用途是「我比同库其他
+    账户落后多少」，整库一起停时它跟着停——所以它只负责把**个别账户掉队**暴露出来，
+    绝对时钟在 `account_summary`（面板交易日历）那一侧。
+    """
+    from .details import account_staleness, snapshot_calendar, snapshot_last_dates
+    calendar = snapshot_calendar()
+    last_dates = snapshot_last_dates()
+    out = []
+    for row in rows:
+        acc = dict(row)
+        acc["staleness"] = account_staleness(
+            acc, calendar=calendar, last_dates=last_dates)
+        acc["last_snapshot"] = acc["staleness"]["last_snapshot"]
+        acc["days_behind"] = acc["staleness"]["days_behind"]
+        acc["stale"] = acc["staleness"]["stale"]
+        out.append(acc)
+    return out
 
 
 def get_account(account_id: int) -> dict | None:
