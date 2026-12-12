@@ -192,12 +192,26 @@ def main() -> None:
     print(f"[1/5] score: {score_w.shape[0]} 日 × {score_w.shape[1]} 股 "
           f"({d0.date()} ~ {d1.date()})，来源 {scores_path}")
 
-    # panel：score 段 + 前置预热（风格窗口）+ 后置 label 期
+    # panel：score 段 + 前置预热（风格窗口）+ 后置 label 期。
+    #
+    # 三个口径都是「能命中缓存」的硬前提（见 AGENTS.md 的内存红线）：候选缓存 key 含
+    # start/end/include_fundamentals，任一不符就触发全量重建（十几分钟、峰值十几 GB）。
+    #   1) start/end 向外对齐到自然月边界 —— score 段随 run 漂移，若按精确日期请求，
+    #      每次都是新签名；向上取整只多加载几天，不影响任何读数（多出来的行后面会被
+    #      index 对齐丢掉）。
+    #   2) include_fundamentals=True 对齐现存 6 年主缓存（`panel_v11_..._all`，funda=True）；
+    #      传 False 命中不了它，等于白跑一次重建。
+    #   3) keep_columns 只物化本脚本真正读的四列（close/amount/turnover_rate/industry_sw_l1），
+    #      其余 228 列不物化；keep_columns 只是下界，执行/中性化必需列由加载器自动补。
     pad_front = timedelta(days=max(45, args.window * 2))
     pad_back = timedelta(days=(args.label_days + 1) * 2 + 5)
+    start_ts = (d0 - pad_front).replace(day=1)
+    end_ts = (d1 + pad_back)
+    end_ts = (end_ts.replace(day=1) + timedelta(days=32)).replace(day=1) - timedelta(days=1)
     panel = load_panel_from_cne(
-        start=str((d0 - pad_front).date()), end=str((d1 + pad_back).date()),
-        include_fundamentals=False,
+        start=str(start_ts.date()), end=str(end_ts.date()),
+        include_fundamentals=True,
+        keep_columns=("close", "amount", "turnover_rate", "industry_sw_l1"),
     )
     print(f"[2/5] panel: {panel.shape[0]} 行 × {panel.shape[1]} 列")
 

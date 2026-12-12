@@ -288,8 +288,34 @@ def main() -> int:
         print(f"[warn] 盲测消费台账追加失败（本次消费未记账，重复消费守卫对其失效）: {exc}",
               file=sys.stderr)
     ok = [r for r in rows if "error" not in r]
-    decayed = [r for r in ok if (r.get("ic_retention_vs_ref") or 0) < args.retention_threshold]
+
+    def _retention(r: dict) -> float | None:
+        """取 |IC| 保留比；算不出必须是 None，不许折成 0。
+
+        修前这里写的是 `(r.get("ic_retention_vs_ref") or 0) < threshold`：`None`（参考段
+        无 IC / 样本不足 / 键缺失）被折成 0 ⇒ 一律小于门槛 ⇒ 进 `decayed` ⇒ `--clean`
+        把**读不出保留比**的因子当「已失效」删除。删除是不可逆动作，缺测不许等同于不合格。
+        """
+        v = r.get("ic_retention_vs_ref")
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        import math
+        return None if not math.isfinite(v) else float(v)
+
+    decayed: list[dict] = []
+    unmeasured: list[dict] = []
+    for r in ok:
+        ret = _retention(r)
+        if ret is None:
+            unmeasured.append(r)
+        elif ret < args.retention_threshold:
+            decayed.append(r)
     print(f"\n完成: {len(ok)}/{len(rows)} 评估成功；|IC| 保留比 < {args.retention_threshold} 的因子 {len(decayed)} 个")
+    if unmeasured:
+        print(f"[warn] {len(unmeasured)} 个因子算不出 |IC| 保留比（参考段无 IC/样本不足）"
+              f"⇒ 不作衰减判定、不参与 --clean 清理: "
+              f"{', '.join(str(r.get('factor_id')) for r in unmeasured[:10])}"
+              f"{' …' if len(unmeasured) > 10 else ''}", file=sys.stderr)
     print(f"报告: {out_dir / 'report.json'}")
 
     # ── --clean 模式：清理失效因子 + 同步研究记忆 ──
