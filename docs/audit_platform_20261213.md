@@ -90,13 +90,32 @@
 |---|---|---|---|
 | `alphaagent/factor/stacking/dataset.py::build_dataset_from_values` | `_sampled_corr(transformed, kept_arr, panel)` 传的是**整份 panel**（含 val / OOS / 盲测段），`mining_end` 只用于质量分 mask ⇒ `max_corr` 贪心剔除（特征选择）看到了 mining 之后的截面，样本外高相关的两因子会被剔掉一个 | 新增 `_mining_window_mask(panel, mining_end)`（`datetime <= mining_end` 行掩码，按**日**过滤 ⇒ 保留连续前缀，`_sampled_corr` 的日切片语义不变），冗余过滤前一次性算好，循环内只做数组切片 | 同一份数据、阈值 0.6、只改 `mining_end` 位置：正确边界下两个因子**都保留**，**去掉修复即变红**；对照臂（边界放到数据末尾 = 旧行为）必剔一个 ⇒ 用例有分辨力。`tests/test_stacking_redundancy_no_lookahead.py` 3 项 |
 
+### 1.8 `fix(engine)`: 一字板判据改成双向比较 + `max_swaps` 少仓复核（提交 `48389a8e`）
+
+复审发现 §2 那两条记录**都不准**：一条描述错了机制，一条根本不可达。
+
+| 位置 | 修前 | 修法 | 证据 |
+|---|---|---|---|
+| `core/limit.py:81-83` | `one_up = limit_up & (open_ >= close - 1e-6)` / `one_down = limit_down & (open_ <= close + 1e-6)`——**单向**比较，只要求「收盘不高于开盘」⇒ 「开盘封涨停、盘中回落」被判成一字板。**不是**原文写的「恒等于涨停判据」（原文猜的 `low >= close` 需引入 `low`，实际病在比较方向） | `flat = (close - open_).abs() <= _pX_tol`、`one_up = limit_up & flat`；跌停侧同构，并在注释里写明「本函数不接收 high/low，盘中是否离开算不出来」 | 实测前收 10.0 / open 11.0(+10%) / close 10.3 ⇒ 修前 `limit_up=True` 且 `one_word_up=True`（错），修后 `one_word_up=False`。`tests/test_limit.py` 新增 5 项：开盘涨停后回落 / 封死 / 容差带内开盘后拉板 / 跌停侧对称 / `one_word ⊆ limit` 不变式。**去掉修复即变红**。消费面：`one_word_*` 只被该测试读，`prepare.py:418`、`runner.py:251` 都丢弃为 `_, _` ⇒ **对净值零影响** |
+| `core/selection.py::max_swaps` | 记为「`keep` 含掉出候选池的老持仓 ⇒ 交集不足 `long_n` ⇒ 静默少仓」 | **未改代码，改记录**：穷举证伪，该路径结构性不可达 | 不变式 `allow ⊆ chosen ⊆ ordered_all`（`gated` 就是 `ordered_all`）⇒ `[k for k in ordered_all if k in picked]` 永远不丢票；`keep` 补位取自 `ordered_all[:long_n+max_swaps]`、`len(allow) <= max_swaps` ⇒ 前缀永远够补到 `long_n`；`long_n = len(chosen) <= len(ordered_all)` 恒成立。`tests/test_selection_max_swaps_name_count.py`（50 项）：`top_n{1,3,10,20} × max_swaps{1,2,5} × n_cand{1,5,10,30}` 参数化 + 300 组随机持集，断言名数 `== min(top_n, n_cand)`、无重名、权重和 ≈1；另有一项证明 `max_swaps` **确实**限制新进数（判据有效性对照）。曾写的「补位 + 告警」补丁判为死代码后回滚 |
+
+### 1.9 `fix(stacking)`: σ_SR 未测到时不许把未校正的 PSR 按 DSR 名义发布（提交 `b4e07297`）
+
+| 位置 | 修前 | 修法 | 证据 |
+|---|---|---|---|
+| `alphaagent/factor/stacking/significance.py::deflated_sharpe` | `expected_max_sharpe` 在 `sr_std_annual<=0` 时退回 `mean_sharpe_annual`（默认 0）⇒ 基准 `SR*` 变常数 ⇒ `dsr` 与 `psr` **数值相同**，却仍写进 `dsr` 键、落 `report["judgement_significance"]`、按 DSR 名义打印 | 新增**三态** `dsr_correction`：`applied`（`N>1` 且 σ_SR>0）/ `not_applicable_single_trial`（`N<=1`，`dsr==psr` 是定义）/ `unmeasured_sr_std`（`N>1` 但 σ_SR 未测或非正 ⇒ **`dsr` 与 `dsr_at_raw_trials` 一律 `None`**，PSR 照给）。`format_line` 第三态输出「未做多重比较校正（σ_SR 未测到，N=86）⇒ 只能看 PSR，不得引用 DSR」，不给判决口吻。`--dsr-sr-std` 的 help 从「缺省按 0 处理（不退化为无校正）」改为如实说明 | `tests/test_stacking_significance_dsr_correction.py` 8 项（三态各自成立 / 缺 kwarg 与显式 0 同路径 / 有 σ_SR 时 `dsr < psr` / 单试验 `dsr == psr` / 第二读数同步 / 第三态不出现「可判读」/ 三态字段恒在场）。**去掉修复即变红**（`KeyError: 'dsr_correction'`）。§70.54 的 `mean_SR=+0.950` 是最危险的场景（高位夏普里混着行情） |
+
+> 这两条都不改判定链与门槛（`dsr` 本就不进 `passed`），存量 `report.json` 不回填
+> （σ_SR 不可反推）⇒ §70.53 四窗基线不用重跑。
+
 ---
 
 ## 2. 待修（按严重度）
 
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、
 > 全量加载 single-flight、截断 `tool_calls`、`append_factor` 无锁），§1.6 收掉
-> submit 每次重开因子库，§1.7 收掉冗余过滤前视，本节只留未修项。
+> submit 每次重开因子库，§1.7 收掉冗余过滤前视，§1.8 收掉一字板判据（并证伪
+> `max_swaps` 少仓），§1.9 收掉 DSR 冒名，本节只留未修项。
 
 ### [高] `core/paper/rebalance.py` 模拟盘持仓由成交回放累加，不施除权股数缩放
 
@@ -111,21 +130,6 @@
 
 单行 `except` 后落 JSON ⇒ 订单/成交/估值一半在 SQL 一半在 JSON，页面读不到且只有一行 print。
 最小修复：写路径失败直接抛（或整段回滚），`except` 至少把 `account_id/表名/日期` 打进 `_add_event`。
-
-### [中] `alphaagent/factor/stacking/significance.py:119` + `train_ml_composite` 只传 `--dsr-trials`
-
-`sr_std_annual<=0` 时 `expected_max_sharpe` 直接返回均值 ⇒ DSR 退化成 PSR，但仍按 DSR 名义打印。
-最小修复：`n_trials>1` 且 `σ_SR<=0` 时 DSR 置 `None` 并打「未做校正」。
-
-### [中] `core/limit.py` 一字板判据恒等于涨停判据
-
-`one_up = limit_up & (open_ >= close - 1e-6)`：开盘价已在涨停价时收盘不可能更高 ⇒ `one_up == limit_up`。
-当前仅测试消费，属潜伏坑。最小修复：改用 `low >= close - 1e-6`（需引入 low）或 `high == low`。
-
-### [中] `core/selection.py::max_swaps` 分支可能静默少仓
-
-`picked = allow | set(keep)`，`keep` 里可能有已掉出候选池的老持仓（不在 `ordered_all`）⇒
-交集不足 `long_n`，随后按更少名数分配 ⇒ 总仓位被放大。最小修复：交集后按 `need` 从 `ordered_all` 补位。
 
 ### [中] `core/risk_model.py` / `core/engine/simulate.py` 预算分子分母不同日（低优先，量级小）
 
