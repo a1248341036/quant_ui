@@ -74,12 +74,23 @@
 
 （附带发现，未改：全 `scripts/` 有 26 处 `funda=False` 调用点，19 处不带 `keep_columns`。）
 
+### 1.6 `perf(zoo)`: `FactorZoo.open_cached` 按文件戳复用实例（提交 `db90f168`）
+
+| 位置 | 修前 | 修法 | 证据 |
+|---|---|---|---|
+| `alphaagent/factor/mining/delivery/submit.py::_ensure_factorzoo` | 每次 submit 都 `FactorZoo.open()`，一次 submit 内调用两次（门禁前 + 入库后）；`index/rows.parquet` 实测 **81MB / 14,328,299 行**，单次 open **1.24s**、常驻约 1GB RSS，12 并发 submit ≈ 十几 GB 纯重复解析 | 新增 `FactorZoo.open_cached(root, *, verify_hash=True)`：以 `manifest.json` + `index/rows.parquet` + `catalog/factors.parquet` 三个文件的 `(mtime_ns, size)` 为戳，戳不变返回同一实例、变了重开并刷新；模块级 `_ZOO_OPEN_LOCK` + 上限 4 的 FIFO 缓存，缓存键含 `verify_hash`；manifest 缺失仍抛 `FileNotFoundError`（`init_library` 后戳会变，自然重载） | 真库实测 `production_main` open **1241ms → cached(hit) 0.365ms**、`candidate_main` **1165ms → 0.350ms**，两库 `same=True` |
+| `alphaagent/factor/zoo/zoo.py::append_factor` | 列号分配在锁内、`catalog.append` 在锁外；`catalog.append` 是「内存 concat + 整份 parquet 重写」，共享缓存实例后并发会丢行 | `catalog.append` 移进 `_APPEND_LOCK`，与列号分配同一次临界区 | 12 线程并发 `col_idx` 仍两两不同、meta 列号与样本值一一对应；`tests/test_agent_zoo_concurrency.py` 3 项全绿 |
+| `backend/services/factor_repository.py::_get_zoo` | 自己维护实例级 `_zoo_cache`（`FactorZoo.open`），与 submit 链路各解析一份；且入库后永不刷新。 | 改走 `FactorZoo.open_cached(path, verify_hash=False)`，与 submit 共用同一份缓存，入库后按文件戳自动重开。 | `import backend.services.factor_repository` ok；相关组 pytest 全绿 |
+
+新增 `tests/test_zoo_open_cache.py`（4 项：库没变不重解析且同实例 / 入库后必须失效看到新因子且重复入库仍报「已存在」/ `verify_hash` 不共用缓存 / submit 源码结构锁）。`tests/test_submit_payload.py` 的假 `FactorZoo` 补 `open_cached` 入口。
+
 ---
 
 ## 2. 待修（按严重度）
 
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、
-> 全量加载 single-flight、截断 `tool_calls`、`append_factor` 无锁），本节只留未修项。
+> 全量加载 single-flight、截断 `tool_calls`、`append_factor` 无锁），§1.6 收掉
+> submit 每次重开因子库，本节只留未修项。
 
 ### [高] `core/paper/rebalance.py` 模拟盘持仓由成交回放累加，不施除权股数缩放
 
@@ -96,13 +107,6 @@
 而 `mining_end` 只用于质量分 mask ⇒ 冗余剔除（特征选择）看到了 mining 之后的截面。
 最小修复：调用前把 panel 裁到 `datetime <= mining_end`（`_sampled_corr` 只用 `panel` 取日行切片与
 截面列，裁剪不改变语义）。
-
-### [中高] `alphaagent/factor/mining/delivery/submit.py` 每次工具调用重开因子库
-
-`_ensure_factorzoo` 直接 `FactorZoo.open(...)`；索引 `rows.parquet` 实测 **77MB / 14.3M 行**，
-单次解析 2~4s、~1GB RSS；12 并发 submit ≈ 12GB。`backend/services/factor_repository.py:33-37`
-已有 `_zoo_cache`，submit 链路漏了同一份缓存。最小修复：按
-`(factorlib_path, catalog mtime, n_factors)` memoize。
 
 ### [中] `core/paper/details.py:166` 写库失败静默改写 JSON，读侧只读 SQL
 
@@ -157,7 +161,8 @@
 1. **模拟盘每次执行全量重跑回测（O(N²)）** — `core/paper/rebalance.py` 日频回放 N 天跑 N 次
    `run_backtest`；748 天 × 1~3s ≈ 12~37 分钟纯重复计算。改法：缓存 `prep`（面板 pivot /
    adjfactor / limit flags / 因子矩阵只算一次）+ 按 `last_processed_date` 增量推进。
-2. **`FactorZoo.open` 每次 submit 重建**（§2，77MB → ~1GB，12 并发 ≈ 12GB）。
+2. ~~`FactorZoo.open` 每次 submit 重建~~ — **本轮已修（§1.6）**：`open_cached` 按文件戳复用，
+   实测 1241ms → 0.37ms；`backend/services/factor_repository.py` 同轮改为共用该缓存。
 3. **逐行写库 / JSON 全量重写** — `core/paper/details.py` 每次新建 sqlite 连接（autocommit），
    750 条估值 = 上千次连接 + fsync；JSON 分支每条读写整份文件。改法：一段重放一个连接 + 事务
    + `executemany`。
