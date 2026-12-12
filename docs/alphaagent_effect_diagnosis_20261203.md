@@ -39325,3 +39325,129 @@ stage_one/stage_two/引擎门的阈值、补交的排名键 `|ICIR|` 一个没�
 （夹具的 `candidate` → `candidate_stored`，另加一条幽灵键回归），
 相关组 `test_finalize_run` 一并绿（**35 项**）。复现 `testtmp/_probe_pf.py`（漏斗字段普查）、
 `testtmp/_probe_pf2.py`（69 条补交日志形态）、`testtmp/_probe_pf3.py`（失败判据分布）。
+
+
+## §70.297 评分卡的漏斗是一张手抄白名单：16 个计数器只搬了 4 个，同一个「入库候选数」两个口径互相打脸（缺陷 PG，2026-12-13 已修）
+
+`scorecard.json` 是「一次挖掘到底产出了什么」的落盘面孔，`funnel` 是它的第一块。
+这一轮把评分卡重算一遍再逐格对照 `_parse_steps` 的返回值，发现三件事同时错位：
+**计数器被白名单截断**、**上一轮刚建的候选链一个都没转发**、**同一个名字在头条与漏斗里
+是两个不同的量**。
+
+### 一 三处病根
+
+**病 1（白名单截断）：16 个计数器只搬 4 个。** `_parse_steps` 返回
+`(counters, gate_reasons, stage_one_reasons)`，`counters` 有 **16 个键**
+（`stage_one_pass/fail`、`gate_pass/fail`、`gate_fail_after_store`、`stage_two_pass/fail`、
+`blind_pass/fail`、`review_pass/revise/reject/none`、`ortho_pass/fail/skip`、`promoted`）。
+`generate_scorecard` 的 `"funnel"` 段是**手抄的 4 个键**（`stage_one_pass`、`gate_pass`、
+`stage_two_pass`、`stage_one_fail`），其余 **12 个在盘上一次都没出现过**。
+
+重算 174 份 `run_summary.json`（副本，不改共享语料）后，那 12 个被丢掉的计数器里
+**有 5 个在语料里根本不是零**：
+
+| 被丢掉的计数器 | 非零 run 数（/174） | 读不到它意味着什么 |
+|---|---|---|
+| `blind_fail` | **165** | 盲测拦了多少个，全库盘上无字段 |
+| `blind_pass` | **83** | 盲测段**没有分母**，只剩「拦了几个」 |
+| `gate_fail_after_store` | **12** | 「入库后被引擎门退回」这一级整段空白 |
+| `stage_two_fail` | 11 | 第二阶段失败数不可见 |
+| `review_revise` | 8 | 复核要求改写数不可见 |
+| `stage_two_pass` | 1 | 第二阶段过线数不可见 |
+
+**病 2（上一轮的链路没转发）：12 个 run 的候选链仍然空白。** §70.296 刚在
+`run_summary.candidate_funnel` 里补了 `val_to_candidate_rate` / `candidate_to_production_rate` /
+`val_to_production_rate` / `train_to_val_rate*` / `unique_val_*` / `auto_rescue`，
+但**评分卡那一侧一个都没转发** ⇒ 174 份重算评分卡里带这些键的 **0 份**，
+而同一批 run 的 `run_summary.json` 里它们都在（例 `2601a1d04e3e`：
+`{'candidate_stored': 1, 'production_stored': 0, 'train_to_val_rate': 0.0268,
+'train_to_val_rate_incl_auto': 0.1562, 'unique_auto_val_verified': 29,
+'unique_train_evaluated': 224, 'unique_val_effective': 35, 'unique_val_evaluated': 6,
+'val_to_production_rate': 0.0}`）。上一轮把量算出来了，这一轮发现**它没出门**（纪律 379 的同族）。
+
+**病 3（一个名字两个口径）：头条与漏斗的 `candidate_stored` 不是同一个量。**
+`generate_scorecard` 的 `headline.candidate_stored` 读 `m["stored_candidate"]`
+（**工具结果口径**：`submit_factor` 行上 `result["stored"]` 的次数），
+`funnel.candidate_stored` 读 `run_summary.candidate_funnel.candidate_stored`
+（**提交记录口径**）。两个母体不同的东西共用一个名字，结果是：
+
+- 174 个 run 里 **12 个** `funnel.candidate_stored ∈ {1, 2}` 而 `headline.candidate_stored == 0`
+  —— **100% 不一致**；
+- 那 12 个 run 恰好就是 `gate_fail_after_store > 0` 的同一批（14 条记录在引擎门失败后仍入库），
+  而它们的 `gate_pass == 0` ⇒ 工具结果那一侧**结构上永远数不到**；
+- 下游 `scripts/benchmark_agent_run.py` 的「入候选池 / 过线率」读的是 `fn["candidate_stored"]`，
+  而 `cost.cost_per_candidate_k_tokens` 的分子读的是 `headline` 那条链
+  ⇒ **分母为零 ⇒ `cost_per_candidate_k_tokens = None` 在 174/174 个 run 上成立**，
+  可这 12 个 run 每一个都有实测 token（4,695.6 / 3,448.1 / 8,610.0 / 18,788.6 / 6,108.4 /
+  14,528.9 / 4,705.5 / 6,541.2 / 11,495.9 / 1,638.9 / 3,327.3 / 3,737.6 千 token / 候选）。
+
+三条合起来的效果：**评分卡上看不见盲测段的分母、看不见入库后的失败、看不见上一轮修好的
+候选链，而唯一那个「成本效率」指标被自己的名字打成了空值。**
+
+### 二 处置
+
+1. **不抄键，摊开传。** `funnel` 段改成 `**_stage_block,` 直接铺 `_parse_steps` 的
+   16 个计数器（外加 `dropped_before_stage_two` / `ortho_den`），从此 `_parse_steps`
+   加键自动出现在评分卡里；测试用「16 个计数器逐个必须到场」钉住这条通路。
+2. **唯一实现 `stored_record_counts(run_dir, summary=None)`**（`run_metrics.py` 模块级）：
+   返回 `candidate_stored` / `production_stored` + 各自的 `*_source`
+   （`submit_records` / `unmeasured`）。`bool`、非数、`nan`/`inf`、负数一律**不是计数**
+   （纪律 415 的读侧）；`0` 如实返回。
+   调用点两处：评分卡的漏斗与头条、`bench/extended_metrics.py` 的成本段。**记录口径缺测**
+   （老 run 没有 `candidate_funnel`）才退到工具结果口径，并且**把出处改掉**
+   （`offline_tool_results`）——修前是无条件 `or 0`，于是「两个口径都没数到」与
+   「真的一个都没入库」在盘上是同一个 `0`（纪律 403）。
+3. **头条改成记录口径 + 两个口径同时在场**：`headline.candidate_stored` 用记录口径，
+   另落 `candidate_stored_source`、`candidate_stored_self`（工具结果口径留档）、
+   `production_stored` 三个同级键。`funnel` 侧同样有 `candidate_stored_source` 与
+   `candidate_stored_offline`（离线口径留档，只作对照）。
+4. **成本段跟着改口径**：`cost_in_candidate_stored` / `cost_in_candidate_stored_source` /
+   `cost_in_tokens_k` 三个新键把分母与分子同时亮出来；`cost_per_candidate_k_tokens` /
+   `cost_per_prod_k` 只在分母是**正整数**时出数（`isinstance(x, int) and x > 0`），
+   修前 `prod` 分支拿候选数当分母算正式库成本、`0.0` 又冒充「免费」。
+5. **上一轮的候选链全部转发**：`val_to_candidate_rate(_basis)`、`candidate_to_production_rate(_basis)`、
+   `val_to_production_rate(_basis)`、`train_to_val_rate`、`train_to_val_rate_incl_auto`、
+   `unique_val_evaluated/_effective/_blocked`、`auto_rescue`、`stage_one_yield_pct` /
+   `gate_survival_pct` / `stage_two_invocation_pct`、`candidate_store_rate_pct`
+   （+ `candidate_store_rate_basis`）、`candidate_to_production_pct`、`unsubmitted_promising`、
+   `near_miss_count`、`overfit_suspected`。
+
+### 三 修后读数（同一批 174 个 run，重算副本）
+
+- `funnel` 里 16 个计数器**全部到场**，非零格第一次能读：`blind_fail` 165 个 run、
+  `blind_pass` 83、`gate_fail_after_store` 12、`stage_two_fail` 11、`review_revise` 8、
+  `stage_two_pass` 1；
+- 候选链转发 **174/174**（修前 0/174）；
+- `headline.candidate_stored` 与 `funnel.candidate_stored` **不一致 0/174**（修前 12/174），
+  12 个候选 run 的出处全是 `submit_records`，候选数 `[1,2,1,1,1,1,1,1,2,1,1,1]` 与漏斗逐位相同；
+- `cost.cost_per_candidate_k_tokens` 在这 12 个 run 上第一次出数（上表 12 个值），
+  其余 162 个 run 仍是 `None`——它们**真的没有候选**，分母为 0 ⇒ 该指标不可定义，
+  这是正确读数而不是缺测。
+
+### 四 未动
+
+存量 263 份 `scorecard.json` 一个不回填（`generate_scorecard` 会写进 run 目录，
+共享语料只读；且它们全部早于 2026-12-09，无法证明写侧缺陷，只能在副本上重算取证）；
+`_parse_steps` 的判据、16 个计数器的语义、`METRIC_SPECS` 的阈值与 `det` 标记、
+`candidate_store_rate_pct` 的舍入位数、`cost_per_candidate_k_tokens` 的判定口径一个没动
+⇒ **§70.53 四窗基线不用重跑**。`bench/compare.py` 的 `_MOTHER_FUNNEL_FINGERPRINT`
+仍然只比 4 个键（比较器只关心这 4 个，不构成读侧缺陷）。
+
+**纪律 417**：中间层的白名单是缺陷指纹——**产出一侧有两套键（解析器 / 写入器）时，
+转发段必须整体摊开**，「我列了 4 个我关心的」会把新增的键静默挡在门外，而挡在门外的
+表现是「这个字段语料里从来没有」，与「这个事件从来没发生」在盘上同形。
+**纪律 418**：同一个名字在两张表里各读一个母体时，**要么改名，要么两张表都带出处**
+——`headline.candidate_stored = 0` 与 `funnel.candidate_stored = 1` 并存 12 个 run，
+下游拿哪张表都能算出一个「合理」的率，错的那个不会报错，只会让成本效率永久为空。
+
+回归 `tests/test_scorecard_funnel_whitelist.py`（**34 项**：16 计数器逐个到场 /
+派生量同口径在场（`stage_one_yield_pct`/`candidate_store_rate_pct` 等各带 `*_basis`）/
+§70.296 链路转发 / `stored_record_counts` 的 7 格非法输入真值表 /
+记录口径与回落 / `candidate_store_rate_pct is None` / bench 成本与头条共用口径 /
+token 缺测时成本 `None` / 三条源码结构锁：`**_stage_block,` 必须在场、计数器名不许再内联、
+入库计数不许再有 `or 0`）。`tests/test_run_scorecard.py` 的夹具按 §70.294 的口径补齐
+`split` 与 `expression_sha256`（修前那条用例**在没有本轮改动时也是红的**——它的夹具
+停在「按工具名归口」的年代，`unique_train_exprs` 收不到指纹，`unique_train_source`
+只能落到 `summary`）。相关组（scorecard / funnel / bench / run_metrics / extended /
+metrics_panel / token_yield / unsubmitted / rescue）**750 项全绿**（2 skip，5048 deselected）。
+复现 `testtmp/_r55_verify.py`（重算 174 份副本并逐格对照）。
