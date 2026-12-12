@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import json
 import os
 import shutil
 import sys
@@ -58,6 +59,83 @@ def _segments(start: pd.Timestamp, end: pd.Timestamp, days: int):
         seg_end = min(cur + pd.Timedelta(days=days - 1), end)
         yield cur, seg_end
         cur = seg_end + pd.Timedelta(days=1)
+
+
+# ── 分片复用校验 + 原子落盘（审计 §2 的两条低危缺陷）──────────────────────────
+# 缺陷 1：修前说「复用已有分片」的唯一依据是 `out.exists()`。改了 --start/--end/
+#   --batch-days/--warmup-days 之后，第 i 个分片覆盖的已不是新的 seg_s~seg_e，却照样
+#   被复用 ⇒ 最终缓存的日期区间与 meta.json 声明的对不上，而且**不报错**（缺的日期
+#   要么少行、要么整段来自别的区间）。现在每个分片旁边落一份 .partmeta.json，
+#   复用前逐字段比对；没有 sidecar 的旧分片退化成读 parquet 自己的日期范围来核对。
+# 缺陷 2：合并产物是 os.replace 原子替换，而 .meta.json 是 write_text（先截断再写）。
+#   崩在这两步之间会留下「新 parquet + 旧 meta」的配对，-loader 拿旧 start/end 去命中
+#   新数据。现在先删旧 meta（缺失=未命中，安全侧），再原子替换 parquet，最后原子写
+#   meta——任何时刻中断都不会出现「meta 与新数据配对」。
+PART_META_SUFFIX = ".partmeta.json"
+
+
+def _part_meta_path(part: Path) -> Path:
+    return part.with_name(part.name + PART_META_SUFFIX)
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _part_actual_range(part: Path) -> tuple[str | None, str | None]:
+    """读分片自身的数据日期范围（只扫 datetime 一列）；读不动回 (None, None)。"""
+    try:
+        import polars as _pl
+
+        row = (
+            _pl.scan_parquet(str(part))
+            .select(
+                _pl.col("datetime").min().alias("lo"),
+                _pl.col("datetime").max().alias("hi"),
+            )
+            .collect()
+            .row(0)
+        )
+        lo = pd.Timestamp(row[0]).date().isoformat() if row[0] is not None else None
+        hi = pd.Timestamp(row[1]).date().isoformat() if row[1] is not None else None
+        return lo, hi
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+def _part_reusable(part: Path, seg_s: pd.Timestamp, seg_e: pd.Timestamp,
+                   warmup_days: int) -> tuple[bool, str]:
+    """判断已有分片能否复用；返回 (可否, 理由) —— 理由要能打印出来。"""
+    if not part.is_file():
+        return False, "分片不存在"
+    want = {"start": seg_s.date().isoformat(), "end": seg_e.date().isoformat(),
+            "warmup_days": int(warmup_days)}
+    mp = _part_meta_path(part)
+    if mp.is_file():
+        try:
+            got = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            got = None
+        if not isinstance(got, dict):
+            return False, "分片 sidecar 读不动"
+        diff = {k: (got.get(k), v) for k, v in want.items() if got.get(k) != v}
+        if diff:
+            # 旧口径分片覆盖的是别的区间 ⇒ 必须重建，否则合并出来的缓存缺日期
+            return False, "区间/warmup 已变（%s）" % ", ".join(
+                "%s: %r→%r" % (k, a, b) for k, (a, b) in diff.items()
+            )
+        return True, "sidecar 一致"
+    # 没有 sidecar（本改动之前建的分片）：拿数据自己的日期范围核对右端与左端。
+    lo, hi = _part_actual_range(part)
+    if lo is None:
+        return False, "无 sidecar 且读不出日期范围"
+    if lo != want["start"] or hi != want["end"]:
+        return False, "无 sidecar 且实际区间 %s~%s ≠ 目标 %s~%s" % (
+            lo, hi, want["start"], want["end"],
+        )
+    return True, "按实际日期范围核对通过（无 sidecar）"
 
 
 class _MemMonitor:
@@ -161,10 +239,26 @@ def main() -> int:
     try:
         for i, (seg_s, seg_e) in enumerate(segs, 1):
             out = tmpdir / ("part_%03d.parquet" % i)
-            if args.merge_only or out.exists():
+            if args.merge_only:
+                if not out.is_file():
+                    raise FileNotFoundError(
+                        "--merge-only 要求分片齐全，缺 %s（该分片对应 %s~%s）"
+                        % (out.name, seg_s.date(), seg_e.date())
+                    )
                 parts.append(out)
-                print("[%d/%d] %s~%s 复用已有分片" % (i, len(segs), seg_s.date(), seg_e.date()), flush=True)
+                print("[%d/%d] %s~%s 复用已有分片（merge-only，不校验）"
+                      % (i, len(segs), seg_s.date(), seg_e.date()), flush=True)
                 continue
+            reusable, why = _part_reusable(out, seg_s, seg_e, args.warmup_days)
+            if reusable:
+                parts.append(out)
+                print("[%d/%d] %s~%s 复用已有分片（%s）"
+                      % (i, len(segs), seg_s.date(), seg_e.date(), why), flush=True)
+                continue
+            if out.exists():
+                # 复用判据否决时必须说出来：静默重建会让「为什么这一批跑了两遍」无从追。
+                print("[%d/%d] %s~%s 重建分片：%s"
+                      % (i, len(segs), seg_s.date(), seg_e.date(), why), flush=True)
             build_s = max(start, seg_s - pd.Timedelta(days=args.warmup_days))
             # 内存闸：每批要吃掉 8~14GB，若系统可用内存不足就等，而不是把机器压到 0。
             # 并行挖掘/回测经常同时占几个 GB，这条闸是"分批跑"能真正不卡死的关键。
@@ -195,7 +289,18 @@ def main() -> int:
             # 而生产缓存 232 列，据此算出的分数与生产口径秩相关仅 0.39，回测结论失真。
             if columns is None:
                 columns = list(df.columns)
+            # 写新分片前先删旧 sidecar：若这次写盘中断，留下的就是「半截 parquet +
+            # 无 sidecar」，下次会走实际日期范围核对并重建，而不是复用半截文件。
+            _part_meta_path(out).unlink(missing_ok=True)
             cne._write_panel_parquet_chunked(df, str(out), 200_000)
+            _write_json_atomic(_part_meta_path(out), {
+                "start": seg_s.date().isoformat(),
+                "end": seg_e.date().isoformat(),
+                "warmup_days": int(args.warmup_days),
+                "build_start": build_s.date().isoformat(),
+                "rows": int(len(df)),
+                "columns": len(list(df.columns)),
+            })
             parts.append(out)
             peak = mon.take()
             print("[%d/%d] %s~%s 构建自 %s: %d 行, %.1fs, 峰值RSS %.2fGB"
@@ -225,6 +330,10 @@ def main() -> int:
         lf.sink_parquet(tmp_final, compression="snappy")
         rows = int(pl.scan_parquet(tmp_final).select(pl.len()).collect().item())
         columns = list(pl.scan_parquet(tmp_final).collect_schema().names())
+        # 顺序很重要：先删旧 meta（缺失 ⇒ loader 视为未命中，安全侧），再原子替换
+        # parquet，最后原子写新 meta。任何时刻中断都不会出现「旧 meta 配新数据」。
+        meta_path = cne._meta_path(path)
+        meta_path.unlink(missing_ok=True)
         os.replace(tmp_final, path)
 
         meta = {
@@ -232,9 +341,9 @@ def main() -> int:
             "include_fundamentals": True, "board_filter": cne._board_filter_flag(),
             "start": args.start, "end": args.end,
             "columns": len(columns or []), "rows": int(rows),
+            "parts": len(parts),
         }
-        cne._meta_path(path).write_text(
-            __import__("json").dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        _write_json_atomic(meta_path, meta)
         print("完成: %s  行=%d 列=%d 用时=%.1fs  进程峰值RSS %.2fGB  系统最低可用 %.2fGB"
               % (path.name, rows, len(columns or []), time.time() - t_all,
                  mon.peak_rss, mon.min_avail), flush=True)

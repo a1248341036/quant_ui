@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import threading
 from datetime import datetime
@@ -28,14 +29,28 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_EXECUTABLE = ROOT / ".venv" / "Scripts" / "python.exe"
+# 桌面目录：缺陷 OV 之一原为硬编码 `C:\Users\zhoubw\Desktop\quant`（换机器/换账号、
+# 或把脚本挪进仓库后，面板启动的监控会 `FileNotFoundError`）。改为可覆盖：
+#   QUANT_MONITOR_DIR = 监控脚本所在目录（默认仍是桌面那份，行为不变）
+#   QUANT_LOG_DIR     = 监控日志/状态目录（缺省 = <QUANT_MONITOR_DIR>/logs）
+DEFAULT_MONITOR_DIR = Path(r"C:\Users\zhoubw\Desktop\quant")
+
+
+def _env_path(name: str, default: Path) -> Path:
+    """读环境变量覆盖（空串按未设置处理，与 `os.environ.get(...) or default` 同义但显式）。"""
+    raw = (os.environ.get(name) or "").strip()
+    return Path(raw) if raw else default
+
+
+MONITOR_DIR = _env_path("QUANT_MONITOR_DIR", DEFAULT_MONITOR_DIR)
 # v2 在前：AGENTS.md「后端一律无窗口启动（2026-10-04 定调）」以 v2 为真源
 MONITOR_SCRIPT_CANDIDATES: tuple[Path, ...] = (
-    Path(r"C:\Users\zhoubw\Desktop\quant\overnight_mining_monitor.v2.py"),
-    Path(r"C:\Users\zhoubw\Desktop\quant\overnight_mining_monitor.py"),
+    MONITOR_DIR / "overnight_mining_monitor.v2.py",
+    MONITOR_DIR / "overnight_mining_monitor.py",
 )
 # 兼容旧引用（老代码/文档里的常量名）；真正启动走 _resolve_script()
 MONITOR_SCRIPT = MONITOR_SCRIPT_CANDIDATES[0]
-LOG_DIR = Path(r"C:\Users\zhoubw\Desktop\quant\logs")
+LOG_DIR = _env_path("QUANT_LOG_DIR", MONITOR_DIR / "logs")
 # 状态快照（供前端轮询）：monitor 子进程状态 + 日志尾 + 最近 run 概要
 STATE_FILE = LOG_DIR / "overnight_monitor_state.json"
 

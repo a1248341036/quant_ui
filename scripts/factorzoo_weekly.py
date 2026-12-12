@@ -7,7 +7,8 @@ r"""factorzoo 周维护：候选去重干跑审计 + 旧 run 归档 + 监控日�
      确认后用 post_mining_pipeline.py --apply-dedup 真删）
   2. 旧 run 归档：终态且结束时间早于 --archive-days（缺省 14 天）的 run，
      逐个 POST /api/alphaagent/runs/{id}/archive；后端不可达则跳过（不算失败）
-  3. 日志归档：--log-dir（缺省 Desktop\quant\logs）下 mtime 早于 --log-days
+  3. 日志归档：--log-dir（缺省取环境变量 QUANT_LOG_DIR，未设置时用 Desktop\quant\logs）
+     下 mtime 早于 --log-days
      （缺省 30 天）的 *.log 移入 <log-dir>\_old\（移动而非删除，可随时找回）
 
 用法（建议挂周计划任务）：
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -28,7 +30,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
-DEFAULT_LOG_DIR = Path(r"C:\Users\zhoubw\Desktop\quant\logs")
+# 缺陷 OV 之一：原为硬编码 `C:\Users\zhoubw\Desktop\quant\logs`（换机器/换账号即失效）。
+# 缺省仍指向那份监控日志目录以保持行为不变，但允许用 QUANT_LOG_DIR 覆盖（与
+# backend/overnight_monitor_service.py 同一个变量名，运维只记一个）。
+DEFAULT_LOG_DIR = Path(
+    (os.environ.get("QUANT_LOG_DIR") or "").strip() or r"C:\Users\zhoubw\Desktop\quant\logs"
+)
 
 TERMINAL_STATUSES = {"completed", "failed", "stopped", "interrupted"}
 

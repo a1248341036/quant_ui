@@ -165,9 +165,14 @@ cd static && npm run dev
 >    中性化必需列，实测 `('close','amount')` 会变成 32 列，这是正常的。
 >    **市值列真名是 `tot_cap`（总市值）/ `float_cap`（流通市值）**，没有 `total_mv`
 >    （写了会 KeyError）。
->    **`keep_columns` 参与缓存签名**（2026-11-29 实测）：多传一列（如加了 `open`/`turnover`）
->    就签名不匹配 → 触发全量重建，即使 start/end/funda 全对。固定用 `("close","amount")`，
->    缺的列让加载器自动补。
+>    **`keep_columns` 不参与缓存签名**（2026-12-13 订正，此前此处写「参与签名」与实现不符）：
+>    真签名是 `cnequity._facet_signature(focus_facets)`，命中判定只比 **数据面签名 +
+>    `start/end` + `include_fundamentals` + 请求列 ⊆ 缓存 schema 列名**（`_find_cached_panel`
+>    的 ①②③ 三步）。所以往 `keep_columns` 里加一列**不会**触发重建——只要那份缓存
+>    schema 里本来就有这一列（6 年全量 `..._all` 有 232 列，`open`/`turnover` 都在）。
+>    真正会 miss 的是**请求列不在该缓存列集里**（典型是聚焦面缓存只存本面列）；缺的执行/
+>    中性化必需列由加载器自动补，所以固定用 `("close","amount")` 仍然是最省事的写法，
+>    但理由不是签名，是「少物化」。
 > 2. **`include_fundamentals` 必须对齐已有缓存的口径，不是一律 False**：
 >    当前 6 年全历史缓存 `panel_v11_d0ce05c81aeb1493_all` 是 **`include_fundamentals=True`**
 >    （2019-10-01~2026-11-30 / 232 列 / 819 万行 / 3.32GB parquet）。

@@ -120,6 +120,24 @@
 > DB→JSON 降级（事件是诊断通路、且降级递归），以及 PG 逐语句自动提交 ⇒ 中途失败会留部分
 > 明细行；后者修前同样存在，只是修前连「失败了」都读不到。
 
+### 1.11 `fix(scripts)+docs`: 入口脚本退出码 / 硬编码路径 / 分片复用校验 / AGENTS.md 漂移
+
+原 §2 那条 `[低]` 打包处理，四件事各自独立可回退：
+
+| 位置 | 修前 | 修法 | 证据 |
+|---|---|---|---|
+| `scripts/blind_test_factors.py`、`scripts/promote_candidates.py`、`scripts/rescreen_candidate_pool.py` | 三个入口都 `return 0`：**「一条都没评到」与「全部通过」在退出码上同形**，cron/快捷方式只能 grep stdout（grep 到「失败」字样才知道出事，而 `--clean` 那一类副作用已经落地了） | 各自新增 `_exit_code()` + 具名常量，`__main__` 改 `raise SystemExit(main())`。**盲测**：0=全部成功 / 1=部分失败或台账没记上 / 2=一个都没成功；**晋升**：0=无报错 / 1=部分因子报错 / 2=全报错或零结果；**重筛**：0=正常（含 dry-run）/ 2=一条记录都没读到（门槛一条都没验过，不许与「全部通过」同形）。跳过类不计入失败 | `tests/test_entry_script_exit_codes.py`（14 项）：三张真值表（含 `(0,0)→2`、`(10,10,warn=True)→1`、`[]→2`、`skipped_reason` 仍 0）+ 结构锁（三处都必须 `raise SystemExit(main())` 且 `def main() -> int`）。三个 `--help` 不炸 |
+| `backend/overnight_monitor_service.py` | `MONITOR_SCRIPT_CANDIDATES` / `LOG_DIR` 硬编码 `C:\Users\zhoubw\Desktop\quant\...` ⇒ 换机器/换账号就 `script_not_found`，而面板上只看到「启动失败」 | 新增 `DEFAULT_MONITOR_DIR` + `_env_path()`：`QUANT_MONITOR_DIR` 覆盖脚本目录、`QUANT_LOG_DIR` 覆盖日志目录（缺省 `<MONITOR_DIR>/logs`）。**不设环境变量时逐字节等于旧行为**（实测 `C:\Users\zhoubw\Desktop\quant` / `...\logs`），v2→v1 的后备顺序不变 | 实测两个分支：缺省 `MONITOR_DIR=C:\...\quant`、`LOG_DIR=C:\...\quant\logs`；`QUANT_MONITOR_DIR=D:\tmp\qmon` + `QUANT_LOG_DIR=D:\tmp\qlog` ⇒ 脚本候选变成 `D:\tmp\qmon\overnight_mining_monitor.v2.py`。`tests/test_overnight_monitor_state.py` 45 项全绿 |
+| `scripts/factorzoo_weekly.py` | 同一个桌面日志目录写死在模块常量 + docstring 里 | `DEFAULT_LOG_DIR` 改 `QUANT_LOG_DIR` 优先；docstring 同步。**同一个环境变量名**，运维只记一个 | 实测：不设 ⇒ `C:\...\quant\logs`；设 `D:\tmp\logs_probe` ⇒ 生效；设空串 ⇒ 回落缺省（空串按未设置处理）。`--help` 正常 |
+| `scripts/build_panel_cache_batched.py` | ①分片复用只看 `out.exists()`：改过 `--start/--end/--batch-days/--warmup-days` 后，第 i 个分片覆盖的已不是新 `seg_s~seg_e` 却照样复用 ⇒ **最终缓存缺日期而 meta 声明新区间，全程不报错**；②`os.replace` 原子换 parquet，但 meta 是 `write_text`（先截断再写）⇒ 崩在两步之间留下**新 parquet + 旧 meta**，loader 拿旧 `start/end` 命中新数据 | ①每片旁边落 `*.partmeta.json`（`start`/`end`/`warmup_days`/`build_start`/`rows`/`columns`），复用前逐字段比对，不一致即重建并**打印是哪个字段变了**；无 sidecar 的旧分片退化成读 parquet 自己的 `datetime` min/max 核对；写新分片前先删旧 sidecar（半截文件不会配旧 sidecar）；`--merge-only` 缺片改成 `FileNotFoundError` 点名缺哪片。②落盘顺序改成 **删旧 meta → 原子换 parquet → 原子写 meta**，任何时刻中断都只会得到「meta 缺失＝未命中（安全侧）」，不会出现错配对 | `tests/test_panel_cache_batched_parts.py`（11 项）：缺片/sidecar 一致/sidecar 三个字段各自不一致必须点名字段/坏 sidecar/无 sidecar 按实际范围通过/无 sidecar 且范围不符被拒/`_write_json_atomic` 不留 `.tmp`/两条结构锁（`unlink → os.replace → 写 meta` 的先后、sidecar 先删后写 parquet）/`merge-only` 缺片抛错 |
+
+`AGENTS.md` 同步订正（第 1 条内存红线里的「`keep_columns` 参与缓存签名」）：
+真签名是 `cnequity._facet_signature(focus_facets)`，`_find_cached_panel` 的命中判定只比
+**数据面签名 + `start/end` + `include_fundamentals` + 请求列 ⊆ 缓存 schema 列名**（①②③ 三步）。
+往 `keep_columns` 里加一列**不会**触发重建——只要那份缓存的 schema 里本来就有这一列
+（6 年全量 `..._all` 有 232 列，`open`/`turnover` 都在）；真正会 miss 的是**请求列不在该缓存
+列集里**。固定用 `("close","amount")` 的建议保留，但理由改成「少物化」而不是「签名」。
+
 ---
 
 ## 2. 待修（按严重度）
@@ -127,7 +145,8 @@
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、
 > 全量加载 single-flight、截断 `tool_calls`、`append_factor` 无锁），§1.6 收掉
 > submit 每次重开因子库，§1.7 收掉冗余过滤前视，§1.8 收掉一字板判据（并证伪
-> `max_swaps` 少仓），§1.9 收掉 DSR 冒名，§1.10 收掉明细写失败改道，本节只留未修项。
+> `max_swaps` 少仓），§1.9 收掉 DSR 冒名，§1.10 收掉明细写失败改道，§1.11 收掉原
+> `[低]` 打包（退出码 / 硬编码路径 / 分片复用校验 / AGENTS.md 漂移），本节只留未修项。
 
 ### [高] `core/paper/rebalance.py` 模拟盘持仓由成交回放累加，不施除权股数缩放
 
@@ -143,15 +162,7 @@
 `pv` 用信号日收盘、扣除与成交用执行日开盘 ⇒ 隔夜跳空时目标权重偏差与换手读数同向偏差。
 最小修复：用开盘价重算 `pv_open` 作为预算基准。
 
-### [低] 硬编码用户路径 / 退出码不区分失败 / 文档与代码漂移
-
-- `backend/overnight_monitor_service.py`、`scripts/factorzoo_weekly.py` 硬编码
-  `C:\Users\zhoubw\Desktop\quant\...`。
-- 三个入口脚本 `return 0` 无条件（`blind_test_factors`、`promote_candidates`、
-  `rescreen_candidate_pool`），桌面快捷方式/cron 只能 grep stdout。
-- `scripts/build_panel_cache_batched.py`：分片复用只按序号+存在判断（不校验区间），
-  parquet 与 meta 非原子对（中途被杀 → 二次重建）。
-- `AGENTS.md` 关于 `keep_columns` 参与缓存签名的描述与 `cnequity._find_cached_panel` 实现不符。
+### ~~[低] 硬编码用户路径 / 退出码不区分失败 / 分片复用不校验 / 文档漂移~~ 已修 → §1.11
 
 ---
 
