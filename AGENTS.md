@@ -251,14 +251,55 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **330 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **331 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.6k 行，§1–§70.289）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.7k 行，§1–§70.290）。
   **读之前先看索引**，别从第一行读。
+- **失败原因是「判据名」还是「一整句话」：8 个判据被读成 191 个桶，盲测失败 285 条只数到 80（§70.290，缺陷 OZ，2026-12-13 已修）**：
+  `fail_reasons` 在仓里有两个互斥**形状**，而只有读侧一个人在意：写侧
+  `delivery_checker.stage_one_stats` 把「判据名+读数+门槛+说明」拼成一整句话
+  （`avg_daily_side_turnover=0.81 > 0.65 (rebalance_freq=weekly；…组合换手过高，实盘不可交付…)`、
+  `decile_bins=5 < 8 (…)`、`decile_collapse_ratio=1.00 > 0.30 (…)`），读侧 `run_metrics._parse_steps`
+  对它 `raw.split(",")` 再拿整片原文当桶名 ⇒ 句子里的逗号把一句话切成两半。**真语料一手读数**
+  （245 个 run / 246 份 `steps.log`）：stage_one 侧 `fail=[...]` 原文 **191 个不同值**、
+  `stage_one_fail_reasons` 直方图 **171 个桶**，而判据**只有 8 个**；`组合日单边换手过高，
+  实盘不可交付)` 单独成一桶 **38 次**、`avg_daily_side_turnover=0.81 > 0.65 (rebalance_freq=weekly`
+  单独成一桶 5 次。第二病更贵：`blind_fail` 的判据是子串 `blind_test_failed`，命中的是
+  `submit_result` 行里的 `skipped=blind_test_failed:<理由>`（**摘要行**，不是裁决行）⇒ 真值裁决
+  **664 条 / 失败 285 条**只数到 **80**（漏 71.9%），且通过态**一条都没有**（没有分母）。
+  **处置**：`delivery_checker.py` 新增 `REASON_TURNOVER_UNMEASURED` / `REASON_DECILE_BINS` /
+  `REASON_DECILE_COLLAPSE` + `STAGE_ONE_STATS_REASONS`（**8 条判据名的唯一真源**，可枚举=可聚合），
+  `reasons.append(...)` 只放裸名字；读数/门槛/句子搬进 `gate_notes: list[str]` 与
+  `gate_numbers: dict`（两态都下发、`gate_numbers` 与子阶段**合并不覆盖**、通过态不许带拒绝文案），
+  **裁决逐位不变**（`passed=len(reasons)==0` 一字未动）。读侧 `normalize_fail_reason()`
+  （去引号 → 取前导标识符，覆盖 `名<门槛` / `名=读数 > 门槛 (...)` 三种写法 → 存量中文残句按
+  换手/塌缩/分箱归位 → 认不出落 `unparsed_reason`，**不许静默丢弃**）+ `_split_fail_list()`
+  **括号感知**切分，两处直方图共用 `_count_reasons()`；盲测判据换成 `"submit.blind_test |" in line`
+  + `failed = (" passed=False") or ("fail=[")`，新增 `stage["blind_pass"]`，写侧同步补 `passed=`
+  与 `fail_notes=`/`fail_numbers=`（裸 token 旁边就是尺子，纪律 388）；`alphaagent_metrics.py` 从
+  `盲测拦={n}` 改成 `盲测={fail}/{fail+pass}`。**修后同语料**：`stage_one_fail_reasons` = **12 桶 / 599 条**
+  （`icir 217, avg_daily_side_turnover 131, avg_rebalance_side_turnover 93, ic 79,
+  decile_collapse_ratio 25, cs_autocorr 18, max_cs_corr 17, val_long_excess 11, coverage 3,
+  val_abs_ic 3, decile_bins 1, val_retention 1`），`gate_fail_reasons` 修前修后都是干净
+  **5 桶 / 58 条**；盲测 **285 / 377**（合计 662）与 `rglob` 真值 664/285/379 **逐条对齐**；
+  `unparsed_reason` **0**。回归 `tests/test_run_metrics_reason_normalize.py`（**42 项**：
+  19 格归一化真值表 / 括号感知切分 / 两态证据 / 同一判据三读数→一格 / 盲测三态 / 四条结构锁
+  （`_parse_steps` **代码**里不许出现 `blind_test_failed`、两处直方图都走 `_count_reasons`、
+  `reasons.append` 参数只能是裸标识符、`gate_notes.append` ≥4）/ 两条真语料不变式），
+  相关组 **789 项全绿**（1 skip）；四处既有单测**改口径**（`test_decile_collapse_guard`×2、
+  `test_submit_metrics_cache`、`test_engine_gate_buffer_band`、`test_alphaagent_metrics`）。**未动**：
+  8 个判据阈值、`enforce_turnover_gate` 默认 `False`、`mcp_server::_gate_fails` 与
+  `harness_mine::_flags` 的「名<门槛」写法（读侧归一化已覆盖其读数，修它们属形状统一而非读数修复）、
+  存量 246 份 `steps.log` 与 registry `promotion_fail_reasons` 不回填、漏斗派生键一个没动
+  ⇒ 只动读侧与日志形状，**§70.53 四窗基线不用重跑**。**纪律 404**：失败原因字段的第一职责是
+  **可聚合**——取值必须来自一个模块级常量能完整枚举的集合，读数/门槛/说明是证据，不许混进同一个
+  token（判据是 `len(set(直方图.keys()))` 是否等于判据数）；**纪律 405**：计数器的判据必须落在
+  **裁决行**上，`skipped=`/`error=` 这类摘要行是裁决的下游产物，拿它数原始事件只会少于真值，
+  而且天然没有分母。
 - **缓存命中率算过三遍、第三态两个方向都有人站：174 个 run 里 36 个把「没测到」写成「命中率 0%」（§70.289，缺陷 OY，2026-12-12 已修）**：
   `cache_hit_rate` 在仓里被算过**三遍**，三处对同一个真实情况（**这一轮根本没调用模型**）给出互斥答案：
   读侧 `run_metrics.py:204`（scorecard / 报表）回 **`None`**，写侧

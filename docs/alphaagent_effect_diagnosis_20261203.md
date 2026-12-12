@@ -38634,3 +38634,111 @@ v2 独有 6 个 argparse 开关（`--stall-warn-minutes` / `--stall-kill-minutes
   量，两处读出同一个答案」——分工不同不改变这一点。
 - **纪律 403**：缺省值不许往坏侧落。「最差的一格」看着保守，实际上是把缺测伪装成坏消息，
   比缺测更难查（缺测会被追问，坏读数会被当成结论）。
+
+## §70.290 失败原因是「判据名」还是「一整句话」：8 个判据被读成 191 个桶，盲测失败 285 条只数到 80（缺陷 OZ，2026-12-13 已修）
+
+### 一、量级
+
+同一个字段 `fail_reasons` 在仓里有两个互斥的**形状**，而只有读侧一个人在意这件事。
+
+- **写侧写的是句子**。`delivery_checker.stage_one_stats` 把「判据名 + 读数 + 门槛 + 说明」拼成一整句话塞进
+  `fail_reasons`：`avg_daily_side_turnover=0.81 > 0.65 (rebalance_freq=weekly；门槛与判断同为日频刻度=…，
+  组合换手过高，实盘不可交付；诊断（不参与判定）avg_rebalance_side_turnover=…)`、
+  `decile_bins=5 < 8 (等频十分位严重塌缩，极端组失真不可信)`、
+  `decile_collapse_ratio=1.00 > 0.30 (截面常数簇扎堆导致分箱频繁塌缩)`。
+  同族的第二处写侧 `mcp_server/tools.py::_gate_fails` 写的是 `ic<0.02` / `cs_autocorr<0.18` 这种
+  「判据名<门槛」，第三处 `harness_mine._flags` 又是另一种。
+- **读侧只能靠猜**。`run_metrics._parse_steps` 对 `fail=[...]` 做 `raw.split(",")`，再用整片原文当桶名。
+  句子里的逗号把一句话切成两半：真语料里 `组合日单边换手过高，实盘不可交付)` 单独成一个桶 **38 次**、
+  `avg_daily_side_turnover=0.81 > 0.65 (rebalance_freq=weekly` 单独成一个桶 **5 次**，同一个判据按读数
+  拆成 N 格。**一手读数**（245 个 run 目录 / 246 份 `steps.log`）：`fail=[...]` 的原文在 stage_one 侧有
+  **191 个不同值**，`stage_one_fail_reasons` 直方图 **171 个桶**；而 `stage_one_stats` 的判据**只有 8 个**。
+  换句话说，这张直方图 95% 的格子是「同一件事换了个读数」，任何按它做的比较（跳变、归因、bench diff）
+  读到的都是噪声。
+
+第二病更贵：**盲测的分子数错了、分母不存在**。`blind_fail` 的判据是子串 `blind_test_failed`，而真正
+命中这个子串的是 `submit_result` 行里的 `skipped=blind_test_failed:<理由>` —— 那是**摘要行**，不是裁决行
+`submit.blind_test`。真语料裁决行 **664 条、失败 285 条**，摘要行只覆盖其中 **80 条**（漏 **71.9%**），
+而通过态**一条都没有**：面板上只有「盲测拦了 80 次」，既读不出拦得住程度，也不知道分母是 664 还是 80。
+顺带一条反向风险也实测排除了：**0 个 run** 有 `skipped=blind_test_failed` 而缺裁决行 ⇒ 换判据不会静默吞掉
+存量 run（662 vs 664 的差是 `iterdir()` 少看一个嵌套 run 目录，不是判据丢数）。
+
+### 二、处置
+
+**判据名与证据分两个通道**，两侧同时改（纪律 402：读侧已经正确不构成写侧可以不正确的理由；这次两侧都不正确）。
+
+1. **写侧只出判据名**。`delivery_checker.py` 新增模块级常量
+   `REASON_TURNOVER_UNMEASURED="turnover_unmeasured"`、`REASON_DECILE_BINS="decile_bins"`、
+   `REASON_DECILE_COLLAPSE="decile_collapse_ratio"`，并把 stage_one 侧全部判据收进
+   `STAGE_ONE_STATS_REASONS`（`turnover_unmeasured` / `avg_daily_side_turnover` / `decile_bins` /
+   `decile_collapse_ratio` / `ic` / `icir` / `coverage` / `cs_autocorr`）——**一个模块级常量能完整枚举**，
+   这是「可聚合」的可执行定义（纪律 387 的第二次应用）。`reasons.append(...)` 里从此只有裸名字。
+2. **证据原地保留，不搬走**。`stage_one_stats` 新增两个本地收集器：`gate_notes: list[str]`（人读句子，
+   原文照抄，一行一条）与 `gate_numbers: dict`（`turnover` / `turnover_threshold` / `turnover_caliber` /
+   `rebalance_freq` / `decile_bins` / `decile_bins_min` / `decile_collapse_ratio` /
+   `decile_collapse_ratio_max`）。两态都下发：有句子才写 `extra["gate_notes"]`（通过态不许带拒绝文案），
+   `gate_numbers` 无条件与子阶段已有读数**合并但不覆盖**（`merged.update(extra.get(...))`，先写者优先）。
+   **裁决逐位不变**：`passed=len(reasons)==0` 一个字符没动。
+3. **读侧做归一化，不做假设**。`run_metrics.py` 新增 `normalize_fail_reason()`：去引号 → 取前导
+   `[A-Za-z_][A-Za-z0-9_.]*`（覆盖 `cs_autocorr<0.18` / `engine_gate.excess_sharpe<0.5` /
+   `avg_daily_side_turnover=0.81 > 0.65 (...)` 三种「名+读数」写法）→ 存量中文残句按
+   `_LEGACY_REASON_HINTS`（换手 / 塌缩 / 分箱）归位 → 仍认不出落 `unparsed_reason`（具名兜底，
+   **不许静默丢弃**，纪律 226）。`_split_fail_list()` 改成**括号感知**的切分（`(`/`（` 计深度、遇负截零），
+   stage_one 与 engine_gate 两处直方图都走同一个 `_count_reasons()`。
+4. **盲测改数裁决行**。判据从 `"blind_test_failed" in line` 换成 `"submit.blind_test |" in line`，
+   `failed = (" passed=False" in line) or ("fail=[" in line)`；新增 `stage["blind_pass"]`。
+   写侧同步补 `passed=bool(...)`（修前通过态连一个 `passed=` 都没有，读侧只能靠「没有 fail=」反证），
+   `submit.py` 的 `submit.stage_one_stats` / `submit.stage_one` 两行加 `fail_notes=` / `fail_numbers=`，
+   裸 token 旁边就是尺子（纪律 388）。
+5. **消费点带上分母**。`scripts/alphaagent_metrics.py` 从 `盲测拦={blind_fail}` 改成
+   `盲测={blind_fail}/{blind_fail+blind_pass}`（只报分子的读数与只报分子的缺陷是同一类病）。
+
+### 三、验证
+
+- **修后同语料**（245 个 run、`iterdir()` 口径）：`stage_one_fail_reasons` = **12 个桶 / 599 条**
+  （`icir 217, avg_daily_side_turnover 131, avg_rebalance_side_turnover 93, ic 79,
+  decile_collapse_ratio 25, cs_autocorr 18, max_cs_corr 17, val_long_excess 11, coverage 3,
+  val_abs_ic 3, decile_bins 1, val_retention 1`），修前是 **171 桶 / 637 条**；多出来的 4 个桶
+  （`max_cs_corr` / `val_long_excess` / `val_abs_ic` / `val_retention`）是三段子阶段本来就有的判据，
+  修前被句子写法挤在一起、根本排不到前面。
+  `gate_fail_reasons` 修前修后都是干净 5 桶 / 58 条（`max_drawdown 15, hold_overlap 15,
+  excess_sharpe 13, excess_annual 10, high_turnover 5`）⇒ 这次改动只动 stage_one 侧的形状。
+- **盲测对账**：`blind_fail 285 / blind_pass 377`（合计 662 = `iterdir()` 口径的裁决行数），
+  `rglob` 口径的真值裁决行 664 / 失败 285 / 通过 379 ⇒ **失败数逐条对齐**，差的 2 条在一个嵌套 run 目录里。
+- **`unparsed_reason` 在真实语料上是 0**：归一化覆盖了**现实**写法（含 `cs_autocorr<0.18`、
+  `engine_gate.excess_sharpe<0.5`、裸中文残句 `组合日单边换手过高，实盘不可交付)`）。
+- 回归 `tests/test_run_metrics_reason_normalize.py`（**42 项**）：归一化真值表 19 格 / 括号感知切分 3 项 /
+  写侧判据可枚举与两态证据（`gate_notes` 在通过态不出现、`gate_numbers` 通过态仍在）/
+  同一判据三个读数 → 一格、三个判据 → 三格、未知句子 → `unparsed_reason` / 盲测三态（有 `passed=`、
+  只有 `fail=`、两者都没有）/ 四条结构锁（`_parse_steps` **代码**里不许出现 `blind_test_failed`、
+  两处直方图都走 `_count_reasons`、`reasons.append` 的参数只能是裸标识符、`gate_notes.append` ≥4）/
+  两条真语料不变式（`unparsed_reason == 0`、`blind_fail == 裁决行里的失败数` 且两态都 >0）。
+  相关组 **「metric or bench or submit or delivery or decile or coverage or corr or usage or turnover
+  or yield or smoke or stage_two or audit_delivered or scorecard」789 项全绿**（1 skip）。
+- **改口径的既有单测**（纪律 401，三处，都写明了是改口径而不是放宽）：
+  `tests/test_decile_collapse_guard.py` 两条断言从「句子里有读数」改成「判据名 + `gate_numbers` +
+  `gate_notes` 里有读数」；`tests/test_submit_metrics_cache.py::test_stage_one_turnover_gate` 同改；
+  `tests/test_engine_gate_buffer_band.py` 的「不可判定」断言改读 `gate_notes`，并加一条
+  `gate_numbers["turnover"] is None`（语义一字未改：不可判定要出现、且不许拿调仓口径的 1.50 去比日频 0.50）；
+  `tests/test_alphaagent_metrics.py` 的 fixture 补 `blind_pass` 断言。
+
+### 四、顺带否证与未动
+
+- **否证：换判据会吞存量 run** —— 0 个 run 有 `skipped=blind_test_failed` 而缺裁决行，所以
+  285 这个数换完判据不会变小（只会从 80 变大）。
+- **顺带定案**：`mcp_server/tools.py::_gate_fails` 与 `scripts/harness_mine.py::_flags` 那两处
+  「名<门槛」写法的**读侧覆盖已够**（归一化取前导标识符就得到判据名），修它们属于「形状统一」而不是
+  「读数修复」，不在本轮；它们在别处已被推迟过一次（§70.283/§70.284 的未动清单）。
+- **未动**：8 个判据的阈值一个没动（换手 0.65/0.50、分箱 8、塌缩 0.30、IC/ICIR/coverage 全原样），
+  `enforce_turnover_gate` 默认仍是 `False`（改它会让大量候选掉线，另议）；存量 246 份 `steps.log`
+  与 registry 里的 `promotion_fail_reasons` **不回填**（句子里的读数不可反推）；`run_metrics` 的漏斗派生键
+  （`stage_one_yield_pct` / `gate_survival_pct` / `dropped_before_stage_two` / `ortho_den`）一个没动
+  ⇒ 只动读侧与日志形状，**§70.53 四窗基线不用重跑**。
+
+### 五、纪律
+
+- **404**：失败原因字段的第一职责是**可聚合** —— 它的取值必须来自一个模块级常量能完整枚举的集合；
+  读数/门槛/说明是**证据**，要么进结构化 `*_numbers`，要么进 `*_notes`，不许混进这同一个 token。
+  判据不是「我写清楚了吗」，而是「`len(set(直方图.keys()))` 是不是等于判据数」。
+- **405**：计数器的判据必须落在**裁决行**上。摘要行（`skipped=` / `error=` / `result=not_stored`）是
+  裁决的下游产物，拿它当判据等于**用摘要去数原始事件**——它只会少于真值，而且它天然没有分母。
