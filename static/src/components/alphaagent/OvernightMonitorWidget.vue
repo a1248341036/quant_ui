@@ -16,8 +16,19 @@
       </div>
 
       <div class="ovm-body">
-        <!-- 启动表单（idle/stopped/failed 时显示） -->
-        <div v-if="status === 'idle' || status === 'stopped' || status === 'failed'" class="ovm-form">
+        <!-- 状态附注：这句话说明「这个状态是怎么得出来的」，不许省 -->
+        <div v-if="stateNoteText" class="ovm-state-note">
+          <span>{{ stateNoteText }}</span>
+          <button
+            v-if="status === 'stale' || status === 'unknown'"
+            class="ovm-state-note-btn"
+            :disabled="stopping"
+            @click="stopMonitor"
+          >清理该记录</button>
+        </div>
+
+        <!-- 启动表单（除「在跑 / 正在启动」外一律可见——stale/unknown/completed 也要能开跑） -->
+        <div v-if="showStartForm" class="ovm-form">
           <div class="ovm-field ovm-field-wide">
             <span>停止日期与时间</span>
             <div class="ovm-datetime">
@@ -107,11 +118,23 @@
           </button>
         </div>
 
+        <!-- 上一次收尾（状态文件的 last_terminal，跨轮次保留） -->
+        <div v-if="lastTerminal && status !== 'running'" class="ovm-running-info ovm-last-terminal">
+          <div class="ovm-info-row">
+            <span class="ovm-info-label">上次结束</span>
+            <span class="ovm-info-val">{{ terminalText(lastTerminal) }}</span>
+          </div>
+          <div class="ovm-info-row" v-if="lastTerminal.started_at">
+            <span class="ovm-info-label">那次启动</span>
+            <span class="ovm-info-val">{{ lastTerminal.started_at }}</span>
+          </div>
+        </div>
+
         <!-- 日志尾 -->
         <div v-if="logTail.length" class="ovm-log-section">
           <div class="ovm-log-header">
             <span>实时日志</span>
-            <span class="ovm-log-count">{{ logTail.length }} 行</span>
+            <span class="ovm-log-count">{{ logTail.length }} 行<span v-if="logAgeText"> · {{ logAgeText }}</span></span>
           </div>
           <pre class="ovm-log-tail">{{ logTailText }}</pre>
         </div>
@@ -133,8 +156,9 @@ export default {
       agent: agentStore,
       visible: true,
       expanded: false,
-      status: 'idle',
+      status: 'unknown',
       params: {},
+      raw: {},
       logTail: [],
       activeRuns: [],
       stoppingRuns: {},
@@ -193,12 +217,51 @@ export default {
     statusLabel() {
       const map = {
         idle: '空闲',
+        starting: '启动中',
         running: '运行中',
         stopped: '已停止',
         failed: '已退出',
         completed: '已完成',
+        stale: '已失联',
+        unknown: '状态未知',
       }
       return map[this.status] || this.status
+    },
+    // 启动表单：只要不是「在跑 / 正在启动」就该能开跑
+    // （修前只认 idle/stopped/failed ⇒ stale/unknown/completed 三态下按钮消失，面板变死路）
+    showStartForm() {
+      return !['running', 'starting'].includes(this.status)
+    },
+    // 状态附注：把「这个状态是怎么得出来的」翻成人话
+    stateNoteText() {
+      const note = this.raw && this.raw.state_note
+      const map = {
+        state_missing: '没有状态文件：面板从未启动过监控，或状态文件被清理',
+        state_unreadable: '状态文件读不动（损坏或无权限），因此判不了在不在跑',
+        process_gone_without_terminal_record:
+          '状态文件写着「运行中」，但记录的进程已经不在了——那一轮没有留下收尾记录',
+        liveness_unmeasurable: '不记录的 pid 无法核实，因此判不了在不在跑',
+        liveness_pid_only: '没有 psutil，只能确认「有这个 pid」；pid 复用无法排除',
+        state_without_status: '状态文件里没有 status 字段',
+      }
+      if (!note) return ''
+      if (map[note]) return map[note]
+      if (String(note).startsWith('unknown_token:')) {
+        return `状态文件里的状态值不认识（${String(note).slice('unknown_token:'.length)}）`
+      }
+      return String(note)
+    },
+    logAgeText() {
+      const age = this.raw && this.raw.log_age_s
+      if (age === null || age === undefined || !isFinite(age)) return ''
+      if (age < 90) return '刚刚更新'
+      if (age < 3600) return `${Math.round(age / 60)} 分钟前`
+      if (age < 86400) return `${Math.round(age / 3600)} 小时前`
+      return `${Math.round(age / 86400)} 天前`
+    },
+    lastTerminal() {
+      const lt = this.raw && this.raw.last_terminal
+      return lt && typeof lt === 'object' ? lt : null
     },
     logTailText() {
       return (this.logTail || []).join('\n')
@@ -329,7 +392,9 @@ export default {
     async fetchStatus() {
       try {
         const data = await api('/api/alphaagent/overnight-monitor/status')
-        this.status = data.status || 'idle'
+        // 后端给什么就存什么（state_note / last_terminal / log_age_s 全在这里）
+        this.raw = data || {}
+        this.status = data.status || 'unknown'
         this.params = data.params || (data.started_at ? { started_at: data.started_at } : {})
         this.logTail = data.log_tail || []
         this.activeRuns = Array.isArray(data.active_runs) ? data.active_runs : []
@@ -354,7 +419,7 @@ export default {
       }
       this.starting = true
       try {
-        await api('/api/alphaagent/overnight-monitor/start', {
+        const res = await api('/api/alphaagent/overnight-monitor/start', {
           method: 'POST',
           body: {
             ...this.form,
@@ -362,6 +427,10 @@ export default {
           },
         })
         this.starting = false
+        // 后端退回旧脚本时必须说出来（v1 与 v2 的守护行为不一样）
+        if (res && res.warning === 'legacy_monitor_script') {
+          this.startError = '注意：没有找到 v2 监控脚本，已退回旧版（缺 --stall-* 等守护参数）'
+        }
         this.fetchStatus()
       } catch (e) {
         this.startError = e.message || '启动失败'
@@ -387,6 +456,16 @@ export default {
     runStatusLabel(s) {
       const map = { starting: '启动中', running: '运行中', stopping: '停止中' }
       return map[s] || s
+    },
+    // 上一次收尾的一句话：形状/退出码/时间三件里有什么说什么
+    terminalText(t) {
+      if (!t || !t.status) return '未记录'
+      const label = { completed: '已完成', failed: '已退出', stopped: '已手动停止' }[t.status] || t.status
+      const bits = [label]
+      if (t.exit_code !== null && t.exit_code !== undefined) bits.push(`退出码 ${t.exit_code}`)
+      const when = t.finished_at || t.stopped_at || ''
+      if (when) bits.push(when.replace('T', ' '))
+      return bits.join(' · ')
     },
     isStoppingRun(runId) {
       return !!this.stoppingRuns[runId]

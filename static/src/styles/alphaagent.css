@@ -955,6 +955,23 @@ textarea.lab-input { resize:vertical; font:12px/1.5 var(--font-mono); }
 .ovm-status-stopped { background: rgba(245 189 79 / .15); color: #f5bd4f; }
 .ovm-status-failed { background: rgba(239 107 115 / .15); color: #ef6b73; }
 .ovm-status-completed { background: rgba(102 128 168 / .15); color: #6680a8; }
+/* 失联：文件说在跑、进程已不在（不是空闲，也不是运行中） */
+.ovm-status-stale { background: rgba(239 107 115 / .15); color: #ef6b73; }
+/* 状态未知：读不动 / 量不到，判不了在不在跑 */
+.ovm-status-unknown { background: rgba(245 189 79 / .12); color: #f5bd4f; }
+/* 状态附注：这句是判读依据，不许省 */
+.ovm-state-note {
+  display: flex; align-items: flex-start; gap: 8px;
+  font-size: 10px; line-height: 1.5; color: var(--muted);
+  margin: 0 0 10px; padding: 6px 8px; border-radius: 6px;
+  background: rgba(255 255 255 / .04);
+}
+.ovm-state-note-btn {
+  flex: none; margin-left: auto; padding: 2px 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: transparent;
+  font-size: 10px; color: var(--muted); cursor: pointer;
+}
+.ovm-state-note-btn:hover { color: var(--text); border-color: var(--muted); }
 .ovm-close {
   width: 24px; height: 24px; border: 0; border-radius: 6px;
   background: transparent; color: var(--muted); font-size: 16px; cursor: pointer;
