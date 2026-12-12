@@ -38742,3 +38742,79 @@ v2 独有 6 个 argparse 开关（`--stall-warn-minutes` / `--stall-kill-minutes
   判据不是「我写清楚了吗」，而是「`len(set(直方图.keys()))` 是不是等于判据数」。
 - **405**：计数器的判据必须落在**裁决行**上。摘要行（`skipped=` / `error=` / `result=not_stored`）是
   裁决的下游产物，拿它当判据等于**用摘要去数原始事件**——它只会少于真值，而且它天然没有分母。
+
+## §70.291 summary.total_turns 一直是「模型调用次数」：字段名写着轮、值差 6.4 倍（缺陷 PA，2026-12-13 已修）
+
+**症状**：合并对比表（`scripts/run_ablation_study.py` 的 `Turns` 列）、`scorecard.json` 的
+`summary.total_turns`、以及所有按它读「这一轮跑了几轮」的地方，读到的都是 **LLM 调用次数**。
+
+### 一、真语料一手读数（只读 `logs/factor_mining/ui`，不加载面板）
+
+- 245 个有轨迹的 run 全部带 `turn` 事件（`run_*.jsonl` 里 `turn` 从 0 起、**同一轮内的多次
+  工具调用同号**）⇒ 真轮数在盘上，随时可数。
+- **真轮数**（去重后的轮次编号个数）：p25 **1** / p50 **5** / p75 **9** / max **13**；
+  **调用次数**（`usage_total.calls`）：p25 32 / p50 **57** / p75 90 / max **601**。
+- 两者相等的 run **3/245（1.2%）**；调用次数 ≥ 真轮数 3 倍的 **181/245（73.9%）**；
+  比值 p50 **6.36**、p75 11.0、**max 85.86**（`30ebfd3802d0` 真轮数 **7**、旧读数 **601**）。
+- 174 份 `run_summary.json` 的**键名普查**：`turns_completed` 出现 **0 次**（`schema_version`/
+  `run_id`/`log_jsonl`/`framework`/`agent_session_id`/`outcome`/`success`/`termination_reason`/
+  `tool_calls`/`candidate_funnel`/`failure_counts`/`overfit_audit`/`usage`/`submitted_factors`/
+  `submit_failures`/`messages_snapshot`/`manifest` 都是 174/174，`unsubmitted_promising` 144），
+  全仓 grep `turns_completed` 也只命中那一处**读点**——没有第二个写入方。
+- 顺带对上的是**上限语义**：`p50 5` / `max 13` 与挖掘循环的 `--max-turns`（常见 6~8、批量跑
+  到十几轮）同量级，而 `p50 57` 只可能是一轮里的多次模型调用。
+
+### 二、根因
+
+`generate_scorecard` 的 summary 段原文是
+`s.get("turns_completed") or m.get("llm_calls") or 0`——三层错叠在一起：
+
+1. **幽灵键**：`turns_completed` 从来没有人写。回落分支不是「兜底」，它是**唯一路径**
+   （245/245 走它），所以这个字段从诞生起就没有量过它名字说的那个东西；
+2. **量纲顶替**：`llm_calls` 是「模型调用次数」，一轮里可以有多次（真语料中位 6.36 次）
+   ⇒ 同名列的两个量差一个量级，而读表的人无从分辨；
+3. **`or` 吞零**（纪律 377）：将来若真有写入方写出 `turns_completed: 0`（量到了、就是 0 轮），
+   `0 or llm_calls` 会把它换成调用次数——**0 是合法读数**，不是缺测。
+
+写侧（`compute_run_metrics`）本来就在读整份事件列表，只是**没有数轮**；实时段
+（`/metrics` 的 `metrics_snapshot`）反而一直在发 `turn`，两端口径从第一天就分叉（纪律 402）。
+
+### 三、处置
+
+- **唯一实现**（`run_metrics.py`）：`_turn_ids()`（`bool`/`str`/负数/`None` 都不是轮次编号，
+  纪律 280）+ `turns_observed(events) -> int | None`（一个 `turn` 事件都没有 ⇒ `None`，
+  **不是 0 轮**）+ `resolve_total_turns(summary_turns, observed) -> (值, 出处)`
+  （优先级：`run_summary.json` 的 `turns_completed` 若真有 ⇒ `summary_turns_completed`
+  → 轨迹数出来的 ⇒ `events_observed` → 都没有 ⇒ `unmeasured`；`NaN`/`inf`/非整数/bool/负数
+  一次归位，`0` 如实返回）。三个出处名是模块级常量（可枚举=可聚合，纪律 404）。
+- **写侧**：`compute_run_metrics` 新增 `turns_observed` / `turns_source`；
+  `generate_scorecard` 的 summary 段换成
+  `"total_turns": _total_turns` + `"turns_source": _turns_source` + `"llm_calls": m.get("llm_calls")`
+  ——**两个量分列**，读数与出处成对落盘（纪律 400），测不到就是 `None`（不印 0、不借调用次数）。
+- **实时段同口径**：`new_live_state` 新增 `turn_ids` 集合、`observe_event` 对任何带 `turn`
+  的事件计入、`build_metrics_snapshot` 输出 `turns_observed` / `turns_source`。真值校验：
+  3 轮 × 4 次调用 ⇒ 离线与实时都是 `turns_observed=3`、`llm_calls=12`。
+- **消费侧不改**：`run_ablation_study._arm_record` 的 `Turns` 列走 `cell_num`，缺值本来就印
+  `—`（缺陷 MU / §70.231），`None` 不会抛、不会消失。
+
+### 四、回归与影响面
+
+- 新增 `tests/test_run_metrics_turns.py`（**29 项**）：14 格 `resolve_total_turns` 真值表
+  （含 `turns_completed=0` 不许被顶替、`5.5` 不算读数、`True`/`"5"`/`NaN`/`inf` 不准入）、
+  8 格 `turns_observed` 真值表（同轮多次调用只算一轮）、端到端三条（轨迹 3 轮 12 次调用 ⇒
+  `total_turns=3` / `llm_calls=12`；摘要写 `turns_completed: 0` ⇒ 读数保持 0；两个量都缺 ⇒
+  `None` + `unmeasured`）、实时两条、两条源码结构锁（`turns_completed") or` 与
+  `or m.get("llm_calls")` 不许回来、`def turns_observed(` 只有一处）、一条真语料不变式
+  （轮数 ≤ 调用次数，取 6 个 <400 KB 的小样本 run 跑）。
+- 相关组（metric/bench/submit/delivery/scorecard/ablation 等）pytest 全绿，退出码 0。
+- **本轮不同以往的一点**：这个缺陷**可反推**——`turn` 事件就在盘上，`generate_scorecard`
+  重跑一次就得到真值（`scripts/backfill_run_metrics.py` 的非 dry-run 路径走的就是它）。
+  本轮**没有**对共享语料跑回填（那会写别人工作区的 `logs/`），只把读侧修对；要看历史真轮数，
+  随时可以重算。
+
+### 五、纪律
+
+- **406**：一个字段名承诺的**量纲**必须由那个量自己的源头提供。用另一个量顶替之前，先证明
+  两者是同一个量——判据不是「看起来差不多」，而是「在语料上两者相等的比例」。这里 3/245。
+- **407**：读侧的回落分支如果**100% 被走到**，那个键就是幽灵，缺陷不在回落、在「没人写它」。
+  发现方式只有一种：把语料的**键名普查**跑一遍（174 份里 0 次出现），而不是读代码猜。

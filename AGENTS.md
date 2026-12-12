@@ -251,14 +251,37 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **331 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **332 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.7k 行，§1–§70.290）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.8k 行，§1–§70.291）。
   **读之前先看索引**，别从第一行读。
+- **summary.total_turns 一直是「模型调用次数」：字段名写着轮、值差 6.4 倍（§70.291，缺陷 PA，2026-12-13 已修）**：
+  `generate_scorecard` 的 summary 段是 `s.get("turns_completed") or m.get("llm_calls") or 0` —— 三层错叠：
+  ①`turns_completed` **没有任何写入点**（174 份 `run_summary.json` 键名普查里出现 **0 次**，全仓 grep 只命中
+  这一处读点），回落分支不是兜底而是**唯一路径**（245/245）；②`llm_calls` 是「模型调用次数」，一轮里可以有多次；
+  ③`or` 会把「量到了、就是 0 轮」换成调用次数。**真语料一手读数**（245 个有轨迹的 run 全带 `turn` 事件，
+  同轮内多次工具调用同号）：真轮数 p25 **1** / p50 **5** / p75 **9** / max **13**，调用次数 p25 32 / p50 **57** /
+  p75 90 / max **601**；两者相等 **3/245（1.2%）**、调用次数 ≥ 真轮数 3 倍的 **181/245（73.9%）**、
+  比值 p50 **6.36**、max **85.86**（`30ebfd3802d0` 真轮数 7 而旧读数 601）。活消费点是
+  `scripts/run_ablation_study.py:255` 的 `Turns` 列；`bench/extended_metrics.py` 早就有自己的真轮数
+  `total_turns_observed = len(turns_seen)` ⇒ 同一个概念在仓里两把尺子。**处置**：唯一实现
+  `_turn_ids()`（`bool`/`str`/负数/`None` 不是轮次编号）+ `turns_observed(events) -> int | None`（无 `turn`
+  事件 ⇒ `None`，不是 0 轮）+ `resolve_total_turns(summary_turns, observed) -> (值, 出处)`（出处三值
+  `summary_turns_completed`/`events_observed`/`unmeasured`，`NaN`/`inf`/非整数/bool/负数一次归位、`0` 如实返回），
+  `compute_run_metrics` 落 `turns_observed`/`turns_source`，summary 段改成 `total_turns` + `turns_source` +
+  **`llm_calls` 另列**（两个量不再共用一格），实时段 `new_live_state.turn_ids`/`observe_event`/
+  `build_metrics_snapshot` 同口径（3 轮 × 4 次调用 ⇒ 离线与实时都是 `turns_observed=3`、`llm_calls=12`）；
+  消费侧不用改（`cell_num(None)` 印 `—`）。回归 `tests/test_run_metrics_turns.py`（**29 项**：14 格
+  `resolve_total_turns` 真值表 / 8 格 `turns_observed` 真值表 / 端到端三条 / 实时两条 / 两条源码结构锁 /
+  一条真语料不变式「轮数 ≤ 调用次数」），相关组 pytest 全绿。**本轮可反推**：`turn` 事件就在盘上，
+  `generate_scorecard` 重跑即得真值（`scripts/backfill_run_metrics.py` 走它）——但**没有**对共享语料回填
+  （会写别人工作区的 `logs/`）。**纪律 406**：字段名承诺的**量纲**必须由那个量自己的源头提供，用另一个量
+  顶替前先证「语料上两者相等」的比例（这里 3/245）；**纪律 407**：读侧回落分支如果 **100% 被走到**，
+  那个键就是幽灵，缺陷不在回落、在「没人写它」——发现方式只有语料的键名普查。
 - **失败原因是「判据名」还是「一整句话」：8 个判据被读成 191 个桶，盲测失败 285 条只数到 80（§70.290，缺陷 OZ，2026-12-13 已修）**：
   `fail_reasons` 在仓里有两个互斥**形状**，而只有读侧一个人在意：写侧
   `delivery_checker.stage_one_stats` 把「判据名+读数+门槛+说明」拼成一整句话
