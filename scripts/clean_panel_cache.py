@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from collections import defaultdict
@@ -56,9 +57,50 @@ def _entry_suffix(name: str) -> str | None:
     return None
 
 
+def _entry_stem(p: Path) -> str:
+    s = _entry_suffix(p.name)
+    return p.name[: -len(s)] if s else p.name
+
+
+def _protected_stems(root: Path) -> dict[str, str]:
+    """自动保护「覆盖区间最广」的缓存，避免按 mtime 淘汰时误删全历史主缓存。
+
+    背景（2026-12-12）：本脚本按 schema 版本分组、按 mtime 选最新 N 份。历史全量主缓存
+    （``panel_v11_d0ce05c81aeb1493``，2019-10-01~2026-11-30 / 232 列）mtime 一定比新建的
+    小窗缓存旧，``--keep 1`` 时会被当成"老的"删掉 —— 下次原口径请求就会触发全量重建
+    （峰值 14GB、十几分钟，见 AGENTS.md 的 panel 内存红线）。
+
+    判据：按 ``include_fundamentals`` 分组，每组取 ``start`` 最早、``end`` 最晚的那份签名
+    受保护（funda=True / False 两条加载路径各保护一份）。
+    """
+    best: dict[bool, tuple[tuple[str, str], str]] = {}
+    for meta in root.glob("panel_*_all.meta.json"):
+        stem = meta.name[: -len(".meta.json")]
+        m = _NAME_RE.match(stem)
+        if not m:
+            continue
+        try:
+            payload = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        start, end = payload.get("start"), payload.get("end")
+        if not start or not end:
+            continue
+        key = bool(payload.get("include_fundamentals"))
+        rank = (start, end)
+        cur = best.get(key)
+        # start 越早越优先；同 start 取 end 越晚
+        if cur is None or (rank[0] < cur[0][0]) or (rank[0] == cur[0][0] and rank[1] > cur[0][1]):
+            best[key] = (rank, stem)
+    return {stem: ("funda=True" if k else "funda=False") for k, (_r, stem) in best.items()}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", type=int, default=2, help="每个 (schema, 签名) 组保留最新几份（默认 2）")
+    ap.add_argument("--protect", nargs="*", default=None,
+                    help="额外保护的缓存 stem 或签名（缺省自动保护覆盖区间最广的 funda=True/False 各一份）")
+    ap.add_argument("--no-protect-auto", action="store_true", help="关闭自动主缓存保护（不推荐）")
     ap.add_argument("--apply", action="store_true", help="真正删除（缺省只打印计划）")
     args = ap.parse_args()
 
@@ -66,6 +108,19 @@ def main() -> int:
     if not root.is_dir():
         print(f"缓存目录不存在: {root}")
         return 0
+
+    protected_stems: set[str] = set()
+    protected_note: dict[str, str] = {}
+    if not args.no_protect_auto:
+        protected_note = _protected_stems(root)
+        protected_stems.update(protected_note)
+    for extra in args.protect or []:
+        protected_stems.add(extra)
+        protected_note.setdefault(extra, "显式 --protect")
+    if protected_note:
+        print("受保护（不会被淘汰）:")
+        for stem, why in sorted(protected_note.items()):
+            print(f"   * {stem}  [{why}]")
 
     groups: dict[str, list[tuple[Path, str]]] = defaultdict(list)
     sigs: dict[str, set[str]] = defaultdict(set)
@@ -98,9 +153,11 @@ def main() -> int:
             # 只剩 matrix 的组也要能被清掉（三格式共存期 parquet 被清后可能出现）
             rows = [p for p, s in items if s == ".matrix.npy"]
         rows.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        stale = rows[args.keep:]
+        stale = [p for p in rows[args.keep:] if _entry_stem(p) not in protected_stems]
+        kept_protected = [p for p in rows[args.keep:] if p not in stale]
         print(f"\n[{schema}] 共 {len(rows)} 份 / {len(sigs[schema])} 个签名，"
-              f"保留 {min(args.keep, len(rows))}，删除 {len(stale)}")
+              f"保留 {min(args.keep, len(rows))}，删除 {len(stale)}"
+              + (f"，另有 {len(kept_protected)} 份受保护保留" if kept_protected else ""))
         if not stale:
             continue
         stale_stems = set()
