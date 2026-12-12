@@ -24,6 +24,7 @@ from alphaagent.factor.mining.infra.audit import canonical_hash
 from alphaagent.factor.mining.memory.constants import TRAIN_PASS_VERDICTS
 from alphaagent.factor.mining.memory.expressions import classify_family_ex, expression_ops
 from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
+from alphaagent.factor.mining.run_metrics import stored_record_counts
 
 # 8 个标准数据面
 STANDARD_FACETS = [name for name, _ in FACET_DEFS]
@@ -944,8 +945,23 @@ def compute_extended_metrics(
     # ─────────────────────────────────────────────────────────────
     # D. 成本 (Cost)
     # ─────────────────────────────────────────────────────────────
-    cand_stored = int(bm.get("stored_candidate") or 0)
-    prod_stored = int(bm.get("stored_production") or 0)
+    # 缺陷 PG（§70.297）：分母原来读 `bm["stored_candidate"]` —— 那是**工具结果口径**
+    # （只数 `tool_results[*].result.candidate_stored`）。现网重算 174 份 scorecard 实测：
+    # 提交记录口径非零的 12 个 run（14 条入库记录）在工具结果里**一条都数不到**
+    # （结果行外置成 `.gz` 后 `result` 只剩摘要）⇒ 头条印「入候选池 0 个」、成本效率那格
+    # 恒 `None`（12/12 本可出数，见 `candidate_stored_source`），而同一个 run 的漏斗块
+    # 印 1/2。改成走 `run_metrics.stored_record_counts()` 这一处唯一实现，口径与漏斗一致。
+    _rec = stored_record_counts(run_path)
+    cand_stored = _rec["candidate_stored"]
+    cand_stored_source = _rec["candidate_stored_source"]
+    if cand_stored is None and bm.get("stored_candidate") is not None:
+        cand_stored = int(bm["stored_candidate"] or 0)
+        cand_stored_source = "offline_tool_results"
+    prod_stored = _rec["production_stored"]
+    prod_stored_source = _rec["production_stored_source"]
+    if prod_stored is None and bm.get("stored_production") is not None:
+        prod_stored = int(bm["stored_production"] or 0)
+        prod_stored_source = "offline_tool_results"
     # 缺陷 PE（§70.295）：三个 token 量是三态的（`usage_missing` ⇒ `None`），
     # 而 `or 0.0` 会把「没测到」折成 `0`，除以 `cand_stored` 之后印出
     # `cost_per_candidate_k_tokens = 0.0` —— 成本类指标里**最好的一格**。
@@ -957,8 +973,16 @@ def compute_extended_metrics(
     else:
         tot_k = round(float(_out_k) + float(_in_k), 1)
 
-    cost_per_cand_k = round(tot_k / cand_stored, 1) if (tot_k is not None and cand_stored > 0) else None
-    cost_per_prod_k = round(tot_k / prod_stored, 1) if (tot_k is not None and prod_stored > 0) else None
+    cost_per_cand_k = (
+        round(tot_k / cand_stored, 1)
+        if (tot_k is not None and isinstance(cand_stored, int) and cand_stored > 0)
+        else None
+    )
+    cost_per_prod_k = (
+        round(tot_k / prod_stored, 1)
+        if (tot_k is not None and isinstance(prod_stored, int) and prod_stored > 0)
+        else None
+    )
 
     # 首个通过海选线的轮次与消耗
     first_pass_turn = None
@@ -989,6 +1013,12 @@ def compute_extended_metrics(
     cost_block = {
         "cost_per_candidate_k_tokens": cost_per_cand_k,
         "cost_per_production_k_tokens": cost_per_prod_k,
+        # 分母的出处与母体随成本读数走（缺陷 PG，纪律 400/251）：成本效率的分母
+        # 到底是「提交记录口径」还是「工具结果口径」，直接决定这个数是 4695.6 还是
+        # `None`——同一份 run 两种口径差一个量级，不给读表的人交代就是两把尺子。
+        "cost_in_candidate_stored": cand_stored,
+        "cost_in_candidate_stored_source": cand_stored_source,
+        "cost_in_tokens_k": tot_k,
         "cost_of_first_pass_k_tokens": cost_of_first_pass_k,
         "first_pass_turn": first_pass_turn,
         "eval_latency_p50_s": p50_lat,
@@ -1199,7 +1229,15 @@ def compute_extended_metrics(
         # 随后的引擎裁决被判失败（`promotion_status=engine_gate_failed`）。
         # 两个计数并排给出，母体都是「本次提交次数」。
         "candidate_gate_failed": sum(1 for s in submits if s.get("gate_failed_after_store")),
-        "candidate_stored": _cand_self,
+        # 缺陷 PG（§70.297）：两个口径并排，各自署名。修前这一格只有工具结果口径
+        # `_cand_self`（现网重算：12 个真有入库记录的 run 全是 0），而漏斗块印 1/2
+        # ⇒ 同一份 scorecard 自相矛盾；成本效率的分母也因此恒 `None`。
+        "candidate_stored": cand_stored,
+        "candidate_stored_source": cand_stored_source,
+        "candidate_stored_self": _cand_self,
+        "production_stored": prod_stored,
+        "production_stored_source": prod_stored_source,
+        "production_stored_self": _prod_self,
         "promotion_status_counts": {
             k: sum(1 for s in submits if str(s.get("promotion_status")) == k)
             for k in sorted({str(s.get("promotion_status")) for s in submits})

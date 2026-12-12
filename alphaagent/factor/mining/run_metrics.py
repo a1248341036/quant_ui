@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import statistics
 from collections import Counter, defaultdict
@@ -378,6 +379,51 @@ def token_totals(rows: list[dict]) -> dict:
             if not (is_measured(m.get("input_tokens")) and is_measured(m.get("output_tokens")))
         ),
     }
+
+
+STORED_COUNT_BASIS_RECORDS = "submit_records"
+STORED_COUNT_BASIS_OFFLINE = "offline_tool_results"
+STORED_COUNT_BASIS_UNMEASURED = "unmeasured"
+
+
+def stored_record_counts(run_dir: Path, summary: dict[str, Any] | None = None) -> dict[str, Any]:
+    """候选/正式库两级计数的**唯一实现**，走提交记录口径（`run_summary.candidate_funnel`）。
+
+    缺陷 PG（§70.297）：同一个「入库了几个候选」在 scorecard 里有**两把尺子**——
+    `funnel.candidate_stored` 读 `run_summary.candidate_funnel`（写侧 `submit.py` 每次
+    提交把 `candidate_stored`/`production_stored` 直传，记录口径），而
+    `headline.candidate_stored` 与 `cost.cost_per_candidate_k_tokens` 的分母读
+    `compute_run_metrics` 的 `stored_candidate`（**工具结果口径**：只数
+    `tool_results[*].result.candidate_stored`）。现网代码重算 174 份 scorecard 实测：
+    记录口径非零的 **12 个 run**（14 条入库记录）在工具结果口径里**一条都数不到**
+    （结果行外置成 `.gz` 后 `result` 只剩摘要）⇒ 同一份文件里 `funnel` 印 1/2、
+    `headline` 印 **0**，成本效率那格恒 `None`（12/12 本可出数）。
+
+    返回的是**记录口径**；缺测返回 `None` 并在 `*_source` 里说明，调用方要退到离线
+    工具结果口径时必须自己署名（不许静默换尺子，纪律 400）。
+    """
+    s = summary if isinstance(summary, dict) else {}
+    if not s:
+        p = Path(run_dir) / "run_summary.json"
+        if p.is_file():
+            try:
+                s = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                s = {}
+    cf = s.get("candidate_funnel") if isinstance(s.get("candidate_funnel"), dict) else {}
+    out: dict[str, Any] = {}
+    for key in ("candidate_stored", "production_stored"):
+        raw = cf.get(key)
+        # `bool` 是 `int` 的子类（纪律 415）；`NaN`/`inf`/负数/字符串都不是计数。
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            out[key], out[f"{key}_source"] = None, STORED_COUNT_BASIS_UNMEASURED
+            continue
+        if not math.isfinite(float(raw)) or float(raw) < 0:
+            out[key], out[f"{key}_source"] = None, STORED_COUNT_BASIS_UNMEASURED
+            continue
+        out[key] = int(raw)
+        out[f"{key}_source"] = STORED_COUNT_BASIS_RECORDS
+    return out
 
 
 def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
@@ -829,8 +875,16 @@ def generate_scorecard(
     tool_time_ratio = round(tool_min / wall_min, 3) if (wall_min and tool_min is not None) else None
 
     cf = s.get("candidate_funnel") or {}
-    cand_stored = cf.get("candidate_stored") if cf.get("candidate_stored") is not None else (m.get("stored_candidate") or 0)
-    prod_stored = cf.get("production_stored") if cf.get("production_stored") is not None else (m.get("stored_production") or 0)
+    # 缺陷 PG（§70.297）：三级口径各带出处。记录口径缺测（老 run 没有 `candidate_funnel`）
+    # 才退到工具结果口径，并且**把出处改掉**——修前是无条件 `or 0`，于是「两个口径都没数到」
+    # 与「真的一个都没入库」在盘上是同一个 `0`（纪律 403）。
+    _rec = stored_record_counts(run_path, s)
+    cand_stored, cand_stored_source = _rec["candidate_stored"], _rec["candidate_stored_source"]
+    if not is_measured(cand_stored) and is_measured(m.get("stored_candidate")):
+        cand_stored, cand_stored_source = int(m["stored_candidate"]), STORED_COUNT_BASIS_OFFLINE
+    prod_stored, prod_stored_source = _rec["production_stored"], _rec["production_stored_source"]
+    if not is_measured(prod_stored) and is_measured(m.get("stored_production")):
+        prod_stored, prod_stored_source = int(m["stored_production"]), STORED_COUNT_BASIS_OFFLINE
     # 缺陷 PE（§70.295）：分母改读**总量**（输入 + 输出），与 bench 的
     # `cost_per_candidate_k_tokens` 同源；输出基座改名留档（`output_token_factor_yield`），
     # 两个名字各带 `token_factor_yield_basis` 声明自己量的是什么（纪律 411）。
@@ -884,10 +938,14 @@ def generate_scorecard(
     # （候选产出率），只是不能挂「海选过线率」这个名字。
     candidate_store_rate = (
         round((cand_stored / unique_train) * 100.0, 2)
-        if isinstance(unique_train, int) and unique_train > 0
+        if (is_measured(cand_stored) and isinstance(unique_train, int) and unique_train > 0)
         else None
     )
-    candidate_to_production = round((prod_stored / cand_stored) * 100.0, 2) if cand_stored else None
+    candidate_to_production = (
+        round((prod_stored / cand_stored) * 100.0, 2)
+        if (is_measured(prod_stored) and is_measured(cand_stored) and cand_stored)
+        else None
+    )
     _stage_block = m.get("funnel") or {}
 
     pv = m.get("prediction_verdicts") or {}
@@ -993,6 +1051,20 @@ def generate_scorecard(
             "n_tool_errors": n_errors,
         },
         "funnel": {
+            # 缺陷 PG（§70.297）：这一段修前是**手抄白名单**——`_parse_steps` 数到 16 个
+            # 计数器，这里只点名了 4 个（`stage_one_pass/fail`、`gate_pass/fail`）。丢掉
+            # 的 12 个里，`blind_pass`/`blind_fail`（现网重算：非零 83 / 165 个 run）、
+            # `gate_fail_after_store`（非零 12 个 run）、`stage_two_pass`/`stage_two_fail`
+            # （1 / 11 个 run）、`review_revise`/`review_none`（8 / 4 个 run）全是前面几轮
+            # 专门修出来的读数（LZ 候选池≠生产入场、MC 提交期裁决、OZ 盲测分母）⇒
+            # scorecard（面板 / bench / `compare_scorecards` / `finalize_run` 的读面）
+            # 上一个都读不到；更糟的是由它们折算的 `stage_two_invocation_pct` /
+            # `dropped_before_stage_two` 却在盘上——分母被丢掉、比值留着（纪律 379 的
+            # 整块版），`scripts/benchmark_agent_run.py` 的「质量漏斗转化」一节因此
+            # 只能印「入池 N 个 / 过线率 X%」，印不出「过线之后有几个真进了二阶段、
+            # 几个被引擎门判掉、盲测拦住了几次」。
+            # 改成整块铺开：计数器由 `_parse_steps` 决定，白名单只用于覆盖与补派生量。
+            **_stage_block,
             "unique_train_evaluated": unique_train,
             # 分母来源随读数走（纪律 251）：`offline` 轨迹去重 / `summary` 兜底 / `absent`
             "unique_train_source": unique_train_source,
@@ -1001,21 +1073,42 @@ def generate_scorecard(
             "unique_train_criterion": m.get("unique_train_criterion"),
             "unique_train_blocked": m.get("unique_train_blocked"),
             "candidate_stored": cand_stored,
+            # 出处随读数走（缺陷 PG，纪律 400）：`submit_records` = 提交记录口径
+            # （`run_summary.candidate_funnel`，写侧直传），`offline_tool_results` =
+            # 只数工具结果里 `candidate_stored=True` 的行。两个口径在 12 个 run 上
+            # 分别是 1/2 与 0，谁在位必须自报。
+            "candidate_stored_source": cand_stored_source,
+            "candidate_stored_offline": m.get("stored_candidate"),
             "production_stored": prod_stored,
+            "production_stored_source": prod_stored_source,
+            "production_stored_offline": m.get("stored_production"),
+            # 候选 → 正式的整条转化链（缺陷 PF / §70.296 落地、缺陷 PG 转发）：
+            # 上轮把三个率写进了 `run_summary.candidate_funnel`，但 scorecard 这一段
+            # 一直没转发 ⇒ 现网重算 174/174 份 scorecard 上 `val_to_candidate_rate` /
+            # `candidate_to_production_rate` / `val_to_production_rate` / `auto_rescue`
+            # **一个都不在场**，而 scorecard 才是面板与 bench 读的那一面。
+            # 每个率旁边带自己的母体声明（`*_basis`，纪律 416）。
+            "val_to_candidate_rate": cf.get("val_to_candidate_rate"),
+            "val_to_candidate_rate_basis": cf.get("val_to_candidate_rate_basis"),
+            "candidate_to_production_rate": cf.get("candidate_to_production_rate"),
+            "candidate_to_production_rate_basis": cf.get("candidate_to_production_rate_basis"),
+            "val_to_production_rate": cf.get("val_to_production_rate"),
+            "val_to_production_rate_basis": cf.get("val_to_production_rate_basis"),
+            "train_to_val_rate": cf.get("train_to_val_rate"),
+            "train_to_val_rate_incl_auto": cf.get("train_to_val_rate_incl_auto"),
+            "unique_val_evaluated": cf.get("unique_val_evaluated"),
+            "unique_val_effective": cf.get("unique_val_effective"),
+            "unique_val_blocked": cf.get("unique_val_blocked"),
+            "auto_rescue": cf.get("auto_rescue"),
             # 两个规范率与 `m["funnel"]`（264-266 行）**同源同义**：该阶段
             # pass ÷ (pass + fail)。缺陷 MK 之前这里写的是「入库候选 ÷ 评过表达式」，
             # 同一个字段名两把尺子，而这一把才是落盘给 finalize/bench 读的。
             "stage_one_yield_pct": _stage_block.get("stage_one_yield_pct"),
             "gate_survival_pct": _stage_block.get("gate_survival_pct"),
             "stage_two_invocation_pct": _stage_block.get("stage_two_invocation_pct"),
-            # 母体计数一并落盘（纪律 251）：只给率不给分子分母，读表的人分不清
-            # 「没发生」「发生且为零」「分子分母数的不是同一批东西」。
-            "stage_one_pass": _stage_block.get("stage_one_pass"),
-            "stage_one_fail": _stage_block.get("stage_one_fail"),
-            "gate_pass": _stage_block.get("gate_pass"),
-            "gate_fail": _stage_block.get("gate_fail"),
             # 旧口径换名保留（不是同一个母体，不能挂「海选过线率」这个名字）
             "candidate_store_rate_pct": candidate_store_rate,
+            "candidate_store_rate_basis": "candidate_records_per_eval_expr",
             "candidate_to_production_pct": candidate_to_production,
             "unsubmitted_promising": len(s.get("unsubmitted_promising") or []),
             "near_miss_count": m.get("near_miss_count") or 0,

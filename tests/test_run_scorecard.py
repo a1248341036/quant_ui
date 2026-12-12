@@ -74,8 +74,17 @@ def test_generate_scorecard_file(tmp_path: Path):
                     "name": "evaluate_factor",
                     "elapsed_seconds": 2.5,
                     "arguments_raw": "RANK($close)",
+                    # 行上的表达式指纹（`eval_counts.row_expression_hash` 优先读它）：
+                    # 没有指纹的行进不了「评过几个表达式」这个集合，分母就退回 summary。
+                    "expression_sha256": "sha_r65_close",
                     "result": {
                         "ok": True,
+                        # 缺陷 PD（§70.294）起，离线分母只收**真的跑过引擎**的表达式
+                        # （`eval_counts.is_train_eval` 看 `split`、`evaluate_factor`
+                        # 还要看 `ok`）⇒ 夹具必须带这两个字段，否则这段读的是
+                        # 「调过但没跑起来」那条支路，`unique_train_source` 会落到
+                        # summary，测不到本用例要钉的「轨迹去重优先」。
+                        "split": "train",
                         "prediction_check": {"verdict": "confirmed"},
                     },
                 },
