@@ -65,6 +65,7 @@ _factor_repository: FactorRepository | None = None
 _service_lock = threading.RLock()
 
 
+from alphaagent.core.code_identity import code_identity
 from alphaagent.core.timeutil import utc_now_iso
 
 _now = utc_now_iso
@@ -121,6 +122,10 @@ class AgentRun:
     title: str = ""
     archived: bool = False
     pinned: bool = False
+    # 代码身份（缺陷 OV / §70.286）：**构造时现采一次**，落进 run_meta.json。
+    # 不放在 save_meta 里现采——那份文件还会在状态变更时被重写，而「这条读数是哪份
+    # 代码算出来的」必须固定在 run 启动那一刻（之后的 git 状态与它无关）。
+    code_meta: dict[str, Any] = field(default_factory=lambda: code_identity())
 
     @property
     def control_file(self) -> Path:
@@ -143,6 +148,12 @@ class AgentRun:
                     "pinned": self.pinned,
                     "status": self.status,
                     "pid": self.process.pid if self.process is not None else self.pid,
+                    # 代码身份四键**形状恒定**（未知写 None/"unknown"），读侧不用猜
+                    # （缺陷 OV / §70.286：修前 284 个 run 目录里 273 个连这一格都没有）。
+                    "code_commit": self.code_meta.get("code_commit"),
+                    "code_dirty": self.code_meta.get("code_dirty"),
+                    "code_branch": self.code_meta.get("code_branch"),
+                    "code_source": self.code_meta.get("code_source"),
                 },
                 ensure_ascii=False,
                 indent=2,

@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from alphaagent.core.code_identity import code_break, code_identity_from_meta, format_code_note
 from alphaagent.factor.mining.run_metrics import is_measured
 
 from alphaagent.factor.mining.bench.compare import (
@@ -38,6 +39,15 @@ def immediate_scorecard(run_id: str, bm: dict[str, Any], ext: dict[str, Any]) ->
     sc: dict[str, Any] = {"run_id": run_id, "summary": bm}
     sc.update({k: v for k, v in ext.items() if isinstance(v, dict)})
     return sc
+
+
+def _code_meta_of(row: dict[str, Any]) -> dict[str, Any]:
+    """趋势行 → 代码身份判据要吃的 meta 形状（只有两个键有用，但形状与 meta 一致）。
+
+    缺陷 OV / §70.286：Δ 分段的第二根轴。`bench_commit` 不进这里——它是旧的展示字段
+    （只有 bench run 有），判断「代码变过没有」必须走唯一的身份读数。
+    """
+    return {"code_commit": row.get("code_commit"), "code_dirty": row.get("code_dirty")}
 
 
 def get_metric_trend(
@@ -83,6 +93,9 @@ def get_metric_trend(
         t_meta = sc.get("time_meta") or {}
         created_at = t_meta.get("created_at") or ""
         cfg_hash = t_meta.get("config_hash") or f"{t_meta.get('model')}:{t_meta.get('research_spec_hash')[:8] if t_meta.get('research_spec_hash') else 'default'}"
+        # 代码身份（缺陷 OV / §70.286）：修前只透传 `bench_commit`，监控/API 启动的 run
+        # （真实语料 273/284）这一列恒为 `—`，而 Δ 列照旧跨代码版本给判读。
+        c_code = code_identity_from_meta(t_meta)
 
         # 按配置过滤走与 compare 同一判据（缺陷 ME）：裸字符串比较会把另一套哈希格式的
         # run 全部漏掉，趋势表静默变空。
@@ -102,6 +115,8 @@ def get_metric_trend(
             # 印成「0 分钟」；下方格式化另有守卫接住 None）。
             "wall_minutes": t_meta.get("wall_minutes"),
             "commit": (t_meta.get("bench_commit") or "")[:8],
+            "code_commit": c_code["code_commit"],
+            "code_dirty": c_code["code_dirty"],
             "note": t_meta.get("bench_note") or "",
             "config_hash": cfg_hash,
             "config_key": config_group_key(t_meta),
@@ -118,6 +133,7 @@ def get_metric_trend(
 
     # 计算同配置段内的 Δ 上一 run
     prev_val_by_cfg: dict[str, float] = {}
+    prev_meta_by_cfg: dict[str, dict[str, Any]] = {}
     # 兜底 spec 只给「量纲/方向」两个键（`classify_delta` 用 `.get` 读，缺键退到默认），
     # 不再在这里单独算一份 `higher_good`——那是判定的第二份实现（缺陷 MT / §70.230）。
     spec = METRIC_SPECS.get(metric_key, {"label": metric_key, "higher_is_better": True, "is_pp": False})
@@ -129,6 +145,16 @@ def get_metric_trend(
         cfg = r.get("config_key") or r["config_hash"]
         curr_v = r["value"]
         prev_v = prev_val_by_cfg.get(cfg)
+        # 这一条 Δ 是不是跨了代码版本（缺陷 OV / §70.286）。修前趋势表**只按配置
+        # 分段**：同一 config_hash 下代码变了照旧算 Δ 并印 `[+]`/`[-]`，读者把
+        # 「改了一行判定」读成「旋钮的效果」。这里只**标注**、不改 Δ 的算法——
+        # 代码每天都在动，把断点做成「不给 Δ」会让整张表长满 `—`（另一头不可达）。
+        # 「有没有上一 run 可对」与「上一 run 的代码身份测没测到」是两件事，不能都
+        # 折成 `code_changed=None`——分组首行结构上就没有对比对象，把它算进「未测到」
+        # 会让说明行报一个假比例（实测首行恒被数进去）。故多一个 `code_compared`。
+        prev_meta = prev_meta_by_cfg.get(cfg)
+        code_compared = prev_meta is not None
+        code_info = code_break(_code_meta_of(r), prev_meta or {})
 
         delta = None
         rel_delta = None
@@ -146,6 +172,7 @@ def get_metric_trend(
 
         if curr_v is not None:
             prev_val_by_cfg[cfg] = curr_v
+        prev_meta_by_cfg[cfg] = _code_meta_of(r)
 
         results.append({
             **r,
@@ -153,6 +180,13 @@ def get_metric_trend(
             "rel_delta": rel_delta,
             "verdict": verdict,
             "is_segment_start": (prev_v is None),
+            # `True` = 这条 Δ 跨了代码版本（Δ 里混着代码改动）；`False` = 同一份代码；
+            # `None` = 判不了（`code_compared=False` 是没有上一 run，否则是身份未测到）。
+            "code_changed": code_info["changed"],
+            "code_compared": code_compared,
+            "code_note": (
+                format_code_note(code_info) if code_compared else "本配置分组首行，无上一 run 可比"
+            ),
         })
 
     return results
@@ -194,8 +228,11 @@ def format_trend_table(metric_key: str, trend_items: list[dict[str, Any]]) -> st
         else:
             v_str = "N/A"
         d_str = f"{r['delta']:+.4g}" if r["delta"] is not None else "—"
+        # Δ 跨了代码版本（缺陷 OV / §70.286）：判读写在一旁，Δ 值照给。
+        if r.get("code_changed") is True:
+            d_str += "*"
         note = (r["note"] or "—")[:22]
-        commit = r["commit"] or "—"
+        commit = (r.get("code_commit") or r["commit"] or "—")[:8]
         lines.append(fmt.format(c_ts, wall, commit, note, v_str, d_str, r["verdict"]))
 
     if not_measured:
@@ -218,6 +255,21 @@ def format_trend_table(metric_key: str, trend_items: list[dict[str, Any]]) -> st
         f"  注: 判定列与对比表用同一把尺——容差带 {band}；带内印 `[=]`（≠ 数值相同，原始 Δ 见左列），"
         "带外按方向印 `[+]`/`[-]`。"
     )
+    # 代码轴（缺陷 OV / §70.286）：`*` 是「这条 Δ 跨了代码版本」，不是显著性标记。
+    # 比例的分母是**有上一 run 的行**（分组首行没有对比对象，数进去会报假比例）。
+    comparable = [r for r in trend_items if r.get("code_compared")]
+    code_changed = sum(1 for r in comparable if r.get("code_changed") is True)
+    code_unknown = sum(1 for r in comparable if r.get("code_changed") is None)
+    if code_changed:
+        lines.append(
+            f"  注: {code_changed}/{len(comparable)} 行的 Δ 带 `*` —— 相邻两条 run 的代码 commit 不同，"
+            "该 Δ 里混着代码改动，不能读成「旋钮的效应」。"
+        )
+    if code_unknown:
+        lines.append(
+            f"  注: {code_unknown}/{len(comparable)} 行的代码身份未测到（该 run 或它的上一 run 从未落盘 commit），"
+            "这些行的 Δ 无法判断是否跨代码版本。"
+        )
 
     lines.append("=" * 82)
     return "\n".join(lines)

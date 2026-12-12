@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from alphaagent.core.code_identity import code_identity_from_meta
 from alphaagent.core.stats import percentile
 from alphaagent.dsl.core.ast import structure_fingerprint
 from alphaagent.factor.facets import FACET_DEFS
@@ -244,6 +245,23 @@ def _extract_time_meta(run_dir: Path, events: list[dict]) -> dict[str, Any]:
         if research_mode or spec_hash:
             config_hash = f"spec:{spec_hash or '-'}|mode:{research_mode or 'unknown'}"
 
+    # 代码身份（缺陷 OV / §70.286）：读侧判「代码变过没有」要用的那一格。修前只有
+    # `bench_commit`（仅 bench_meta.json 有）⇒ API/监控启动的 run 这一格恒缺，而它
+    # **不进任何判据**：台账 8 条记录横跨 8 个 commit 却被判「配置一致」。
+    # 取值优先级由唯一实现决定（bench_meta 的 commit/dirty → run_meta 的 code_commit），
+    # 未知就如实留空，绝不拿「现在的 git 状态」冒充（那是另一次 run 的身份）。
+    code_src: dict[str, Any] = {}
+    for _p in (bench_meta_path, run_dir / "run_meta.json"):
+        if not _p.is_file():
+            continue
+        try:
+            _o = json.loads(_p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(_o, dict):
+            code_src.update({k: v for k, v in _o.items() if v is not None})
+    code_ident = code_identity_from_meta(code_src)
+
     return {
         "created_at": created_at_s,
         "ended_at": ended_at_s,
@@ -255,6 +273,10 @@ def _extract_time_meta(run_dir: Path, events: list[dict]) -> dict[str, Any]:
         "config_hash": config_hash,
         "bench_note": bench_note,
         "bench_commit": bench_commit,
+        "code_commit": code_ident["code_commit"],
+        "code_dirty": code_ident["code_dirty"],
+        "code_branch": code_ident["code_branch"],
+        "code_source": code_ident["code_source"],
     }
 
 

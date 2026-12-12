@@ -7,6 +7,13 @@ from __future__ import annotations
 import math
 from typing import Any
 
+# 代码身份的唯一实现（缺陷 OV / §70.286）：写侧落在 run_meta/bench_meta，读侧在这里比。
+from alphaagent.core.code_identity import (
+    code_break,
+    code_identity_from_meta,
+    format_code_note,
+)
+
 # 指标方向与分栏定义
 METRIC_SPECS = {
     # ── 可判定栏 (低噪声 / 结构性指标) ──
@@ -358,6 +365,11 @@ def _identity_value(raw: Any) -> str | None:
 
 _CONFIG_AXIS_SPEC = "research_spec_hash"
 _CONFIG_AXIS_MODE = "research_mode"
+# 第三根轴是**代码身份**（缺陷 OV / §70.286），但它不在这张清单里：它进来是为了**归因**，
+# 不是否决。台账 8 条记录横跨 8 个 commit，配置判据却只比 spec/mode ⇒ 代码变了照样印
+# 「配置一致」，读者把 Δ 读成「旋钮的效应」。代码每天在动，把它做成 INVALID 会让评测表整年
+# 清空（另一头「有用状态不可达」），故它只落 `_config_compare()["code"]` 一块，**不进**
+# `matched`/`known`/`mismatched_axes`/`unknown_axes`（那三张清单的主语是配置两轴）。
 
 
 def _config_compare(curr_meta: dict[str, Any], base_meta: dict[str, Any]) -> dict[str, Any]:
@@ -381,11 +393,16 @@ def _config_compare(curr_meta: dict[str, Any], base_meta: dict[str, Any]) -> dic
       · ``known``：判据是「有证据」的（有轴可比，或两侧都有 `config_hash`）；
       · ``known=False and matched=False`` = 两侧都没有任何口径身份，既不能判同表也不能判
         不同表（历史行为：不因此给 INVALID，只在报告里显式标未知）。
+
+    第三根轴 ``code_commit``（缺陷 OV / §70.286）**只标注、不否决**：返回里多一个
+    ``code`` 块（``changed`` 三态 + 两侧读数 + 说明），`matched` / `known` / `reason`
+    在这条路上逐位不变 —— 理由见 `_CONFIG_AXIS_CODE` 处注释。
     """
     curr_spec, curr_mode = _config_identity(curr_meta)
     base_spec, base_mode = _config_identity(base_meta)
     curr_hash = str(curr_meta.get("config_hash") or "") or None
     base_hash = str(base_meta.get("config_hash") or "") or None
+    code_info = code_break(curr_meta, base_meta)
 
     mismatched: list[str] = []
     compared: list[str] = []
@@ -407,6 +424,12 @@ def _config_compare(curr_meta: dict[str, Any], base_meta: dict[str, Any]) -> dic
         "mismatched_axes": mismatched,
         "unknown_axes": unknown,
         "comparable_axes": compared,
+        # 代码轴**单独成块**，不进上面三个清单：`matched`/`known`/`reason` 的口径是
+        # 「配置这两轴有没有证据、等不等」，代码轴是另一件事（见 `_CONFIG_AXIS_CODE`）。
+        # 混进 `unknown_axes` 的后果是实测过的：存量 273/284 个 run 没有代码身份 ⇒
+        # `known` 全翻 False、`reason` 全变 `identity_match_partial`，历史判读换了个说法
+        # 而配置轴一个字没变 —— 那是把新轴当成旧轴的第二份实现。
+        "code": code_info,
     }
     if mismatched:
         out.update(matched=False, known=True, decided_by="identity", reason="identity_mismatch")
@@ -601,6 +624,10 @@ def compare_scorecards(
         "overall": overall,
         "config_matched": config_matched,
         "config_identity": config_cmp,
+        # 代码轴（缺陷 OV / §70.286）：`config_identity["code"]` 是同一份判据的明细，
+        # 这里再摆一份**扁平**的，好让调用方不必知道它的嵌套形状。
+        "code_changed": config_cmp["code"]["changed"],
+        "code_note": format_code_note(config_cmp["code"]),
         "improved_count": improved_count,
         "regressed_count": regressed_count,
         "deterministic_metrics": det_items,
@@ -617,7 +644,13 @@ def format_one_page_report(
     c_meta = curr_sc.get("time_meta") or {}
     run_id = curr_sc.get("run_id", "?")
     c_ts = (c_meta.get("created_at") or "")[:16].replace("T", " ")
-    commit = (c_meta.get("bench_commit") or "unknown")[:8]
+    # 代码身份走唯一实现（缺陷 OV / §70.286）：修前只认 `bench_commit`，而监控/API
+    # 启动的 run（真实语料 273/284）根本没有这个键 ⇒ 报告头恒印 `Commit: unknown`，
+    # 读者无从知道这次读数是哪份代码算的。
+    c_code = code_identity_from_meta(c_meta)
+    commit = (c_code["code_commit"] or "unknown")[:8]
+    if c_code["code_dirty"] is True:
+        commit += "(工作区脏，代码不可复现)"
     note = c_meta.get("bench_note") or "无说明"
     cfg_hash = c_meta.get("config_hash") or "unknown"
 
@@ -651,6 +684,10 @@ def format_one_page_report(
                 ",".join(cfg_cmp.get("unknown_axes") or []) or "-",
             )
         )
+        # 代码轴单独一行（缺陷 OV / §70.286）：修前这一整轴不存在于任何判据里，
+        # 台账 8 条记录横跨 8 个 commit 却判「配置一致」。
+        code_info = cfg_cmp.get("code") or code_break(c_meta, b_meta)
+        lines.append(f"代码判据: {format_code_note(code_info)}")
     lines.append("=" * 72)
 
     if not base_sc or not diff_res:
@@ -712,6 +749,10 @@ def format_one_page_report(
     imp = diff_res["improved_count"]
     reg = diff_res["regressed_count"]
     lines.append(f"总评: {overall} (可判定栏 {imp} 项改善 / {reg} 项回归)")
+    # Δ 的归因脚注（缺陷 OV / §70.286）：代码变过就把话说明白——这张表的 Δ 不是
+    # 「改了一个旋钮」的干净对照，别把它读成配置效应。
+    if diff_res.get("code_changed") is True:
+        lines.append(f"注意: {diff_res.get('code_note') or '代码已变'}")
     lines.append("注: 单 run 方向性参考，不构成显著性结论。")
     lines.append("=" * 72)
 

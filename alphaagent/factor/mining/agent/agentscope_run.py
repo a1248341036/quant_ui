@@ -170,6 +170,7 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[4]
 
 
+from alphaagent.core.code_identity import code_identity
 from alphaagent.core.timeutil import utc_now_iso
 
 _now = utc_now_iso
@@ -738,6 +739,9 @@ async def run_factor_mining_agentscope(
                     "title": user_message.strip().replace("\n", " ")[:32] or log_dir.name,
                     "archived": False,
                     "pinned": False,
+                    # 代码身份（缺陷 OV / §70.286）：CLI / 监控直启的 run 不经过后端
+                    # `AgentRun.save_meta`，这条路径是它们唯一的落盘口。四键形状恒定。
+                    **code_identity(),
                 },
                 ensure_ascii=False,
                 indent=2,
