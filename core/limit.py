@@ -78,9 +78,18 @@ def build_limit_flags(
     limit_up = open_ret >= ratios - 0.005
     limit_down = open_ret <= -(ratios - 0.005)
 
-    # 一字板：开盘封板且收盘价与开盘价一致（容忍四舍五入误差）
-    one_up = limit_up & (open_ >= close - 1e-6)
-    one_down = limit_down & (open_ <= close + 1e-6)
+    # 一字板：开盘即封在该价位，且**全天没有离开过**这个价位。
+    # 本函数只拿到 open/close 两列，所以判据只能是「收盘价 == 开盘价」——
+    # 盘中有没有过一瞬离开需要 high/low，这里没有（要判得更严必须改函数签名，
+    # 由 prepare/runner 传入 high/low）。
+    # 修前写的是单向比较 `open_ >= close - 1e-6`（跌停侧是 `open_ <= close + 1e-6`）：
+    # 只要求「收盘不高于开盘」，于是「开盘封涨停、盘中回落」的票也被算成一字板
+    # （实测 open=+10%、close=+3% ⇒ limit_up 与 one_word_up 同时为 True）。
+    # 一字板的必要条件是两个方向都不动，补上另一侧。
+    _pX_tol = 1e-6
+    flat = (close - open_).abs() <= _pX_tol
+    one_up = limit_up & flat
+    one_down = limit_down & flat
 
     return (limit_up.values.astype(bool),
             limit_down.values.astype(bool),

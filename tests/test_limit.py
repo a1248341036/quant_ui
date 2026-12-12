@@ -136,3 +136,62 @@ def test_st_mask_none_is_legacy():
     up_legacy, _, _, _ = build_limit_flags(close, open_)
     up_new, _, _, _ = build_limit_flags(close, open_, st_mask=None)
     np.testing.assert_array_equal(up_legacy, up_new)
+
+
+# ── 一字板判据（缺陷复核：修前只看「收盘不高于开盘」，单向）─────────────
+
+
+def _two_day(open2: float, close2: float, code: str = "000001"):
+    dates = pd.date_range("2024-01-02", periods=2)
+    close = pd.DataFrame({code: [10.0, close2]}, index=dates)
+    open_ = pd.DataFrame({code: [10.0, open2]}, index=dates)
+    return close, open_
+
+
+def test_open_at_limit_then_fade_is_not_one_word():
+    """开盘封涨停、盘中回落到 +3%：是涨停开盘，但**不是**一字板。
+
+    修前 `one_up = limit_up & (open_ >= close - 1e-6)` 单向比较 ⇒ 这里会误报 True。
+    """
+    close, open_ = _two_day(open2=11.0, close2=10.3)
+    up, _, one_up, _ = build_limit_flags(close, open_)
+    assert up[1, 0] == True
+    assert one_up[1, 0] == False
+
+
+def test_locked_limit_up_is_one_word():
+    """开盘涨停且收盘同价 ⇒ 一字板（原有行为不变）。"""
+    close, open_ = _two_day(open2=11.0, close2=11.0)
+    up, _, one_up, _ = build_limit_flags(close, open_)
+    assert up[1, 0] == True
+    assert one_up[1, 0] == True
+
+
+def test_limit_up_with_higher_close_is_not_one_word():
+    """容差带内开盘（+9.8%）后拉板收 +10% ⇒ 涨停但收盘高于开盘，不是一字板。"""
+    close, open_ = _two_day(open2=10.98, close2=11.0)
+    up, _, one_up, _ = build_limit_flags(close, open_)
+    assert up[1, 0] == True
+    assert one_up[1, 0] == False
+
+
+def test_one_word_down_is_symmetric():
+    """跌停侧同规则：开盘跌停后回抽不是一字板；封死不动才是一字板。"""
+    close_fade, open_fade = _two_day(open2=9.0, close2=9.7)
+    _, down, _, one_down = build_limit_flags(close_fade, open_fade)
+    assert down[1, 0] == True
+    assert one_down[1, 0] == False
+
+    close_lock, open_lock = _two_day(open2=9.0, close2=9.0)
+    _, down2, _, one_down2 = build_limit_flags(close_lock, open_lock)
+    assert down2[1, 0] == True
+    assert one_down2[1, 0] == True
+
+
+def test_one_word_is_subset_of_limit():
+    """不变式：一字板 ⊆ 涨跌停（否则下游把「没封板」当封板读）。"""
+    close, open_ = _two_day(open2=10.5, close2=10.5)  # 普通平盘日
+    up, down, one_up, one_down = build_limit_flags(close, open_)
+    assert not (one_up & ~up).any()
+    assert not (one_down & ~down).any()
+    assert not one_up[1, 0]
