@@ -38135,3 +38135,114 @@ dict，等于让「今天没跑」和「今天跑得很好」在库里长得一�
 **纪律 391**：**「读数停在哪一天」是曲线的一部分，不是元数据**。只要一个接口画出净值曲线，它就必须
 同时给出这条曲线的主语日期与它离「最近交易日」有多远；否则任何静止的曲线都会被读成当天的曲线，
 而「效果太差」这类判断会建立在一个冻结的旧数上。
+
+## §70.286 代码身份被采集、被印出来，就是不进「能不能同表比」那套判据（缺陷 OV，2026-12-13 已修）
+
+### 一、量级
+
+`bench/compare.py::_config_compare` 是「这两份 scorecard 能不能同表比」的唯一判据，它只逐轴比较
+`(research_spec_hash, research_mode)` 两个键。代码身份在**三条独立链路**上早就被采下来了：
+`bench_meta.json` 的 `commit`/`branch`/`dirty`（`bench/runner.py` 写的）、`ledger.csv` 的
+`commit`/`dirty` 两列、以及报告头那一行的 `Commit: …`。
+
+真实语料实测（只读）：
+
+| 采集面 | 有记录的 | 带代码身份 | 说明 |
+| --- | --- | --- | --- |
+| `logs/factor_mining/ui/**` run 目录 | 284 | **11**（`bench_meta.json`） | 273/284 = **96.1%** 一个代码标识都没有 |
+| 其中 `run_meta.json` | **274** | **0** | 这 274 份里没有一份带 `code_commit`/`commit`/`bench_commit`/`git_commit` |
+| `artifacts/alphaagent/bench/ledger.csv` | 8 行 | **8** | 8 行 **8 个不同 commit**、3 行 `dirty=True`、`config_hash` 全同一个 `d4da7818f564` |
+
+`bench_meta.json` 那 11 份的 commit 是 9 个不同版本（`4d4b0be / 3e24df8 / 006fb31 / 077316b×2 /
+3cfcec0×2 / 05416c7 / 7a37203 / 69e08a1 / d0748ae`），**两对同 commit 的 run 之间隔着别的 commit**。
+台账 8 条记录的判定是 7×`INVALID_CONFIG_MISMATCH` + 1×`RUN_FAILED`。
+
+后果不是「少一列」：**同一配置下隔了三个 commit 的两条 Δ 与同一份代码前后跑的两条 Δ，读侧
+完全同形**（都是 `[+]`/`[-]` + 一个数）。台账那 8 条里已有 3 条 `dirty=True` —— 那三条的读数
+在代码层面**不可复现**（工作区改了什么没人记），而配置判据照样只回答「spec/mode 等不等」。
+这正是本项目反复出现的同一根骨头：「采集了、落盘了、甚至印在报告头上了，**判定链没读**」。
+
+### 二、处置
+
+**判据的唯一实现**新建 `alphaagent/core/code_identity.py`（stdlib-only：`backend/` 要 import，
+不能让它经 `alphaagent.factor.*` 把 numba/pandas 拖进 FastAPI 热路径），四件事：
+
+1. `code_identity()` —— 现采（`git rev-parse HEAD` / `--abbrev-ref HEAD` / `status --porcelain`，
+   `??` 行不计脏；任何失败返回 `None`，**绝不返回空串**；5 s 超时）。
+2. `code_identity_from_meta(meta)` —— 读侧唯一实现，兼容四套历史键名（`code_commit`/`commit`/
+   `bench_commit`/`git_commit`，脏标记同理），哨兵 `{-, --, unknown, n/a, na, none, null}` 与
+   非字符串一律归 `None`，**永远返回四个键**（键形状恒定）。
+3. `code_axis(meta)` / `same_commit(a,b)` —— 三态（`token` 有值 / `None` + 理由）；短 sha 与
+   全长 sha 按 ≥7 位前缀互相认；**短于 7 位的前缀不构成证据**。
+4. `code_break(curr, base)` / `format_code_note()` —— `changed ∈ {True, False, None}`，
+   `None` 时带具名理由（`code_missing` / `code_dirty` / `code_unknown_dirty`），文案直接说
+   「代码已变 A→B（Δ 含代码改动，不是纯配置效应）」。
+
+**关键设计：代码轴只标注、不否决。** 它落 `_config_compare()["code"]` 一块，**不进**
+`matched`/`known`/`mismatched_axes`/`unknown_axes` —— 那三张清单的主语是配置两轴。第一版把它
+塞进 `unknown_axes` 的后果当场被测出来：存量 273/284 没有代码身份 ⇒ `known` 全翻 `False`、
+`reason` 全变 `identity_match_partial`，**配置轴一个字没变而历史判读换了个说法**（把新轴做成
+旧轴的第二份实现）。另一半理由是「有用状态不可达」：代码每天在动，把代码差异做成
+`INVALID_CONFIG_MISMATCH` 会让评测表整年清空。故历史 8 条台账判定**逐位不变**。
+
+**写侧补两个出口**（读侧读不到的东西，采集面必须先有）：
+
+- `backend/alphaagent_service.py::AgentRun` 新增 `code_meta`，**构造时采一次**（`save_meta()` 里
+  不再重采：重采会得到「保存那一刻」的 commit，与真正跑训练的那份不是同一件事）；`save_meta()`
+  落四个键。
+- `agentscope_run.py` 的 `run_meta.json` 写入加 `**code_identity()`。
+
+**读侧三个消费点全部接上**：
+
+- `compare_scorecards` 返回 `code_changed` / `code_note`；`format_one_page_report` 报告头改用
+  `code_identity_from_meta`（修前只认 `bench_commit` ⇒ 监控/API 启动的 run 恒印 `Commit: unknown`，
+  `dirty=True` 时补一句「工作区脏，代码不可复现」），并新增 `代码判据:` 一行与代码变了时的 `注意:` 一行。
+- `extended_metrics._extract_time_meta` 把 `bench_meta.json` + `run_meta.json` 合并后跑同一个
+  `code_identity_from_meta`，返回 dict 带四个键（保留历史 `bench_commit` 字段不动）。
+- `trend.get_metric_trend` 每行带 `code_commit`/`code_dirty`/`code_changed`/`code_compared`/
+  `code_note`；`format_trend_table` 的 Δ 列在跨代码版本时加 `*`，表尾给一行比例说明。
+
+**「有没有上一 run」与「身份测没测到」必须分列。** 第一版把分组首行（结构性没有对比对象）
+也算进 `code_changed is None`，表尾立刻报出「1/2 行的代码身份未测到」——那行的 commit 明明在盘上。
+故加 `code_compared`，比例的分母改成**有上一 run 的行**。这是纪律 391（读数停在哪一天）在代码轴上的
+同构：`None` 只能有一个含义。
+
+### 三、验证
+
+`tests/test_bench_code_identity.py`（**31 项**）：
+
+- 读侧真值表 10 格（两套历史键名 / 三种哨兵 / `None` / 布尔 / 脏标记 `"yes"`/`"maybe"`）；
+- `code_axis` 三态四理由、`same_commit` 9 格（含 6 位前缀不算证据）、`code_break` 三态与文案；
+- **只标注不否决**：同一对配置加不加代码身份的七个字段逐位相同；代码不同时代码块 `changed=True`
+  而 `overall != INVALID_CONFIG_MISMATCH`、`config_matched=True`；
+- 报告 `代码判据:` / `注意:` 两行、报告头能从 `code_commit`（API run 形状）印出 commit；
+- 趋势表两态（跨版本 `*` + 说明行；未测到 `1/1` 且**不许**出现 `*`），用临时 run 目录 + monkeypatch
+  `UI_ROOT` 真跑一遍取数；
+- 三条写侧源码结构锁（`AgentRun.code_meta` 构造期采集 + 四键、`agentscope_run` 的 `**code_identity()`、
+  `extended_metrics` 四键）。
+
+相关组回归：`tests -k "bench or trend or identity or code or ledger or scorecard or metric"` **868 项全绿**
+（其中 `test_bench_config_identity.py` 26 项**一行未改**继续绿——那是「历史判定逐位不变」的可执行证据）。
+
+### 四、顺带否证与未动
+
+- **顺带否证**：报告头「那个 commit 印错了」不成立——`bench_meta.json` 的 `commit` 一直是对的，
+  错的只是它只覆盖 11/284；`extended_metrics` 保留的 `bench_commit` 字段因此也不动。
+- **顺带否证**：「台账 7 条 INVALID 是因为代码变了」不成立——那 7 条走的是配置判据，原因是
+  spec/mode 不等；代码轴这次接上后它们的判定**一个字都没变**。
+- **未动**：`bench/runner.py` 没改（它本来就在采）；存量 273 个 run 目录与 8 行台账**不回填**
+  （commit 不可反推，只有当前工作区能现采）；`ledger.csv` 的 `dirty` 列不参与否决；
+  `factor_reviewer.py` 的 `1e-9` 守卫、`StageOneStats` 的 `or` 双键回落、`min_eval_days=None`、
+  `max_abs_corr` 缺键当 0、`REPLACEMENT_CORR_TRIGGER`、`min_coverage=0.85`、`cv_v` 边界、
+  `delivery/engine_gate.py` 的 `or 0` 读、`run_metrics.py` 的 LLM-usage `or 0`、模拟盘 acct 6 停摆根因、
+  `Paper.vue` 的 staleness 徽章，全部维持上一轮状态。只动判定与展示 ⇒ **§70.53 四窗基线不用重跑**。
+
+### 五、纪律
+
+**纪律 392**：**采集面存在不等于判据读过它**。新增任何身份/口径字段，交付清单必须回答三个问题：
+谁写（哪个出口）、谁读（哪个判定）、读到 `None` 时判定说什么；只出现在报告头或 CSV 列里，
+等于没进判定链。**纪律 393**：新轴进既有判据时，**默认落独立字段，不改老字段的取值**——
+把新轴混进 `unknown_axes` 这类共享清单，会让历史判定集体换说法而老轴一个字没变，那种改动
+比不做更糟（它污染了「历史读数没变」这条可对账的前提）。**纪律 394**：`None` 在判定链里
+只能有一个含义——「没有可比对象」与「有对象但身份未测到」必须用两个字段表达，
+否则表尾的比例会拿结构性的首行去充数。

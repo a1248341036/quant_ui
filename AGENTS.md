@@ -251,14 +251,36 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **326 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **327 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.1k 行，§1–§70.285）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.2k 行，§1–§70.286）。
   **读之前先看索引**，别从第一行读。
+- **代码身份采集了、印出来了，就是不进「能不能同表比」那套判据（§70.286，缺陷 OV，2026-12-13 已修）**：
+  `_config_compare` 只逐轴比 `(research_spec_hash, research_mode)`，而代码身份在三条链路上早就在：
+  `bench_meta.json` 的 `commit`/`dirty`、`ledger.csv` 两列、报告头的 `Commit:` 行。真实语料实测
+  **284 个 run 目录只有 11 份 `bench_meta.json`**（273/284 = 96.1% 无任何代码标识），
+  **274 份 `run_meta.json` 里带代码键的 0 份**；台账 8 行 **8 个不同 commit**、3 行 `dirty=True`、
+  `config_hash` 全同一个 ⇒ 隔三个 commit 的两条 Δ 与同一份代码前后跑的两条 Δ 在表里完全同形。
+  **处置**：新建 `alphaagent/core/code_identity.py`（stdlib-only，`backend/` 要 import）——
+  `code_identity()` 现采、`code_identity_from_meta()` 读侧唯一实现（四套历史键名 + 哨兵归 `None`、
+  永远返回四键）、`code_axis()`/`same_commit()`（短 sha ≥7 位前缀、更短不算证据）、
+  `code_break()`/`format_code_note()` 三态带具名理由；写侧补两个出口（`AgentRun.code_meta`
+  **构造期采一次**、`agentscope_run` 的 `**code_identity()`）；读侧三处接上（`compare_scorecards`
+  的 `code_changed`/`code_note`、报告头改走唯一实现并加 `代码判据:`/`注意:` 两行、
+  `get_metric_trend` 每行 + `format_trend_table` 的 `*` 标记与表尾比例）。**代码轴只标注不否决**：
+  只落 `_config_compare()["code"]`，**不进** `matched`/`known`/`mismatched_axes`/`unknown_axes`
+  ——第一版塞进 `unknown_axes` 当场让 273/284 的 `known` 全翻 `False`、`reason` 全变
+  `identity_match_partial`（配置轴一个字没变而历史判读换说法）；另一半是「有用状态不可达」
+  （代码每天在动，做成 INVALID 会让评测表整年清空）。**历史 8 条台账判定逐位不变**
+  （`test_bench_config_identity.py` 26 项一行未改继续绿）。另加 `code_compared`：分组首行结构性
+  没有对比对象，不许被算进「身份未测到」（第一版表尾就报出「1/2 行未测到」而那份 commit 明明在盘上）。
+  只动判定与展示 ⇒ §70.53 四窗基线不用重跑；存量 273 个 run 与 8 行台账不回填（commit 不可反推）。
+  回归 `tests/test_bench_code_identity.py`（31 项）；复现见正文。**纪律 392**：采集面存在 ≠ 判据读过它；
+  **纪律 393**：新轴进既有判据默认落独立字段，不改老字段取值；**纪律 394**：`None` 只能有一个含义。
 - **交付门的「val 保留比」读错了量纲：空窗第三态写了却从不可达（§70.280，缺陷 OP，2026-12-12 已修）**：
   `StageOneValRetention.run` 开头 `val_metrics.get("n_days") or val_metrics.get("n_instruments")` 用 `or`
   串了两个不同量纲的键：`n_days` 是去重叠后的**有效样本天数**（真实候选库 152 条：min 30 / p50 60 /
