@@ -37851,3 +37851,147 @@ docstring 与 class 注释都写着「val 窗口无数据时跳过本阶段」�
 两层（阶段自身 / 聚合层）各丢一次，修的时候就要两层都补，并且用 `setdefault` 而不是 `update`
 ——先写者才是那个阶段自己的读数。
 
+## §70.284 stage_two 的裁决没有带尺子出门，第二份实现少写一行不需要代价（缺陷 OT，2026-12-13 已修）
+
+### 一、量级
+
+交付链最后一档是 `StageTwoStats.run`：它判 train IC / train ICIR / val IC / val 保留比 /
+val 多头超额 / 截尾衰减 / 截面相关 / 分组单调性 / 深度衰减 / 评估天数十件事，
+`passed` 与 `fail_reasons` 一起回给 `submit.py`。**修前这个返回值里没有「判了多少」**：
+
+1. `StageTwoStats.run` 只在 `extra` 里放 `_corr_extra` 与「双尺子跳过」「样本量不足跳过」两类
+   豁免说明，**十个判据的读数与门槛一个都没进 `extra`**；
+2. `submit.py` 因此只能写 `payload["delivery_check"]["stage_two"] = {"passed", "fail_reasons"}`
+   ——同一份 payload 的 stage_one 早有 `extra`（§70.283），**这一档没有**；
+3. 失败分支也只把 `engine_gate` 并进 registry（`_eg_metrics_patch`），
+   **没有任何一处把 `gate_numbers` 落盘**；152 条候选 registry 里 `stage_two_gate` 存在 **0/152**、
+   `delivery_check` 存在 **0/152**。
+
+于是「这个因子为什么被拦」这件事，只能靠一个**裸 token** 传达。真实语料取证：
+
+| 取证面 | 读数 |
+|---|---|
+| 152 条候选里带 `promotion_fail_reasons` 的 | **12 条 / 20 个字符串** |
+| 这 20 个字符串的格式 | **13 条裸 token**（`train_ic`）、**6 条 `name=value(thr x)`**、**1 条 `engine_gate.excess_annual<…`** |
+| 带门槛快照的字符串 | **0/20** |
+| `submit.stage_two` 日志行（246 份 `steps.log`） | **16 行** |
+| 这些行的失败 token 总数 / 同行带读数的 | **32 / 11（34.4%）** |
+| 带门槛快照的行 | **0/16** |
+
+那 11 个「有读数」的 token 全是 `train_ic`——纯粹因为它恰好是日志里印出来的两个数之一；
+`train_icir`（10 次）、`max_cs_corr`（5 次）、`winsorized_abs_ic_decay`（4 次）、
+`val_long_excess`（2 次）**一次都没有数字**。**65.6% 的拒绝理由指向一个记录里不存在的数。**
+
+后果不是「读起来累」，是**不可复算**：拿今天的 `ProductionCriteria` 去复算，20 条里
+**2 条与记录自己的数直接矛盾**——`a20_turnvol_yoy_cpxnp_tri_5d` 记的理由是 `train_ic`，
+而它自己的 `train_ic = 0.037089` 高于今门槛 0.025；`sml_fsirev_atc3` 记 `train_icir`，
+而 `train_icir = 0.676145` 高于今门槛 0.30。这不是「当年判错了」，是**当年那一版门槛没留下来**
+（三种格式里只有 6 条随手写了 `thr`），所以今天的人分不清「门槛变过」与「记录写错了」。
+
+第二个病是**第二份实现可以静默落后**。`scripts/audit_promotion_consistency.py` 按
+`ProductionCriteria` 手工复算 stage_two，修前只有 **8 行**（`_SPEC`），比判定侧少两件事：
+
+- **`val_sign_flip`**：判定侧对 `train_ic` 与 `val_ic` 符号相反另有处理，审计脚本完全不看；
+- **`n_days`**：判定侧有 `min_eval_days` 下限，审计脚本里没有这个量。
+
+而且它读的是**存档的** `val_ic_retention`（派生值）而不是重算 `|val_ic|/|train_ic|`（纪律 384），
+把 `abs_le` 用在了一个**单边**门槛上，并且把「相关没测到」注释成「缺失 = 0.0 = 通过」。
+
+**诚实边界**：这处分叉今天**没有翻转任何裁决**。同语料 dry-run，修前修后都是
+「全过 0 个，字段不全跳过 9 个，建议改 0 条」——因为 `min_eval_days` 默认为 `None`（`n_days`
+那条路不可达）、而存档保留比与重算保留比 **0/152 不一致**（那条路也判不动）。
+所以本缺陷的性质是**潜伏但真实**：两份实现已经分叉，只是分叉的那两格今天恰好都空着
+——**这正是它危险的地方：再改一次门槛就会有两条链给出不同结论，而没有任何东西会报警**。
+
+### 二、处置
+
+**产出侧：让结论随身携带它的尺子。**
+
+- `delivery_checker.py` 新增模块常量
+  `STAGE_TWO_CRITERIA = ("train_ic", "train_icir", "val_ic", "val_retention", "val_long_excess",
+  "winsorized_abs_ic_decay", "max_cs_corr", "mean_rho", "k20", "n_days")`
+  ——**判据名的唯一真源**，只登记名字，阈值仍在 `ProductionCriteria`（不搬家，避免第二份阈值表）；
+- 新增 `_criterion_record(value, threshold, op, *, measured=None, **detail)`：统一形状
+  `{"value", "threshold", "op", "measured"}`，`threshold is None` 时补 `"disabled": True`，
+  `measured` 缺省按 `value is not None` 推出；
+- `StageTwoStats.run` 新增局部 `note(name, value, threshold, op, **detail)`，
+  **每一个判据的每一个分支**都留读数：通过、拒绝、跳过、未启用四种状态各写各的；
+- 保留比子阶段不再只取 `.fail_reasons`——`retention_res` 整个留下，
+  它的 `extra`（`val_retention` / `val_n_days` / `min_val_ic_retention` /
+  `val_retention_unusable`）用 `extra.setdefault` 合并进 stage_two 的 `extra`（纪律 386）。
+  ⇒ 这一层从此能分辨「本来就过」与「保留比跳过（val 空窗）」；
+- `extra["gate_numbers"] = gate` **无条件**写入（通过态也写）。
+
+**透传侧：`submit.py` 三层都补。**
+
+- `stage_two_extra` / `stage_two_gate` 两个局部取自返回值；
+- `payload["delivery_check"]["stage_two"]` 从两键变三键（`passed` / `fail_reasons` / `extra`）；
+- `log_step("submit.stage_two", …, gate={名: 读数})` —— 日志行从此可复算；
+- 失败分支 `metrics_patch` 在 `engine_gate` 之外并上 `"stage_two_gate": stage_two_gate`
+  ——**结论与尺子落进同一条 registry 记录**。
+
+**审计侧：把「漏一行」变成一种运行失败。**
+
+- `audit_promotion_consistency.py` 引入 `STAGE_TWO_CRITERIA`，新增
+  `_CRITERION_SOURCE`（10 条，逐条声明复现方式：`spec` 直读 / `derived` 重算 /
+  `special` 不在 `metrics` 下 / `conditional` 依赖配置开关）与 `_criteria_gap()`
+  ⇒ **缺口非空就 `return 2` 并拒绝运行 `--apply`**；
+- 保留比改**重算**：`ratio = abs(val_ic)/abs(train_ic)`，并把
+  `min_val_ic_retention_src` 记成 `recomputed` / `stored`（落盘值只作旁证）；
+- 补 `val_sign_flip` 与 `n_days < min_eval_days` 两行（后者只在开关打开时启用）；
+- 相关缺失的注释从「缺失 = 0.0 = 通过」改成「缺失 = 没测到」；
+- `--apply` 写回的 `promotion_audit` 新增 `ruler="current_production_criteria"` 与
+  `criteria=[…10 条…]`，理由串改成按 `len(STAGE_TWO_CRITERIA)` 计数生成
+  ——**不让「8 条」这种数字再写死在文案里**（它已经错过一次）。
+
+### 三、验证
+
+- `tests/test_stage_two_gate_evidence.py`（**31 项**）：
+  - 两态都下发完整判据表（`set(gate) == set(STAGE_TWO_CRITERIA)`，通过态与失败态各一条）；
+  - 每条记录都有 `value`/`threshold`/`op`/`measured`，且 `op` 只在
+    `{abs_ge, ge, le, lt}` 里；快照里的门槛逐条等于 `ProductionCriteria` 生效值；
+  - 三态：IC 缺失 ⇒ `value is None` + `measured is False`（不是 0.0）、`NaN` 同此、
+    判据未启用 ⇒ `threshold is None` + `disabled is True`（且读数照样记下）；
+  - **token 归宿**：14 组失败矩阵（含 `train_ic` 缺失、`val_sign_flip`、保留比不足、
+    相关非数值、`n_days` 低于下限等），断言 `fail_reasons` 里**每个** token 要么自己是一条
+    判据名，要么出现在某条记录的 `sub_reasons` 里——**这就是「唯一逻辑源」的可执行版**；
+  - 子阶段证据：`val_retention == 0.75` / `val_n_days == 240` / `min_val_ic_retention` 都在；
+  - 第二份实现：`set(_CRITERION_SOURCE) == set(STAGE_TWO_CRITERIA)`、`_criteria_gap() == []`、
+    删掉一条后缺口非空且 `main` 里确有 `if gap:` + `return 2`、保留比走重算；
+  - 结构锁：`submit.py` 里 `"extra": stage_two_extra` **恰好 1 次**、
+    `"stage_two_gate": stage_two_gate` 与 `metrics_patch=_st2_patch` 都在、`fail_reasons` 与读数同落。
+- 相关组 **250 项**（`stage_two_dual_ruler` / `submit_payload` / `coverage_caliber` /
+  `delivery_val_retention_days` / `delivery_blind_test_days` / `corr_three_state` /
+  `delivery_checker` / `alphaagent_smoke` / `engine_gate_delivery_entry`）全绿。
+- 顺带改绿一条既有测试：`test_stage_two_dual_ruler::test_none_disables_ruler_without_extra_noise`
+  原断言 `res.extra == {}`（「两个尺子都关掉时不留空壳 extra」），修后 `gate_numbers` 与保留比
+  证据无条件在场 ⇒ 断言改为**它的本意**（`dual_ruler` / `dual_ruler_skipped` /
+  `dual_ruler_thresholds` 三个键不许出现，且 `mean_rho`/`k20` 两条记录必须是 `disabled`），
+  **不是放宽，是把「不许有噪音」与「不许有证据」分开**。
+- 真语料 dry-run（152 条 registry）：修前修后同为「全过 0 / 字段不全跳过 9 / 建议改 0」，
+  `--apply` 一致性没被动过；审计脚本 `_criteria_gap() == []`。
+
+### 四、顺带否证与未动
+
+- **否证「审计脚本与判定侧结论不同」**：今天两边都建议改 0 条，98 条 `stage_two_failed` 里
+  9 条因字段不全跳过、89 条至少有一条判据不过。所以本轮**没有**「修了口径就多放行 N 条」
+  这种可炫耀的数字——这条结论写在这里，是为了后面的人不要把它当成「改了没效果」。
+- **否证「存档保留比不可信」**：152 条里存档 `val_ic_retention` 与重算 `|val_ic|/|train_ic|`
+  **0 条不一致**（差值 0）⇒ 上一轮 §70.280 修的那条链是对的，本缺陷只是**审计侧**没走同一条链。
+- 未动：`min_eval_days=None` 的默认值（改成数字会让 95/152 条候选因 `n_days < 240` 直接掉线，
+  是另一件事，需要单独定调）；`factor_reviewer.py` 里第三份 `1e-9` 保留比守卫；
+  `stage_one` 的 `or` 双键回落；`REPLACEMENT_CORR_TRIGGER` 与阶段二阈值；
+  存量 12 条 `promotion_fail_reasons` 与 16 行日志**不回填**（门槛不可反推）；
+  没有重跑任何因子 ⇒ §70.53 的四窗基线不用重跑。
+
+### 五、纪律
+
+**纪律 387**：**判据名必须能从一个模块级常量完整枚举出来，第二份实现必须逐个声明它怎么覆盖。**
+「两份实现各写各的」最贵的代价不是分叉本身，而是**分叉不可见**——`n_days` 与 `val_sign_flip`
+少了一年多，谁都没发现，因为它们只以「少了点什么」的形式存在。判据不是「有测试对比两边的结论」，
+而是「**清单不齐就跑不起来**」：`_criteria_gap()` 非空 ⇒ 退出码 2。
+**纪律 388**：**裁决必须随身携带它的尺子**——读数、门槛、方向三件与结论落在同一条记录里。
+一个裸 token（`train_ic`）不是审计线索，是一句「我判过了，你别问」；
+同一条 `promotion_fail_reasons` 里出现三种格式、0 条带门槛，等于把「当时那一版门槛」
+永久删掉——今天 2/20 条理由与记录自己的数矛盾，就是这条纪律的价格。
+

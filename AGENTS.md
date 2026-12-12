@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **324 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **325 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.9k 行，§1–§70.283）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.0k 行，§1–§70.284）。
   **读之前先看索引**，别从第一行读。
 - **交付门的「val 保留比」读错了量纲：空窗第三态写了却从不可达（§70.280，缺陷 OP，2026-12-12 已修）**：
   `StageOneValRetention.run` 开头 `val_metrics.get("n_days") or val_metrics.get("n_instruments")` 用 `or`
@@ -378,6 +378,48 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   各读各的、多数还偏好 `factor_coverage`）、`min_coverage=0.85` 与 `<=`/`<` 边界、
   `factor_reviewer.py` 的 `1e-9` 守卫、存量 152 条不回填（train 窗覆盖率不可反推）、没重跑任何
   因子 ⇒ §70.53 四窗基线不用重跑。
+- **stage_two 的裁决没带尺子出门、第二份实现少写一行不需要代价（§70.284，缺陷 OT，2026-12-13 已修）**：
+  交付最后一档 `StageTwoStats.run` 修前只回 `passed` + `fail_reasons`（裸 token），**十个判据的读数与
+  门槛一个都不在返回值里** ⇒ `submit.py` 只能写 `{"passed","fail_reasons"}`（同 payload 的 stage_one
+  早有 `extra`）、失败分支只并 `engine_gate` ⇒ 152 条 registry 里 `stage_two_gate` **0/152**、
+  `delivery_check` **0/152**。取证：12 条 / **20 个** `promotion_fail_reasons` 混了**三种格式**
+  （13 裸 token / 6 `name=value(thr x)` / 1 `engine_gate.x<y`）、**0/20 带门槛**；246 份 `steps.log`
+  里 **16 行** `submit.stage_two`，失败 token **32 个只有 11 个（34.4%）同行有读数**（全是 `train_ic`，
+  因为它恰是印出来的两个数之一），`train_icir`(10)/`max_cs_corr`(5)/`winsor`(4)/`val_long_excess`(2)
+  **一次都没有数字**，带门槛 **0/16**。后果是**不可复算**：按今门槛复算 20 条里 **2 条与记录自己的数
+  矛盾**（`a20_turnvol_yoy_cpxnp_tri_5d` 记 `train_ic` 而 `train_ic=0.037089>0.025`；
+  `sml_fsirev_atc3` 记 `train_icir` 而 `train_icir=0.676145>0.30`）——不是当年判错，是**当年那版门槛
+  没留下来**。第二病：`scripts/audit_promotion_consistency.py` 只按 **8 行** `_SPEC` 手工复算，
+  **少了 `n_days` 与 `val_sign_flip`**，且读**存档的** `val_ic_retention` 而非重算（纪律 384）、
+  把单边门槛写成 `abs_le`、把「相关没测到」注成「0.0 通过」。**诚实边界**：两版 dry-run 同为
+  「全过 0 / 字段不全跳过 9 / 建议改 0」⇒ **今天零翻转**（`min_eval_days=None` 使 `n_days` 路不可达、
+  存档 vs 重算保留比 **0/152 不一致**），本缺陷是**潜伏且不可见**，不是「改口径多放行 N 条」。
+  **处置**：`delivery_checker.py` 新增 `STAGE_TWO_CRITERIA`（10 条判据名的**唯一真源**，阈值仍留
+  `ProductionCriteria`）+ `_criterion_record(value, threshold, op, *, measured=None, **detail)`
+  （`{"value","threshold","op","measured"}`，`threshold is None` 补 `disabled`，`measured` 缺省按
+  `value is not None`）+ 局部 `note()` 覆盖**每个判据的每个分支**（通过/拒绝/跳过/未启用）+ 保留比子阶段
+  整个留下并用 `setdefault` 合 `extra`（纪律 386）+ `extra["gate_numbers"]` **无条件**写；`submit.py`
+  三层（payload `"extra": stage_two_extra` / 日志 `gate={名:读数}` / 失败分支 `metrics_patch` 并
+  `"stage_two_gate"`）——结论与尺子落进同一条记录；审计侧引入 `STAGE_TWO_CRITERIA` +
+  `_CRITERION_SOURCE`（10 条，逐条声明 `spec`/`derived`/`special`/`conditional`）+ `_criteria_gap()`
+  **缺口非空就 `return 2` 拒绝 `--apply`**，保留比改**重算** `|val_ic|/|train_ic|` 并标
+  `min_val_ic_retention_src`，补 `val_sign_flip` / `n_days<min_eval_days` 两行，`--apply` 加
+  `ruler`/`criteria` 且理由串按 `len(STAGE_TWO_CRITERIA)` 计数（不再写死「8 条」）。
+  回归 `tests/test_stage_two_gate_evidence.py`（**31 项**：两态判据表齐 / 四字段 / 门槛逐条等于
+  `ProductionCriteria` / 三态（缺 IC 与 `NaN` ⇒ `value is None`+`measured False`；未启用 ⇒
+  `threshold None`+`disabled`）/ **14 组失败矩阵的 token 归宿**（每个 token ∈ 判据名 ∪ `sub_reasons`
+  ——唯一逻辑源的可执行版）/ 子阶段证据上传 / 第二份实现覆盖锁 + 缺一格即 `return 2` / `submit.py`
+  结构锁），相关组 **250 项**全绿；顺带改绿 `test_stage_two_dual_ruler::test_none_disables_ruler_without_extra_noise`
+  （原断言 `extra == {}`，改为**它的本意**：三个 `dual_ruler*` 键不许出现且 `mean_rho`/`k20` 必须
+  `disabled`——不是放宽，是把「不许有噪音」与「不许有证据」分开）；复现 `testtmp/_probe_ot_*.py`、
+  `_probe_ot_tokens.py`、`_old_audit.py`（新旧审计对跑）。**纪律 387**：判据名必须能从一个模块级常量
+  完整枚举，第二份实现必须逐个声明怎么覆盖，**清单不齐就跑不起来**（分叉最贵的代价不是分叉，是
+  不可见——`n_days`/`val_sign_flip` 少了一年多没人发现）；**纪律 388**：裁决必须随身携带它的尺子
+  （读数/门槛/方向与结论同一条记录），裸 token 不是审计线索，是「我判过了，你别问」。
+  **未动**：`min_eval_days=None`（改成数字会让 95/152 条因 `n_days<240` 掉线，另议）、
+  `factor_reviewer.py` 第三份 `1e-9` 守卫、`StageOneStats` 的 `or` 双键回落、阶段二阈值与
+  `REPLACEMENT_CORR_TRIGGER`、存量 12 条 reasons 与 16 行日志不回填（门槛不可反推）、没重跑任何因子
+  ⇒ §70.53 四窗基线不用重跑。
 - **冗余门的操作数是「没有可比对象」的哨兵：15/152 条候选凭一个 0.0 过门（§70.282，缺陷 OR，2026-12-12 已修）**：
   `max_abs_corr` 是两阶段交付里唯一判断「这个因子别人做过没有」的读数（候选门 0.50 / 正式门 0.40，
   两道都是「`>= 阈值` 才拒」），修前它有三条坍缩路径全把「一个可比对象都没有」写成数值零：
