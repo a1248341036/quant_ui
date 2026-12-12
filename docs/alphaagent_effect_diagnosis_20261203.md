@@ -38909,3 +38909,82 @@ token 字段与 `llm_calls` 一起写 `0`，「没测到」被印成「零消耗
 - **408**：一个量不许由**它自己已经被圆整过的发布形态**反推。判断只需一句：源记录里还有没有
   未圆整的值——有就必须读它；没有就不许假装有个位数精度。反推的结果还要把**出处**写进同一条
   记录（`tokens_source`），否则下一个人无法分辨「测出来的」和「算出来的」。
+
+## §70.293 「未提交过线」审计清单 3,876 条全是 null：清单读得出个数、读不出是谁（缺陷 PC，2026-12-13 已修）
+
+**症状**：`run_summary.json` 里的 `unsubmitted_promising` 是 run 收尾时唯一一处把
+「训练过线却没提交入库」**逐条**落盘的地方（`steps.log` 只印前 8 个名字、兜底补交用的是内存行）。
+它每条的形状是 `{"factor_name": ..., "expression": ...}`，真语料实测：
+
+| 项 | 读数 |
+|---|---|
+| 带非空清单的 run | **92** |
+| 清单条目总数 | **3,876** |
+| `expression` 为 `null` 的条目 | **3,876（100%）** |
+| 带 `expression_sha256` / `train_ic` / `train_icir` / 执法线的条目 | **0** |
+
+也就是说这张清单只回答「漏了几个」（`run_metrics.py:953` 取的就是 `len()`，所以面板上一直
+显示正常数字），完全不回答「漏了谁」——而后者是它存在的唯一理由。抽一个真实条目：
+`{"factor_name": "turnover_rev20_capind_double", "expression": null}`。
+
+**为什么会全空**：那一行取的是 `r.get("arguments_raw")`，而 `tool_call_rows` 的每一行上
+**没有这个键**——行上叫 `expression`，值来自解析后的 `multi_line_expr`
+（`agentscope_run.py:1416`，同一文件的 `batch_for_form`、`rescue_unsubmitted_promising`、
+`form_memory` 读的都是 `expression`）。同一个文件里只有这一处认错了键名，于是每一条都取到
+`None` 并原样写盘。**这不是「历史数据脏」**：只要这一行不改，新跑的 run 也一样空。
+
+**第二病：清单与补交逻辑不同源**。`rescue_unsubmitted_promising` 按 `|ICIR|` 取前
+`auto_submit_unsubmitted_top` 个补交，但清单里既没有 `icir` 也没有表达式哈希
+（去重键）⇒ 「为什么补交的是这 3 个」在盘上无法复算，只能信日志一行摘要。
+
+**第三病：这个名字底下其实有两个口径，而盘上没有一处说明**。同一个 run 里：
+
+| 口径 | 实现 | 关键判据 | `30ebfd3802d0` | `84e2393bd0d1` | `8d280c19e9de` |
+|---|---|---|---|---|---|
+| `train_screen`（写侧） | `agentscope_run` 收尾审计 | `verdict in TRAIN_PASS_VERDICTS` | **618** | **406** | **394** |
+| `engine_passed`（读侧） | `bench/extended_metrics` | 评估 payload 的 `passed` / `screen_rules` | **17** | **5** | **10** |
+
+差 **21~36 倍**，两边都是合法读数：`train_passed` 按 `memory/constants.py` 自己的注释
+「语义 = **只过训练集海选线**，不是质量结论」，而 `passed` 是评估引擎的完整裁决。
+问题出在**展示层把它们读成同一件事**：`scripts/benchmark_agent_run.py` 原句是
+「决策断层 (未提交): N 个训练过线因子被 LLM 遗漏」——618 里绝大多数根本没被引擎判否，
+它们只是没走到那一步；反过来 bench 记分卡上的「未交付过线率」用的是 17/19。
+两句话放在同一份报告里，读者只能二选一，而选错任一边都错 20 倍以上。
+（`passing_source` 直方图是这条链唯一的自证：`30ebfd3802d0` =
+`no_passing_signal 562 / screen_rules_failed 1816 / eval_passed_false 26 / eval_passed_key 19`。）
+
+**处置**
+
+- **唯一实现** `agentscope_run.unsubmitted_promising_payload(rows, *, criterion=...)`
+  —— 次序固定为 `expression` → `arguments_raw` → `""`（向后兼容，但不再产生 null 主路径），
+  每条落 `factor_name` / `expression` / `expression_sha256` / `verdict` / `train_ic` /
+  `train_icir` / `criterion`：审计清单与补交逻辑同源，补交选择从此可复算。
+- `UNSUBMITTED_PROMISING_CRITERION = "train_screen"` 作为**执法线常量**，
+  逐条写进记录，同时 `run_summary.json` 顶层落 `unsubmitted_promising_criterion`
+  ——只数个数不看明细的读者也能看到这条线的名字（纪律 400 的清单版）。
+- 拿不到表达式**不许静默**：`unsubmitted_promising_payload` 回 `(记录, 缺表达式条数)`，
+  调用处非零就打 `unsubmitted_promising` 告警（「读得出个数、读不出是谁」这句话进日志）。
+- `_finite_number()` 收口清单里的数值：`bool` / `NaN` / `inf` / 不可解析 ⇒ `None`，
+  **`0.0` 如实返回**（测到的零不是缺测，纪律 403）。
+- `scripts/benchmark_agent_run.py` 的「决策断层」一行改写：报出口径名
+  `train_screen`、并明说「不等于通过交付门」以及「同一 run 的未交付过线率是另一条链」。
+- **没有**改任何判定、门槛、`rescue` 的 `top` 默认值或 `TRAIN_PASS_VERDICTS` 的语义。
+
+**诚实边界**：存量 92 个 run 的 3,876 条记录**不回填**（清单里没有哈希，与 jsonl 行的对应关系
+只能靠「因子名 + 同一轮评估」猜，猜错会污染补交）；这一轮之后新写的 run 才有表达式。
+两个口径的差距是**口径差异而不是谁的 bug**，所以本轮只做「各自报出执法线」，不统一两边的数。
+
+**回归** `tests/test_unsubmitted_promising_payload.py`（**25 项**，与既有
+`test_unsubmitted_promising_audit.py` / `test_auto_submit_rescue.py` 合计 25 项全绿）：
+表达式取自行上真键、`arguments_raw` 回落、缺表达式计入而非静默 null、
+`criterion` + 排序键在场、`metrics` 非 dict 容错、`_finite_number` **14 格真值表**
+（含 `0` → `0.0` 与 `True` → `None`）、两条源码结构锁（summary 只经唯一实现、
+旧内联取 `arguments_raw` 的写法不许回来；执法线只声明一处）、真语料不变式
+（抽样清单要么全空要么全有，不许混合形态）。相关组（ablation / run_metrics / usage /
+reason_normalize / bench / alphaagent_metrics）pytest 全绿，退出码 0。
+
+**纪律 409**：**审计清单必须能回答它存在的那个问题**——判断方法是拿它去干那件事（这里是
+补交 / 复盘 / 追责），看缺哪个字段会卡住；写 `null` 的默认值不是省事，是把清单降级成计数器，
+而计数器本来就不需要「清单」这个形状。
+**纪律 410**：同一个名字下并存两个口径时，**每个数都必须自带执法线**，并且要老实说清
+「N 倍的差距是口径，不是错误」——不写执法线的多口径，读者只能靠猜，猜错方向的两边都是错的。

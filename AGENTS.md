@@ -251,14 +251,32 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **333 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **334 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.9k 行，§1–§70.292）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.9k 行，§1–§70.293）。
   **读之前先看索引**，别从第一行读。
+- **「训练过线未提交」审计清单 3,876 条全是 null：读得出个数、读不出是谁（§70.293，缺陷 PC，2026-12-13 已修）**：
+  `run_summary.json` 的 `unsubmitted_promising` 单条取的是 `r.get("arguments_raw")`，而 `tool_call_rows`
+  上**没有这个键**（行上叫 `expression`，值来自解析后的 `multi_line_expr`）⇒ 174 份 run_summary 里
+  **92 个 run / 3,876 条记录 100% `expression: null`**（面板只读 `len()` 所以一直显示得挺正常）。
+  第二病：清单缺 `expression_sha256`/`icir`，而兜底补交按 `|ICIR|` 取名次 ⇒ 「为什么补交的是这 3 个」
+  盘上不可复算。第三病：这个名字下并存**两个口径**且都没写执法线——写侧
+  `verdict in TRAIN_PASS_VERDICTS`（只到**训练海选线**）实测 **618 / 406 / 394**，读侧 bench
+  `passed`/`screen_rules` 链（评估引擎完整裁决）实测 **17 / 5 / 10**，同 run 差 **21~36 倍**，
+  而 CLI 原句是「N 个训练过线因子被 LLM 遗漏」（把 618 读成浪费）。**处置**：唯一实现
+  `agentscope_run.unsubmitted_promising_payload()`（`expression` → `arguments_raw` 回落，每条带
+  `expression_sha256`/`verdict`/`train_ic`/`train_icir`/`criterion`）+ `UNSUBMITTED_PROMISING_CRITERION
+  = "train_screen"` 逐条与顶层各落一次 + 缺表达式非零就告警（不许静默写 null）+ `_finite_number()`
+  收口数值（`bool`/`NaN`/`inf` ⇒ `None`，`0.0` 如实返回）+ `benchmark_agent_run.py` 的「决策断层」
+  一行改报口径名并注明「不等于通过交付门」。判定/门槛/`rescue` 默认值一个没动。存量 3,876 条不回填
+  （无哈希，靠因子名猜会污染补交）。回归 `tests/test_unsubmitted_promising_payload.py`（25 项，
+  含 14 格 `_finite_number` 真值表与两条源码结构锁）。**纪律 409**：审计清单必须能回答它存在的那个
+  问题——拿它去干那件事（补交/复盘/追责），看缺哪个字段会卡住；写 `null` 不是省事，是把清单降级成
+  计数器。**纪律 410**：同名并存两个口径时每个数都要自带执法线，并说清「N 倍差是口径不是错误」。
 - **`summary.total_tokens` 是拿圆整值反推的：99.5% 的 run 与真值不等，还有一个 run 自相矛盾（§70.292，缺陷 PB，2026-12-13 已修）**：
   修前 `total_tokens = int((input_k_tokens + output_k_tokens) * 1000)`，而那两个 `*_k_tokens` 本身就是
   `round(tokens/1000, 1)` 的**展示值** ⇒ 拿一个量自己已被圆整过的发布形态反推它自己（真语料 187 个带
