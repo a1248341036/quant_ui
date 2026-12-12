@@ -939,7 +939,12 @@ class FactorSubmitService:
             name,
             ic=metrics_train.get("ic"),
             icir=metrics_train.get("icir"),
-            coverage=metrics_train.get("factor_coverage"),
+            # 覆盖率键名（缺陷 OQ，§70.281）：`metrics_train` 出自
+            # `compute_ingest_metrics` → `evaluate_on_panel`，键是 `coverage`；修前这里读
+            # `factor_coverage`（评估引擎 summary 的名字，入库链路里从不存在）⇒ 每个 run 的
+            # `submit.stage_one_stats` 覆盖率一律 null。（门槛判定 `StageOneStats` 读的是
+            # `coverage`，所以只错在可观测性，不影响通过率。）
+            coverage=metrics_train.get("coverage"),
             autocorr=metrics_train.get("cs_pearson_autocorr"),
             turnover=(metrics_train.get("quantile_portfolio") or {}).get("avg_daily_side_turnover"),
             fail=gate_reasons or None,
@@ -996,6 +1001,7 @@ class FactorSubmitService:
         test_start = ctx.test_start
         test_end = ctx.resolved_test_end()
         test_report: dict[str, Any] | None = None
+        test_error: str | None = None
         try:
             test_policy = dataclasses.replace(
                 stage_one_policy,
@@ -1003,13 +1009,24 @@ class FactorSubmitService:
                 val_end=test_end,
             )
             test_metrics = _ingest_metrics_cached(test_policy)
+            # 覆盖率键名（缺陷 OQ，§70.281）：`_ingest_metrics_cached` 走
+            # `compute_ingest_metrics` → `evaluate_on_panel`，产出的键是 `coverage`；
+            # 修前这里读 `factor_coverage`（那是评估引擎 summary 的键名，入库链路里
+            # **从不存在**）⇒ 662 条盲测裁决的 `test_holdout.coverage` 全是 null。
+            # 本语料取证：152/152 条 registry 的 `metrics.factor_coverage` 为 null，
+            # 而 `metrics.coverage` 有值（0.9990）。不回落旧键：那是另一个产出方的名字。
             test_report = {
                 "range": {"start": test_start, "end": test_end},
                 "ic": test_metrics.get("ic"),
                 "icir": test_metrics.get("icir"),
                 "rank_ic": test_metrics.get("rank_ic"),
-                "coverage": test_metrics.get("factor_coverage"),
+                "coverage": test_metrics.get("coverage"),
             }
+            # 这条 IC 的分母（去重叠后有效天数，§70.280 的唯一助手）：`None` 不落键，
+            # `0` 如实落（空窗是读数，不是缺失）。
+            _test_days = day_count_of(test_metrics)
+            if _test_days is not None:
+                test_report["n_days"] = _test_days
             t_ic = metrics_train.get("ic")
             s_ic = test_metrics.get("ic")
             if t_ic is not None and s_ic is not None:
@@ -1023,15 +1040,22 @@ class FactorSubmitService:
         except Exception:
             test_report = {"error": "test_evaluation_failed"}
             test_metrics = {}
+            # 区分「评估没跑出结果」与「因子在该窗没有 IC」（缺陷 OQ，§70.281）：
+            # 前者是基础设施故障，后者是因子读数，修前两者共用 `blind_test_ic_missing`。
+            test_error = "test_evaluation_failed"
 
         # 盲测终审门禁（enabled=False 时跳过）
-        blind_result = self.checker.blind_test(metrics_train, test_metrics)
+        blind_result = self.checker.blind_test(
+            metrics_train, test_metrics, test_error=test_error
+        )
         log_step(
             "submit.blind_test",
             name,
             test_ic=test_report.get("ic"),
             retention=test_report.get("ic_retention"),
             sign=test_report.get("sign_consistent"),
+            # 「这条 IC 是几天算出来的」进日志（纪律 347：份额/读数必须带分母）
+            test_n_days=test_report.get("n_days"),
             fail=(blind_result.fail_reasons or None) if not blind_result.passed else None,
             ms=_stage_ms(),
         )
@@ -1229,6 +1253,11 @@ class FactorSubmitService:
             ret = test_report.get("ic_retention")
             if ret is not None:
                 reported["test_ic_retention"] = ret
+            # 盲测 IC 的分母（去重叠后有效天数，缺陷 OQ / §70.281）：
+            # 修前 152/152 条库记录都只有分子没有分母。
+            _rep_days = test_report.get("n_days")
+            if _rep_days is not None:
+                reported["test_n_days"] = _rep_days
             sc = test_report.get("sign_consistent")
             if sc is not None:
                 reported["test_sign_consistent"] = sc

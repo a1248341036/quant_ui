@@ -470,8 +470,24 @@ class StageTwoStats:
 class BlindTestStage:
     """盲测终审门槛：test 段 IC 保留比 + 方向一致性。
 
-    在 stage_one 之前执行——不通过直接拒绝，不进候选池。
     test 段从未参与 train/val/engine_gate，是最干净的样本外验证。
+
+    读数口径（缺陷 OQ，docs §70.281；2026-12-12）：保留比与绝对下限都建在
+    `test_metrics["ic"]` 上，而这条 IC 是「test 段**去重叠后**有效天数」
+    （`cs_ic_summary` 的 `n_days`）上的均值 —— 修前这个分母既不参与判定、
+    也不落盘：152 条库记录的 `test_ic` 全部没有样本量，662 条裁决日志里
+    `|test_ic|` 中位 0.0140 就压在 `min_test_abs_ic=0.015` 上，「这条 IC 是
+    几天算出来的」无处可查。修后 `n_days` 随 `extra` 下发（`test_n_days`），
+    并进日志 / payload / 库的 `test_n_days`。
+
+    三个失败理由互不代用（纪律 378）：
+    - `blind_test_eval_error`：test 段评估本身抛异常（基础设施故障，
+      调用方必须传 `test_error`；与因子好坏无关）；
+    - `blind_test_window_empty`：评估跑完但 `n_days == 0`（因子在该窗没有
+      可算 IC 的交易日，例如因子值全 NaN）；
+    - `blind_test_ic_missing`：有评估结果但 IC 键缺失 / 非有限（`bool` 也不算读数）。
+    三者的裁决结果都是拒绝（口径与修前一致），改的是**理由指向的对象**：
+    修前一律 `blind_test_ic_missing`，「基础设施坏了」被写成「因子没有 IC」。
     """
 
     name = "blind_test"
@@ -485,15 +501,40 @@ class BlindTestStage:
 
         train_metrics = evidence.get("train_metrics") or {}
         test_metrics = evidence.get("test_metrics") or {}
+        test_error = evidence.get("test_error")
         reasons: list[str] = []
 
-        t_ic = train_metrics.get("ic")
-        s_ic = test_metrics.get("ic")
-        if t_ic is None or s_ic is None:
-            return StageResult(passed=False, fail_reasons=["blind_test_ic_missing"])
-        t, s = float(t_ic), float(s_ic)
-        if not np.isfinite(t) or not np.isfinite(s):
-            return StageResult(passed=False, fail_reasons=["blind_test_ic_missing"])
+        # 三态读值：`_finite_float` 先挡 bool/NaN/inf（纪律 345）；
+        # `day_count_of` 复用 §70.280 的唯一实现，只认 `n_days`、绝不跨量纲回落到
+        # `n_instruments`（纪律 377）。
+        t = _finite_float(train_metrics.get("ic"))
+        s = _finite_float(test_metrics.get("ic"))
+        n_days = day_count_of(test_metrics)
+        retention = val_retention_ratio(t, s)
+        extra: dict[str, Any] = {
+            "train_ic": t,
+            "test_ic": s,
+            "test_n_days": n_days,
+            "test_ic_retention": retention,
+            "min_ic_retention": float(self.b.min_ic_retention),
+            "min_test_abs_ic": float(self.b.min_test_abs_ic),
+        }
+
+        if test_error:
+            extra["test_error"] = str(test_error)
+            return StageResult(
+                passed=False, fail_reasons=["blind_test_eval_error"], extra=extra
+            )
+        if n_days == 0:
+            # 明确的空窗第三态：评估返回了 dict、IC 为 NaN、天数为 0。
+            extra["skipped"] = "test_window_empty"
+            return StageResult(
+                passed=False, fail_reasons=["blind_test_window_empty"], extra=extra
+            )
+        if t is None or s is None:
+            return StageResult(
+                passed=False, fail_reasons=["blind_test_ic_missing"], extra=extra
+            )
 
         # 方向一致性
         if self.b.require_sign_consistency:
@@ -506,16 +547,15 @@ class BlindTestStage:
         if abs(s) < float(self.b.min_test_abs_ic):
             reasons.append("blind_test_abs_ic")
 
-        # IC 保留比 = |test_ic|/|train_ic|
-        if abs(t) > 1e-12:
-            retention = abs(s) / abs(t)
-            if retention < self.b.min_ic_retention:
-                reasons.append("blind_test_ic_retention")
-        else:
-            # train IC 近零时无法算保留比，视为不通过
+        # IC 保留比 = |test_ic|/|train_ic| —— 与 val 段共用 `val_retention_ratio`
+        if retention is None:
+            # train IC 近零时无法算保留比，视为不通过（近零守卫两段同为 1e-12）
+            extra["test_ic_retention_unusable"] = "train_ic_near_zero"
             reasons.append("blind_test_train_ic_near_zero")
+        elif retention < self.b.min_ic_retention:
+            reasons.append("blind_test_ic_retention")
 
-        return StageResult(passed=len(reasons) == 0, fail_reasons=reasons)
+        return StageResult(passed=len(reasons) == 0, fail_reasons=reasons, extra=extra)
 
 
 class DeliveryChecker:
@@ -538,11 +578,18 @@ class DeliveryChecker:
         self,
         metrics_train: dict[str, Any],
         test_metrics: dict[str, Any],
+        *,
+        test_error: str | None = None,
     ) -> StageResult:
-        """盲测终审：test 段 IC 保留比 + 方向一致性。"""
+        """盲测终审：test 段 IC 保留比 + 方向一致性。
+
+        `test_error` 只在 test 段评估**没跑出结果**时传（缺陷 OQ，§70.281）：
+        它让「基础设施失败」与「因子在该窗没有 IC」落成两个不同理由。
+        """
         return self._blind_test.run({
             "train_metrics": metrics_train,
             "test_metrics": test_metrics,
+            "test_error": test_error,
         })
 
     def stage_one_stats(self, metrics_train: dict[str, Any], *, rebalance_freq: str = "daily") -> StageResult:
