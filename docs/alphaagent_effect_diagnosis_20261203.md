@@ -38246,3 +38246,149 @@ dict，等于让「今天没跑」和「今天跑得很好」在库里长得一�
 比不做更糟（它污染了「历史读数没变」这条可对账的前提）。**纪律 394**：`None` 在判定链里
 只能有一个含义——「没有可比对象」与「有对象但身份未测到」必须用两个字段表达，
 否则表尾的比例会拿结构性的首行去充数。
+
+## §70.287 监控面板只有两个真值：五种收尾全折成「空闲」，还顺手把「杀不掉」写成「已停止」（缺陷 OW，2026-12-13 已修）
+
+整夜挖掘监控的悬浮窗在盘上只有一个读者接口（`GET /overnight-monitor/status`），
+而它的状态词汇是两个：`running` 与 `idle`。**一轮监控怎么结束的，在这条链上没有任何位置记录过**：
+正常到点、异常退出、手动停止、进程消失、量不到进程——五段收尾全部落到同一个 `idle`，
+而 `idle` 同时还是「从未启动过」与「状态文件读不动」的返回值。
+
+### 一、量级
+
+**真语料的一手读数**（只读，`C:\Users\zhoubw\Desktop\quant\logs\overnight_monitor_state.json`）：
+
+| 项 | 读数 |
+|---|---|
+| 文件里的状态 | `running`，`pid=42424`，`started_at`=`updated_at`=`2026-09-23T22:43:19` |
+| 收尾键 | `finished_at` / `exit_code` / `stopped_at` **三个都不在**（不是为 null，是没有这两个键） |
+| 文件 mtime | `2026-09-23 22:43:19` —— 此后 **79.4 天**（`state_age_s = 6862987`）一次没写过 |
+| pid 42424 今天 | 不存在（`Get-Process` 空，`psutil.pid_exists` False） |
+| 配对日志尾部 | `overnight_monitor_20260923.log` 收在 `[09-24 07:15:34] 心跳: run=da40941627f7 status=running events=3062`，**没有退出行** |
+| 修前读出的状态 | `idle`（与「记过、确实空闲」逐字同形） |
+| 修后读出的状态 | `stale` + `state_note=process_gone_without_terminal_record` + `state_age_s=6862987` |
+
+**21 份 `overnight_monitor_2026*.log` 的结束方式直方图**（最大 72 KB）：deadline 10 / exit_other 5 /
+fast_fail 3 / **无退出行 3** —— 日志里明明白白写着 `已到 deadline(…)`、`停止请求: HTTP 200 {'ok': True}`、
+`已达 --max-runs=6`、`快速失败连续第 N 次`、`监控退出: 本次共启动 16 个 run […]`、`仍有 1 个 run 在跑`，
+**至少 5 种互不相同的收尾**；而状态文件那一侧只有 `idle` 一个词，其中 3 份连退出行都没有。
+
+**代码取证**（`git show HEAD:backend/overnight_monitor_service.py`）：
+
+- L44–51 `_read_state()`：文件不存在 `return {"status": "idle"}`，JSON 解析失败**也** `return {"status": "idle"}`
+  ⇒ 「没测到」被造成一条读数，且与「测到且为空闲」不可分辨（纪律 394 的反例）。
+- L96–102 内存分支之后的兜底：`if saved.get("status") in {"running","starting"} and _pid_alive(pid): return "running"`，
+  其余一律 `return "idle", None` ⇒ **持久化的 `completed` / `failed` / `stopped` 读回来也是 `idle`**。
+  这条路径不是边角：`start_monitor()` 默认 `restart_backend=True`，**拉起监控后立刻重启后端**，
+  `_current` 当场丢失，此后每一次轮询都走这条兜底 ⇒ 修前「查这一轮跑完了没有」在面板上**根本没有答案**。
+- L38 `snap = {"status": status, "updated_at": …, **extra}`：**整块覆盖写**，不合并。
+  配合 L200 / L216 的 `_write_state("idle")`（内存里没句柄 + 进程已死 → 判定「没什么在跑」），
+  一次空转的「停止监控」就把上一轮的 `exit_code` / `finished_at` 一起抹掉。
+- L213–215：`except Exception: _write_state("stopped", …)`，注释写着
+  「杀不掉也把状态标记为 stopped，避免前端误判」—— 把观测者的显示问题改写进了事实层。
+- L53–71 `_pid_alive()` 只看 pid 存在性 ⇒ pid 被其它进程复用即**永久 `running`**，永远不会收尾。
+- L105–113 `_tail_log()` 用 `read_text().splitlines()[-n:]` 全量读入，72 KB 级日志每次轮询（展开 3 秒一次）整份重读。
+
+**脚本漂移**（同一处的一手读数）：`MONITOR_SCRIPT` 指向 v1 `overnight_mining_monitor.py`
+（16362 B / 2026-09-29 22:51），而 `overnight_mining_monitor.v2.py` 早已存在（31486 B / 2026-10-20 11:57），
+v2 独有 6 个 argparse 开关（`--stall-warn-minutes` / `--stall-kill-minutes` / `--no-stall-probe` /
+`--backend-hidden` / `--backend-console` / `--no-preflight`）。服务传的参数两版都吃，所以不会报错，
+只是**面板启动的那一轮少了 stall 守护与无窗口启动**（`AGENTS.md` 里 2026-10-04 就定调后端一律无窗口）。
+
+### 二、处置
+
+**① 状态词汇升级为一等词表**（`backend/overnight_monitor_service.py`）：
+`running` / `starting` / `completed` / `failed` / `stopped` / `idle` / `stale` / `unknown`，
+常量 `RUNNING_TOKENS` / `TERMINAL_TOKENS` / `TERMINAL_KEYS` / `PID_START_TOLERANCE_S`。
+`_read_state()` 不再造 `idle`：缺文件返回 `{}`，读不动返回 `{"_error": "state_unreadable"}`，
+由 `_proc_status()` 分别折成 `idle + state_note=state_missing` 与 `unknown + state_note=state_unreadable`。
+
+**② 收尾记录持久化**：`_write_state()` 改成**合并写**；上一段是终态而本次不是时，
+旧记录整体挪到 `last_terminal` 并从顶层摘掉收尾键 —— 顶层的 `finished_at` 永远属于「当前这一段」。
+
+**③ 「在跑」必须自报依据**：`_pid_liveness(pid, recorded_start) -> (alive, basis, note)`，
+`basis ∈ {no_pid, psutil, psutil_create_time, pid_only}`；有 `psutil` 时比对 `create_time`
+（容差 1 秒），对不上判 `False` 并给出 `pid 已被其它进程复用`；量不到返回 `alive=None`（**不是 False**）。
+`_proc_status()` 的记法：内存句柄 `running`；文件宣称在跑 + pid 活 → `running`（basis 为 `pid_only` 时补
+`state_note=liveness_pid_only`）；**pid 死 → `stale` + `process_gone_without_terminal_record`**；
+量不到 → `unknown` + `liveness_unmeasurable`；状态文件没 `status` 键 → `unknown` + `state_without_status`；
+状态值不认识 → `unknown` + `unknown_token:<原值>`。返回值从 `tuple[str, dict|None]` 统一成
+**键形状恒定的 dict**（`pid`/`pid_alive`/`liveness_basis`/`liveness_note`/`started_at`/`finished_at`/
+`exit_code`/`stopped_at`/`updated_at`/`last_terminal`/`params`/`log_file`/`script`/`script_kind`/
+`state_age_s`/`state_note`），读侧不用猜键在不在。
+
+**④ 杀不掉就说杀不掉**：`stop_monitor()` 的 kill 失败分支不再写 `stopped`，改写
+`running + stop_failed_at + stop_error` 并返回 `{"ok": False, "status": "running", "note": "kill_failed"}`；
+进程本就不在而文件宣称在跑时返回 `note=process_not_found`，且**不清空上一段的 `last_terminal`**。
+
+**⑤ 脚本身份可见**：`_resolve_script() -> (path, "v2"|"legacy_v1"|None)`，按
+`MONITOR_SCRIPT_CANDIDATES` 顺序找；退回 v1 时 `start_monitor()` 的返回值与状态文件都带
+`script`/`script_kind`，并附 `warning="legacy_monitor_script"` + `warning_detail`。
+
+**⑥ 读数带新鲜度**（纪律 367）：状态侧 `state_age_s`，日志侧 `log_size` / `log_mtime` / `log_age_s`；
+`_tail_log()` 改成有界二进制尾部读（`block = min(size, max(4096, lines*200))`），不再整份读入。
+
+**⑦ 前端同轮跟上**（`static/src/components/alphaagent/OvernightMonitorWidget.vue`
++ `static/src/styles/alphaagent.css`）：`statusLabel` 补 `stale`（已失联）/`unknown`（状态未知）/
+`starting`；启动表单的显示条件从「`idle`/`stopped`/`failed` 三态」改成 **`!['running','starting']`**
+（修前 `stale`/`unknown`/`completed` 三态下按钮消失 = 面板变死路）；`data.raw` 存原始 payload，
+新增 `stateNoteText`（把 `state_note` 翻成人话，六种值各一句）、`logAgeText`、`lastTerminal` +
+`terminalText()`（形状/退出码/时间三件有什么说什么）、失联态下的「清理该记录」按钮、
+`legacy_monitor_script` 的可见提示。
+
+### 三、验证
+
+`tests/test_overnight_monitor_state.py`（**45 项**）——把上面每条都钉成可执行断言：
+
+- `_read_state`：缺失 `{}` / 坏 JSON 非 idle / 非 dict / 正常往返（4 项）。
+- `_write_state`：上一段终态挪进 `last_terminal` 且顶层收尾键被摘掉 / 终态自己不嵌套 /
+  `running→running` 保留 `params` 并刷新 `updated_at`（3 项）。
+- `_pid_liveness`：无 pid 不可测 / 创建时间不符判死且带「复用」/ 相符判活 / 进程不存在判死 /
+  无 psutil 退 `pid_only` 并声明「复用不可辨」（5 项）。
+- `_proc_status`：`state_missing` / `state_unreadable` / **宣称在跑而进程已死 → `stale`**（真语料形态）/
+  活 pid / `pid_only` 标注 / 量不到 → `unknown` / `completed|failed|stopped|idle` 四 token 读回不塌 /
+  终态 payload 可见 / `last_terminal` 可见 / 无 `status` 键 / 未知 token / 键形状恒定（12 项）。
+- 内存句柄路径：`running` 用 `process_handle`；**退出码 0 → `completed` 且第二次轮询仍 `completed`**
+  （修前这一步塌成 `idle`，是本缺陷的核心回归）；非零 → `failed`（3 项）。
+- `_tail_log`：只读尾部 / 缺文件 / `lines=0`（3 项）。
+- `_resolve_script`：优先 v2 / 退回 v1 标 `legacy_v1` / 都没有（3 项）；
+  `start_monitor`：缺脚本报 `script_not_found` / 退回 v1 时 `warning` 与状态文件都留痕（2 项）。
+- `stop_monitor`：空跑返回 `monitor_not_running` **且不抹掉上一段 `last_terminal`** / pid 已死报
+  `process_not_found` / **kill 抛错时 `ok=False` + 状态仍是 `running` + `stop_error` 落盘** /
+  活 pid 真停成 `stopped`（4 项）。
+- `get_status`：透出 `script_kind` / `log_tail` / `log_size` / `log_mtime` / `log_age_s`；
+  无日志文件时 `log_tail == []` 且不伪造 mtime（2 项）。
+
+关键回归（**修前必红、修后必绿**）是两条：`test_memory_exit_code_zero_is_completed_and_survives_next_poll`
+（收尾不许折成 `idle`）与 `test_stop_kill_failure_does_not_claim_stopped`（失败不许报成功）。
+同批跑 `tests/test_alphaagent_smoke.py` 共 **74 项**全绿；前端 script 块过 `node --check`。
+
+真语料复核（只读，不写共享状态文件）：修后 `_proc_status()` 对那份 79.4 天前的状态文件给出
+`status=stale` / `pid_alive=False` / `liveness_basis=psutil` / `state_note=process_gone_without_terminal_record` /
+`state_age_s=6862987`，`_resolve_script()` 返回 v2；修前同一次读取是 `("idle", None)`。
+
+### 四、顺带否证与未动
+
+- **否证**：「状态文件写成 `running` 是因为没跑完」不成立。那份记录 `updated_at == started_at`、
+  79.4 天零次写入、pid 已死、配对日志有 3062 条事件与 07:15 的最后心跳却**没有退出行**
+  ⇒ 是「进程走了、收尾没落盘」，不是「还在跑」。根因也在代码里：`restart_backend=True` 让
+  `_current` 在 spawn 之后立刻丢失，此后只有内存分支会写终态，**永远等不到那个写终态的调用**。
+- **未动 1（有意）**：`restart_backend` 的默认值不改。它是 `AGENTS.md` 2026-10-04 定调的一部分
+  （重启后端是标准流程），本轮只让「重启之后还能不能读到收尾」这件事**不再假**。
+- **未动 2**：`_active_runs()` 仍是每次轮询（展开 3 秒 / 收起 10 秒）扫一遍 `svc.list_runs(include_archived=True)`，
+  属热路径上的整表扫描，与本缺陷无关，留作后续轮次（`§70.285` 的模拟盘停摆排查会一起看）。
+- **未动 3**：存量那份 `overnight_monitor_state.json` **不回填**（`finished_at` 不可反推），
+  它今天以 `stale` 呈现，正是诚实的读法；「清理该记录」按钮走一次 `stop_monitor()` 即落 `idle`
+  并把该记录挪进 `last_terminal`。
+- **未动 4**：`state_note` 的词表是**读侧人话映射**，不新增第二个状态词；`unknown_token:<原值>` 里的
+  原值原样透出，避免「不认识」被翻译成「正常」。
+- **不重跑基线**：只动监控读侧，`§70.53` 四窗基线一行不用重跑。
+
+**纪律 395**：**终态必须是持久态**。「已经结束」只活在进程内存里，就等于任何一次重启/轮询都能把它
+读成「从未开始」；判据很简单——把内存清空后重读一次，那个收尾还在不在。
+**纪律 396**：**「在跑」的判据必须自报依据**。`alive` 这个布尔值本身不携带信息，携带信息的是
+`basis` 与它排除不了什么（`pid_only` 排不掉 pid 复用）；排除不掉的部分要写进读数，
+不要用 `True` 冒充结论，也不要用 `False` 冒充「没在跑」。
+**纪律 397**：**失败的操作不许向上报告成功**。「杀不掉也标成 stopped，避免前端误判」这句话的方向
+是反的——前端误判的根源是事实层缺词，不是事实层太诚实；缺词就补词（`stop_failed_at` / `stop_error`），
+不要改事实。

@@ -251,14 +251,49 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **327 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **328 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.2k 行，§1–§70.286）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.4k 行，§1–§70.287）。
   **读之前先看索引**，别从第一行读。
+- **整夜监控面板只有两个真值，五种收尾全折成「空闲」，还顺手把「杀不掉」写成「已停止」（§70.287，缺陷 OW，2026-12-13 已修）**：
+  `GET /overnight-monitor/status` 的状态词汇只有 `running`/`idle`：`_read_state()` 缺文件与坏 JSON
+  **都** `return {"status":"idle"}`；`_proc_status()` 内存分支之外一律 `return "idle", None`
+  ⇒ 持久化的 `completed`/`failed`/`stopped` 读回来也是 `idle`（而 `start_monitor()` 默认
+  `restart_backend=True` 会在 spawn 后重启后端、`_current` 当场丢失，此后每次轮询都走这条兜底
+  ⇒ 「这一轮跑完了没有」在面板上**没有答案**）；「在跑」的唯一证据是 pid 存在性（pid 复用即永久
+  `running`）；`_write_state()` 整块覆盖写 + `stop_monitor()` 的 `_write_state("idle")` 会抹掉上一段
+  `exit_code`/`finished_at`；kill 抛错时 `except` 里照样写 `stopped`（注释原文「杀不掉也把状态标记为
+  stopped，避免前端误判」）。**真语料一手读数**：`overnight_monitor_state.json` 写着 `running`、
+  `pid=42424`、`started_at==updated_at=2026-09-23T22:43:19`、**79.4 天零次写入**（`state_age_s=6862987`）、
+  收尾键三个都不在、pid 今天不存在、配对日志有 3062 条事件却**没有退出行** ⇒ 修前读 `idle`、修后读
+  `stale`+`process_gone_without_terminal_record`。**21 份 `overnight_monitor_2026*.log` 的结束方式**：
+  deadline 10 / exit_other 5 / fast_fail 3 / 无退出行 3（日志里写得出 `已到 deadline(…)`、
+  `停止请求: HTTP 200`、`已达 --max-runs=6`、`快速失败连续第 N 次`），状态文件那一侧只有一个 `idle`。
+  顺带：`MONITOR_SCRIPT` 指向 v1（16362 B / 09-29），而 v2 早就在（31486 B / 10-20，多 6 个
+  `--stall-*`/`--backend-hidden` 等开关）⇒ 面板启动的那一轮少了 stall 守护与无窗口启动。
+  **处置**：状态词表升为 `running/starting/completed/failed/stopped/idle/stale/unknown`（`RUNNING_TOKENS`/
+  `TERMINAL_TOKENS`/`TERMINAL_KEYS`）；`_read_state()` 缺文件 `{}`、读不动 `{"_error":…}`；
+  `_write_state()` 改合并写并把上一段终态挪进 `last_terminal`；`_pid_liveness()` 回 `(alive, basis, note)`
+  （`no_pid`/`psutil`/`psutil_create_time`/`pid_only`，创建时间对不上判死并注明「pid 已被其它进程复用」，
+  量不到是 `None` 不是 `False`）；`_proc_status()` 统一回**键形状恒定**的 dict（含 `state_age_s`/`state_note`），
+  死 pid → `stale`、量不到 → `unknown`、未知 token → `unknown_token:<原值>`；kill 失败改写
+  `running`+`stop_error` 并回 `ok=False`；`_resolve_script()` 优先 v2、退回 v1 带 `warning`；
+  `_tail_log()` 改有界二进制尾读；`get_status()` 补 `log_size`/`log_mtime`/`log_age_s`。
+  前端同轮跟上：`statusLabel` 补 `stale`/`unknown`/`starting`，启动表单条件改
+  **`!['running','starting']`**（修前 `stale`/`unknown`/`completed` 三态下按钮消失 = 面板变死路），
+  新增 `stateNoteText`/`logAgeText`/`lastTerminal`+`terminalText()`/失联态「清理该记录」/legacy 提示。
+  回归 `tests/test_overnight_monitor_state.py`（**45 项**，两条核心回归：退出码 0 的 `completed`
+  **第二次轮询仍 `completed`**、kill 失败**不许**报 `stopped`）+ `test_alphaagent_smoke` 共 **74 项**全绿。
+  **未动**：`restart_backend` 默认值（`AGENTS.md` 2026-10-04 定调）、`_active_runs()` 的 3 秒整表扫描、
+  存量状态文件不回填（`finished_at` 不可反推）；只动监控读侧 ⇒ §70.53 四窗基线不用重跑。
+  **纪律 395**：终态必须是持久态（把内存清空后重读一次，那个收尾还在不在）；
+  **纪律 396**：「在跑」的判据必须自报依据与它排除不了什么（`pid_only` 排不掉 pid 复用）；
+  **纪律 397**：失败的操作不许向上报告成功——「杀不掉也标成 stopped，避免前端误判」方向是反的，
+  根因是事实层缺词，缺词就补词（`stop_failed_at`/`stop_error`），不要改事实。
 - **代码身份采集了、印出来了，就是不进「能不能同表比」那套判据（§70.286，缺陷 OV，2026-12-13 已修）**：
   `_config_compare` 只逐轴比 `(research_spec_hash, research_mode)`，而代码身份在三条链路上早就在：
   `bench_meta.json` 的 `commit`/`dirty`、`ledger.csv` 两列、报告头的 `Commit:` 行。真实语料实测
