@@ -348,6 +348,12 @@ def rescue_unsubmitted_promising(
     2026-10-02 实测端到端验证需要"恰好有过线未提交因子"的 run（不确定），改为确定性单测。
 
     返回 ``{"attempted","stored","candidate","failed"}`` 计数。
+
+    ⚠ 缺陷 PF（§70.296）：``candidate`` 这个计数修前读的是回执上的 ``out["candidate"]``，
+    而 ``submit_factor`` 的回执**从来没有这个键**（它写的是 ``candidate_stored``，见
+    delivery/submit.py 的两条出口）⇒ 兜底补交**写进了候选池也一律记 0**，漏斗、日志、
+    outcome 三处都读不到（真语料 246 份 steps.log 里 69 条 ``auto_submit_rescue`` 全是
+    ``candidate=False``）。现在读真实键名（读键名要去问产出方，纪律 380）。
     """
     summary = {"attempted": 0, "stored": 0, "candidate": 0, "failed": 0}
     if not submit_service or not session_id or not rows or int(top or 0) <= 0:
@@ -375,7 +381,9 @@ def rescue_unsubmitted_promising(
                        level=logging.WARNING)
             continue
         stored = bool(out.get("stored"))
-        cand = bool(out.get("candidate"))
+        # 缺陷 PF（§70.296）：回执的键是 ``candidate_stored``（submit.py 两处出口都这么写），
+        # 不是 ``candidate``。读错键 ⇒ 候选池写入恒 0。
+        cand = bool(out.get("candidate_stored"))
         summary["stored"] += int(stored)
         summary["candidate"] += int(cand)
         if log_fn:
@@ -437,6 +445,16 @@ def submitted_expression_keys(submit_records: list[dict[str, Any]]) -> set[str]:
 # 差 21~36 倍）。两个数都合法，混读则全错（纪律 400：读数带出处）。
 UNSUBMITTED_PROMISING_CRITERION = "train_screen"
 
+# ── 候选漏斗每级转化率的**母体**（2026-12-13，缺陷 PF / §70.296）──────────────────
+# 漏斗三个计数器不是同一个量纲：``unique_train_evaluated``/``unique_val_evaluated`` 是
+# **去重表达式数**，``candidate_stored``/``production_stored`` 是**提交记录条数**
+# （同一个表达式可以提交多次）。修前 ``val_to_production_rate`` 直接拿后者除前者，
+# 两个不同母体除出来的比值可以 >1，读起来却与真转化率一模一样。
+# 现在每个率都必须把母体写在自己旁边的 ``*_basis`` 里（纪律 379：分子分母同源；
+# 纪律 400：读数带出处）。
+RATE_BASIS_RECORDS_PER_EXPR = "records_per_unique_val_expression"
+RATE_BASIS_RECORD_TO_RECORD = "records_per_stored_candidate_record"
+
 
 def _finite_number(value: Any) -> float | None:
     """``bool``/``None``/``NaN``/``inf``/不可解析一次归位成 ``None``（``0.0`` 如实返回）。"""
@@ -449,6 +467,25 @@ def _finite_number(value: Any) -> float | None:
     if not math.isfinite(num):
         return None
     return num
+
+
+def funnel_rate(numerator: Any, denominator: Any, *, digits: int = 4) -> float | None:
+    """漏斗级转化率：分母缺测/为 0 ⇒ ``None``（``0.0`` 会被读成「转化率为零」）。
+
+    分子分母母体不同是**允许**的（漏斗天然跨级），但调用方必须同时落一条
+    ``*_basis`` 说明各自数的是什么（缺陷 PF / §70.296，纪律 379/400）。
+    ``bool``/``NaN``/``inf``/不可解析一次归位成 ``None``，``0`` 如实返回。
+    """
+    try:
+        num = float(numerator)
+        den = float(denominator)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(numerator, bool) or isinstance(denominator, bool):
+        return None
+    if not (math.isfinite(num) and math.isfinite(den)) or den == 0.0:
+        return None
+    return round(num / den, digits)
 
 
 def unsubmitted_promising_payload(
@@ -2038,6 +2075,12 @@ async def run_factor_mining_agentscope(
     val_effective = val_attempts | auto_val_attempts
     candidate_stored = sum(1 for row in submit_records if row.get("candidate_stored"))
     production_stored = sum(1 for row in submit_records if row.get("stored"))
+    # 兜底补交自己的计数（缺陷 PF / §70.296）：None = 没走到补交（不是 0 条），
+    # 跑过就是实际条数。与上面两个「记录条数」分开落盘，「模型 0 条 / 兜底 3 条」
+    # 才读得出是谁写入的（纪律 400）。
+    _rescue_counts: dict[str, int | None] = {
+        "attempted": None, "production": None, "candidate": None, "failed": None,
+    }
     failure_counts: dict[str, int] = {}
     for row in tool_call_rows:
         if not row.get("ok"):
@@ -2131,10 +2174,16 @@ async def run_factor_mining_agentscope(
                 log_step,
             )
             # 让 run_end 的产出计数反映兜底结果（下面 outcome 判定会读这两个变量）
-            if _rescue_stat.get("stored"):
-                production_stored = True
-            elif _rescue_stat.get("candidate"):
-                candidate_stored = True
+            # 缺陷 PF（§70.296）：这两个变量是 `sum(...)` **计数**，修前在这里被直接赋成
+            # `True` ⇒ 漏斗字段类型随路径在 int/bool 之间翻转（`finalize_run` 的台账与
+            # `run_ablation_study` 的 ProdStored 列会印出 "True"），一次补交 3 条被压成 1，
+            # 且 `val_to_production_rate` 的分子变成 bool。改成**累加**。
+            _rescue_counts["attempted"] = int(_rescue_stat.get("attempted") or 0)
+            _rescue_counts["production"] = int(_rescue_stat.get("stored") or 0)
+            _rescue_counts["candidate"] = int(_rescue_stat.get("candidate") or 0)
+            _rescue_counts["failed"] = int(_rescue_stat.get("failed") or 0)
+            production_stored += _rescue_counts["production"]
+            candidate_stored += _rescue_counts["candidate"]
         except Exception as _rescue_fatal:  # noqa: BLE001
             # 护栏：兜底机制自身出任何问题都只记日志，**绝不能影响 run 收尾**
             log_step("auto_submit_rescue",
@@ -2198,7 +2247,18 @@ async def run_factor_mining_agentscope(
             "train_to_val_rate_incl_auto": (
                 round(len(val_effective) / len(train_attempts), 4) if train_attempts else None
             ),
-            "val_to_production_rate": round(production_stored / len(val_attempts), 4) if val_attempts else None,
+            "val_to_production_rate": funnel_rate(production_stored, len(val_attempts)),
+            # 缺陷 PF（§70.296）：漏斗缺了「val → 候选」这一段，而上一级的分子是
+            # **记录条数**、分母是**去重表达式数** —— 两个不同母体除出来的比值可以 >1，
+            # 读起来却是标准转化率（纪律 379）。三个率各自把母体写在旁边的 `*_basis` 里，
+            # 并补上真正同母体的最后一级 `candidate_to_production_rate`（记录/记录）。
+            "val_to_production_rate_basis": RATE_BASIS_RECORDS_PER_EXPR,
+            "val_to_candidate_rate": funnel_rate(candidate_stored, len(val_attempts)),
+            "val_to_candidate_rate_basis": RATE_BASIS_RECORDS_PER_EXPR,
+            "candidate_to_production_rate": funnel_rate(production_stored, candidate_stored),
+            "candidate_to_production_rate_basis": RATE_BASIS_RECORD_TO_RECORD,
+            # 兜底补交自己的计数（None = 没走到补交，不是 0 条）
+            "auto_rescue": _rescue_counts,
             # 判据与兄弟计数随读数落盘（缺陷 PD / §70.294，纪律 379/400）：
             # `unique_train_evaluated` 数的是「真的跑过引擎」的表达式；另有
             # `unique_train_blocked` 个表达式调用过但被拦住、根本没进引擎。

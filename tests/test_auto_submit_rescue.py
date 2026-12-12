@@ -25,8 +25,11 @@ class _FakeSubmit:
             raise RuntimeError("boom")
         self.calls.append({"session_id": session_id, "expr": multi_line_expr,
                            "name": factor_name, "comment": comment})
+        # 缺陷 PF（§70.296）：回执键名必须是 ``candidate_stored``（submit.py 两条出口的
+        # 真名）；旧夹具喂的是 ``candidate`` —— 一个**产出方从不写**的幽灵键，
+        # 于是它把这个 bug 钉成了「正确行为」。
         return {"stored": factor_name in self._stored,
-                "candidate": factor_name in self._cand,
+                "candidate_stored": factor_name in self._cand,
                 "skipped": "stage_one_failed:ic,icir"}
 
 
@@ -48,6 +51,20 @@ def test_reports_stored_and_candidate_counts():
     svc = _FakeSubmit(stored_names=("a__autorescue",), candidate_names=("b__autorescue",))
     stat = rescue_unsubmitted_promising(svc, "sid", [_row("a", 0.5), _row("b", 0.4)], 3)
     assert stat == {"attempted": 2, "stored": 1, "candidate": 1, "failed": 0}
+
+
+def test_ghost_candidate_key_is_not_counted():
+    """缺陷 PF（§70.296）：只带旧幽灵键 ``candidate`` 的回执**不许**再被记成候选。
+
+    这条钉的是「读键名要去问产出方」：``submit.py`` 从不写 ``candidate``，修前靠它计数
+    ⇒ 兜底补交写进候选池也恒 0（真语料 69/69 条 ``candidate=False``）。
+    """
+    class _Ghost:
+        def submit(self, session_id, *, multi_line_expr, factor_name, comment):
+            return {"stored": False, "candidate": True}
+
+    stat = rescue_unsubmitted_promising(_Ghost(), "sid", [_row("a", 0.9)], 1)
+    assert stat["candidate"] == 0 and stat["attempted"] == 1
 
 
 def test_single_failure_does_not_stop_others():
