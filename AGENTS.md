@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **321 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **322 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.5k 行，§1–§70.280）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（37.6k 行，§1–§70.281）。
   **读之前先看索引**，别从第一行读。
 - **交付门的「val 保留比」读错了量纲：空窗第三态写了却从不可达（§70.280，缺陷 OP，2026-12-12 已修）**：
   `StageOneValRetention.run` 开头 `val_metrics.get("n_days") or val_metrics.get("n_instruments")` 用 `or`
@@ -295,6 +295,40 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
   `_probe_op_ev2.py`。**纪律 377**：读值链不许用 `or` 做回落（`0`/`""` 是合法读数却被当缺失，且
   fallback 常是另一个量纲/另一个键）；**纪律 378**：注释里写的第三态必须有一条测试让它可达——判据
   不是「代码里有 `if n == 0`」，而是「喂进空窗输入能拿到那个 `StageResult`」。
+- **盲测终审那条 IC 没有分母，661 条裁决只留分子；覆盖率那一格读了一个从不存在的键（§70.281，缺陷 OQ，2026-12-12 已修）**：
+  盲测段（`test_start ~ resolved_test_end()`，约 20 个月）是**唯一诚实样本外**，它的 IC 是「去重叠后
+  有效天数」上的截面均值（`cs_ic_summary` 的 `n_days`，`ic.py:284` 原样转发、`compute_ingest_metrics`
+  也不裁），而 `submit.py` 的 `test_report` 白名单只抄 `range/ic/icir/rank_ic/coverage` **五个键**
+  ⇒ 分母一路被切断：`BlindTestStage.run` 返回的 `StageResult` **连 `extra` 都没有**。
+  语料实测（284 个 run 目录）**662 行日志、去重 661 条** `submit.blind_test` 裁决全部有有限
+  `test_ic` 与 `retention`、**没有一条带天数**：`retention` min 0.0108 / p25 0.6775 / p50 0.7943 /
+  max **8.4470**；`|test_ic|` p25 0.0041 / p50 **0.0140** 而绝对下限是 **0.015**
+  ⇒ **366/661 = 55.4% 的裁决就压在这条线上**，判读它唯一需要的
+  样本量三处都没有；**失败 285 条**（`[sign_flip,abs_ic]` 221 / `[abs_ic,retention]` 36 /
+  `[abs_ic]` 19 / `[retention]` 7 / 三者 2）全是零标定；registry **152/152** 只有
+  `test_ic_retention`（p50 0.6805、`<0.50` 16 条、`>1` 7 条），`test_n_days` 类四个候选键
+  **全库 0 命中**。第二病：`test_report["coverage"] = test_metrics.get("factor_coverage")` ——
+  `factor_coverage` 是**评估引擎 summary** 的名字，入库链路产出的键叫 `coverage`
+  （152/152 条 `metrics.factor_coverage` 为 `null` 而 `metrics.coverage` 有值 0.9990）⇒ 661 条
+  payload 那一格恒 `null`；同族第三处 `submit.stage_one_stats` 日志行同错。第三病：空窗
+  （`n_days==0`，因子值全 NaN ⇒ `ic: NaN` / `n_days: 0` **不抛异常**）与评估崩溃（`test_metrics={}`）
+  共用 `blind_test_ic_missing`，「基础设施坏了」被写成「因子没有 IC」。**处置**：`BlindTestStage`
+  复用 `_finite_float`/`day_count_of`/`val_retention_ratio`（近零守卫仍 `1e-12`，与修前**逐位等价**），
+  `extra` 六键在两态都下发，新理由 `blind_test_eval_error` / `blind_test_window_empty`
+  （**裁决仍是拒绝 ⇒ 通过率零变化**，27 格 × 4 套门槛等价性钉住），`DeliveryChecker.blind_test`
+  加 keyword-only `test_error=None`（`rescreen_candidate_pool.py` 零改动）；`submit.py` 四处：
+  `coverage` 键改正两处、`test_report["n_days"]`、日志 `test_n_days=`、`reported["test_n_days"]`，
+  **`delivery_check["blind_test"]` 形状一字未动**。回归 `tests/test_delivery_blind_test_days.py`
+  （**53 项**：三理由 / 三态 / 27 格等价 / 两条源码结构锁 / 真语料取证），相关组 **12 文件 167 项** +
+  提交交付组 **11 文件 219 项**全绿；复现 `testtmp/_probe_oq_blind.py`（日志行统计）、
+  `_probe_oq_dedup.py`（去重与理由直方图）、`_probe_oq_final.py`（分位与 registry 对账）。
+  **纪律 379**：分母必须与分子产在同一处、落进同一条记录（比值算对了但分母没出门，读起来与
+  有分母的读数完全一样）；**纪律 380**：读键名必须去问产出方（同一个覆盖率在评估引擎叫
+  `factor_coverage`、在入库链路叫 `coverage`，混用一次的效果是 8 个月日志那一列全 `null`，
+  而且 `.get(k)` 本身静默）。**未动**：`StageTwoStats` 的 `max_abs_corr` 缺键当 0、
+  `StageOneStats` 的 `or` 双键回落（同量纲同结论）、`factor_reviewer.py` 的第三份 `1e-9` 守卫、
+  存量 661 条裁决（662 行日志）与 152 条 registry 不回填（`n_days` 不可反推）、盲测段没重跑任何因子
+  ⇒ §70.53 四窗基线不用重跑。
 - **IC 的尺子换了两轮，读侧一格都没搬：页面唯一能读的显著性还是作废的 iid 版（§70.278，缺陷 ON，2026-12-12 已修）**：
   §70.244（NH）已把「IC 是否离开 0」从 `ic_ir·√n` 换成重叠感知的 HAC `z`，`_blended_oos_ic` 也把
   `z`/`z_iid`/`z_method`/`z_lags`/`n_eff_overlap`/`variance_inflation` 一起落了盘，**但三个消费点一个键都没搬**：

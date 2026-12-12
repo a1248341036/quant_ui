@@ -37454,3 +37454,115 @@ docstring 与 class 注释都写着「val 窗口无数据时跳过本阶段」�
 **纪律 378**：**注释里写的第三态，必须有一条测试让它可达**。判据不是「代码里写了
 `if n == 0`」，而是「喂进一个空窗输入，能拿到那个 `StageResult`」——修前这一步的 docstring
 写着跳过，100 次运行 0 次触发，说明它从来没被走到过。
+
+## §70.281 盲测终审那条 IC 没有分母，661 条裁决只留分子；覆盖率那一格读了一个从不存在的键（缺陷 OQ，2026-12-12 已修）
+
+盲测段（`test_start ~ resolved_test_end()`，约 20 个月）是全链路**唯一诚实样本外**，
+它的 IC 由 `compute_ingest_metrics` → `cs_ic_summary` 算出，而那条 IC 是「**去重叠后有效天数**
+上的截面均值」——分子是 IC，分母是 `n_days`。修前分子进了日志、payload、registry 三处，
+**分母一处在**：`test_metrics["n_days"]` 在 `submit.py` 的 `test_report` 白名单里被丢掉，
+`BlindTestStage.run` 返回的 `StageResult` **连 `extra` 都没有**。同一块里还有第二个错：
+覆盖率读的是 `test_metrics.get("factor_coverage")`，而入库链路产出的键叫 `coverage`。
+
+### 一、量级
+
+- **分母本来就存在，只是被白名单切断**：`metrics/ic.py` 的 `cs_ic_summary` 返回
+  `{"ic","icir","rank_ic","n_days","icir_overlap","ic_t_nw","ic_n_eff","icir_caliber"}`，
+  `evaluate_cs_on_panel` 在 `:284` 原样转发 `"n_days"`，`compute_ingest_metrics` 也不裁剪
+  ⇒ `submit.py` 那一侧 `test_metrics["n_days"]` 一直在手上，`test_report` 只抄了
+  `range/ic/icir/rank_ic/coverage` 五个键。
+- **662 条盲测日志行、去重 661 条裁决（284 个 run 目录的 `submit.blind_test`）全部有有限
+  `test_ic` 与 `retention`，没有一条带天数**（`steps.log` 662 行 + `console.log` 620 行 +
+  `stdout_stderr.log` 1 行，按「run + 因子 + 读数 + 理由」去重后 661 条）：`retention` min
+  **0.0108** / p25 0.6775 / p50 **0.7943** / max **8.4470**（8.45 倍，见四）；`|test_ic|` min
+  0.0001 / p25 0.0041 / p50 **0.0140** / max 0.0519 —— 而绝对下限是 **0.015**，
+  **366/661 = 55.4% 的裁决就压在这条线上**：
+  「这条 IC 是几天算出来的」正是判读它唯一需要的信息，修前三处都没有。
+- **失败裁决 285 条，一条标定读数都不带**：直方图 `[sign_flip,abs_ic]` 221、
+  `[abs_ic,ic_retention]` 36、`[abs_ic]` 19、`[ic_retention]` 7、三者齐 2；
+  `ic_missing` / `train_ic_near_zero` / `skipped` **各 0 条**（两条理由至今潜伏但可达）。
+- **registry 152 条同样只有分子**：`test_ic_retention` 覆盖 152/152（min 0.2584 / p50 **0.6805** /
+  max 1.2848，`<0.50` 的 16 条、`>1` 的 7 条），而 `test_n_days` / `n_test_days` /
+  `test_n_instruments` / `test_window_days` **四个键全库 0 命中**。`test_sign_consistent`
+  True 152/152 是**定义性**的（翻面的当场被拒），不是读数富余。
+- **覆盖率那一格是死读**：`test_report["coverage"] = test_metrics.get("factor_coverage")`。
+  `factor_coverage` 是**评估引擎 summary** 的键名，入库链路里从未存在过。本语料取证：
+  152/152 条 registry 的 `metrics.factor_coverage` 为 `null`，而 `metrics.coverage` 有值
+  （首条 **0.9990291**）⇒ 661 条盲测 payload 的 `test_holdout.coverage` 全是 `null`，
+  读起来像「覆盖率没测」，实际是**读错了键**。同族第三处在 `submit.stage_one_stats` 日志行
+  （`submit.py:942`）：每个 run 的覆盖率一律 `null`，8 个月的日志里没有一条跑过这个数。
+- **两个失败理由被合并了**：空窗（`n_days == 0`，面板切片非空但因子值全 NaN ⇒ `daily_ic`
+  全 NaN ⇒ `cs_ic_summary` 在 `:187-197` 早退返回 `ic: NaN` / `n_days: 0` **不抛异常**）
+  与评估崩溃（`except Exception` ⇒ `test_metrics = {}`）修前都落 `blind_test_ic_missing`
+  —— 「基础设施坏了」被写成「因子没有 IC」，理由指向的对象是错的。**语料两条都是 0 次**，
+  记**潜伏但可达**（纪律 378：本轮用单测把两条都踩出来）。
+
+### 二、处置
+
+- `BlindTestStage.run` 改为复用 §70.280 的三件套：`_finite_float`（`bool`/`NaN`/`inf` 都不是读数）、
+  `day_count_of`（只认 `n_days`，绝不跨到 `n_instruments`）、`val_retention_ratio`
+  （`|test|/|train|`，近零分母 ⇒ `None`，不返回 0 也不返回天文数字）；近零守卫仍是 `1e-12`，
+  与修前 `abs(t) > 1e-12` **逐位等价**。
+- `extra` 六键恒定下发（纪律 347）：`train_ic` / `test_ic` / `test_n_days` / `test_ic_retention` /
+  `min_ic_retention` / `min_test_abs_ic`，失败路径同样带（修前 285 条失败裁决是零）；近零分母另落
+  `test_ic_retention_unusable = "train_ic_near_zero"`，空窗另落 `skipped = "test_window_empty"`。
+- 三个理由互不代用：`blind_test_eval_error`（`test_error` 传入）→ `blind_test_window_empty`
+  （`n_days == 0`）→ `blind_test_ic_missing`（键缺失 / 非有限 / `bool`）。**裁决结果全是拒绝**，
+  通过率**零变化**（27 格 + 4 套门槛配置的等价性对照逐位钉住）。
+- `DeliveryChecker.blind_test(..., *, test_error=None)`：keyword-only 可选参数 ⇒ `rescreen_candidate_pool.py`
+  等既有调用点零改动（它构造的 `test` 只有一个 `ic` 键 ⇒ `day_count_of` 返 `None`
+  ⇒ 走不到空窗分支，行为不变）。
+- `submit.py` 四处：①`test_report["coverage"]` 改读 `coverage`（另一处 `stage_one_stats`
+  日志行同改）；②`test_report["n_days"] = day_count_of(test_metrics)`（`None` 不落键，
+  `0` 如实落）；③`submit.blind_test` 日志行加 `test_n_days=`；④`reported["test_n_days"]`
+  跟随成功路径进 registry（**只新增一个键**，`delivery_check["blind_test"]` 的
+  `{passed, fail_reasons}` 形状一个字未动 —— `tests/test_dispatch_blind_isolation.py` 断言的
+  是 `_dispatch.py` 自己的 dict，两侧都不受影响）。
+
+### 三、验证
+
+- 新增 `tests/test_delivery_blind_test_days.py`（**53 项**）：`extra` 三键在两态都在、`n_days`
+  缺键 ⇒ `None` 而 `0` ⇒ `0`、空窗/评估失败/缺 IC 三个理由逐条命中且有优先级、`bool` 与
+  `±inf`/`NaN` 一律不是读数、`{"n_instruments": 5388}` 不构成天数、近零分母落 unusable、
+  **27 格 + 4 套门槛（默认 / 5d / 20d override / 关方向一致性）与修前裁决逐位一致**、
+  两条源码结构锁（`BlindTestStage.run` 必须用三个助手且不许回头裸 `float(t_ic)`；
+  `submit.py` 里 `get("factor_coverage")` 必须为 0 处）、一条真语料取证
+  （152 条 `metrics.factor_coverage` 全 `null` 而 `coverage` 有值）。
+- 相关回归组 **12 文件 167 项**（`blind_test` / `blind_ledger` / `blind_segment_isolation` /
+  `dispatch_blind_isolation` / `ml_blind_test_isolation` / `delivery_checker` /
+  `delivery_val_retention_days` / 本轮新文件 等）+ 提交/交付组 **11 文件 219 项**
+  （`submit_payload` / `submit_verdict` / `submit_metrics_cache` / `submit_materialize` /
+  `resubmit_dedup_verdict` / `auto_submit_rescue` / `unsubmitted_promising_audit` /
+  `delivery_depth_gate` / …）全绿。
+- 复现：`testtmp/_probe_oq_blind.py`（逐日志文件统计裁决行数）、`_probe_oq_dedup.py`
+  （跨三个日志文件去重 + 失败理由直方图）、`_probe_oq_final.py`（numpy 精确分位 +
+  registry `test_ic_retention` 对账 + 键名清点）。三者都只读 `logs/factor_mining/ui/**`
+  与 `artifacts/alphaagent/factorzoo/candidate_main/mining_candidate_registry.json`，
+  **不加载面板**。
+
+### 四、顺带否证与未动
+
+- **否证「`retention` 最大 8.4470 是又一个 bug」**：分子/分母都有守卫（`|train_ic| > 1e-12`），
+  比值超过 1 是「样本外的 |IC| 比训练段大」的合法读数，8.45 倍出现在 `train_ic` 很小而
+  `|test_ic|` 仍过 0.015 的组合上；修前它也**不改变裁决**（`retention` 只与下限比）。
+  真正的病是**这条比值没有分母可查**，不是它的数值。
+- **否证「覆盖率错键影响了通过率」**：门槛 `StageOneStats` 读的是 `coverage`
+  （`:107`，另有 `factor_coverage` 兜底 —— 两个名字同一量纲同一结论，`0.0 or …` 那半的
+  两种落法都判 `coverage` 不达标，故不动它），所以 661 条裁决的结论一直是对的，
+  错的是**可观测性**：日志与 payload 上那一格永远是 `null`。
+- **未动**：`StageTwoStats` 的 `similarity.get("max_abs_corr", 0.0)`（纪律 342 残留）、
+  `agent/factor_reviewer.py` 的第三份 `1e-9` 近零守卫、`StageOneStats` 的 `or` 双键回落、
+  存量 661 条裁决（662 行日志）与 152 条 registry **不回填**（`n_days` 不可反推，只能重跑）、
+  盲测段本身**没有重跑任何因子**。
+- **诚实边界**：本轮只读 `logs/factor_mining/ui/**` 的 `submit.blind_test` 事件与
+  `candidate_main/mining_candidate_registry.json`，**没有加载面板**；只动判定读数与日志
+  ⇒ §70.53 四窗基线不用重跑。
+
+### 五、纪律
+
+**纪律 379**：**分母必须与分子产在同一处、落进同一条记录**。§70.277/§70.280 管的是
+「比值算错」，这一条管的是「比值算对了但分母没出门」：一个 `p50 = 0.0140` 压着阈值线
+且没有样本量的 IC，读起来与一个连着 400 天截面样本的 IC 完全一样。
+**纪律 380**：**读键名必须去问产出方，不能凭印象**。同一个「覆盖率」在评估引擎里叫
+`factor_coverage`、在入库链路里叫 `coverage`，混用一次的效果是**8 个月的日志里那一列全是
+`null`**，而且不会抛出任何异常 —— 缺键的读法（`.get(k)`）本身就是静默的。
