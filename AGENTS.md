@@ -251,14 +251,36 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **332 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **333 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.8k 行，§1–§70.291）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.9k 行，§1–§70.292）。
   **读之前先看索引**，别从第一行读。
+- **`summary.total_tokens` 是拿圆整值反推的：99.5% 的 run 与真值不等，还有一个 run 自相矛盾（§70.292，缺陷 PB，2026-12-13 已修）**：
+  修前 `total_tokens = int((input_k_tokens + output_k_tokens) * 1000)`，而那两个 `*_k_tokens` 本身就是
+  `round(tokens/1000, 1)` 的**展示值** ⇒ 拿一个量自己已被圆整过的发布形态反推它自己（真语料 187 个带
+  `usage_total` 的 run 里 **186 个 99.5%** 落盘值与真值不等，|差| p50 **32** / max **97**，最坏
+  `25d834932599` 印 3,162,100 而真值 3,162,003）。第二病更贵：缺 `usage_total` 时三个 token 字段与
+  `llm_calls` 一起写 `0` ⇒ 58 个无 `usage_total` 的 run 里 57 个是**真没调用**（写 0 正确），但
+  `13790110a0db` 有 `agent_thinking` + `assistant_message` 却印「0 次调用、0 token」——同一份文件
+  自相矛盾。**处置**：唯一实现 `alphaagent/factor/mining/usage.py::run_token_totals(totals, events)` +
+  `has_llm_activity()`（`LLM_ACTIVITY_EVENTS` 只认模型侧产物，`user_message`/`tool_results` 不算），
+  三态各带具名出处 `source` = `usage_total` / `no_llm_calls`（真零）/ `usage_missing`（有活动没记录 ⇒
+  四值全 `None`），键在场但读不动（`"nan"`/`inf`/负数/`bool`）走第三态；`compute_run_metrics` 落
+  `input_tokens`/`output_tokens`/`total_tokens`/`tokens_source`，`input_k_tokens`/`output_k_tokens`/
+  `llm_gen_minutes_est` 改从原始计数派生（缺测 `None`）；summary 段 `total_tokens` 直接取
+  `m["total_tokens"]`、`output_k_tokens` 的 `or 0.0` 改三态、加 `tokens_measured`；跨 run 汇总新增
+  `run_metrics.token_totals(rows)`（`wall_totals` 的兄弟，只累加有读数的行 + 报
+  `n_token_measured`/`n_token_unmeasured`），`backend/routers/alphaagent.py` 与
+  `scripts/alphaagent_metrics.py` 两处手搓 `sum(m["input_k_tokens"] …)` 收口到它。**诚实边界**：跨 174 个
+  带 `run_summary.json` 的 run 真值 665,393,051 vs 旧反推 665,392,779（差 **−272**，相对 −4.1e-7）——
+  汇总上误差双向抵消，这条缺陷的牙在**逐 run 读数与第三态**，不在总量。回归
+  `tests/test_usage_token_totals.py`（**27 项**：真值表 / 端到端三态 / 跨 run 汇总 / 三条源码结构锁 /
+  真语料三态不变式），相关组 pytest 全绿。**纪律 408**：一个量不许由**它自己已被圆整过的发布形态**
+  反推——源记录里还有未圆整的值就必须读它，出处（`tokens_source`）要写进同一条记录。
 - **summary.total_turns 一直是「模型调用次数」：字段名写着轮、值差 6.4 倍（§70.291，缺陷 PA，2026-12-13 已修）**：
   `generate_scorecard` 的 summary 段是 `s.get("turns_completed") or m.get("llm_calls") or 0` —— 三层错叠：
   ①`turns_completed` **没有任何写入点**（174 份 `run_summary.json` 键名普查里出现 **0 次**，全仓 grep 只命中

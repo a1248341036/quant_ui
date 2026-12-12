@@ -38818,3 +38818,94 @@ v2 独有 6 个 argparse 开关（`--stall-warn-minutes` / `--stall-kill-minutes
   两者是同一个量——判据不是「看起来差不多」，而是「在语料上两者相等的比例」。这里 3/245。
 - **407**：读侧的回落分支如果**100% 被走到**，那个键就是幽灵，缺陷不在回落、在「没人写它」。
   发现方式只有一种：把语料的**键名普查**跑一遍（174 份里 0 次出现），而不是读代码猜。
+
+---
+
+## §70.292 `summary.total_tokens` 是拿圆整值反推的：99.5% 的 run 与真值不等，还有一个 run 自相矛盾（缺陷 PB，2026-12-13 已修）
+
+**症状**：`scorecard.json` 的 `summary.total_tokens` 精确到个位，看着像测出来的原始计数；
+实际是 `int((input_k_tokens + output_k_tokens) * 1000)`——而那两个 `*_k_tokens` 本身就是
+`round(tokens / 1000, 1)` 的**展示值**。同一个量被自己的发布形态反推了一遍：先丢精度，
+再把丢掉的部分用 `*1000` 补成 0（纪律 **408**）。第二病叠在上面：缺 `usage_total` 时三个
+token 字段与 `llm_calls` 一起写 `0`，「没测到」被印成「零消耗」。
+
+### 一、真语料一手读数（只读 `logs/factor_mining/ui`，245 个有轨迹的 run / 284 个 run 目录）
+
+- 带 `usage_total` 的 **187** 个 run：`published total_tokens != true input+output` 的有
+  **186 个（99.5%）**；绝对差 p50 **32** / p90 **67** / max **97** tokens，相对差 p50
+  **0.0010%** / max **0.1557%**。最坏 `25d834932599`：落盘 **3,162,100**，真值 **3,162,003**
+  （`input 2,611,253 + output 550,750`，差 **+97**）。
+- **0** 个 run 出现「`tokens > 0` 但 `k_tokens == 0.0`」⇒ 圆整只掉小数，没掉整千位；
+  这也说明这个缺陷**不是**量级错，是**精度假装**。
+- 不带 `usage_total` 的 **58** 个 run：事件普查（`metrics_snapshot` 74508 / `tool_call_start`
+  59432 / `assistant_tool_call` 59239 / `tool_results` 59160 / `agent_thinking` 24824 /
+  `usage_total` 13971 / `usage` 13621 / `assistant_message` 10514）显示其中 **57 个一条模型侧
+  事件都没有**（`0234c633277d` 13 条事件、`02eab0703037` 9 条）⇒ 那 57 个写 `0` 是**测到的零**；
+  但 `13790110a0db` 有 `agent_thinking` + `assistant_message`（2 条模型侧事件 / 共 15 条）却仍然
+  印「**0 次调用、0 token**」——同一份文件里「调过模型」与「没调过模型」同时成立。
+- **0** 个 run 出现「有 `usage_total` 但整份轨迹没有模型侧事件」⇒ 活动面判据不会反向误伤。
+
+### 二、根因：三件事各自独立，叠在一起就不可分辨
+
+1. **反推**：`total_tokens = int((input_k_tokens + output_k_tokens) * 1000)`。原始整数一直在
+   `usage_total` 事件的 `input_tokens` / `output_tokens` 里（实测 187/187 三个键齐全），
+   只是读的时候绕过了它。这是本轮唯一一条**「量本身没错、发布形态错」**的缺陷。
+2. **缺测写零**：`tot = ... or {}` + `(tot.get(x) or 0)` 两层兜底让「没有这个事件」与
+   「事件里 token 是 0」走同一条路。
+3. **跨 run 汇总手搓**：`backend/routers/alphaagent.py` 与 `scripts/alphaagent_metrics.py`
+   各有一份 `round(sum(m["input_k_tokens"] for m in rows), 1)`。此前的值恰好是数字，
+   所以没人发现它一旦引入 `None` 就会 `TypeError`、写成 `or 0` 又会把缺测算成零消耗
+   （与缺陷 NF/§70.242 的 `wall_totals` 同族）。
+
+### 三、处置
+
+- **唯一实现**（`alphaagent/factor/mining/usage.py`，与缺陷 OY 的 `cache_hit_rate` 同一模块）
+  - `LLM_ACTIVITY_EVENTS = ("assistant_message", "assistant_tool_call", "agent_thinking", "usage")`
+    + `has_llm_activity(events)`：**只认模型侧产物**，`user_message` / `tool_results` 不算
+    （有人或工具动了不等于模型产出了）；
+  - `run_token_totals(totals, events) -> {input_tokens, output_tokens, total_tokens, calls, source}`：
+    三态互斥，`source` 就是出处——`usage_total`（原始整数）/ `no_llm_calls`（真零）/
+    `usage_missing`（有活动、没记录 ⇒ 四个值全 `None`）。`total_tokens` 只在 input 与 output
+    **都测到**时给和，否则 `None`（半个和比没有更坏）。键在场但读不动（`"nan"` / `inf` /
+    负数 / `bool`）走第三态，不许因为解析失败退化成「真没调用」。
+- **写侧**（`run_metrics.compute_run_metrics`）：新增 `input_tokens` / `output_tokens` /
+  `total_tokens` / `tokens_source` 四个字段（原始计数 + 出处同记录，纪律 400）；`input_k_tokens` /
+  `output_k_tokens` / `llm_gen_minutes_est` 改成**从原始计数派生**，缺测是 `None`；
+  `output_tokens_per_delivered_k` 加 `is_measured` 守卫。
+- **`generate_scorecard` 的 summary**：`total_tokens` 直接取 `m.get("total_tokens")`，
+  并同时落 `input_tokens` / `output_tokens` / `tokens_source` / `tokens_measured`；
+  `output_k_tokens` 的 `or 0.0` 改成三态（`token_factor_yield` 的母体随之变成「缺测 ⇒ `None`」）。
+- **跨 run 汇总**：`run_metrics.token_totals(rows)`（`wall_totals` 的兄弟）——只累加**有读数**的
+  行，`None` 不当 0、也不让 `sum()` 抛；返回 `total_input_tokens` / `total_output_tokens` /
+  `total_tokens` / 千 token 展示值 / `n_token_measured` / `n_token_unmeasured`（母体随读音走）。
+  `backend/routers/alphaagent.py` 与 `scripts/alphaagent_metrics.py` 两处手搓 `sum()` 收口到它。
+
+### 四、读数变化与一条诚实的边界
+
+- 单 run：`25d834932599` 由 **3,162,100 → 3,162,003**；`input_k_tokens` 2611.3 / `output_k_tokens`
+  550.8 不变（千 token 展示值本来就是这么圆的，只是不再拿它反推总量）。
+- 缺测 run：`13790110a0db` 由 `0 / 0 / 0 / llm_calls 0` 变成
+  `None / None / None / llm_calls None` + `tokens_source="usage_missing"`；那 57 个真没调模型的
+  run 仍是 `0 / 0 / 0` + `no_llm_calls`（**没有**把真零改成缺测）。
+- 汇总：174 个带 `run_summary.json` 的 run（138 个有 `usage_total`）实测
+  真值 `input 622,427,363 / output 42,965,688 / total 665,393,051`；
+  旧反推法给出 **665,392,779（差 −272）**。
+  **说清楚**：跨 run 汇总上这个误差**几乎抵消**（相对 −4.1e-7），因为圆整误差双向随机。
+  所以这条缺陷的牙**不在总量上，在逐 run 读数与第三态上**——一个精确到个位、实际是估算值的
+  数字，配一个把「没测到」印成 0 的兜底，读表的人没有任何线索去怀疑它。不夸大它的量级。
+
+### 五、回归与纪律
+
+- `tests/test_usage_token_totals.py`（**27 项**）：`run_token_totals` 真值表（含 float 计数、
+  半测、真零、四类模型侧事件、`user_message` 不算活动、6 种不可解析值、非 dict 容错）、
+  scorecard 端到端三态、`token_totals` 跨 run（跳过 `None` / 全缺 ⇒ `None` / 只有千 token 的旧形状
+  **不许** `k * 1000` 反推）、三条源码结构锁（旧反推、两处手搓 `sum()`、
+  `compute_run_metrics` 里绕过唯一实现的 `.get("input_tokens")`）、真语料三态不变式
+  （`usage_total` > 100 个、`usage_missing` ≥ 1 个）。
+- 相关组（metric/bench/submit/delivery/scorecard/ablation/usage/turn/token 等）pytest 全绿，
+  退出码 0。
+- **本轮没有**对共享语料跑回填（会写别人工作区的 `logs/`）；读侧修对后，历史真值随时可由
+  `compute_run_metrics` 重算。
+- **408**：一个量不许由**它自己已经被圆整过的发布形态**反推。判断只需一句：源记录里还有没有
+  未圆整的值——有就必须读它；没有就不许假装有个位数精度。反推的结果还要把**出处**写进同一条
+  记录（`tokens_source`），否则下一个人无法分辨「测出来的」和「算出来的」。
