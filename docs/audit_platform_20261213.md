@@ -189,6 +189,30 @@ water-filling 投影 4 格 / `weights_from_returns` 三种方法 / 空表与未�
 or parity or optimize or weight"` **459 项全绿**；`selftest.py` 的四处调用在新实现下逐个复算通过
 （`-W error` 无告警）。
 
+### 1.13 `perf(engine)`: 阶段 1 八列一次 `unstack`（原 §4 第 6 项）
+
+`core/engine/prepare.py::_prepare_backtest` 原来对 `close/open/turnover/am20/turn20/high/low/volume`
+各做一次 `Series.unstack()`，每次都要重新因式分解同一套 `(date, code)` 索引。改成一次
+`sub[cols].unstack()` + 逐列 `droplevel` 切片：
+
+- 新增模块级常量 `PIVOT_COLUMNS`（八列的唯一真源）与 `_pivot_columns(sub, cols, cal)`；
+  `pivot(col)` 命中 `mats` 直接返回，未命中退回原实现 `_widen`（`adjfactor` 走这条回落路径）。
+- **逐列 `dropna(axis=1, how="all")` 不能省**：`codes_used` 由 `close.columns` 决定，全 NaN 的
+  close 列必须丢；其他列丢了的列会被后续 `reindex(columns=close.columns)` 补回 NaN。整表在
+  helper 返回时释放，稳态内存不变（只多一次列的临时视图）。
+
+**真实面板实测**（`panel_v11_d0ce05c81aeb1493_all` 命中的 2024H2 段、4000 只 × 125 日 /
+49.6 万行 × 7 列，`alpha_panel_to_engine_frame` 产出的引擎长表）：旧实现 **0.265s** →
+新实现 **0.093s（2.85×）**，`assert_frame_equal` **逐位相同**。合成 2.4M 行 × 8 列上
+1.037s → 0.374s（2.8×），说明倍数与规模无关。
+
+**顺带订正 §4 第 6 项原先的定性**：阶段 1 的 pivot 整段在真实面板上只有 **0.27s**，
+它从来不是「回测主要耗时」；回测时间大头在 `simulate.py` 的逐日撮合循环。这次改动是
+「顺手清掉一个不必要开销」，不是性能救命。回归 `tests/test_engine_prepare_pivot_equiv.py`
+（9 项：八列/两列、某 code 的 am20 全 NaN 该列丢而 close 保留、close 全 NaN 的 code 被丢、
+交易日整日缺失后 `reindex(cal)` 补 NaN 行、请求列不在面板→不产键、全不匹配→`{}`、
+重复 `(date,code)` 保留最后一条、两条源码结构锁）。
+
 ---
 
 ## 2. 待修（按严重度）
@@ -267,11 +291,20 @@ or parity or optimize or weight"` **459 项全绿**；`selftest.py` 的四处调
 4. ~~`load_data` 无 single-flight~~ — **本轮已修（§1.3）**：per-key 锁 + double-check + LRU 缓存。
 5. **`core/paper/rebalance.py::_last_close` 逐持仓全 panel 布尔扫描** — 10 持仓 × 80 万行/账户/交易日。
    改法：`groupby("code")["close"].last()` 建一次 map。
-6. **`genetic: core/engine/prepare.py` 8 列各做一次 `pivot()`** — 改一次 `pivot_table(values=[...])`。
+6. ~~`core/engine/prepare.py` 8 列各做一次 `pivot()`~~ — **本轮已修（§1.13）**：`_pivot_columns`
+   一次 `DataFrame.unstack` 替掉 8 次 `Series.unstack`，真实面板实测 **0.265s → 0.093s（2.85×）**、
+   逐位相同。**顺带订正这条的旧判断**：pivot 整段在真实面板上只占 **0.27s**，不是「回测主要耗时」，
+   回测时间的大头在 `simulate` 的逐日循环，不在阶段 1 准备。
 7. **`dsl/eval.py` 辅频按全宽 232 列 groupby + 每列一次 `merge_asof`** —1w 首建 ~127s。
 8. **`stacking/model.py::ridge_fill` 在折内循环对 8M×56 全矩阵 `isfinite`+`where`** — 折间不变，
    提到循环外；`cumulative_subset_curve` 每 k×kind 全程重训（K=56×2 = 112 次）。
-9. **`GET /api/alphaagent/factors` 全库无分页** — 响应 5~6MB，前端还用 `&t=Date.now()` 破缓存。
+9. **`GET /api/alphaagent/factors` 全库无分页** — **已量化，判定暂不改**：`candidate` 库
+   响应实测 **4.64MB / 28~31ms**（`registry` 1.90MB + `factors` 2.75MB，两者字段大量重叠），
+   `production` 2 条 → 71KB、`removed` 16 条 → 470KB。前端只在**手动导出**（导出全部 JSON、
+   复制单条 registry）里读 `registry`，表格渲染完全不碰它 ⇒ 真瓶颈是「4.6MB 全量过网 + 解析」，
+   不是耗时。要真降需 `?include_registry=false` + 前端懒取 registry，而前端改动必须走
+   独立 worktree 构建 `static/dist`（见 `AGENTS.md` 共享工作区纪律），改一次的成本 > 28ms 的收益
+   ⇒ 记录在案，等下次因别的原因动前端时一起做。
 10. **启动耗时**：`import backend.main` 2.09s，其中 `backend.routers.alphaagent` 1.62s
     （pandas 0.48s）⇒ 该路由对 alphaagent 重型依赖懒加载可省 ~1.5s。
 
