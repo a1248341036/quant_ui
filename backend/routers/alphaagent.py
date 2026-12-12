@@ -520,6 +520,7 @@ def metrics_overview(last: int = 20) -> dict[str, Any]:
     from alphaagent.factor.mining.run_metrics import (
         compute_run_metrics,
         reviewer_calibration,
+        token_totals,
         wall_totals,
     )
     from alphaagent.factor.mining.memory.analytics import facet_operator_breakdown, research_funnel
@@ -617,12 +618,20 @@ def metrics_overview(last: int = 20) -> dict[str, Any]:
     delivered = [m for m in rows if (m["stored_production"] + m["stored_candidate"]) > 0]
     # 缺陷 NF（§70.242）：墙钟是三态，汇总走唯一实现 `wall_totals`（纪律 258）。
     _wall = wall_totals(rows, delivered)
+    # 缺陷 PB（§70.292）：token 同样是三态，汇总走唯一实现 `token_totals`
+    # （修前手搓 `sum(m["input_k_tokens"] …)`：混入 `None` 抛 TypeError，写成 `or 0`
+    # 又把「没测到」算成零消耗）。
+    _tok = token_totals(rows)
     total_eval = sum(m["n_eval"] + m["n_eval_val"] for m in rows)
     summary = {
         "n_runs": len(rows),
         "total_wall_minutes": _wall["total_wall_minutes"],
-        "total_input_k_tokens": round(sum(m["input_k_tokens"] for m in rows), 1),
-        "total_output_k_tokens": round(sum(m["output_k_tokens"] for m in rows), 1),
+        "total_input_k_tokens": _tok["total_input_k_tokens"],
+        "total_output_k_tokens": _tok["total_output_k_tokens"],
+        "total_tokens": _tok["total_tokens"],
+        # 母体随读数走（纪律 251/400）：多少个 run 测到了 token、多少个没测到。
+        "n_token_measured": _tok["n_token_measured"],
+        "n_token_unmeasured": _tok["n_token_unmeasured"],
         # 缺陷 ML（§70.222）：`or 0` 把「这个 run 没有 input token、命中率未知」当成
         # 「命中率 0%」加权进总量。改成只对**有读数**的 run 加权（分子分母同一批 run），
         # 一个可用的都没有才给 None（前端渲染 `-`）。

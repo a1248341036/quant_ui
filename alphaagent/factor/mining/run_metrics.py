@@ -27,7 +27,7 @@ from alphaagent.factor.mining.infra.registry_io import (
 from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
 from alphaagent.factor.mining.submit_verdict import derive_submit_verdict
 # 缺陷 OY（§70.289）：缓存命中率读/写两侧的唯一实现（三份实现曾给出互斥的第三态）。
-from alphaagent.factor.mining.usage import cache_hit_rate
+from alphaagent.factor.mining.usage import cache_hit_rate, run_token_totals
 
 LLM_TOKENS_PER_SECOND = 55.0  # 生成速度估计，用于把输出 tokens 折算成墙钟分钟
 MIN_COMBOS_PER_DAY = 30  # 保留给未来逐日指标用；此处仅占位语义对齐
@@ -316,6 +316,36 @@ def wall_totals(rows: list[dict], delivered: list[dict] | None = None) -> dict:
     }
 
 
+def token_totals(rows: list[dict]) -> dict:
+    """跨 run 的 token 汇总：只累加**有读数**的行，`None` 不当 0、也不让 sum 抛。
+
+    缺陷 PB（§70.292）：`input_tokens`/`output_tokens` 是三态（原始计数 / `None`=没测到），
+    而 `backend/routers/alphaagent.py` 与 `scripts/alphaagent_metrics.py` 各有一份
+    `sum(m["input_k_tokens"] for m in rows)` —— 混进一个 `None` 就 TypeError，写成 `or 0`
+    又会把「没测到」算成「零消耗」（与 `wall_totals` 的缺陷 NF 同族，纪律 258/401）。
+    汇总只从**原始计数**出发（纪律 408：不用千 token 展示值反推个位数），
+    千 token 在返回时现算一次；一个可累加的都没有 ⇒ `None`（不是 0）。
+    """
+    ins = [m["input_tokens"] for m in rows if is_measured(m.get("input_tokens"))]
+    outs = [m["output_tokens"] for m in rows if is_measured(m.get("output_tokens"))]
+    both = [m for m in rows
+            if is_measured(m.get("input_tokens")) and is_measured(m.get("output_tokens"))]
+    return {
+        "total_input_tokens": int(sum(ins)) if ins else None,
+        "total_output_tokens": int(sum(outs)) if outs else None,
+        "total_tokens": (
+            int(sum(m["input_tokens"] + m["output_tokens"] for m in both)) if both else None
+        ),
+        "total_input_k_tokens": round(sum(ins) / 1000, 1) if ins else None,
+        "total_output_k_tokens": round(sum(outs) / 1000, 1) if outs else None,
+        "n_token_measured": len(both),
+        "n_token_unmeasured": sum(
+            1 for m in rows
+            if not (is_measured(m.get("input_tokens")) and is_measured(m.get("output_tokens")))
+        ),
+    }
+
+
 def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     ev = _iter_run_events(run_dir)
     m: dict = {"run_id": run_id}
@@ -333,16 +363,39 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     m["turns_source"] = TURNS_SOURCE_EVENTS if m["turns_observed"] is not None else TURNS_SOURCE_UNMEASURED
 
     tot = next((e for e in reversed(ev) if e.get("event") == "usage_total"), None) or {}
-    m["llm_calls"] = int(tot.get("calls") or 0)
-    m["input_k_tokens"] = round((tot.get("input_tokens") or 0) / 1000, 1)
-    m["output_k_tokens"] = round((tot.get("output_tokens") or 0) / 1000, 1)
+    # 缺陷 PB（§70.292）：token 三元组改读 `usage_total` 的**原始计数**，并带出处。
+    # 修前三件事一起错：①`input_k_tokens`/`output_k_tokens` 是 `round(x/1000, 1)` 的展示值，
+    # 而 `summary.total_tokens` 又拿它们 `*1000` 反推 ⇒ 99.5% 的 run 落盘值与真值不等；
+    # ②缺 `usage_total` 时三个字段一律 `0`，把「没测到」印成「零消耗」；
+    # ③`llm_calls` 同样写 0，于是有一个明明有 `agent_thinking`+`assistant_message`
+    # 的 run 在面板上显示「0 次调用、0 token」（同文件自相矛盾）。
+    # 三态：有 `usage_total` ⇒ 原始整数；一条 LLM 活动事件都没有 ⇒ 真零；
+    # 有活动但没 `usage_total` ⇒ `None`（`tokens_source="usage_missing"`）。
+    _tok = run_token_totals(tot, ev)
+    m["tokens_source"] = _tok["source"]
+    m["input_tokens"] = _tok["input_tokens"]
+    m["output_tokens"] = _tok["output_tokens"]
+    m["total_tokens"] = _tok["total_tokens"]
+    m["llm_calls"] = _tok["calls"]
+    # 展示用千 token（保留 1 位）：**只从原始计数派生**，缺测就是 `None`（不再印 0.0）。
+    m["input_k_tokens"] = (
+        round(_tok["input_tokens"] / 1000, 1) if _tok["input_tokens"] is not None else None
+    )
+    m["output_k_tokens"] = (
+        round(_tok["output_tokens"] / 1000, 1) if _tok["output_tokens"] is not None else None
+    )
     # 缺陷 ML（§70.222）：分母写 `or 1` 是「没喂过 token」的伪装——`0/1 = 0.0` 在报表上
     # 长得像「缓存一次都没命中」，而真相是「这次 run 没有 input token，命中率无从谈起」。
     # 母体为 0 ⇒ `None`（纪律 218/254）。
     # 缺陷 OY（§70.289）：这个量有三份实现、第三态互斥（读侧 `None`、两处写侧 `0.0`）⇒
     # 统一走 `alphaagent.factor.mining.usage.cache_hit_rate`（唯一实现，纪律 398）。
     m["cache_hit_rate"] = cache_hit_rate(tot)
-    m["llm_gen_minutes_est"] = round((tot.get("output_tokens") or 0) / LLM_TOKENS_PER_SECOND / 60, 1)
+    # 生成耗时估算的分子同样改成原始 token：缺测 ⇒ `None`（不是「0 分钟生成」）。
+    m["llm_gen_minutes_est"] = (
+        round(_tok["output_tokens"] / LLM_TOKENS_PER_SECOND / 60, 1)
+        if _tok["output_tokens"] is not None
+        else None
+    )
     m["thinking_k_chars"] = round(sum(len(e.get("content") or "") for e in ev if e.get("event") == "agent_thinking") / 1000, 1)
 
     tool_seconds = 0.0
@@ -493,7 +546,13 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
         if delivered and is_measured(m.get("wall_minutes"))
         else None
     )
-    m["output_tokens_per_delivered_k"] = round(m["output_k_tokens"] / delivered, 1) if delivered else None
+    # 分母是交付量、分子是 output token：分子缺测（`tokens_source="usage_missing"`）⇒ `None`，
+    # 不许把「没测到」当成「每个候选 0 个千 token」参与跨 run 平均（缺陷 PB，§70.292）。
+    m["output_tokens_per_delivered_k"] = (
+        round(m["output_k_tokens"] / delivered, 1)
+        if delivered and is_measured(m.get("output_k_tokens"))
+        else None
+    )
 
     m["prediction_verdicts"] = pred_verdicts
     m["ablation_verdicts"] = abl_verdicts
@@ -718,7 +777,10 @@ def generate_scorecard(
     )
     n_eval = m.get("n_eval") or 0
     eval_throughput = round(n_eval / wall_min, 2) if wall_min else None
-    output_k = m.get("output_k_tokens") or 0.0
+    # 缺陷 PB（§70.292）：`output_k_tokens` 是三态（千 token / `None`=没测到）。
+    # `or 0.0` 会把「没测到」和「测到为零」压成同一格，而下游要分得清（纪律 401）。
+    _output_k_raw = m.get("output_k_tokens")
+    output_k = float(_output_k_raw) if is_measured(_output_k_raw) else None
     n_results = m.get("n_tool_results") or 0
     n_errors = sum((m.get("error_breakdown") or {}).values())
     valid_attempt_ratio = round((n_results - n_errors) / n_results, 3) if n_results else None
@@ -732,7 +794,7 @@ def generate_scorecard(
     cf = s.get("candidate_funnel") or {}
     cand_stored = cf.get("candidate_stored") if cf.get("candidate_stored") is not None else (m.get("stored_candidate") or 0)
     prod_stored = cf.get("production_stored") if cf.get("production_stored") is not None else (m.get("stored_production") or 0)
-    token_factor_yield = round(cand_stored / (output_k / 100.0), 2) if output_k > 0 else None
+    token_factor_yield = round(cand_stored / (output_k / 100.0), 2) if (output_k and output_k > 0) else None
     # 训练尝试分母口径：优先取离线轨迹解析（canonical_hash 去重，含 evaluate_factor
     # 与 eval_on_train_set 两类工具）；summary 的 candidate_funnel 仅在离线为 0 时兜底
     # ——历史 bug（2026-09-15）summary 只数 eval_on_train_set，LLM 全走
@@ -843,7 +905,14 @@ def generate_scorecard(
             # 母体为 0（事件不足 2 条、跨度不到 1 分钟）⇒ `None`，不再用 `or 0.1` 编一个下限。
             "wall_time_minutes": wall_min,
             "eval_throughput": eval_throughput,
-            "total_tokens": int(((m.get("input_k_tokens") or 0) + (m.get("output_k_tokens") or 0)) * 1000),
+            # 缺陷 PB（§70.292）：修前是 `int((input_k_tokens + output_k_tokens) * 1000)` ——
+            # 拿两个**圆整过的展示值**反推出一个「精确到个位」的总量（真语料 186/187 个 run
+            # 与真值不等，|差| p50 32 / max 97 tokens），缺 `usage_total` 时还印 0。
+            # 现在三个值都是 `usage_total` 的原始计数、`tokens_source` 声明出处，缺测是 `None`。
+            "total_tokens": m.get("total_tokens"),
+            "input_tokens": m.get("input_tokens"),
+            "output_tokens": m.get("output_tokens"),
+            "tokens_source": m.get("tokens_source"),
             "token_factor_yield": token_factor_yield,
             # 缺值原样透传（`or 0.0` 会把「没有 input token」印成「命中率 0%」）。
             "cache_hit_rate": m.get("cache_hit_rate"),
@@ -855,6 +924,8 @@ def generate_scorecard(
             # 「工具全成功」与「工具耗时超过墙钟」。
             "tool_minutes": tool_min,
             "output_k_tokens": output_k,
+            # 千 token 的口径随读数走：缺测是 `None`，不是 0.0（缺陷 PB，§70.292）。
+            "tokens_measured": output_k is not None,
             "n_tool_results": n_results,
             "n_tool_errors": n_errors,
         },

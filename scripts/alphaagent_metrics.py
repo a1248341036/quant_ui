@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from alphaagent.factor.mining.run_metrics import compute_run_metrics  # noqa: E402,F401
-from alphaagent.factor.mining.run_metrics import wall_totals  # noqa: E402
+from alphaagent.factor.mining.run_metrics import token_totals, wall_totals  # noqa: E402
 
 LOG_ROOT = ROOT / "logs" / "factor_mining" / "ui"
 
@@ -111,11 +111,16 @@ def main() -> None:
     delivered = [m for m in rows if (m["stored_production"] + m["stored_candidate"]) > 0]
     # 缺陷 NF（§70.242）：墙钟是三态，汇总走唯一实现 `wall_totals`（纪律 258）。
     _wall = wall_totals(rows, delivered)
+    # 缺陷 PB（§70.292）：token 同样是三态，汇总走唯一实现 `token_totals`（纪律 398）。
+    _tok = token_totals(rows)
     summary = {
         "n_runs": len(rows),
         "total_wall_minutes": _wall["total_wall_minutes"],
-        "total_input_k_tokens": round(sum(m["input_k_tokens"] for m in rows), 1),
-        "total_output_k_tokens": round(sum(m["output_k_tokens"] for m in rows), 1),
+        "total_input_k_tokens": _tok["total_input_k_tokens"],
+        "total_output_k_tokens": _tok["total_output_k_tokens"],
+        "total_tokens": _tok["total_tokens"],
+        "n_token_measured": _tok["n_token_measured"],
+        "n_token_unmeasured": _tok["n_token_unmeasured"],
         "total_thinking_k_chars": round(sum(m["thinking_k_chars"] for m in rows), 1),
         "total_stored_candidate": sum(m["stored_candidate"] for m in rows),
         "total_stored_production": sum(m["stored_production"] for m in rows),
