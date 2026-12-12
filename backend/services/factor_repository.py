@@ -27,14 +27,16 @@ class FactorRepository:
             FactorZoo 实例
         """
         path_str = str(library_path)
-        if path_str not in self._zoo_cache:
-            from alphaagent.factor.zoo import FactorZoo
+        from alphaagent.factor.zoo import FactorZoo
 
-            # 必须用 FactorZoo.open 从磁盘加载 manifest/index/catalog，
-            # 直接 FactorZoo(...) 会因缺少 3 个位置参数抛 TypeError。
-            # verify_hash=False：列表/详情热路径不需要内容级完整性校验，
-            # verify_index_hash 已是轻量 O(1) 校验；这里显式关闭以明确语义。
-            self._zoo_cache[path_str] = FactorZoo.open(library_path, verify_hash=False)
+        # 必须从磁盘加载 manifest/index/catalog，直接 FactorZoo(...) 会因缺少 3 个
+        # 位置参数抛 TypeError。
+        # verify_hash=False：列表/详情热路径不需要内容级完整性校验，
+        # verify_index_hash 已是轻量 O(1) 校验；这里显式关闭以明确语义。
+        # 走 open_cached 而不是自己缓存实例：submit 链路（`delivery/submit.py`）用同一个
+        # 缓存，两边对同一份库只解析一次 `index/rows.parquet`（实测 81MB / 单次 1.24s /
+        # 常驻约 1GB RSS），且入库后文件戳变化会自动重开（自己缓存会一直拿着旧 catalog）。
+        self._zoo_cache[path_str] = FactorZoo.open_cached(library_path, verify_hash=False)
         return self._zoo_cache[path_str]
 
     def list_factors(
