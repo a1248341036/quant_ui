@@ -34,6 +34,7 @@ from alphaagent.factor.mining.schemas import SessionCreateRequest
 from alphaagent.factor.mining.service import StockEvalService
 # 缺陷 OY（§70.289）：缓存命中率唯一实现（读侧 run_metrics 与本文件同源）。
 from alphaagent.factor.mining.usage import cache_hit_rate
+from alphaagent.factor.mining import eval_counts
 from alphaagent.factor.mining.agentscope_tools import build_factor_eval_toolkit, context_to_openai_messages
 from alphaagent.factor.mining.cli_stream import MiningStreamObserver, stream_to_cli
 
@@ -2007,22 +2008,26 @@ async def run_factor_mining_agentscope(
     # 统计 train_attempts，而本轮 LLM 全部走 evaluate_factor ⇒
     # unique_train_evaluated 记为 1（实际 ~60），stage_one_yield 分母失真、
     # 与 unsubmitted_promising=20 自相矛盾。改为按 split 字段归口。
+    # 第二坑（缺陷 PD / §70.294）：只看工具名与 split 不够——还必须看「这次调用有没有
+    # 真的跑起引擎」。判据收口到 `eval_counts`，与离线重算（`run_metrics`）共用一份实现。
     def _is_train_eval(r: dict[str, Any]) -> bool:
-        if not r.get("expression_sha256"):
-            return False
-        if r.get("name") == "eval_on_train_set":
-            return True
-        return r.get("name") == "evaluate_factor" and r.get("split") == "train"
+        # 判据的唯一实现在 `alphaagent.factor.mining.eval_counts`（缺陷 PD / §70.294）：
+        # 修前这里按「工具名 or split」归口而**不看这次调用有没有真的跑起引擎**，于是被
+        # 记忆新意/预审/参数契约拦住的 `eval_on_train_set`（真实语料 2,764 行）照样进分母，
+        # 而同样被拦住的 `evaluate_factor` 不进——同一件事两个答案取决于工具名。
+        return eval_counts.is_train_eval(r)
 
     def _is_val_eval(r: dict[str, Any]) -> bool:
-        if not r.get("expression_sha256"):
-            return False
-        if r.get("name") == "eval_on_val_set":
-            return True
-        return r.get("name") == "evaluate_factor" and r.get("split") == "val"
+        return eval_counts.is_val_eval(r)
 
-    train_attempts = {r.get("expression_sha256") for r in tool_call_rows if _is_train_eval(r)}
-    val_attempts = {r.get("expression_sha256") for r in tool_call_rows if _is_val_eval(r)}
+    train_attempts = {
+        h for h in (eval_counts.row_expression_hash(r) for r in tool_call_rows if _is_train_eval(r)) if h
+    }
+    val_attempts = {
+        h for h in (eval_counts.row_expression_hash(r) for r in tool_call_rows if _is_val_eval(r)) if h
+    }
+    # 分母的兄弟计数器（缺陷 PD / §70.294）：调用过但没跑起引擎的不同表达式。
+    _eval_census = eval_counts.eval_counts(tool_call_rows)
     # 系统 auto-val（force_val_on_promising）有效覆盖 = 显式 val ∪ 被自动验证过的表达式。
     # 既有 unique_val_evaluated / train_to_val_rate 语义**保持不变**（冻结基线可比），
     # 另加 *_incl_auto 字段反映"实际经过样本外验证"的真实比例。
@@ -2038,8 +2043,14 @@ async def run_factor_mining_agentscope(
         if not row.get("ok"):
             code = str(row.get("error_type") or "tool_failed")
             failure_counts[code] = failure_counts.get(code, 0) + 1
-    train_by_expr = {r.get("expression_sha256"): r for r in tool_call_rows if _is_train_eval(r)}
-    val_by_expr = {r.get("expression_sha256"): r for r in tool_call_rows if _is_val_eval(r)}
+    train_by_expr = {
+        h: r for r in tool_call_rows
+        if _is_train_eval(r) and (h := eval_counts.row_expression_hash(r))
+    }
+    val_by_expr = {
+        h: r for r in tool_call_rows
+        if _is_val_eval(r) and (h := eval_counts.row_expression_hash(r))
+    }
     matched_audits: list[dict[str, Any]] = []
     _ep = ((config.research_spec or {}).get("evaluation_policy") or {})
     from alphaagent.factor.mining.research_spec import DEFAULT_RESEARCH_SPEC
@@ -2188,6 +2199,13 @@ async def run_factor_mining_agentscope(
                 round(len(val_effective) / len(train_attempts), 4) if train_attempts else None
             ),
             "val_to_production_rate": round(production_stored / len(val_attempts), 4) if val_attempts else None,
+            # 判据与兄弟计数随读数落盘（缺陷 PD / §70.294，纪律 379/400）：
+            # `unique_train_evaluated` 数的是「真的跑过引擎」的表达式；另有
+            # `unique_train_blocked` 个表达式调用过但被拦住、根本没进引擎。
+            # 只报前者会被读成「试过这么多」。判据名由 eval_counts 提供。
+            "unique_train_criterion": _eval_census.get("criterion"),
+            "unique_train_blocked": _eval_census.get("train_blocked"),
+            "unique_val_blocked": _eval_census.get("val_blocked"),
         },
         "failure_counts": failure_counts,
         "overfit_audit": {

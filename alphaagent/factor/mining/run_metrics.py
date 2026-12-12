@@ -28,6 +28,7 @@ from alphaagent.factor.mining.toolresults import resolve_tool_result_rows
 from alphaagent.factor.mining.submit_verdict import derive_submit_verdict
 # 缺陷 OY（§70.289）：缓存命中率读/写两侧的唯一实现（三份实现曾给出互斥的第三态）。
 from alphaagent.factor.mining.usage import cache_hit_rate, run_token_totals
+from alphaagent.factor.mining import eval_counts
 
 LLM_TOKENS_PER_SECOND = 55.0  # 生成速度估计，用于把输出 tokens 折算成墙钟分钟
 MIN_COMBOS_PER_DAY = 30  # 保留给未来逐日指标用；此处仅占位语义对齐
@@ -407,6 +408,8 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     abl_verdicts: dict[str, int] = {}
     near_miss_count = 0
     unique_train_exprs: set[str] = set()
+    # 调用过但没跑起来的不同表达式（缺陷 PD / §70.294）：分母的兄弟计数器。
+    blocked_train_exprs: set[str] = set()
 
     for e in ev:
         if e.get("event") != "tool_results":
@@ -423,22 +426,18 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
 
             if name in ("evaluate_factor", "eval_on_train_set"):
                 n_eval += 1
-                expr = ""
-                args_raw = r.get("arguments_raw")
-                if isinstance(args_raw, str):
-                    try:
-                        args_obj = json.loads(args_raw)
-                        expr = str(args_obj.get("multi_line_expr") or "")
-                    except Exception:
-                        expr = args_raw
-                elif isinstance(args_raw, dict):
-                    expr = str(args_raw.get("multi_line_expr") or "")
-                h = r.get("expression_sha256")
-                if not h and expr:
-                    from alphaagent.factor.mining.infra.audit import canonical_hash
-                    h = canonical_hash(expr)
+                # 缺陷 PD（§70.294）：分母只收**真的跑过引擎**的表达式。
+                # 修前这里按工具名直接收——被记忆新意/预审/参数契约拦住的调用
+                # （真实语料 16,258 行全是 `ok: False` + `error`、整行没有 split）
+                # 也进了分母，判据与 `run_summary.candidate_funnel` 那份还不一样
+                # （那边 eval_on_train_set 不看 ok、evaluate_factor 看 split）。
+                # 现在两边共用 `eval_counts.is_train_eval`，被拦住的另立计数器。
+                h = eval_counts.row_expression_hash(r)
                 if h:
-                    unique_train_exprs.add(h)
+                    if eval_counts.is_train_eval(r):
+                        unique_train_exprs.add(h)
+                    elif not eval_counts.evaluation_ran(r):
+                        blocked_train_exprs.add(h)
 
                 # prediction check
                 pc = res.get("prediction_check")
@@ -558,6 +557,11 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     m["ablation_verdicts"] = abl_verdicts
     m["near_miss_count"] = near_miss_count
     m["unique_train_exprs_count"] = len(unique_train_exprs)
+    # 分母的兄弟计数器（缺陷 PD / §70.294）：调用过、但被记忆新意/预审/参数契约拦住而
+    # 没跑起引擎的不同表达式数。修前这些行直接进 `unique_train_exprs_count`
+    # （真实语料 18 个 run 合计多算 12,944 个表达式），产出率/过线率因此系统性偏乐观。
+    m["unique_train_blocked"] = len(blocked_train_exprs - unique_train_exprs)
+    m["unique_train_criterion"] = eval_counts.EVAL_CRITERION
 
     # 提取时间与上下文元数据
     try:
@@ -933,6 +937,10 @@ def generate_scorecard(
             "unique_train_evaluated": unique_train,
             # 分母来源随读数走（纪律 251）：`offline` 轨迹去重 / `summary` 兜底 / `absent`
             "unique_train_source": unique_train_source,
+            # 分母的判据与兄弟计数（缺陷 PD / §70.294）：只给「评过 N 个」而不给
+            # 「另有 M 个被拦住、根本没跑」，读表的人会把它当「试过 N 个」。
+            "unique_train_criterion": m.get("unique_train_criterion"),
+            "unique_train_blocked": m.get("unique_train_blocked"),
             "candidate_stored": cand_stored,
             "production_stored": prod_stored,
             # 两个规范率与 `m["funnel"]`（264-266 行）**同源同义**：该阶段
