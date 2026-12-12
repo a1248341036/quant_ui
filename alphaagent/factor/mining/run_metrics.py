@@ -54,6 +54,62 @@ def _iter_run_events(run_dir: Path) -> list[dict]:
     return events
 
 
+# ── 轮数（缺陷 PA，docs §70.291）────────────────────────────────────────
+# `scorecard.summary.total_turns` 修前读的是 `s.get("turns_completed") or m["llm_calls"] or 0`：
+# ①`turns_completed` 这份语料里**没有任何写入点**（174 份 `run_summary.json` 的键名普查里
+# 一次都没出现，全仓 grep 也只命中这一处读点）⇒ 回落分支恒被走，字段名写着「轮」、值是
+# 「模型调用次数」；②两个量在真语料上差一个量级（245 个 run 的 `usage` 事件数 ÷ 轨迹里的
+# 轮数：p50 **6.27**、p75 **11.0**、max **77.4**，只有 3/245 相等）；③`or` 还会把「量到了、
+# 就是 0 轮」换成调用次数。修法：轮数从轨迹的 `turn` 事件自己数（唯一实现），读数与出处
+# 一起落盘，`llm_calls` 作为**另一个量**单独列，两个量不再共用一格。
+TURNS_SOURCE_SUMMARY = "summary_turns_completed"
+TURNS_SOURCE_EVENTS = "events_observed"
+TURNS_SOURCE_UNMEASURED = "unmeasured"
+
+
+def _turn_ids(events: list[dict]) -> set[int]:
+    """轨迹里出现过的轮次编号集合（`turn` 从 0 起、同一轮内多次工具调用同号）。
+
+    `bool`/`str`/`None` 都不是轮次编号——`isinstance(True, int)` 为真是已知坑（纪律 280），
+    这里先排除再认。
+    """
+    ids: set[int] = set()
+    for e in events:
+        t = e.get("turn")
+        if isinstance(t, int) and not isinstance(t, bool) and t >= 0:
+            ids.add(t)
+    return ids
+
+
+def turns_observed(events: list[dict]) -> int | None:
+    """这一份轨迹里出现过几轮；一个 `turn` 事件都没有 ⇒ `None`（没测到，不是 0 轮）。"""
+    ids = _turn_ids(events)
+    return len(ids) if ids else None
+
+
+def resolve_total_turns(
+    summary_turns: Any,
+    observed: int | None,
+) -> tuple[int | None, str]:
+    """决定 `total_turns` 读数与它的出处（三态，`or` 一律不参与）。
+
+    优先级：`run_summary.json` 的 `turns_completed`（若将来真有写入方，它是「完成」的权威口径）
+    → 轨迹里数出来的轮数（在途轮次也算，故只是上界）→ `None`。`0` 是**合法读数**，
+    与「没测到」严格分开（纪律 377）。
+    """
+    v = summary_turns
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        try:
+            iv = int(v)
+        except (TypeError, ValueError, OverflowError):
+            iv = None
+        if iv is not None and iv >= 0 and float(v) == float(iv):
+            return iv, TURNS_SOURCE_SUMMARY
+    if isinstance(observed, int) and not isinstance(observed, bool) and observed >= 0:
+        return observed, TURNS_SOURCE_EVENTS
+    return None, TURNS_SOURCE_UNMEASURED
+
+
 # ── 失败原因归一化（缺陷 OZ，docs §70.290）──────────────────────────────
 # `fail=[...]` 里的元素在仓里有两种形状：**判据名**（`ic` / `icir` / `max_drawdown`）
 # 和**人读的句子**（`avg_daily_side_turnover=0.81 > 0.65 (rebalance_freq=weekly；…组合
@@ -271,6 +327,11 @@ def compute_run_metrics(run_id: str, run_dir: Path) -> dict:
     # 两个事件同 ts（跨度真为 0）仍如实给 0.0——「可测且为零」与「测不到」不能一起抹掉。
     m["wall_minutes"] = round((good[-1] - good[0]).total_seconds() / 60, 1) if len(good) >= 2 else None
 
+    # 缺陷 PA（§70.291）：先在**这里**把轮数量出来，scorecard 才有真值可读——
+    # 修前 `summary.total_turns` 读的是一个从不存在的键，回落成 `llm_calls`（调用次数）。
+    m["turns_observed"] = turns_observed(ev)
+    m["turns_source"] = TURNS_SOURCE_EVENTS if m["turns_observed"] is not None else TURNS_SOURCE_UNMEASURED
+
     tot = next((e for e in reversed(ev) if e.get("event") == "usage_total"), None) or {}
     m["llm_calls"] = int(tot.get("calls") or 0)
     m["input_k_tokens"] = round((tot.get("input_tokens") or 0) / 1000, 1)
@@ -476,6 +537,9 @@ def new_live_state(started_at: datetime) -> dict[str, Any]:
     return {
         "started_at": started_at,
         "llm_calls": 0,
+        # 缺陷 PA（§70.291）：实时段也要能回答「跑了几轮」，且必须与离线同一个口径
+        # （纪律 402：读侧正确不构成写侧可以不正确）。存编号集合，`bool` 不算编号。
+        "turn_ids": set(),
         "input_tokens": 0,
         "output_tokens": 0,
         "cache_input_tokens": 0,
@@ -499,6 +563,10 @@ def new_live_state(started_at: datetime) -> dict[str, Any]:
 
 def observe_event(state: dict[str, Any], event: str, payload: dict[str, Any]) -> None:
     """把轨迹事件喂进累计器（与 compute_run_metrics 的离线口径一致）。"""
+    # 缺陷 PA（§70.291）：任何事件带 `turn` 就记一轮——离线数的是同一份事件里的同一个键。
+    _t = payload.get("turn")
+    if isinstance(_t, int) and not isinstance(_t, bool) and _t >= 0:
+        state["turn_ids"].add(_t)
     if event == "agent_thinking":
         state["thinking_chars"] += len(payload.get("content") or "")
     elif event == "usage":
@@ -569,6 +637,9 @@ def build_metrics_snapshot(state: dict[str, Any]) -> dict[str, Any]:
         # private 才是不可回收的真实占用 —— 判断内存压力请看 private_gb。
         "memory": memlog.snapshot(),
         "llm_calls": state["llm_calls"],
+        # 缺陷 PA（§70.291）：轮数与调用次数是**两个量**，实时段同离线一样分列。
+        "turns_observed": len(state["turn_ids"]) if state["turn_ids"] else None,
+        "turns_source": TURNS_SOURCE_EVENTS if state["turn_ids"] else TURNS_SOURCE_UNMEASURED,
         "input_k_tokens": round(state["input_tokens"] / 1000, 1),
         "output_k_tokens": round(state["output_tokens"] / 1000, 1),
         "cache_input_tokens": state["cache_input_tokens"],
@@ -753,6 +824,8 @@ def generate_scorecard(
         pass
 
     time_meta = ext.get("time_meta") or {}
+    # 缺陷 PA（§70.291）：读数与出处成对产生（纪律 400）。
+    _total_turns, _turns_source = resolve_total_turns(s.get("turns_completed"), m.get("turns_observed"))
 
     scorecard: dict[str, Any] = {
         "run_id": run_id,
@@ -761,7 +834,12 @@ def generate_scorecard(
         "time_meta": time_meta,
         "headline": ext.get("headline") or {},
         "summary": {
-            "total_turns": s.get("turns_completed") or m.get("llm_calls") or 0,
+            # 缺陷 PA（§70.291）：这个字段修前恒等于 `llm_calls`（`turns_completed` 从没被写过），
+            # 而真轮数在轨迹的 `turn` 事件里——两个量中位差 6.27 倍。现在真值 + 出处一起落盘，
+            # `llm_calls` 作为另一个量单独列；测不到就是 `None`（不印 0、不借调用次数顶替）。
+            "total_turns": _total_turns,
+            "turns_source": _turns_source,
+            "llm_calls": m.get("llm_calls"),
             # 母体为 0（事件不足 2 条、跨度不到 1 分钟）⇒ `None`，不再用 `or 0.1` 编一个下限。
             "wall_time_minutes": wall_min,
             "eval_throughput": eval_throughput,
