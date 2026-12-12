@@ -4,7 +4,7 @@
 方法：6 个只读子 agent 分域审计（core / backend+static / mining+zoo / data+dsl / stacking / scripts），
 宿主逐条回 main 复核对齐行号，**只保留在 main 上仍成立的条目**；已修条目单列一节防止重复投入。
 
-分支：`perf/panel-columns`。本轮已提交 2 个修复（见 §1），其余为待办清单。
+分支：`perf/panel-columns`。已提交 5 个修复（见 §1），其余为待办清单（§2）。
 
 ---
 
@@ -48,45 +48,47 @@
 影响面：`_dispatch.py` 每次 evaluate 记账、submit 前预过滤都会经过它；命中即挂死工具线程，
 12 路并发全挂 = run 假死。这是缺陷 EF 在 `dsl/core/ast.py` 修好后留下的**第二份副本**。
 
+### 1.3 `fix(backend)`: 事件模块路径收束 + `train_id` 校验 + 全量加载 single-flight（提交 `fcc2a44a`）
+
+对应 §2 原「三条高危」，逐条落地（回归 `tests/test_backend_input_guards.py`，11 项）：
+
+| 位置 | 修前 | 修法 | 证据 |
+|---|---|---|---|
+| `backend/routers/paper.py` + `core/paper/storage.py` | `module` 原样落账户记录，调仓时 `exec_module` 执行 ⇒ 任意本地 `.py` 执行链 | API 层 `_resolve_event_module()`（裸文件名在两个根里找；路径形态要求 `resolved.parent` 恰为根，子目录也不放行）+ 存储层 `_assert_module_path()` 在 exec 前再校验（历史脏数据/直接改库也拦） | 穿越/绝对路径/子目录/非 `.py` 全部 `None`；根内仍可正常执行 |
+| `backend/stacking_service.py` | `train_id` 零校验，读路径 `mkdir(parents=True)` ⇒ 一次 GET 可在任意目录建目录 | `TRAIN_ID_RE = ^[A-Za-z0-9_-]{1,64}$`（锁「能否当单级目录名」，不锁 id 格式，历史 `ab_freq_A_daily` 仍可用）+ `_progress_log(create=False)` 供读路径 | 非法 id 返回 `unknown`/`[]` 且**目录前后比对无新增** |
+| `backend/services/common.py` | miss 分支无 single-flight；key 含 start/end ⇒ 不同窗口并发必然各自全量加载（峰值十几 GB），后到者还 `clear()` 掉前者 | per-key 锁 + 锁内 double-check；`clear()` 改 LRU（保留最近 `LOAD_CACHE_MAX=3` 个窗口） | 4 线程同 key 并发：`load_panel` 只调 1 次；4 个窗口后只剩最近 2 个（`LOAD_CACHE_MAX=2` 时） |
+
+### 1.4 `fix(mining)`: 截断 `tool_calls` 同步裁 assistant 消息 + FactorZoo 入库加锁（提交 `763fcf34`）
+
+| 位置 | 修前 | 修法 | 证据 |
+|---|---|---|---|
+| `alphaagent/factor/mining/agent/loop.py` | `assistant_msg["tool_calls"]` 放全部 N 条，只执行前 `max_tool_calls_per_round` 条 ⇒ 下一轮请求含孤儿 `tool_call_id` ⇒ API 400（`_chat_with_retry` 对 400 不重试）⇒ 整 run 死 | 在 append assistant 消息**之前**截断 `tc_payload`，两者永远同集合；落 `tool_calls_truncated`（total/executed/limit）让截断可见 | 3 条调用 + limit 2：assistant id 集合 == tool 响应集合，事件只发一次；未超额时不发 |
+| `alphaagent/factor/zoo/zoo.py::append_factor` | `next_col_idx` 无锁 read-modify-write ⇒ 并发抢同列，后者覆盖前者样本摘要 | 模块级 `_APPEND_LOCK`（RLock；同一份库会被多个 `FactorZoo` 实例打开，`submit` 每轮重开）罩住「读 meta → 分配列 → 写 memmap → 回写 meta」 | 12 线程并发：`col_idx` 两两不同、meta 列号与样本值一一对应；**去掉锁同一用例 11/12 抛错**（8×`OSError(22)` memmap 撕裂 + 3×`JSONDecodeError` 半截 meta）⇒ 修前不只是「可能串列」，Windows 上直接坏 |
+
+### 1.5 `fix(scripts)`: 两个分析/维护脚本的口径错（提交 `8a6f62dd`）
+
+| 位置 | 修前 | 修法 |
+|---|---|---|
+| `scripts/blind_test_factors.py --clean` | `(r.get("ic_retention_vs_ref") or 0) < thr` ⇒ `None`（元数据不全）折成 0，被当衰减**删除因子** | `_retention()` 把 `bool`/非数/`NaN`/`inf` 归 `None`；`decayed`（真低于线）与 `unmeasured`（无法判定，保留）两档分开，且打可见告警 |
+| `scripts/analyze_ml_score_exposure.py` | 动态 `start` + `funda=False` ⇒ 与现存 6 年 `funda=True` 缓存不同族，每次运行必然全量重建（十几分钟 / 峰值十几 GB） | 自然月对齐 `start`/`end` + `include_fundamentals=True` + `keep_columns=("close","amount","turnover_rate","industry_sw_l1")` |
+
+（附带发现，未改：全 `scripts/` 有 26 处 `funda=False` 调用点，19 处不带 `keep_columns`。）
+
 ---
 
 ## 2. 待修（按严重度）
 
-### [高] `backend/routers/paper.py:301-314` 任意本地 `.py` 路径落成策略模块，最终被 `exec_module` 执行
-
-```python
-mod_path = Path(req.module)                 # 来自请求体，无白名单
-if not mod_path.is_file(): return {...}
-src = mod_path.read_text(encoding="utf-8")
-... create_account(..., strategy_type="event", module=str(mod_path), ...)
-```
-`core/paper/storage.py:328-337` 在调仓时 `spec.loader.exec_module(mod)`。
-配 `POST /api/code/save`（原样写 `labs/<name>.py`，只 sanitize 文件名）构成完整执行链。
-最小修复：`module` 只接受 `LABS_DIR`/`EVENT_MODULES_DIR` 下 `*.py` 的**名**
-（`Path(name).name == name` 且 `resolve().is_relative_to(root)`），`_load_module` 加同样断言。
-
-### [高] `backend/routers/alphaagent.py:1058-1080` + `backend/stacking_service.py:50` `train_id` 零校验，GET 顺手 `mkdir`
-
-`_progress_log(train_id)` 里 `d.mkdir(parents=True, exist_ok=True)`；Windows 上 `\` 是分隔符且
-单段 path param 不被 `/` 阻断 ⇒ 一次读请求即可在任意目录建目录，并把该目录的
-`report.json`/`progress.log` 当训练结果返回。最小修复：路由加 `pattern=r"^\d{8}_\d{6}$"`
-（对齐 `_now_id()`），并删掉读接口里的 `mkdir`。
-
-### [高] `backend/services/common.py:105-140` 最重的全量加载无 single-flight，并发互相清缓存
-
-`key` 含 `start/end` ⇒ 两个不同窗口的并发请求必然 miss；两者同时执行全量加载
-（8M 行面板，重建峰值十几 GB），随后 `:139 DATA_CACHE.clear()` 把对方条目清掉。
-模块里已有 `_lock` 但这段未使用。最小修复：miss 后整段包 `_lock`（或 per-key Event），
-`clear()` 改 LRU。
+> §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、
+> 全量加载 single-flight、截断 `tool_calls`、`append_factor` 无锁），本节只留未修项。
 
 ### [高] `core/paper/rebalance.py` 模拟盘持仓由成交回放累加，不施除权股数缩放
+
+> **状态：只报告，未动**——该文件在共享工作区有他人在途未提交改动，按工作区纪律不代改。
 
 引擎侧（`core/engine/simulate.py`）在除权日按 `r = adjfactor[t]/adjfactor[t-1]` 缩放股数且
 **不产生 trades 记录**；模拟盘从 trades 反推持仓 ⇒ 10 转 10 之后股数少一半，且每次全量重放
 都重犯（无法自愈）。最小修复：回放里同步维护 ratio 账（消费引擎 `corp_ratio`），
 或直接消费引擎 `positions_history`。
-
-### [高] `alphaagent/factor/mining/tools/_prefilter.py` — 已修（见 §1.2）
 
 ### [中高] `alphaagent/factor/stacking/dataset.py:957` 冗余过滤用整份 panel 算相关
 
@@ -94,13 +96,6 @@ src = mod_path.read_text(encoding="utf-8")
 而 `mining_end` 只用于质量分 mask ⇒ 冗余剔除（特征选择）看到了 mining 之后的截面。
 最小修复：调用前把 panel 裁到 `datetime <= mining_end`（`_sampled_corr` 只用 `panel` 取日行切片与
 截面列，裁剪不改变语义）。
-
-### [中高] `alphaagent/factor/zoo/zoo.py:160-182` `append_factor` 对样本摘要 meta 无锁 read-modify-write
-
-`col_idx = meta["next_col_idx"]` → 写回；`_dispatch_parallel` 以 12 并发跑同一批 submit，
-同轮两次读到同一 `next_col_idx` ⇒ 后者覆盖前者样本摘要列，catalog 两行同 `col_idx`
-⇒ 相似度/饱和度/pearson 静默串位。最小修复：全段进 `threading.Lock` + 同目录文件锁，
-`col_idx` 锁内重读。
 
 ### [中高] `alphaagent/factor/mining/delivery/submit.py` 每次工具调用重开因子库
 
@@ -113,11 +108,6 @@ src = mod_path.read_text(encoding="utf-8")
 
 单行 `except` 后落 JSON ⇒ 订单/成交/估值一半在 SQL 一半在 JSON，页面读不到且只有一行 print。
 最小修复：写路径失败直接抛（或整段回滚），`except` 至少把 `account_id/表名/日期` 打进 `_add_event`。
-
-### [中] `alphaagent/factor/mining/agent/loop.py:204-220` 截断 tool_calls 但不补 tool 响应
-
-`assistant_msg["tool_calls"]` 放全部 N 条，只执行 20 条、只补 20 条 `role=tool` ⇒ 下一轮 API 400，
-`_chat_with_retry` 对 400 直接 raise ⇒ 整 run 崩。最小修复：序列化前先截断 `msg.tool_calls`。
 
 ### [中] `alphaagent/factor/stacking/significance.py:119` + `train_ml_composite` 只传 `--dsr-trials`
 
@@ -138,17 +128,6 @@ src = mod_path.read_text(encoding="utf-8")
 
 `pv` 用信号日收盘、扣除与成交用执行日开盘 ⇒ 隔夜跳空时目标权重偏差与换手读数同向偏差。
 最小修复：用开盘价重算 `pv_open` 作为预算基准。
-
-### [中 · 本轮已修] `scripts/blind_test_factors.py` `--clean` 把「算不出保留比」当衰减删除
-
-`(r.get("ic_retention_vs_ref") or 0) < threshold`：`None` 折成 0 ⇒ 元数据不全的因子被删。
-最小修复：`ret is not None and ret < thr`，`None` 归入「无法判定，保留」并单列计数。
-
-### [中·已修] `scripts/analyze_ml_score_exposure.py:196-201` 动态 start + `include_fundamentals=False` ⇒ 必然全量重建
-
-缓存 key 含 `start`，且 `funda=False` 与现存 6 年 `funda=True` 缓存不同族 ⇒ 每次运行十几分钟 / 峰值十几 GB。
-最小修复：`include_fundamentals=True` + `keep_columns`，start 固定锚点。
-（全 `scripts/` 有 26 个 `funda=False` 调用点，19 个不带 `keep_columns`。）
 
 ### [低] 硬编码用户路径 / 退出码不区分失败 / 文档与代码漂移
 
@@ -182,7 +161,7 @@ src = mod_path.read_text(encoding="utf-8")
 3. **逐行写库 / JSON 全量重写** — `core/paper/details.py` 每次新建 sqlite 连接（autocommit），
    750 条估值 = 上千次连接 + fsync；JSON 分支每条读写整份文件。改法：一段重放一个连接 + 事务
    + `executemany`。
-4. **`load_data` 无 single-flight**（§2 高）——并发双倍内存/耗时。
+4. ~~`load_data` 无 single-flight~~ — **本轮已修（§1.3）**：per-key 锁 + double-check + LRU 缓存。
 5. **`core/paper/rebalance.py::_last_close` 逐持仓全 panel 布尔扫描** — 10 持仓 × 80 万行/账户/交易日。
    改法：`groupby("code")["close"].last()` 建一次 map。
 6. **`genetic: core/engine/prepare.py` 8 列各做一次 `pivot()`** — 改一次 `pivot_table(values=[...])`。
