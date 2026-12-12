@@ -30,6 +30,8 @@ from alphaagent.factor.mining.submit_verdict import derive_submit_verdict
 # 缺陷 OY（§70.289）：缓存命中率读/写两侧的唯一实现（三份实现曾给出互斥的第三态）。
 from alphaagent.factor.mining.usage import cache_hit_rate, run_token_totals
 from alphaagent.factor.mining import eval_counts
+# 缺陷 PH（§70.298）：样本外过拟合审计的读侧唯一实现（状态词表 + 三态判决）。
+from alphaagent.factor.mining import overfit_audit
 
 LLM_TOKENS_PER_SECOND = 55.0  # 生成速度估计，用于把输出 tokens 折算成墙钟分钟
 MIN_COMBOS_PER_DAY = 30  # 保留给未来逐日指标用；此处仅占位语义对齐
@@ -961,6 +963,15 @@ def generate_scorecard(
     # 中位必须真的是 median（缺陷 LI / 纪律 216）：修前是 `sorted(x)[len(x)//2]`，n 为偶数时
     # 取的是**上中位**，字段名却叫 `median_retention`。
     median_retention = round(statistics.median(ic_retentions), 3) if ic_retentions else None
+    # 缺陷 PH / §70.298：读侧唯一实现。修前这里是 `bool(oa.get("overfit_suspected", False))`，
+    # 把「键不在」和 `None` 一起折成 `False`（无嫌疑）——而真语料 174 个 run 里 68 个
+    # `matched_candidates` 为空（59 个验证窗一次都没评过），全部印「无嫌疑」。
+    # `read_audit` 对存量硬编码 `status="partial"` 的段当场反推状态，不回填共享语料。
+    audit = overfit_audit.read_audit(
+        oa,
+        n_train=cf.get("unique_train_evaluated"),
+        n_val=cf.get("unique_val_evaluated"),
+    )
 
     from alphaagent.core.timeutil import utc_now_iso
 
@@ -1112,7 +1123,18 @@ def generate_scorecard(
             "candidate_to_production_pct": candidate_to_production,
             "unsubmitted_promising": len(s.get("unsubmitted_promising") or []),
             "near_miss_count": m.get("near_miss_count") or 0,
-            "overfit_suspected": bool(oa.get("overfit_suspected", False)),
+            "overfit_suspected": audit["overfit_suspected"],
+            # 缺陷 PH / §70.298：`overfit_suspected` 变成三态（`None` = 未审到），同时把
+            # 状态词、状态出处、审计条数与覆盖率分母一起下发——修前这个段只有一个布尔量，
+            # 读者无法区分「审了 0 个」与「审了 3 个且都干净」。
+            "overfit_status": audit["status"],
+            "overfit_status_source": audit["status_source"],
+            "overfit_audited": audit["n_audited"],
+            "overfit_train_evaluated": audit["n_train_evaluated"],
+            "overfit_val_evaluated": audit["n_val_evaluated"],
+            "overfit_coverage_pct": audit["coverage_pct"],
+            "overfit_coverage_basis": audit["coverage_basis"],
+            "overfit_verdict_criterion": audit["verdict_criterion"],
         },
         "cognition": {
             "prediction_confirmed": p_conf,

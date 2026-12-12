@@ -110,7 +110,32 @@ def print_scorecard(sc: dict[str, Any]) -> None:
           f"（口径=train_screen，只到海选线，不等于通过交付门；同一 run 的"
           f"「未交付过线率」用的是评估 passed 那条链，两个数不可混读）")
     print(f"  - 近海选线因子数:    {fn.get('near_miss_count', 0)} 个 (差临门一脚)")
-    print(f"  - 样本外过拟合嫌疑:  {'是 [!] (存在方向反转或衰减>90%)' if fn.get('overfit_suspected') else '否 [OK]'}")
+    # 缺陷 PH / §70.298：`fn.get('overfit_suspected')` 修前是布尔量，而它可能根本算不出来
+    # （真语料 68/174 个 run 一条 train/val 都配不上，其中 59 个验证窗一次都没评过）。
+    # 「没审到」印 `—（未审计到）`，与「审过且干净」分开（纪律 221/243/403）。
+    _ofv = fn.get("overfit_suspected")
+    if _ofv is None and "overfit_suspected" not in fn:
+        # 存量 scorecard.json（§70.298 之前生成）连这个键都没有 —— 不许当成「无嫌疑」。
+        _of_txt = "N/A（旧评分卡无此读数，重算 scorecard 即得三态）"
+    elif _ofv is None:
+        _of_txt = (
+            f"—（未审计到：status={fn.get('overfit_status') or 'unknown'}，"
+            f"配对 {_cell(_metric_num(fn, 'overfit_audited'), 'int')} / "
+            f"训练表达式 {_cell(_metric_num(fn, 'overfit_train_evaluated'), 'int')}，"
+            f"val 表达式 {_cell(_metric_num(fn, 'overfit_val_evaluated'), 'int')}）"
+        )
+    elif _ofv:
+        _of_txt = (
+            f"是 [!] (存在方向反转或衰减>90%；配对 "
+            f"{_cell(_metric_num(fn, 'overfit_audited'), 'int')} 条，"
+            f"覆盖率 {_pct_text(_metric_num(fn, 'overfit_coverage_pct'))})"
+        )
+    else:
+        _of_txt = (
+            f"否 [OK] (审计了 {_cell(_metric_num(fn, 'overfit_audited'), 'int')} 条配对，"
+            f"覆盖率 {_pct_text(_metric_num(fn, 'overfit_coverage_pct'))})"
+        )
+    print(f"  - 样本外过拟合嫌疑:  {_of_txt}")
     med_ret = oos.get("median_ic_retention")
     ret_str = f"{(med_ret * 100):.1f}%" if med_ret is not None else "N/A"
     print(f"  - OOS 样本外保留比:  {ret_str} (样本数={oos.get('matched_count', 0)})")

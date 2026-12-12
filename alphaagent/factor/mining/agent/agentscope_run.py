@@ -35,6 +35,8 @@ from alphaagent.factor.mining.service import StockEvalService
 # 缺陷 OY（§70.289）：缓存命中率唯一实现（读侧 run_metrics 与本文件同源）。
 from alphaagent.factor.mining.usage import cache_hit_rate
 from alphaagent.factor.mining import eval_counts
+# 缺陷 PH（§70.298）：样本外过拟合审计的状态词表与三态判决唯一实现。
+from alphaagent.factor.mining import overfit_audit
 from alphaagent.factor.mining.agentscope_tools import build_factor_eval_toolkit, context_to_openai_messages
 from alphaagent.factor.mining.cli_stream import MiningStreamObserver, stream_to_cli
 
@@ -2100,22 +2102,22 @@ async def run_factor_mining_agentscope(
     _default_ep = DEFAULT_RESEARCH_SPEC["evaluation_policy"]
     _train_thr = float(_ep.get("min_train_abs_ic", _default_ep["min_train_abs_ic"]))
     _val_thr = float(_ep.get("min_val_abs_ic", _default_ep["min_val_abs_ic"]))
-    for expr_hash in sorted(train_by_expr.keys() & val_by_expr.keys()):
-        train_metrics = train_by_expr[expr_hash].get("metrics", {})
-        val_metrics = val_by_expr[expr_hash].get("metrics", {})
-        train_ic = train_metrics.get("ic")
-        val_ic = val_metrics.get("ic")
-        if isinstance(train_ic, (int, float)) and isinstance(val_ic, (int, float)):
-            matched_audits.append({
-                "expression_sha256": expr_hash,
-                "train_ic": train_ic,
-                "val_ic": val_ic,
-                "ic_gap": round(train_ic - val_ic, 8),
-                "ic_retention": round(val_ic / train_ic, 6) if train_ic else None,
-                "sign_match": (train_ic == 0 or val_ic == 0 or (train_ic > 0) == (val_ic > 0)),
-                "overfit_suspected": bool(train_ic and abs(train_ic) >= _train_thr and (not val_ic or abs(val_ic) < _val_thr or (train_ic > 0) != (val_ic > 0))),
-            })
-    overfit_suspected = any(row["overfit_suspected"] for row in matched_audits)
+    # 缺陷 PH（§70.298）：判据不变，falsy 陷阱（`0`/`None`/`NaN` 被 `and`/`not` 吞掉）
+    # 换成显式有限性检查；IC 读不动的配对**计入缺测**，不静默丢行。
+    _overlap_hashes = train_by_expr.keys() & val_by_expr.keys()
+    _audit_unmeasured = 0
+    for expr_hash in sorted(_overlap_hashes):
+        _row = overfit_audit.audit_row(
+            expression_sha256=expr_hash,
+            train_ic=(train_by_expr[expr_hash].get("metrics") or {}).get("ic"),
+            val_ic=(val_by_expr[expr_hash].get("metrics") or {}).get("ic"),
+            train_thr=_train_thr,
+            val_thr=_val_thr,
+        )
+        if _row is None:
+            _audit_unmeasured += 1
+            continue
+        matched_audits.append(_row)
     # P0-1 收尾审计（2026-09-05）：训练过线（promising）却未提交的因子汇总——
     # 记忆实证：201 个 promising 中 93 个无 candidate_id，断在 LLM 决策。本汇总
     # 让 run 结束时这笔产出损失可见（steps.log + outcome 归因）。
@@ -2268,13 +2270,18 @@ async def run_factor_mining_agentscope(
             "unique_val_blocked": _eval_census.get("val_blocked"),
         },
         "failure_counts": failure_counts,
-        "overfit_audit": {
-            "status": "partial",
-            "note": "本轮仅记录 train/val 候选覆盖与结果；锁定测试集仍需独立盲测。",
-            "selection_bias_warning": bool(val_attempts and len(val_attempts) > 1),
-            "matched_candidates": matched_audits,
-            "overfit_suspected": overfit_suspected,
-        },
+        # 缺陷 PH（§70.298）：status 不再是硬编码 "partial"（修前 174/174 同值、零信息），
+        # `overfit_suspected` 在「一对都没配上」时是 `None`（未测到）而不是 `False`（无嫌疑）。
+        "overfit_audit": overfit_audit.audit_block(
+            rows=matched_audits,
+            n_overlap=len(_overlap_hashes),
+            n_train=len(train_by_expr),
+            n_val=len(val_by_expr),
+            n_unmeasured=_audit_unmeasured,
+            n_val_attempts=len(val_attempts),
+            train_thr=_train_thr,
+            val_thr=_val_thr,
+        ),
         "usage": {**usage_total, "cache_hit_rate": _cache_hit_rate(usage_total)},
         "submitted_factors": submitted_factors,
         "submit_failures": submit_failures,
