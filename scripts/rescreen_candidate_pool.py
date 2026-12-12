@@ -24,6 +24,9 @@
   模式下列出"已标记但按当前门槛应存活"供人工复核，--hard 模式仅复活 prescreen
   自家标记（``dropped_reason`` 以 prescreen_gate 开头）。
 
+退出码：0 = 正常（含 dry-run）；2 = registry 里一条记录都没读到（门槛一条都没验过，
+不许与「全部通过」同形）。
+
 用法：
   .venv\\Scripts\\python.exe scripts\\rescreen_candidate_pool.py --data-root D:\\Quant\\quant_ui
   .venv\\Scripts\\python.exe scripts\\rescreen_candidate_pool.py --data-root D:\\Quant\\quant_ui --apply --hard
@@ -39,6 +42,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# 退出码契约（缺陷 OV 之二：入口脚本无条件 return 0）
+EXIT_OK = 0
+EXIT_NOTHING_CHECKED = 2
 sys.path.insert(0, str(ROOT))
 
 _DROP_REASON_PREFIX = "prescreen_gate"
@@ -293,7 +300,7 @@ def rescreen(registry_path: Path, *, apply: bool, hard: bool = False) -> dict:
     return {"dropped": len(to_drop), "checked": len(registry), "applied": True}
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--data-root", default=str(ROOT),
                     help="数据根目录（含 artifacts/；默认脚本所在仓库）")
@@ -309,7 +316,10 @@ def main() -> None:
     out = rescreen(registry_path, apply=args.apply, hard=args.hard)
     if not out["applied"]:
         print("\ndry-run：确认无误后加 --apply 执行。")
+    # 退出码契约（缺陷 OV 之二）：0 = 正常；2 = 一条记录都没读到（registry 空 ⇒ 门槛
+    # 一条都没验过，跑成成这样必须能被 cron 看见，不许与「全部通过」同形）。
+    return EXIT_OK if out.get("checked") else EXIT_NOTHING_CHECKED
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

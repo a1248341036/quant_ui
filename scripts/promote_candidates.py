@@ -17,6 +17,8 @@
   stage_two 统计门槛 + engine_gate 完整回测才是正式库准入的最终裁决，省成本且无副作用。
 - 幂等：仅处理 promotion_status 不是 promoted 的候选；重复运行不会重复晋升已入库因子。
 - 候选的 ingest_config（panel/train/val/label）决定会话构建口径，与挖掘时一致。
+
+退出码：0 = 全部跑完无报错；1 = 部分因子报错；2 = 一个都没跑成（或无任何结果）。
 """
 
 from __future__ import annotations
@@ -579,7 +581,26 @@ def main() -> int:
             encoding="utf-8", newline="\n",
         )
         print(f"结果已写入 {out_p}（{len(results)} 条）")
-    return 0
+    return _exit_code(results)
+
+
+# ---------- 退出码契约（缺陷 OV 之二：入口脚本无条件 return 0） ----------
+#
+# 修前本脚本无论如何都返回 0——桌面快捷方式/cron 只能 grep stdout 才看得出这一轮有没有
+# 因子报错。约定：0 = 全部跑完无报错；1 = 部分因子报错；2 = 一个都没跑成（或一条结果都没有）。
+EXIT_OK = 0
+EXIT_PARTIAL = 1
+EXIT_ALL_FAILED = 2
+
+
+def _exit_code(results: list[dict]) -> int:
+    """`results` 里带 `error_type` 的算失败；dry-run/skip 不算失败。"""
+    if not results:
+        return EXIT_ALL_FAILED
+    n_err = sum(1 for r in results if r.get("error_type"))
+    if n_err == 0:
+        return EXIT_OK
+    return EXIT_ALL_FAILED if n_err == len(results) else EXIT_PARTIAL
 
 
 if __name__ == "__main__":

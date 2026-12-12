@@ -14,6 +14,11 @@
 - artifacts/alphaagent/blind_test/<run_ts>/report.json
 - --clean 模式自动清理失效因子（retention < 阈值）并同步研究记忆
 
+退出码
+------
+0 = 全部因子评估成功；1 = 部分失败（有因子出错，或盲测消费台账没记上）；
+2 = 一个都没成功。cron / 快捷方式据此判成败，不必 grep stdout。
+
 用法
 ----
   python scripts/blind_test_factors.py                       # 全部库，仅出报告
@@ -287,6 +292,9 @@ def main() -> int:
         # 但必须显式留痕：本次消费未入台账，重复消费守卫将看不到它
         print(f"[warn] 盲测消费台账追加失败（本次消费未记账，重复消费守卫对其失效）: {exc}",
               file=sys.stderr)
+        ledger_failed = True
+    else:
+        ledger_failed = False
     ok = [r for r in rows if "error" not in r]
 
     def _retention(r: dict) -> float | None:
@@ -329,7 +337,26 @@ def main() -> int:
     elif args.clean and not decayed:
         print("\n--clean: 无失效因子，无需清理")
 
-    return 0
+    return _exit_code(len(rows), len(ok), ledger_failed)
+
+
+# ---------- 退出码契约（缺陷 OV 之二：入口脚本无条件 return 0） ----------
+#
+# 修前三个入口脚本（本文件 / promote_candidates / rescreen_candidate_pool）无论如何都
+# 返回 0，桌面快捷方式与 cron 只能 grep stdout 才知道跑没跑成。约定：
+#   0 = 全部成功；1 = 部分失败（有因子/账户出错，或台账未记）；2 = 一个都没成功。
+EXIT_OK = 0
+EXIT_PARTIAL = 1
+EXIT_ALL_FAILED = 2
+
+
+def _exit_code(n_total: int, n_ok: int, warn: bool = False) -> int:
+    """把「成功几项 / 共几项」折成退出码；`warn` 表示有非致命但需注意的失败。"""
+    if n_total <= 0 or n_ok == 0:
+        return EXIT_ALL_FAILED
+    if warn or n_ok < n_total:
+        return EXIT_PARTIAL
+    return EXIT_OK
 
 
 def _clean_decayed_factors(decayed: list[dict], dry_run: bool) -> int:
