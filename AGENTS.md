@@ -251,13 +251,13 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **325 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **326 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.0k 行，§1–§70.284）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.1k 行，§1–§70.285）。
   **读之前先看索引**，别从第一行读。
 - **交付门的「val 保留比」读错了量纲：空窗第三态写了却从不可达（§70.280，缺陷 OP，2026-12-12 已修）**：
   `StageOneValRetention.run` 开头 `val_metrics.get("n_days") or val_metrics.get("n_instruments")` 用 `or`

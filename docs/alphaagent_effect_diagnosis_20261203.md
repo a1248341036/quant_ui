@@ -37995,3 +37995,143 @@ val 多头超额 / 截尾衰减 / 截面相关 / 分组单调性 / 深度衰减 
 同一条 `promotion_fail_reasons` 里出现三种格式、0 条带门槛，等于把「当时那一版门槛」
 永久删掉——今天 2/20 条理由与记录自己的数矛盾，就是这条纪律的价格。
 
+---
+
+## §70.285 模拟盘：成功有痕、失败无痕，一条停了 34 个交易日的净值曲线与当天同形（缺陷 OU，2026-12-13 已修）
+
+### 一、量级
+
+先给对账的结论，因为这一轮是从「查模拟盘记账有没有错」开始的，而**记账那半边是干净的**：
+
+- 全部 1880 条 `paper_equity_snapshots`、4 个账户：`equity == cash + market_value` 违例 **0**，
+  `pnl == equity − capital` 违例 **0**，`pnl_pct == pnl / capital` 违例 **0**，日期重复 **0**；
+- 费用按各户自己的口径（`buy_cost`/`sell_cost`/`min_commission`）逐笔重算：账户 6（万3/万3/最低 5 元）
+  **0** 笔不符、账户 7（万2.5/万12.5/最低 5 元，其中 232 笔金额×费率低于最低佣金）**0** 笔不符、
+  账户 8/9（最低佣金 0）**0** 笔不符；
+- `freq` **确实连到引擎**（`core/paper/rebalance.py:443` → `run_backtest(freq=…)`）⇒ 账户 8 名叫
+  「VT25-验证-周频」而库里 `freq='monthly'` 是**名字与参数不一致（用户侧标签）**，不是接线缺陷。
+
+**空的那一格是「失败长什么样」。** `paper_events` 全表 **42 行，`level` 分布 `{'info': 42}`**
+——从建库到今天没有一条 `warn`/`error`。这不是「运气好没失败过」，是失败**没有出口**：
+
+- `core/paper/*` 里 `_add_event` 只有 **2 处**调用（事件腿 `rebalance.py:341`、因子腿 `:605`），
+  两处都是成功态的 `info`；
+- 十个失败分支（事件腿 7：未知股票池 / 缺 `module`、`event_strategy` / 模块文件不存在 / 加载失败 /
+  模块里没有该策略 / 事件回放异常 / 出现空头持仓；因子腿 3：未知股票池 / 可买板块下无标的 /
+  因子回放异常）修前**统一只做一件事**：`return {… "processed": "error"}`。这个 dict 被
+  `backend/routers/paper.py:383` 原样塞进 HTTP JSON 就结束了 —— 不落事件、不改 `status`、
+  不写 `last_processed_date`、连失败原因都不进库。
+
+真实语料的后果（本机 `data/db/quant.db`，只读）：
+
+| 账户 | 名称 | 状态 | 估值条数 | 首日 | 末日 |
+|---|---|---|---|---|---|
+| 6 | 模拟盘A | `active` | 521 | 2024-08-27 | **2026-10-26** |
+| 7 | ML组合-低价池-50000 | `active` | 453 | 2025-02-05 | 2026-12-11 |
+| 8 | VT25-验证-周频 | `active` | 453 | 2025-02-05 | 2026-12-11 |
+| 9 | VT15-验证-日频 | `active` | 453 | 2025-02-05 | 2026-12-11 |
+
+全库 **555** 个不同估值日，`2026-10-26` 之后还有 **34** 个交易日 ⇒ 账户 6 **落后 34 个交易日**，
+而它的 `status` 是 `active`、`last_processed_date` 是 `2026-10-26`、页面照旧把那条停在 10 月底的
+净值曲线和三个当天账户并排画出来。账户 6 的最后两条事件把时间线钉死了：
+
+- `date=2026-10-26`、`created_at=2026-11-05 13:50:20`、「因子策略回放完成：成交 136 笔，拒单 3 笔，
+  持仓 3 只，估值 521 条」；
+- 上一条 `date=2026-10-23`、`created_at=2026-10-26 08:13:08`（同样的六天滞后）。
+
+⇒ 真正的图景是：**回放在 11-05 还被人跑过一次，但它只追到 10-26 就断了**，此后再没有任何事件
+（成功也好、失败也好）。到今天（12-13）已 **36 个日历日**没有任何记录，包括「我失败了」这句话。
+
+第二病在同一处（**潜伏但真实**，语料里尚未触发）：`run_paper_trade:62-63` 的
+`for acc in accounts: out.append(_run_one(...))` **没有 try/except**，而 `_run_one` 只兜住引擎调用
+那一段；落库段（`_replay_event_positions` 的 `raise ValueError("卖出 … 超过持仓")`、
+`_add_snapshot`、`enrich_positions`）抛出的异常会一路穿过 `run_paper_trade`：
+**同一批后面的账户一个都不跑**，HTTP 层只 `except ValueError` ⇒ 直接 500，既没有「哪一户」也没有
+「为什么」。这是「整批静默停摆」的现成通道，只是今天还没撞上。
+
+读侧第三病：`account_summary(account_id, panel)` 只回
+`{"account", "latest", "positions", "n_orders", "n_trades"}`，`/paper/summary`、`/paper/accounts`
+与 `Paper.vue` 里**没有任何一个字段说明这条曲线停在哪一天** ⇒ 「今天跑的」与「十月底停的」
+在 JSON 与页面上完全同形。读数其实一直在库里（`paper_equity_snapshots.date` /
+`last_processed_date`），只是**从来没有一处把它和「最近交易日」相减**。
+
+### 二、处置
+
+三件，都落在「失败要可见、滞后要可读」这一层，**不动撮合、不动记账、不动引擎**：
+
+1. **失败必留痕**。`core/paper/rebalance.py` 新增 `_failed(aid, exec_ts, base, msg, *, level="error")`：
+   先把 `_add_event(aid, 交易日, "error", msg)` 写进 `paper_events`，再返回
+   `{**base, "processed": "error", "message": msg}`。**十个失败分支全部改走它**（`return _failed(`
+   在文件里正好 10 处），事件写失败也只打一行可见告警、**绝不吞掉原始错误**。成功路径的两条 `info`
+   一字未动 —— 本缺陷只补失败侧，不改成功事件的级别。
+2. **账户之间必须能单独失败**。`run_paper_trade` 的循环改成逐户 `try/except Exception`：任一账户
+   抛异常 ⇒ 落一条 `error` 事件 + 一个 `processed="error"` 结果，**其余账户照跑**，`run_date` 与
+   返回值形状不变（批量层面的「一个有病全家停」结束）。
+3. **滞后变成一等读数**。`core/paper/details.py` 新增三个只读助手：
+   - `snapshot_last_dates()` → `{account_id: 最近估值日}`（一次 `GROUP BY`，N 户不放大成 N 次查询）；
+   - `snapshot_calendar()` → 本库估值日并集（升序）；
+   - `account_staleness(account, *, calendar=None, last_dates=None, basis=…)` → **键形状恒定**的
+     9 键记录：`last_snapshot` / `last_processed` / `asof` / `calendar_basis` / `threshold_days` /
+     `days_behind` / `stale` / `staleness_note`。三种不可判读各有具名理由（无估值记录、无交易日历、
+     账户已暂停），**`stale=None` 不是 `False`**（纪律 342 的三态，第三态还带「为什么」——纪律 373）。
+
+两个消费点分别用**两把不同的尺子**，并且各自在 `calendar_basis` 里报名（纪律 388）：
+
+- `list_accounts()` → `_with_staleness(rows)`：尺子是 `paper_snapshot_calendar`（**相对**同库其它账户），
+  并在每行同时给出扁平键 `last_snapshot` / `days_behind` / `stale` 供其它消费点直接读；
+- `account_summary()` → 尺子是 `panel_trading_calendar`（**绝对**时钟，取面板交易日历）——
+  因为估值日尺子有一个已知盲区：整库一起停时它也停在原地，所有账户都会读成「落后 0 天」。
+
+阈值进配置中心（纪律 369）：`core/trading_config.py` 新增
+`PAPER_STALE_TRADING_DAYS: int = 5`，注释写明含义（交易日）、为什么取 5（A 股最长连休约 9 个日历日、
+换算交易日不超过 5，能容一个长假又能在「第二周还没落库」时报警）、调大调小的后果、影响范围
+（**只有 `core.paper` 读侧与页面提示，不进回测/选股/交付门槛**，也不进 `defaults()`——那张表是引擎
+口径表）。判定处只读这个常量，判定逻辑里没有写死的 `5`。
+
+### 三、验证
+
+- 真实语料同机复测（`QUANT_SQLITE_PATH` 指向共享库、只读）：`n_cal=555`、`asof=2026-12-11`，
+  账户 6 `days_behind=34 / stale=True / "读数停在 2026-10-26，落后 34 个交易日（阈值 5）"`，
+  账户 7/8/9 `days_behind=0 / stale=False / staleness_note=None`。
+  **数字与修前手工核算逐位一致**（10-26 之后 34 个不同估值日），说明这把尺子量的是它该量的东西。
+- 新增 `tests/test_paper_staleness.py`（**21 项，2 跳过**，跳过的是「本机库为空就不造语料」的守卫）：
+  9 键恒定的五态形状锁 / 当前读成 `0`+`False`（不是 `None`）/ 停滞读成 34+`True` / 无快照与无日历
+  各回 `None`+具名理由 / 暂停账户天数照算但不判读 / 阈值等于配置中心且判定是**严格大于** /
+  记录自带 `asof`+阈值+尺子名 / 传入 `last_dates` 必须被用上（不许偷偷回查） /
+  `_failed` 落 `error` 事件并返回错误 / 事件写失败不吞错误 / **源码结构锁**（`"processed": "error"`
+  全文件只剩 1 处、`return _failed(` 正好 10 处、成功 `info` 仍 2 处、循环里有 `try/except`）/
+  读侧两处接线 / 真语料不变式（`asof` 等于最大估值日、每户都能读到裁决）。
+- 相关组（`paper or trading_config or allocation or engine_gate`）**313 项，0 失败**。
+
+### 四、顺带否证与未动
+
+- **记账恒等式全对**（1880/1880），费用逐笔重算按各户口径全对，`freq` 已连线 —— 这三条是**干净结论**，
+  记为「不是缺陷」，不做任何修改。账户 8/9 的「周频/日频」名字与 `freq='monthly'` 并存属**用户侧标签**，
+  不改数据。
+- **账户 6 为什么停在 10-26，本轮没有定位**：`paper_events` 里没有失败记录（这正是本缺陷），
+  11-05 那次回放也没留下任何日志行。本轮把「下次会留下证据」这条路修好；**根因待下一轮用新证据查**
+  （可能方向：11-05 之后调度没再跑到该户 / 面板窗口取空 / 因子分数断供）。
+- **前端徽章没有搬**：`Paper.vue` 目前不显示 `days_behind`/`stale`。API 已经带着读数出门
+  （`/paper/accounts`、`/paper/summary`），但页面渲染是下一轮的事（前端改动要走独立 worktree 构建
+  `static/dist`，跨不过一次提交）。这里如实记为**读侧最后一公里仍未做完**，不写成「已修复」。
+- **快照尺子的盲区照旧存在**：`paper_snapshot_calendar` 在「整库一起停」时读成 0 天。文档化在
+  `account_staleness` 的 docstring 里，并由 `account_summary` 换用面板日历兜住其中一条路；
+  面板日历本身也可能比 pred 早一天（§70.276 的同一现象），但**它自报 `asof`**，读者能看见。
+- **存量 42 条事件不回填**：失败事件不可反推（当时没写），账户 6 的历史原因无从补造。
+- 未动清单照旧：`factor_reviewer.py` 的 `1e-9` 守卫、`StageOneStats` 的 `or` 双键回落、
+  `min_eval_days=None`、`max_abs_corr` 缺键当 0 的残留、`REPLACEMENT_CORR_TRIGGER` 阈值调优、
+  存量日志/registry 回填、因子重跑 ⇒ **§70.53 四窗基线不用重跑**（本轮只动模拟盘读侧与失败出口）。
+
+### 五、纪律
+
+**纪律 389**：**失败必须留下与成功同等级的证据**。成功路径写一条 `info` 而失败路径只 `return` 一个
+dict，等于让「今天没跑」和「今天跑得很好」在库里长得一模一样——42 条 `info`、0 条 `error` 的
+`paper_events` 就是这条纪律的价格（不是没有失败，是失败不说话）。
+
+**纪律 390**：**批量里的每个成员必须能被单独失败**。`for acc in accounts` 外面没有 `try`，就等于
+「一户生病，全批停摆，而且外面只看见一个 500」。修法不是给整个批量加一层 `try`（那会连「有几个账户」
+都看不清），而是逐个圈住 + 逐户落痕。
+
+**纪律 391**：**「读数停在哪一天」是曲线的一部分，不是元数据**。只要一个接口画出净值曲线，它就必须
+同时给出这条曲线的主语日期与它离「最近交易日」有多远；否则任何静止的曲线都会被读成当天的曲线，
+而「效果太差」这类判断会建立在一个冻结的旧数上。
