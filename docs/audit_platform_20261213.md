@@ -84,13 +84,19 @@
 
 新增 `tests/test_zoo_open_cache.py`（4 项：库没变不重解析且同实例 / 入库后必须失效看到新因子且重复入库仍报「已存在」/ `verify_hash` 不共用缓存 / submit 源码结构锁）。`tests/test_submit_payload.py` 的假 `FactorZoo` 补 `open_cached` 入口。
 
+### 1.7 `fix(stacking)`: 冗余过滤（特征选择）不再看 mining 之后的截面（提交 `bc5538bd`）
+
+| 位置 | 修前 | 修法 | 证据 |
+|---|---|---|---|
+| `alphaagent/factor/stacking/dataset.py::build_dataset_from_values` | `_sampled_corr(transformed, kept_arr, panel)` 传的是**整份 panel**（含 val / OOS / 盲测段），`mining_end` 只用于质量分 mask ⇒ `max_corr` 贪心剔除（特征选择）看到了 mining 之后的截面，样本外高相关的两因子会被剔掉一个 | 新增 `_mining_window_mask(panel, mining_end)`（`datetime <= mining_end` 行掩码，按**日**过滤 ⇒ 保留连续前缀，`_sampled_corr` 的日切片语义不变），冗余过滤前一次性算好，循环内只做数组切片 | 同一份数据、阈值 0.6、只改 `mining_end` 位置：正确边界下两个因子**都保留**，**去掉修复即变红**；对照臂（边界放到数据末尾 = 旧行为）必剔一个 ⇒ 用例有分辨力。`tests/test_stacking_redundancy_no_lookahead.py` 3 项 |
+
 ---
 
 ## 2. 待修（按严重度）
 
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、
 > 全量加载 single-flight、截断 `tool_calls`、`append_factor` 无锁），§1.6 收掉
-> submit 每次重开因子库，本节只留未修项。
+> submit 每次重开因子库，§1.7 收掉冗余过滤前视，本节只留未修项。
 
 ### [高] `core/paper/rebalance.py` 模拟盘持仓由成交回放累加，不施除权股数缩放
 
@@ -100,13 +106,6 @@
 **不产生 trades 记录**；模拟盘从 trades 反推持仓 ⇒ 10 转 10 之后股数少一半，且每次全量重放
 都重犯（无法自愈）。最小修复：回放里同步维护 ratio 账（消费引擎 `corp_ratio`），
 或直接消费引擎 `positions_history`。
-
-### [中高] `alphaagent/factor/stacking/dataset.py:957` 冗余过滤用整份 panel 算相关
-
-`_sampled_corr(transformed, kept_arr, panel)` 传的是**全量 panel**（含 val/OOS/盲测段），
-而 `mining_end` 只用于质量分 mask ⇒ 冗余剔除（特征选择）看到了 mining 之后的截面。
-最小修复：调用前把 panel 裁到 `datetime <= mining_end`（`_sampled_corr` 只用 `panel` 取日行切片与
-截面列，裁剪不改变语义）。
 
 ### [中] `core/paper/details.py:166` 写库失败静默改写 JSON，读侧只读 SQL
 
