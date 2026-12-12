@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT))
 
 from alphaagent.factor.mining.delivery.delivery_checker import (  # noqa: E402
     CORR_UNMEASURED_KEY_ABSENT,
+    CORR_UNMEASURED_LEGACY_SENTINEL,
     CORR_UNMEASURED_NOT_NUMERIC,
     CORR_UNMEASURED_VALUE_MISSING,
     DeliveryChecker,
@@ -198,7 +199,13 @@ def test_max_abs_corr_from_neighbors_none_when_empty():
             SIM_UNMEASURED_NO_FINITE_CORR,
             3,
         ),
-        ({"max_abs_corr": 0.0}, True, 0.0, None, None),
+        # 有意分歧（缺陷 OX，§70.288）：光秃秃的 `{"max_abs_corr": 0.0}` 修前读成
+        # 「测过且是 0.0」（分布里最好的一格），修后读成「存量哨兵、没测到」。
+        # 判据是结构性的：一次相关系数测量必然有对手方，邻居清单为空又没有分母时，
+        # 那个 0.0 不可能是测出来的。真测到 0 的两条通路都在下面两格。
+        ({"max_abs_corr": 0.0}, False, None, CORR_UNMEASURED_LEGACY_SENTINEL, None),
+        ({"max_abs_corr": 0.0, "top_neighbors": [{"cs_corr": 0.0}]}, True, 0.0, None, None),
+        ({"max_abs_corr": 0.0, "n_compared": 5, "top_neighbors": []}, True, 0.0, None, 5),
         ({"max_abs_corr": 0.42, "n_compared": 7}, True, 0.42, None, 7),
         ({"max_abs_corr": float("nan")}, False, None, CORR_UNMEASURED_NOT_NUMERIC, None),
         ({"max_abs_corr": True}, False, None, CORR_UNMEASURED_NOT_NUMERIC, None),
@@ -268,12 +275,30 @@ def test_stage_one_absent_key_passes_but_says_key_absent():
 
 
 def test_stage_one_measured_zero_passes_without_unmeasured_key():
+    """真测到的 0.0（边上有邻居）⇒ 通过、不落 `unmeasured`、不塞空壳 extra。"""
     ck = DeliveryChecker(_criteria(max_abs_corr=0.5))
-    res = ck.stage_one_correlation({"max_abs_corr": 0.0})
+    res = ck.stage_one_correlation(
+        {"max_abs_corr": 0.0, "top_neighbors": [{"factor_id": "x", "cs_corr": 0.0}]}
+    )
     assert res.passed is True
     assert "max_cs_corr_unmeasured" not in res.extra
     # 只有裸值、没有分母 ⇒ 不塞空壳 extra（既有约定）
     assert res.extra == {}
+
+
+def test_stage_one_legacy_zero_sentinel_passes_but_records_unmeasured():
+    """存量哨兵 `{0.0, top_neighbors: []}`（缺陷 OX，§70.288）。
+
+    裁决必须与修前一致（放行）——真实语料里 15/152 条候选就是这个形状，把它们
+    改成拒绝等于用「缺测」当「不合格」。变的是它不再冒充「测得的 0」：
+    `max_cs_corr` 落 `None`、`max_cs_corr_unmeasured` 落具名理由。
+    """
+    ck = DeliveryChecker(_criteria(max_abs_corr=0.5))
+    res = ck.stage_one_correlation({"max_abs_corr": 0.0, "top_neighbors": []})
+    assert res.passed is True
+    assert res.extra["max_cs_corr_unmeasured"] == CORR_UNMEASURED_LEGACY_SENTINEL
+    assert res.extra["max_cs_corr"] is None
+    assert res.extra["max_cs_corr_threshold"] == 0.5
 
 
 def test_stage_one_non_numeric_still_fails_closed():

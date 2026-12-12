@@ -86,6 +86,29 @@ CORR_KEY = "max_abs_corr"
 CORR_UNMEASURED_KEY_ABSENT = "key_absent"
 CORR_UNMEASURED_VALUE_MISSING = "value_missing"
 CORR_UNMEASURED_NOT_NUMERIC = "value_not_numeric"
+CORR_UNMEASURED_LEGACY_SENTINEL = "legacy_zero_sentinel_no_neighbor"
+"""存量哨兵形状的理由名（缺陷 OX，docs §70.288）。
+
+§70.282 修的是**产出方**（`similarity_unmeasured()` 从此写 `None` + 理由 + 分母），
+以及两个门的读侧。但它没管**已经落盘的那些记录**：修前 `_max_abs_corr_from_neighbors`
+的三条坍缩路径（库内没有别的因子 / 采样摘要对不上 / 一个有限相关都没算出来）写下来的
+形状是 ``{"max_abs_corr": 0.0, "top_neighbors": [], ...}`` —— 键在、值是数，
+`corr_readout` 只能判「测过，且是 0.0」，也就是分布里**最好的一格**。
+真实语料：候选库 152 条里 **15 条**、正式库 2 个成员里 **1 个**是这个形状。
+
+判据是**结构性**的，不靠猜：一次相关系数测量必然有对手方，`top_neighbors` 为空
+且产出方没给任何分母时，`0.0` 不可能是「测出来恰好等于 0」。真测到 0（比如所有邻居
+的截面相关都是 0）一定边上有邻居、或者有新口径的分母，那时照旧读成 `measured=True`。
+"""
+
+
+def _has_entries(v: Any) -> bool:
+    """邻居清单是不是**非空**（只认 list/tuple；`None` / 空 / 别的类型都不算有对手方）。
+
+    用途见 `CORR_UNMEASURED_LEGACY_SENTINEL`：一次相关系数测量必然有对手方，
+    清单为空时那个 `0.0` 不可能是测出来的。
+    """
+    return isinstance(v, (list, tuple)) and len(v) > 0
 
 
 def _count_or_none(v: Any) -> int | None:
@@ -155,6 +178,7 @@ def corr_readout(similarity: Any) -> dict[str, Any]:
         return {
             "measured": False,
             "value": None,
+            "declared_value": None,
             "unmeasured_reason": CORR_UNMEASURED_KEY_ABSENT,
             "source_key": None,
             "n_compared": None,
@@ -169,6 +193,7 @@ def corr_readout(similarity: Any) -> dict[str, Any]:
         return {
             "measured": False,
             "value": None,
+            "declared_value": None,
             "unmeasured_reason": reason,
             "source_key": CORR_KEY,
             "n_compared": n_compared,
@@ -179,7 +204,21 @@ def corr_readout(similarity: Any) -> dict[str, Any]:
         return {
             "measured": False,
             "value": None,
+            "declared_value": None,
             "unmeasured_reason": CORR_UNMEASURED_NOT_NUMERIC,
+            "source_key": CORR_KEY,
+            "n_compared": n_compared,
+            "n_candidates": n_candidates,
+        }
+    if value == 0.0 and n_compared is None and n_candidates is None and not _has_entries(sim.get("top_neighbors")):
+        # 存量哨兵（缺陷 OX，§70.288）：键在、值是 0.0、没有任何分母、邻居清单为空
+        # ⇒ 这不是一次测量，是修前那条坍缩路径写下的默认值。裁决不变（两条门对
+        # 「没测到」都放行并落 `*_unmeasured`），变的只是它不再冒充「最不冗余」。
+        return {
+            "measured": False,
+            "value": None,
+            "declared_value": value,
+            "unmeasured_reason": CORR_UNMEASURED_LEGACY_SENTINEL,
             "source_key": CORR_KEY,
             "n_compared": n_compared,
             "n_candidates": n_candidates,
@@ -187,6 +226,7 @@ def corr_readout(similarity: Any) -> dict[str, Any]:
     return {
         "measured": True,
         "value": value,
+        "declared_value": value,
         "unmeasured_reason": None,
         "source_key": CORR_KEY,
         "n_compared": n_compared,
