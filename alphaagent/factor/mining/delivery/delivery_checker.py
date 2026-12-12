@@ -503,6 +503,59 @@ class StageOneCorrelation:
         return StageResult(passed=True, fail_reasons=[], extra=extra)
 
 
+STAGE_TWO_CRITERIA: tuple[str, ...] = (
+    "train_ic",
+    "train_icir",
+    "val_ic",
+    "val_retention",
+    "val_long_excess",
+    "winsorized_abs_ic_decay",
+    "max_cs_corr",
+    "mean_rho",
+    "k20",
+    "n_days",
+)
+"""[[stage_two]] 能开出的**全部**判据名（缺陷 OT，docs §70.284，2026-12-13）。
+
+以前这 10 个名字只散落在 `StageTwoStats.run` 的 `reasons.append(...)` 里，
+于是第二份实现（`scripts/audit_promotion_consistency.py` 的 `_SPEC`）可以少写
+两行而没人发现——它确实少了 `n_days`（`production.min_eval_days`）和
+`StageOneValRetention` 的方向反转/绝对下限两条。清单集中在这里以后，
+「第二份实现覆盖不全」是可判定的（测试与脚本都对着这个常量比），
+而不是靠读代码。
+
+注意它只登记**名字**，不含阈值：阈值真源仍是 `ProductionCriteria`。
+"""
+
+
+def _criterion_record(
+    value: Any,
+    threshold: Any,
+    op: str,
+    *,
+    measured: bool | None = None,
+    **detail: Any,
+) -> dict[str, Any]:
+    """一条判据的读数：**判过的那个值 + 当时用的门槛 + 比较方向**。
+
+    三态（纪律 342/368）：`value is None` = 没测到（`measured=False`），
+    `0.0` = 测到且为零，`threshold is None` = 这条判据这次没启用。
+    修前 `StageTwoStats` 只交裸 token（`"train_ic"`），门槛与读数一个都不在，
+    档案里那句「train_ic 没到」既不能复算也不能分辨是哪一版门槛判的。
+    """
+    rec: dict[str, Any] = {
+        "value": value,
+        "threshold": threshold,
+        "op": op,
+        "measured": (value is not None) if measured is None else bool(measured),
+    }
+    if threshold is None:
+        rec["disabled"] = True
+    if detail:
+        rec.update(detail)
+    return rec
+
+
 class StageTwoStats:
     """正式库精筛统计门槛：双窗口（train+val）口径，2026-08 重构。
 
@@ -523,26 +576,57 @@ class StageTwoStats:
         val_metrics = evidence.get("val_metrics") or {}
         similarity = evidence.get("similarity") or {}
         reasons: list[str] = []
+        # 判过的每个数都跟着结论出门（缺陷 OT，docs §70.284）：修前这一层只交
+        # 裸 token（`"train_ic"`）+ `_corr_extra` + 双尺子，**门槛与读数一个都不在**
+        # 返回值里，于是「train_ic 没到」这句结论在 payload、日志、registry 三处都
+        # 只剩一个名字：既不能复算，也分不清是哪一版门槛判的（纪律 384）。
+        gate: dict[str, Any] = {}
+
+        def note(name: str, value: Any, threshold: Any, op: str, **detail: Any) -> None:
+            gate[name] = _criterion_record(value, threshold, op, **detail)
 
         ic = _abs_ic(train_metrics.get("ic"))
-        if ic is None or ic < float(self.p.min_train_abs_ic):
+        thr_ic = float(self.p.min_train_abs_ic)
+        if ic is None or ic < thr_ic:
             reasons.append("train_ic")
+        note("train_ic", ic, thr_ic, "abs_ge")
         icir = train_metrics.get("icir")
         icir_v = _abs_finite(icir)
-        if icir_v is None or icir_v < float(self.p.min_train_icir):
+        thr_icir = float(self.p.min_train_icir)
+        if icir_v is None or icir_v < thr_icir:
             reasons.append("train_icir")
+        note("train_icir", icir_v, thr_icir, "abs_ge")
 
         v_ic = _abs_ic(val_metrics.get("ic"))
-        if v_ic is None or v_ic < float(self.p.min_val_abs_ic):
+        thr_vic = float(self.p.min_val_abs_ic)
+        if v_ic is None or v_ic < thr_vic:
             reasons.append("val_ic")
+        note("val_ic", v_ic, thr_vic, "abs_ge")
 
         # 正式库精筛用 production.min_val_ic_retention（0.60），
         # 与候选池的 candidate 阈值（0.50）不同，须显式注入。
-        retention = StageOneValRetention(self.p.min_val_ic_retention)
-        reasons += retention.run({
+        retention_res = StageOneValRetention(self.p.min_val_ic_retention).run({
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,
-        }).fail_reasons
+        })
+        reasons += retention_res.fail_reasons
+        # 纪律 386：只取 `.fail_reasons` 会把通过态的证据（保留比、val 有效天数、
+        # 近零分母的理由）整段丢掉——修前这一层连 `val_retention` 都不上传，
+        # 「保留比 0.72 过门」与「保留比没算出来、这层没裁决」在返回值里同形。
+        retention_extra = dict(retention_res.extra or {})
+        note(
+            "val_retention",
+            retention_extra.get("val_retention"),
+            float(self.p.min_val_ic_retention),
+            "ge",
+            sub_reasons=list(retention_res.fail_reasons),
+            val_n_days=retention_extra.get("val_n_days"),
+            **(
+                {"unusable": retention_extra["val_retention_unusable"]}
+                if retention_extra.get("val_retention_unusable")
+                else {}
+            ),
+        )
 
         # val 多头端毛值超额（方向自适应十分组，复利年化）：
         # IC 为正 ≠ 多头组合为正——alpha 可能全在空头端/中段排名（2026-08 审计发现的盲区）。
@@ -552,18 +636,32 @@ class StageTwoStats:
             vle_v = _finite_float(vle)
             if vle_v is None or vle_v < float(thr_vle):
                 reasons.append("val_long_excess")
+            note("val_long_excess", vle_v, float(thr_vle), "ge")
+        else:
+            note("val_long_excess", _finite_float(val_metrics.get("val_long_excess")), None, "ge")
 
         winsor_decay = train_metrics.get("winsorized_abs_ic_decay")
         wd_v = _finite_float(winsor_decay)
-        if wd_v is None or wd_v > float(self.p.max_winsorized_abs_ic_decay):
+        thr_wd = float(self.p.max_winsorized_abs_ic_decay)
+        if wd_v is None or wd_v > thr_wd:
             reasons.append("winsorized_abs_ic_decay")
+        note("winsorized_abs_ic_decay", wd_v, thr_wd, "le")
 
         corr_ro = corr_readout(similarity)
+        thr_corr = float(self.p.max_abs_corr)
         if corr_ro["measured"]:
-            if corr_ro["value"] >= float(self.p.max_abs_corr):
+            if corr_ro["value"] >= thr_corr:
                 reasons.append("max_cs_corr")
         elif _corr_strict_failure(corr_ro):
             reasons.append("max_cs_corr")
+        note(
+            "max_cs_corr",
+            corr_ro["value"] if corr_ro["measured"] else None,
+            thr_corr,
+            "lt",
+            measured=bool(corr_ro["measured"]),
+            unmeasured_reason=corr_ro.get("unmeasured_reason"),
+        )
 
         # ── 双尺子（2026-12-05，docs §22.4）────────────────────────────────
         # mean_rho / k20 各自独立判定，缺失时**跳过而非拒绝**：
@@ -585,6 +683,7 @@ class StageTwoStats:
             ),
         ):
             if thr is None:
+                note(label, _finite_float(raw), None, "ge")
                 continue
             try:
                 v = float(raw)
@@ -592,8 +691,10 @@ class StageTwoStats:
                 v = None
             if v is None or not np.isfinite(v):
                 skipped.append(label)
+                note(label, None, float(thr), "ge")
                 continue
             seen[label] = v
+            note(label, v, float(thr), "ge")
             if v < float(thr):
                 reasons.append(label)
 
@@ -608,12 +709,18 @@ class StageTwoStats:
             n_days_v = day_count_of(train_metrics)
             if n_days_v is None:
                 skipped.append("n_days")
+                note("n_days", None, int(min_days), "ge")
             elif n_days_v < int(min_days):
                 ratio = (int(min_days) / max(n_days_v, 1)) ** 0.5
                 reasons.append(
                     f"n_days={n_days_v} < {int(min_days)}"
                     f"（评估样本不足一年交易日，IC 标准误约放大 {ratio:.1f} 倍）"
                 )
+                note("n_days", n_days_v, int(min_days), "ge", std_error_ratio=ratio)
+            else:
+                note("n_days", n_days_v, int(min_days), "ge")
+        else:
+            note("n_days", day_count_of(train_metrics), None, "ge")
 
         extra: dict[str, Any] = {}
         extra.update(_corr_extra(corr_ro, threshold=float(self.p.max_abs_corr)))
@@ -624,6 +731,9 @@ class StageTwoStats:
                 "min_mean_rho": self.p.min_mean_rho,
                 "min_k20": self.p.min_k20,
             }
+        for key, val in retention_extra.items():
+            extra.setdefault(key, val)
+        extra["gate_numbers"] = gate
         return StageResult(passed=len(reasons) == 0, fail_reasons=reasons, extra=extra)
 
 

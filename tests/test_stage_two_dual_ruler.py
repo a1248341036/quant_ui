@@ -148,7 +148,14 @@ def test_none_disables_ruler_without_extra_noise():
     chk = _checker(min_mean_rho=None, min_k20=None)
     res = chk.stage_two(dict(TRAIN_BASE), VAL_BASE, LOW_CORR)
     assert res.passed is True
-    assert res.extra == {}  # 两个都关掉时不应留下空壳 extra
+    # 只是「不产生双尺子噪音」，不是「extra 为空」：缺陷 OT（docs §70.284）之后
+    # `gate_numbers` 无条件随结论下发（每条判据的读数+门槛+方向），
+    # 双尺子关掉时那两个键仍然不许出现。
+    assert "dual_ruler" not in res.extra
+    assert "dual_ruler_skipped" not in res.extra
+    assert "dual_ruler_thresholds" not in res.extra
+    assert res.extra["gate_numbers"]["mean_rho"]["disabled"] is True
+    assert res.extra["gate_numbers"]["k20"]["disabled"] is True
 
 
 def test_none_does_not_even_look_at_the_metric():

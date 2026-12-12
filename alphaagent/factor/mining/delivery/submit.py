@@ -1604,9 +1604,15 @@ class FactorSubmitService:
         )
         stage_two_ok = stage_two_result.passed
         stage_two_reasons = stage_two_result.fail_reasons
+        # 缺陷 OT（docs §70.284）：这一档的读数与门槛必须跟着裁决一起出门。
+        # 修前只交 `passed` + 裸 token，`metrics_train` 里那些数只有 `train_ic`
+        # 在日志里露过一面，判过的门槛一个都没落盘 ⇒ 事后复算不出这条裁决。
+        stage_two_extra = dict(stage_two_result.extra or {})
+        stage_two_gate = dict(stage_two_extra.get("gate_numbers") or {})
         payload["delivery_check"]["stage_two"] = {
             "passed": stage_two_ok,
             "fail_reasons": stage_two_reasons,
+            "extra": stage_two_extra,
         }
         log_step(
             "submit.stage_two",
@@ -1615,9 +1621,16 @@ class FactorSubmitService:
             train_ic=metrics_train.get("ic"),
             val_ic=val_metrics.get("ic"),
             fail=stage_two_reasons or None,
+            gate={k: v.get("value") for k, v in stage_two_gate.items()},
             ms=_stage_ms(),
         )
         if not stage_two_ok:
+            _st2_patch = _eg_metrics_patch(engine_gate_result)
+            if stage_two_gate:
+                # 门槛与被判的数一起进 registry（纪律 384）：同一条记录里既要能
+                # 复算结论，也要能分辨「当时那一版门槛」——存量 12 条 reason 里
+                # 已有 2 条拿今天的门槛复算是对不上的（§70.284 一）。
+                _st2_patch = {**(_st2_patch or {}), "stage_two_gate": stage_two_gate}
             set_candidate_promotion(
                 self.candidate_registry_path,
                 factor_id=factor_id,
@@ -1626,7 +1639,7 @@ class FactorSubmitService:
                 # 缺陷 R（docs 12.19）：engine_gate 真值此前只在 ingest 成功路径
                 # 落盘，全池仅 2 个候选走到那里 ⇒ registry 覆盖 0/152。
                 # 这里把已算好的回测真值随状态一起写盘。
-                metrics_patch=_eg_metrics_patch(engine_gate_result),
+                metrics_patch=_st2_patch,
             )
             payload["promotion_status"] = "stage_two_failed"
             payload["skipped_reason"] = f"stage_two_failed:{','.join(stage_two_reasons)}"
