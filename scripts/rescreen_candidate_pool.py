@@ -7,8 +7,11 @@
 独立于此不动。本脚本把**当前**门槛回溯应用于存量候选，使池子与新准入策略一致：
 
 - 门槛逐条目按 ``research_mode`` 选档，判定直接复用 ``DeliveryChecker``
-  （提交路径同一套代码 = 零口径漂移）：盲测终审 / stage_one 统计 / val 保留比与
+  （提交路径同一套代码）：盲测终审 / stage_one 统计 / val 保留比与
   绝对下限 / 相关性；
+- **覆盖率那一格的口径随结果打印**（缺陷 OS，docs §70.283）：提交门读 train 窗
+  覆盖率，而存量记录只有 `coverage`（`train_start ~ val_end` 混合窗）⇒ 老条目
+  按 ``blended_legacy`` 标注。这两种口径不同源，裁决前先看清是哪一个；
 - 缺省动作 = soft-drop：不通过者打 ``dropped_from_ml`` 标记（ML 组合训练集默认
   剔除，见 ``factor/stacking/dataset.py``），条目/DSL/研究记忆全部保留，可逆；
 - ``--hard`` = 硬删除：不通过条目 + DSL 从 registry/库中移出，完整归档到
@@ -29,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from datetime import datetime, timezone
@@ -38,6 +42,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 _DROP_REASON_PREFIX = "prescreen_gate"
+
+# 覆盖率口径标记（缺陷 OS，docs §70.283）：提交门读 **train 窗**覆盖率，
+# 而 `< 2026-12-13` 的存量记录里只有 `coverage`（`train_start ~ val_end` 混合窗）。
+COVERAGE_CALIBER_TRAIN = "train"
+COVERAGE_CALIBER_LEGACY = "blended_legacy"
+COVERAGE_CALIBER_MISSING = "missing"
 
 
 def _mode_of(entry: dict) -> str:
@@ -57,13 +67,42 @@ def _mode_of(entry: dict) -> str:
     return "technical"
 
 
+def _coverage_evidence(m: dict) -> tuple[float | None, str, str | None]:
+    """覆盖率读数 + 口径标记 + 实际用的键（缺陷 OS，docs §70.283）。
+
+    提交路径的门读的是 **train 窗**覆盖率（`metrics_train`）；存量记录里只有
+    `coverage`，那是 `train_start ~ val_end` 的混合窗。两列同名同形却量的是
+    两个窗口 ⇒ 修前 `_evidence` 直接拿混合窗那一格当 train 用，本文件开头
+    「与提交路径零口径漂移」这句话是假的：11/152 条候选的混合窗覆盖率低于它
+    自己过的那道 0.85，重筛却在同一格上重新裁决。
+
+    优先读 `train_coverage`；读不到才回落到混合窗，并把口径标成
+    `blended_legacy` 随结果一起打印（纪律 359：三态与结论同一条记录）。
+    """
+    for key in ("train_coverage", "coverage", "factor_coverage"):
+        if key not in m:
+            continue
+        try:
+            val = float(m.get(key))
+        except (TypeError, ValueError):
+            return None, COVERAGE_CALIBER_MISSING, key
+        if not math.isfinite(val):
+            return None, COVERAGE_CALIBER_MISSING, key
+        caliber = COVERAGE_CALIBER_TRAIN if key == "train_coverage" else COVERAGE_CALIBER_LEGACY
+        return val, caliber, key
+    return None, COVERAGE_CALIBER_MISSING, None
+
+
 def _evidence(entry: dict) -> tuple[dict, dict, dict, dict]:
     """把 registry 存档指标还原成 checker 需要的证据字典（train/val/test/similarity）。"""
     m = entry.get("metrics") if isinstance(entry.get("metrics"), dict) else {}
+    cov_v, cov_caliber, cov_key = _coverage_evidence(m)
     train: dict = {
         "ic": m.get("train_ic"),
         "icir": m.get("train_icir"),
-        "coverage": m.get("coverage", m.get("factor_coverage")),
+        "coverage": cov_v,
+        "coverage_caliber": cov_caliber,
+        "coverage_key": cov_key,
         "cs_pearson_autocorr": m.get("cs_pearson_autocorr"),
     }
     qp = m.get("quantile_portfolio")
@@ -160,6 +199,20 @@ def rescreen(registry_path: Path, *, apply: bool, hard: bool = False) -> dict:
     print(f"候选 {len(registry)} 条 | promoted 跳过 {len(skipped_promoted)} 条 | "
           f"当前门槛不通过 {len(to_drop)} 条 | 存活 "
           f"{len(registry) - len(skipped_promoted) - len(to_drop)} 条")
+    # 覆盖率口径普查（缺陷 OS）：`blended_legacy` 说明这一条的覆盖率读的是
+    # `train_start ~ val_end` 混合窗，而门槛是 train 窗尺度 ⇒ 它的 coverage 裁决
+    # 与当初入池时的裁决不同源，读结果时必须知道这一格怎么来的。
+    _caliber_census: dict[str, int] = {}
+    for _fid, _entry in registry.items():
+        if not isinstance(_entry, dict) or str(_entry.get("promotion_status") or "") == "promoted":
+            continue
+        _caliber = _evidence(_entry)[0].get("coverage_caliber") or COVERAGE_CALIBER_MISSING
+        _caliber_census[_caliber] = _caliber_census.get(_caliber, 0) + 1
+    if _caliber_census:
+        _parts = ", ".join(f"{k}={v}" for k, v in sorted(_caliber_census.items()))
+        print(f"覆盖率口径: {_parts}"
+              + ("（blended_legacy = 混合窗读数，与 train 窗门槛不同源）"
+                 if _caliber_census.get(COVERAGE_CALIBER_LEGACY) else ""))
     if to_drop:
         print("\n不通过明细：")
         for fid, reasons in sorted(to_drop.items()):
@@ -167,9 +220,11 @@ def rescreen(registry_path: Path, *, apply: bool, hard: bool = False) -> dict:
             m = entry.get("metrics") or {}
             miss = _missing_fields(*_evidence(entry))
             tip = f"  [缺字段: {','.join(miss)}]" if miss else ""
+            _cov_v, _cov_caliber, _cov_key = _coverage_evidence(m)
             print(f"  - {fid:44s} mode={_mode_of(entry):11s} "
                   f"train_ic={m.get('train_ic')} icir={m.get('train_icir')} "
                   f"val={m.get('val_ic')} test={m.get('test_ic')} "
+                  f"cov={_cov_v}({_cov_key}:{_cov_caliber}) "
                   f"-> {','.join(reasons)}{tip}")
     if already_flagged_but_alive:
         action = "复活（仅限 prescreen_gate 自家标记）" if hard else "需人工复核，脚本不复活"

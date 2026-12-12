@@ -100,6 +100,36 @@ def _count_or_none(v: Any) -> int | None:
     return int(round(f))
 
 
+COVERAGE_KEYS = ("coverage", "factor_coverage")
+
+
+def coverage_of(metrics: Any) -> tuple[float | None, str | None]:
+    """覆盖率读数（唯一实现；缺陷 OS，docs §70.283）。
+
+    同一个量在仓里有两个键名：入库链路 `compute_ingest_metrics` →
+    `_cs_ic_summary` 产 `coverage`（`metrics/ic.py:280`），评估引擎 summary
+    产 `factor_coverage`（`evaluation/plugins.py:193`）⇒ 判定侧必须两个都认
+    （纪律 380：键名去问产出方）。
+
+    修前的读法是 `metrics.get("coverage") or metrics.get("factor_coverage")`,
+    两个错：
+
+    ① **`0.0` 是合法读数**（因子值全 NaN ⇒ 覆盖率 0，「测过且为零」），它 falsy，
+       于是被第二个键的值顶掉、或在没有第二个键时变成「没测到」。两种都会让
+       **记下来的那个数**不是判定用的那个数（纪律 368）；
+    ② 显式 `None` 也不许静默改读第二个键（纪律 377）——那是「没测到」，不是
+       「去别处找一个数」。
+
+    返回 ``(value, key)``：`key` 是**实际读的那个键**（纪律 380），一个键都没有
+    时返回 ``(None, None)``。`bool`/`NaN`/`inf`/不可解析 ⇒ `(None, key)`。
+    """
+    m = metrics if isinstance(metrics, dict) else {}
+    for key in COVERAGE_KEYS:
+        if key in m:
+            return _finite_float(m.get(key)), key
+    return None, None
+
+
 def corr_readout(similarity: Any) -> dict[str, Any]:
     """`max_abs_corr` 的三态读数（唯一实现；缺陷 OR，docs §70.282）。
 
@@ -213,13 +243,25 @@ class StageOneStats:
         icir_v = _abs_finite(icir)
         if icir_v is None or icir_v < self.c.min_icir:
             reasons.append("icir")
-        cov = metrics.get("coverage") or metrics.get("factor_coverage")
-        cov_v = _finite_float(cov)
+        cov_v, cov_key = coverage_of(metrics)
         if cov_v is None or cov_v <= self.c.min_coverage:
             reasons.append("coverage")
 
+        # 判定用的三个数 + 门槛 + 覆盖率取自哪个键（缺陷 OS，docs §70.283）：
+        # 这一档此前**通过时 `extra` 是空的**，于是「gate 到底比了什么」只存在于
+        # 调用方自己另外拼的那行日志里，档案（registry `metrics`）一个字都没有。
+        gate_numbers: dict[str, Any] = {
+            "ic": ic,
+            "icir": icir_v,
+            "coverage": cov_v,
+            "coverage_key": cov_key,
+            "min_abs_ic": float(self.c.min_abs_ic),
+            "min_icir": float(self.c.min_icir),
+            "min_coverage": float(self.c.min_coverage),
+        }
+
         if not reasons:
-            return StageResult(passed=True)
+            return StageResult(passed=True, extra=gate_numbers)
 
         # 增量轨（2026-10-20）：raw 门未过时，若该因子对现有因子库组合有明显增量，
         # 仍允许进候选池 —— 候选池是 ML 样本源，强相关的"强因子"对组合零贡献，
@@ -230,12 +272,13 @@ class StageOneStats:
             if inc_ok:
                 return StageResult(
                     passed=True,
-                    extra={"increment_track": True, "raw_gate_failed": list(reasons), **inc_extra},
+                    extra={**gate_numbers, "increment_track": True,
+                           "raw_gate_failed": list(reasons), **inc_extra},
                 )
             # 增量轨也没过：把它的失败原因附在后面，便于区分"raw 弱且冗余"
             reasons = reasons + [f"increment:{r}" for r in inc_reasons]
 
-        return StageResult(passed=len(reasons) == 0, fail_reasons=reasons)
+        return StageResult(passed=len(reasons) == 0, fail_reasons=reasons, extra=gate_numbers)
 
     def _increment_track(self, metrics: dict[str, Any]) -> tuple[bool, list[str], dict[str, Any]]:
         """增量轨判定：返回 (是否通过, 失败原因, 附带证据)。
@@ -716,8 +759,16 @@ class DeliveryChecker:
         不从 metrics_train 取（quantile_portfolio_metrics 返回无此字段）。
         """
         reasons: list[str] = []
+        extra: dict[str, Any] = {}
         for stage in self.stage_one:
-            reasons.extend(stage.run({"metrics": metrics_train}).fail_reasons)
+            res = stage.run({"metrics": metrics_train})
+            reasons.extend(res.fail_reasons)
+            # 阶段自责报的证据不许在这一层蒸发（缺陷 OS，docs §70.283）：
+            # 修前这里只取 `.fail_reasons`，`StageOneStats` 的 `increment_track` /
+            # `raw_gate_failed` / `coverage_key` / 三个门槛全被丢掉 ⇒ 「靠增量轨捞回来
+            # 的」与「raw 门本来就过」在调用方看来同形，档案里也分不出来。
+            for k, v in (res.extra or {}).items():
+                extra.setdefault(k, v)
         qp = metrics_train.get("quantile_portfolio") or {}
         # 换手口径（**2026-12-09 二次订正，缺陷 GT**）：判定必须用**日频**单边换手
         # `avg_daily_side_turnover`。2026-10-04 曾改成读 `avg_rebalance_side_turnover`
@@ -762,7 +813,7 @@ class DeliveryChecker:
         collapse_ratio = qp.get("collapse_ratio") if isinstance(qp, dict) else None
         if collapse_ratio is not None and np.isfinite(float(collapse_ratio)) and float(collapse_ratio) > 0.30:
             reasons.append(f"decile_collapse_ratio={float(collapse_ratio):.2f} > 0.30 (截面常数簇扎堆导致分箱频繁塌缩)")
-        return StageResult(passed=len(reasons) == 0, fail_reasons=reasons)
+        return StageResult(passed=len(reasons) == 0, fail_reasons=reasons, extra=extra)
 
     def stage_one_val_retention(
         self,

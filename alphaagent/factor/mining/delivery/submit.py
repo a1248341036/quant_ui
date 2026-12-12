@@ -48,6 +48,7 @@ from alphaagent.factor.mining.delivery_criteria import DeliveryCriteria
 from alphaagent.factor.mining.delivery_checker import (
     DeliveryChecker,
     corr_readout,
+    coverage_of,
     day_count_of,
     val_retention_ratio,
 )
@@ -939,9 +940,14 @@ class FactorSubmitService:
         #   - stage_one 失败：原流程 blind_test 通过后走到 :644 被拒，新流程直接拒（跳过盲测）→ 同结果；
         #   - blind_test 失败：原流程 :620 被拒，新流程 stage_one 通过后跑盲测被拒 → 同结果；
         #   - 两者都过：继续 val_retention/similarity → 同结果。
-        gate_reasons = self.checker.stage_one_stats(
+        stage_one_result = self.checker.stage_one_stats(
             metrics_train, rebalance_freq=chosen_freq
-        ).fail_reasons
+        )
+        gate_reasons = stage_one_result.fail_reasons
+        # 这一档比了哪三个数、门槛是多少、覆盖率取自哪个键（缺陷 OS，§70.283）：
+        # 修前 `StageResult` 只有 `fail_reasons` 被取走，通过时的证据（含增量轨的
+        # `raw_gate_failed` / `increment_track`）整段蒸发。
+        stage_one_extra = dict(stage_one_result.extra or {})
         log_step(
             "submit.stage_one_stats",
             name,
@@ -953,8 +959,13 @@ class FactorSubmitService:
             # `submit.stage_one_stats` 覆盖率一律 null。（门槛判定 `StageOneStats` 读的是
             # `coverage`，所以只错在可观测性，不影响通过率。）
             coverage=metrics_train.get("coverage"),
+            # 门**实际**读到的覆盖率与键名（缺陷 OS）：`coverage_of` 是唯一实现，
+            # 这一行从此与 `<各档>.extra["coverage_key"]` 同源，不再各读各的。
+            coverage_key=stage_one_extra.get("coverage_key"),
             autocorr=metrics_train.get("cs_pearson_autocorr"),
             turnover=(metrics_train.get("quantile_portfolio") or {}).get("avg_daily_side_turnover"),
+            increment_track=stage_one_extra.get("increment_track") or None,
+            raw_gate_failed=stage_one_extra.get("raw_gate_failed") or None,
             fail=gate_reasons or None,
             ms=_stage_ms(),
         )
@@ -990,7 +1001,8 @@ class FactorSubmitService:
                 "rebalance_freq": chosen_freq,
                 "delivery_check": {
                     "blind_test": {"passed": False, "fail_reasons": [], "skipped": True},
-                    "stage_one": {"passed": False, "fail_reasons": list(gate_reasons)},
+                    "stage_one": {"passed": False, "fail_reasons": list(gate_reasons),
+                                  "extra": stage_one_extra},
                     "stage_two": {"passed": False, "fail_reasons": []},
                     # 缺陷 LZ（§70.211）：四档必须齐——这一档「没跑到」而不是「判它不过」。
                     "engine_gate": _eg_not_evaluated("blocked_at_stage_one_precheck"),
@@ -1219,6 +1231,32 @@ class FactorSubmitService:
                 v = src.get(key)
                 if v is not None and np.isfinite(float(v)):
                     reported[f"{prefix}_{key}"] = round(float(v), 6)
+        # 覆盖率也要分解（缺陷 OS，docs §70.283）：**门读的是 train 窗**，而上面
+        # `metrics` 是 `train_start ~ val_end` 的混合窗 ⇒ 修前档案里只有混合窗那一格，
+        # 152/152 条 `train_coverage` 缺失，于是 **11/152 条候选的存档覆盖率低于它
+        # 自己过的那道 0.85**（0.2618~0.8031），读者分不清「门坏了」还是「另一个窗口」。
+        # IC/ICIR/RANKIC 早就有 train/val 前缀，覆盖率是唯一漏掉分解的判定量。
+        _cov_main, _cov_key = coverage_of(metrics)
+        reported["coverage_key"] = _cov_key
+        reported["metrics_window"] = {
+            "start": str(ctx.train_start),
+            "end": str(ctx.val_end),
+            "caliber": "train_start_to_val_end",
+            "gate_window": {"start": str(ctx.train_start), "end": str(ctx.train_end),
+                            "caliber": "train_only"},
+        }
+        for src, prefix in ((metrics_train, "train"), (val_metrics, "val")):
+            _cov, _cov_src_key = coverage_of(src)
+            if _cov is not None:
+                reported[f"{prefix}_coverage"] = round(float(_cov), 6)
+            if _cov_src_key is not None:
+                reported[f"{prefix}_coverage_key"] = _cov_src_key
+        # 判定现场一起存档（缺陷 OS）：三个数、三个门槛、覆盖率取自哪个键，以及
+        # 增量轨是否把 raw 门捞回来过。修前 `StageResult.extra` 在 submit 与
+        # `DeliveryChecker.stage_one_stats` 两层都被丢掉 ⇒ 「靠增量轨进的候选」
+        # 与「raw 门本来就过」在档案里同形。
+        if stage_one_extra:
+            reported["stage_one_precheck"] = stage_one_extra
         t_ic, v_ic = metrics_train.get("ic"), val_metrics.get("ic")
         # 入库字段与判定同源（`|val|/|train|`；近零分母 ⇒ 不写该键，而不是写 NaN/天文数字）
         _v_ret = val_retention_ratio(t_ic, v_ic)
@@ -1295,7 +1333,8 @@ class FactorSubmitService:
             "test_holdout": test_report,
             "delivery_check": {
                 "blind_test": {"passed": True, "fail_reasons": []},
-                "stage_one": {"passed": stage_one_ok, "fail_reasons": stage_one_reasons},
+                "stage_one": {"passed": stage_one_ok, "fail_reasons": stage_one_reasons,
+                              "extra": stage_one_extra},
                 "stage_two": {"passed": False, "fail_reasons": []},
                 # 缺陷 LZ（§70.211）：这一档在下面引擎回测真正跑完后会被覆盖；
                 # 若候选在此之前退出（stage_one / 正交性 / review），保留「没跑到」态。
