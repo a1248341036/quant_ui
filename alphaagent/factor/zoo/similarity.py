@@ -15,6 +15,46 @@ from alphaagent.factor.zoo.zoo import FactorZoo
 SIMILARITY_KIND = "cross_sectional_pearson_mean"
 SIMILARITY_BASIS_SAMPLED = "sample_row_ids"
 
+#: `max_abs_corr` 的第三态理由（缺陷 OR，docs §70.282）。`None` + 下列之一 ⇒ **没测到**；
+#: `0.0` 只表示「测过，最大 |corr| 就是 0」。修前三种情况全写成 `0.0`，而下游两道
+#: 相关性门槛都是「`>= 阈值` 才拒」⇒ 「一个邻居都没比过」被读成「完全不冗余」并放行。
+#: 消费方一律靠 `measured`/`unmeasured_reason` 判定，不许把 `None` 折回 0（纪律 342/368）。
+SIM_UNMEASURED_NO_NEIGHBOR = "no_neighbor_factor"
+SIM_UNMEASURED_NO_SAMPLE_SUMMARY = "no_sample_summary"
+SIM_UNMEASURED_NO_FINITE_CORR = "no_finite_corr"
+SIM_UNMEASURED_REASONS = (
+    SIM_UNMEASURED_NO_NEIGHBOR,
+    SIM_UNMEASURED_NO_SAMPLE_SUMMARY,
+    SIM_UNMEASURED_NO_FINITE_CORR,
+)
+
+
+def similarity_unmeasured(
+    *,
+    reason: str,
+    n_candidates: int = 0,
+    n_sample_rows: int | None = None,
+) -> dict[str, Any]:
+    """「没测到」的规范形状：`max_abs_corr=None` + 理由 + 分母（缺陷 OR）。
+
+    键形状与正常返回逐键一致（`kind`/`basis`/`max_abs_corr`/`top_neighbors`），另带
+    `n_compared=0` / `n_candidates` / `unmeasured_reason`，故读侧不必分辨报告来源；
+    ``n_candidates`` 是**尝试比较的邻居数**，``n_compared`` 是**真拿到有限相关的邻居数**
+    ——两者不相等即说明有人被 `min_pairs` 或常数序列挡掉（纪律 379）。
+    """
+    out: dict[str, Any] = {
+        "kind": SIMILARITY_KIND,
+        "basis": SIMILARITY_BASIS_SAMPLED,
+        "max_abs_corr": None,
+        "top_neighbors": [],
+        "n_compared": 0,
+        "n_candidates": int(max(int(n_candidates), 0)),
+        "unmeasured_reason": str(reason),
+    }
+    if n_sample_rows is not None:
+        out["n_sample_rows"] = int(n_sample_rows)
+    return out
+
 
 def _sampled_pearson_vs_rows(
     x: np.ndarray,
@@ -200,7 +240,13 @@ class SimilarityMatrix:
         exclude_factor_id: str | None = None,
         min_pairs: int = 10,
     ) -> float:
-        """候选因子与库内因子的最大截面 |corr|。"""
+        """候选因子与库内因子的最大截面 |corr|；**没测到返回 `None`**（缺陷 OR，§70.282）。
+
+        修前这里是 `float(report["max_abs_corr"])`——报告里「一个邻居都没比过」被写成
+        `0.0`，于是「无可比对象」在这一层彻底变成「完全不冗余」；同时 `float(None)`
+        会直接抛 `TypeError`。现在闸门在产出方：报告说没测到就原样返回 `None`，
+        由调用方决定跳过还是拒绝（纪律 342/368）。
+        """
         report = self.cross_sectional_neighbor_report(
             zoo,
             candidate_values,
@@ -208,7 +254,8 @@ class SimilarityMatrix:
             min_pairs=min_pairs,
             top_k=0,
         )
-        return float(report["max_abs_corr"])
+        value = report.get("max_abs_corr")
+        return float(value) if value is not None else None
 
     def cross_sectional_neighbor_report(
         self,
@@ -235,17 +282,24 @@ class SimilarityMatrix:
         2026-08-24，其中 14.3% 落在 2025 起的盲测段），而本函数的相似度是
         stage_one 的准入判决依据，故挖掘链路须传 ``val_end`` 剔除盲测段；
         ``None`` 保持全历史口径（仅供离线审计脚本使用）。
+
+        第三态（缺陷 OR，docs §70.282）：**三条坍缩路径不再写 `max_abs_corr=0.0`**，
+        统一走 :func:`similarity_unmeasured`（`None` + `unmeasured_reason` + 两个分母）。
+        修前 `0.0` 同时表示「测过、最大 |corr| 就是 0」与「一个邻居都没比过」，而下游
+        两道相关性门槛都是「`>= 阈值` 才拒」⇒ **未测量被读成完全不冗余并放行**
+        （真实候选库 152 条里 15 条 = 9.9% 走的是这条路径）。
         """
-        empty = {"kind": SIMILARITY_KIND, "basis": SIMILARITY_BASIS_SAMPLED, "max_abs_corr": 0.0, "top_neighbors": []}
         order = [fid for fid in zoo.catalog.list_factor_ids() if fid != exclude_factor_id]
         if not order:
-            return empty
+            return similarity_unmeasured(reason=SIM_UNMEASURED_NO_NEIGHBOR)
 
         summaries, all_order = zoo.read_sample_summaries()
         pos = {fid: i for i, fid in enumerate(all_order)}
         used_order = [fid for fid in order if fid in pos]
         if not used_order:
-            return empty
+            return similarity_unmeasured(
+                reason=SIM_UNMEASURED_NO_SAMPLE_SUMMARY, n_candidates=len(order)
+            )
         rows_idx = [pos[fid] for fid in used_order]
 
         if candidate_sample is not None:
@@ -270,21 +324,36 @@ class SimilarityMatrix:
             (fid, float(c)) for fid, c in zip(used_order, corr_arr) if np.isfinite(c)
         ]
         corrs.sort(key=lambda p: abs(p[1]), reverse=True)
-        max_abs = max((abs(c) for _, c in corrs), default=0.0)
         top_slice = corrs[:top_k] if top_k > 0 else []
+        n_sample_rows = int(len(cand_sample))
+        if not corrs:
+            # 邻居名单非空、但一列有限相关都没算出来（`min_pairs` 挡掉或常数序列）：
+            # 这是第三态，不是「最大相关 0」。
+            return similarity_unmeasured(
+                reason=SIM_UNMEASURED_NO_FINITE_CORR,
+                n_candidates=len(used_order),
+                n_sample_rows=n_sample_rows,
+            )
 
         return {
             "kind": SIMILARITY_KIND,
             "basis": SIMILARITY_BASIS_SAMPLED,
-            "n_sample_rows": int(len(cand_sample)),
-            "max_abs_corr": max_abs,
+            "n_sample_rows": n_sample_rows,
+            "max_abs_corr": max(abs(c) for _, c in corrs),
             "top_neighbors": self._enrich_neighbors(zoo, top_slice),
+            "n_compared": len(corrs),
+            "n_candidates": len(used_order),
+            "unmeasured_reason": None,
         }
 
     @staticmethod
-    def _max_abs_corr_from_neighbors(neighbors: list[dict[str, Any]]) -> float:
+    def _max_abs_corr_from_neighbors(neighbors: list[dict[str, Any]]) -> float | None:
+        """邻居列表里最大的 |corr|；**一个都没有 ⇒ `None`**（缺陷 OR）。
+
+        修前 `max(vals, default=0.0)`：没有邻居 = 「相似度 0」。
+        """
         vals = [abs(float(nb["cs_corr"])) for nb in neighbors if nb.get("cs_corr") is not None]
-        return max(vals, default=0.0)
+        return max(vals) if vals else None
 
     @staticmethod
     def _enrich_neighbors(zoo: FactorZoo, pairs: list[tuple[str, float]]) -> list[dict[str, Any]]:
@@ -343,13 +412,19 @@ class SimilarityMatrix:
 
         corrs.sort(key=lambda x: abs(x[1]), reverse=True)
         top_neighbors = self._enrich_neighbors(zoo, corrs[:top_k])
+        max_abs = self._max_abs_corr_from_neighbors(top_neighbors)
         return {
             "col_idx": col_idx,
             "n_factors": n_active,
             "kind": SIMILARITY_KIND,
             "basis": SIMILARITY_BASIS_SAMPLED,
-            "max_abs_corr": self._max_abs_corr_from_neighbors(top_neighbors),
+            # 这里只按 top_k 个邻居取最大（历史口径），`n_compared` 是真算出来的对数
+            # （缺陷 OR：修前 0 个邻居也返回 0.0，读起来与「完全不冗余」一样）。
+            "max_abs_corr": max_abs,
             "top_neighbors": top_neighbors,
+            "n_compared": len(corrs),
+            "n_candidates": len(used_order),
+            "unmeasured_reason": None if max_abs is not None else SIM_UNMEASURED_NO_FINITE_CORR,
         }
 
     def remove_factor(self, col_idx: int, *, n_active: int) -> None:

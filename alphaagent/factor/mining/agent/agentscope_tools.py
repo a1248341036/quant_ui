@@ -369,10 +369,14 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
         "passed": True,
         "skipped_reason": None,
         "threshold": _ortho_max_corr(tools),
-        "max_abs_corr": 0.0,
+        # 三态（缺陷 OR，docs §70.282）：修前初值 `0.0` 且「严格大于才更新」⇒
+        # 「一个可比对象都没有」与「测过、最大相关就是 0」同形，`passed` 也照 0 判。
+        "max_abs_corr": None,
         "compared_factors": 0,
+        "measured_pairs": 0,
         "blocked_factor_id": None,
         "similar_factors": [],
+        "unmeasured_reason": None,
     }
     try:
         session = tools.service.sessions.get(tools.session_id)
@@ -465,9 +469,6 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
                 corr = abs(float(spearman_ic(old_values[valid], new_values[valid], min_pairs=30)))
                 if np.isfinite(corr):
                     corr_pairs.append((factor_id, corr))
-                if np.isfinite(corr) and corr > result["max_abs_corr"]:
-                    result["max_abs_corr"] = corr
-                    result["blocked_factor_id"] = factor_id
 
         # Registry-only candidates have no dense values, so compare their DSL on
         # the same sampled panel.
@@ -496,16 +497,30 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
             corr = abs(float(spearman_ic(old_values[valid], new_values[valid], min_pairs=30)))
             if np.isfinite(corr):
                 corr_pairs.append((factor_id, corr))
-            if np.isfinite(corr) and corr > result["max_abs_corr"]:
-                result["max_abs_corr"] = corr
-                result["blocked_factor_id"] = factor_id
 
         result["compared_factors"] = len(compared)
+        # 分子与分母必须来自同一集合（纪律 379）：`compared_factors` 是**尝试**数
+        # （含被 `min_pairs` 挡掉、读值抛错的），`measured_pairs` 才是真算出有限相关的对数。
+        result["measured_pairs"] = len(corr_pairs)
         corr_pairs.sort(key=lambda p: -p[1])
         result["similar_factors"] = [
             {"factor_id": fid, "corr": round(c, 4)} for fid, c in corr_pairs[:3]
         ]
-        result["passed"] = result["max_abs_corr"] < _ortho_max_corr(tools)
+        if corr_pairs:
+            best_id, best_corr = corr_pairs[0]
+            result["max_abs_corr"] = best_corr
+            result["blocked_factor_id"] = best_id
+        else:
+            result["max_abs_corr"] = None
+            result["unmeasured_reason"] = (
+                "no_comparable_factor" if not compared else "no_finite_pair"
+            )
+        # 没测到 ≠ 通过：这一层仍是「召回提示 + 阻断器」，库空/无可比对象时照旧不阻断
+        # （与修前那个 0.0 的裁决一致），但 `max_abs_corr=None` 会把状态说清楚。
+        result["passed"] = (
+            result["max_abs_corr"] is None
+            or result["max_abs_corr"] < _ortho_max_corr(tools)
+        )
         return result
     except Exception as exc:  # noqa: BLE001
         # This is now an explicit post-review gate, so an unverifiable check fails closed.
@@ -896,13 +911,28 @@ def build_factor_eval_toolkit(
                         "max_abs_corr": ortho.get("max_abs_corr"),
                         "top": similar,
                         "compared_factors": ortho.get("compared_factors"),
+                        "measured_pairs": ortho.get("measured_pairs"),
                     }
-                    if (ortho.get("max_abs_corr") or 0) >= _ortho_max_corr(tools):
+                    # `or 0` 会把「没测到」读成 0（纪律 377）；这里 `similar` 非空已保证
+                    # 有有限读数，改成显式判 None 只是把那条隐式依赖写出来。
+                    _mc = ortho.get("max_abs_corr")
+                    if _mc is not None and _mc >= _ortho_max_corr(tools):
                         tops = ", ".join(f"{s['factor_id']}({s['corr']:.2f})" for s in similar[:2])
                         result["similarity_warning"] = (
                             f"⚠ 与已有因子高度相似: {tops} —— 提交将被正交门拦截。"
                             "建议换信号机制，或直接以这些因子为父本做正交化改造。"
                         )
+                else:
+                    # 一个有限相关都没算出来（库空 / 可比样本不足 / 读值全抛错）：
+                    # 这是「没测到」，不是「和谁都不像」。修前这里什么都不说，LLM 与
+                    # 日志都看不到这一层其实没跑出读数（缺陷 OR，docs §70.282）。
+                    result["similar_existing"] = {
+                        "max_abs_corr": None,
+                        "top": [],
+                        "compared_factors": ortho.get("compared_factors"),
+                        "measured_pairs": 0,
+                        "unmeasured_reason": ortho.get("unmeasured_reason"),
+                    }
             except Exception as exc:  # noqa: BLE001 — 召回是增益信息，失败不影响评估
                 result["similar_existing"] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
         result.setdefault("factor_name", factor_name)

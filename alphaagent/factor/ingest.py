@@ -22,6 +22,10 @@ from alphaagent.factor.metrics import (
 from alphaagent.factor.metrics.st_mask import mask_values as mask_st_values
 from alphaagent.factor.types import DEFAULT_INGEST_POLICY, IngestPolicy, IngestResult, MaterializeResult
 from alphaagent.factor.zoo import FactorStatus, FactorZoo, SimilarityMatrix
+from alphaagent.factor.zoo.similarity import (
+    SIM_UNMEASURED_NO_NEIGHBOR,
+    similarity_unmeasured,
+)
 
 
 def clip_values(
@@ -345,7 +349,9 @@ def ingest_factor(
     existing = zoo.catalog.get(factor_id)
 
     if existing is None:
-        max_corr = 0.0
+        # `max_corr=None` ⇒ **没测到**（缺陷 OR，docs §70.282）：修前初值 0.0 + 无条件
+        # `>=` 比较，让「库是空的 / 关掉了相似度计算」都以「完全不冗余」入库。
+        max_corr: float | None = None
         neighbor_report: dict[str, Any] | None = None
         if compute_similarity and zoo.n_factors > 0:
             sim = SimilarityMatrix(zoo.paths, zoo.manifest.max_factors)
@@ -353,15 +359,18 @@ def ingest_factor(
                 zoo, stored_values, top_k=pol.similar_top_k, min_pairs=similar_min_pairs,
                 date_max=pol.val_end,
             )
-            max_corr = float(neighbor_report["max_abs_corr"])
-        if max_corr >= pol.max_cs_corr:
+            _v = neighbor_report.get("max_abs_corr")
+            max_corr = float(_v) if _v is not None else None
+        if max_corr is not None and max_corr >= pol.max_cs_corr:
             return IngestResult(
                 factor_id=factor_id,
                 col_idx=None,
                 stored=False,
                 skipped_reason=f"cs_corr={max_corr:.4f} >= {pol.max_cs_corr}",
-                metrics=metrics,
-                similarity=neighbor_report or {"max_abs_corr": 0.0, "top_neighbors": []},
+                # `or` 回落会把空报告换成伪造的 0.0（纪律 377）⇒ 显式判 None。
+                similarity=neighbor_report
+                if neighbor_report is not None
+                else similarity_unmeasured(reason=SIM_UNMEASURED_NO_NEIGHBOR),
                 extra=extra,
             )
         if dry_run:
@@ -371,7 +380,9 @@ def ingest_factor(
                 stored=False,
                 skipped_reason="dry_run",
                 metrics=metrics,
-                similarity={"max_abs_corr": max_corr},
+                similarity=neighbor_report
+                if neighbor_report is not None
+                else similarity_unmeasured(reason=SIM_UNMEASURED_NO_NEIGHBOR),
                 extra=extra,
             )
         col_idx = zoo.append_factor(

@@ -82,6 +82,115 @@ def _nested_get(d: Any, *keys: str) -> Any:
     return cur
 
 
+CORR_KEY = "max_abs_corr"
+CORR_UNMEASURED_KEY_ABSENT = "key_absent"
+CORR_UNMEASURED_VALUE_MISSING = "value_missing"
+CORR_UNMEASURED_NOT_NUMERIC = "value_not_numeric"
+
+
+def _count_or_none(v: Any) -> int | None:
+    """分母读值：非负整数才是读数，`bool`/`NaN`/`2.5`/负数一律 `None`。"""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v if v >= 0 else None
+    f = _finite_float(v)
+    if f is None or f < 0 or abs(f - round(f)) > 1e-9:
+        return None
+    return int(round(f))
+
+
+def corr_readout(similarity: Any) -> dict[str, Any]:
+    """`max_abs_corr` 的三态读数（唯一实现；缺陷 OR，docs §70.282）。
+
+    修前 `StageOneCorrelation.run` 与 `StageTwoStats.run` 各自写一遍
+    `similarity.get("max_abs_corr", 0.0)` —— **缺键**与「没测到」都被读成 `0.0`，
+    而两档门槛都是「`>= 阈值` 才拒」⇒ 未测量的因子在相关性门上无条件放行。产出侧
+    更早就错了：`SimilarityMatrix.cross_sectional_neighbor_report` 在「库内没有别的
+    因子 / 采样摘要里找不到邻居 / 一个有限相关都没算出来」三种情况下**都返回
+    `max_abs_corr=0.0`**（真实候选库 152 条里 15 条 = 9.9% 就是这条路径）。
+
+    本助手把这些分开（键形状恒定，读侧不用分辨报告来源）：
+
+    * ``measured=True`` + ``value`` ⇒ 真算过一个数（**`0.0` 是合法读数**）；
+    * ``measured=False`` + ``unmeasured_reason`` ⇒ 没测到（``key_absent`` /
+      ``value_missing`` / 产出方自报的 ``no_neighbor_factor`` 等）；
+    * ``measured=False`` + ``unmeasured_reason="value_not_numeric"`` ⇒ 键在、值不是
+      数（产出方坏了，判定侧按 fail-closed 处理，与修前一致）。
+
+    ``n_compared`` / ``n_candidates`` 是从产出方搬来的分母（纪律 347/379）。
+    """
+    sim = similarity if isinstance(similarity, dict) else {}
+    if CORR_KEY not in sim:
+        return {
+            "measured": False,
+            "value": None,
+            "unmeasured_reason": CORR_UNMEASURED_KEY_ABSENT,
+            "source_key": None,
+            "n_compared": None,
+            "n_candidates": None,
+        }
+    raw = sim.get(CORR_KEY)
+    declared = sim.get("unmeasured_reason")
+    n_compared = _count_or_none(sim.get("n_compared"))
+    n_candidates = _count_or_none(sim.get("n_candidates"))
+    if raw is None:
+        reason = declared if isinstance(declared, str) and declared else CORR_UNMEASURED_VALUE_MISSING
+        return {
+            "measured": False,
+            "value": None,
+            "unmeasured_reason": reason,
+            "source_key": CORR_KEY,
+            "n_compared": n_compared,
+            "n_candidates": n_candidates,
+        }
+    value = _finite_float(raw)
+    if value is None:
+        return {
+            "measured": False,
+            "value": None,
+            "unmeasured_reason": CORR_UNMEASURED_NOT_NUMERIC,
+            "source_key": CORR_KEY,
+            "n_compared": n_compared,
+            "n_candidates": n_candidates,
+        }
+    return {
+        "measured": True,
+        "value": value,
+        "unmeasured_reason": None,
+        "source_key": CORR_KEY,
+        "n_compared": n_compared,
+        "n_candidates": n_candidates,
+    }
+
+
+def _corr_extra(readout: dict[str, Any], *, threshold: float) -> dict[str, Any]:
+    """把相关性读数打进 `StageResult.extra`（键名统一 `max_cs_corr*`）。
+
+    两条规则：
+    * **没测到必须出声**（`max_cs_corr_unmeasured` + 阈值 + 两个分母，键全摆上）；
+    * 测到了就只在**产出方给了分母**时补分母，避免给只有裸值的历史证据塞空壳键。
+    """
+    out: dict[str, Any] = {}
+    if readout["measured"] and readout["n_compared"] is None and readout["n_candidates"] is None:
+        return out
+    out["max_cs_corr"] = readout["value"]
+    out["max_cs_corr_threshold"] = threshold
+    out["max_cs_corr_n_compared"] = readout["n_compared"]
+    out["max_cs_corr_n_candidates"] = readout["n_candidates"]
+    if not readout["measured"]:
+        out["max_cs_corr_unmeasured"] = readout["unmeasured_reason"]
+    return out
+
+
+def _corr_strict_failure(readout: dict[str, Any]) -> bool:
+    """产出方给了不可解析的值 ⇒ 按 fail-closed 拒（修前 behavior，`float()` 抛错即拒）。
+
+    「没测到」不走这条路：`None`/缺键是**没有可比对象**，不是因子坏（纪律 378）。
+    """
+    return readout.get("unmeasured_reason") == CORR_UNMEASURED_NOT_NUMERIC
+
+
 class StageOneStats:
     """候选池统计门槛：IC/ICIR/coverage（train-only 窗口）。
 
@@ -335,15 +444,20 @@ class StageOneCorrelation:
         self.c = criteria.candidate
 
     def run(self, evidence: dict[str, Any]) -> StageResult:
-        similarity = evidence.get("similarity") or {}
-        corr = similarity.get("max_abs_corr", 0.0)
-        try:
-            corr_v = float(corr)
-        except (TypeError, ValueError):
-            corr_v = None
-        if corr_v is None or corr_v >= float(self.c.max_abs_corr):
-            return StageResult(passed=False, fail_reasons=["max_cs_corr"])
-        return StageResult(passed=True, fail_reasons=[])
+        readout = corr_readout(evidence.get("similarity"))
+        threshold = float(self.c.max_abs_corr)
+        extra = _corr_extra(readout, threshold=threshold)
+        if readout["measured"]:
+            if readout["value"] >= threshold:
+                return StageResult(passed=False, fail_reasons=["max_cs_corr"], extra=extra)
+            return StageResult(passed=True, fail_reasons=[], extra=extra)
+        if _corr_strict_failure(readout):
+            extra["max_cs_corr_unusable"] = readout["unmeasured_reason"]
+            return StageResult(passed=False, fail_reasons=["max_cs_corr"], extra=extra)
+        # 没有可比对象（库内还没有别的因子 / 采样摘要对不上 / 没有一个有限相关）：
+        # 这一层不裁决、也不当通过——理由与分母必须出门（纪律 378）。
+        # 裁决结果与修前一致（修前那个 0.0 也放行），变的只是它不再是「测得的 0」。
+        return StageResult(passed=True, fail_reasons=[], extra=extra)
 
 
 class StageTwoStats:
@@ -401,9 +515,11 @@ class StageTwoStats:
         if wd_v is None or wd_v > float(self.p.max_winsorized_abs_ic_decay):
             reasons.append("winsorized_abs_ic_decay")
 
-        corr = similarity.get("max_abs_corr", 0.0)
-        corr_v = _finite_float(corr)
-        if corr_v is None or corr_v >= float(self.p.max_abs_corr):
+        corr_ro = corr_readout(similarity)
+        if corr_ro["measured"]:
+            if corr_ro["value"] >= float(self.p.max_abs_corr):
+                reasons.append("max_cs_corr")
+        elif _corr_strict_failure(corr_ro):
             reasons.append("max_cs_corr")
 
         # ── 双尺子（2026-12-05，docs §22.4）────────────────────────────────
@@ -457,6 +573,7 @@ class StageTwoStats:
                 )
 
         extra: dict[str, Any] = {}
+        extra.update(_corr_extra(corr_ro, threshold=float(self.p.max_abs_corr)))
         if seen or skipped:
             extra["dual_ruler"] = seen
             extra["dual_ruler_skipped"] = skipped

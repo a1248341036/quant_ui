@@ -733,8 +733,9 @@ def dry_run_delivery(ctx: ServerContext, multi_line_expr: str, mode: str = "tech
     s1c = _pack(checker.stage_one_correlation(sim))
     s2 = _pack(checker.stage_two(train_m, val_m, sim))
     if sim is None and sim_err:
-        # OCR R2-1：StageOneCorrelation 对空证据按 max_abs_corr=0 fail-open（delivery_checker.py:164-172）
-        # ——相似度失败时相关门判定不可信，显式降级为 passed=None + 原因，防止预检静默放行
+        # 相关墙读不到（相似度整条链失败）：`StageOneCorrelation` 会把「没测到」如实标成
+        # `max_cs_corr_unmeasured` 并放行（与修前的 0.0 裁决一致，缺陷 OR / §70.282），
+        # 预检这里再显式降级为 passed=None + 原因，防止「测不出来」被读成「通过」。
         for st in (s1c, s2):
             st["passed"] = None
             st["fail_reasons"] = sorted(set(st["fail_reasons"]) | {"similarity_unavailable"})

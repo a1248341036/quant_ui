@@ -28,9 +28,11 @@ from alphaagent.factor.metrics import annualized_long_group_excess_return
 from alphaagent.factor.mining.service import StockEvalService
 from alphaagent.factor.zoo import DEFAULT_FACTORLIB_ROOT, FactorZoo, SimilarityMatrix
 from alphaagent.factor.zoo.similarity import (
+    SIM_UNMEASURED_NO_NEIGHBOR,
     SIMILARITY_BASIS_SAMPLED,
     SIMILARITY_KIND,
     cross_sectional_pearson_mean,
+    similarity_unmeasured,
 )
 from alphaagent.factor.mining.registry_io import (
     REVIEW_STAGE_PRE_SUBMIT,
@@ -45,6 +47,7 @@ from alphaagent.factor.mining.submit_verdict import finalize_submit_payload
 from alphaagent.factor.mining.delivery_criteria import DeliveryCriteria
 from alphaagent.factor.mining.delivery_checker import (
     DeliveryChecker,
+    corr_readout,
     day_count_of,
     val_retention_ratio,
 )
@@ -253,9 +256,14 @@ def _detect_replacement(
 
     触发条件：与正式库因子相关性 >= 0.4 且新因子 IC/ICIR 均比旧因子高 50% 以上。
     仅标记不执行——返回 replacement_candidate dict 供人工确认。
+
+    相关性读数是**三态**（缺陷 OR，docs §70.282）：修前 `float(similarity_report.get(
+    "max_abs_corr", 0))` 让缺键与「没测到」都变成 0.0（并会对 `None` 抛 `TypeError`）
+    —— 这里方向恰好无害（0.0 < 0.4 ⇒ 不标记），但同一句写法在准入侧就是放行判决，
+    故一并收口成 `corr_readout`。
     """
-    max_corr = float(similarity_report.get("max_abs_corr", 0))
-    if max_corr < REPLACEMENT_CORR_TRIGGER:
+    readout = corr_readout(similarity_report)
+    if not readout["measured"] or readout["value"] < REPLACEMENT_CORR_TRIGGER:
         return None
 
     top_neighbors = similarity_report.get("top_neighbors") or []
@@ -1157,12 +1165,14 @@ class FactorSubmitService:
                     candidate_sample=cand_sample,
                     date_max=ctx.val_end,
                 )
-            production_similarity = zoo_report if zoo_report is not None else {
-                "kind": SIMILARITY_KIND,
-                "basis": SIMILARITY_BASIS_SAMPLED,
-                "max_abs_corr": 0.0,
-                "top_neighbors": [],
-            }
+            # 正式库为空（`zoo.n_factors == 0`）⇒ **没有可比对象**，不是「相似度 0」
+            # （缺陷 OR，docs §70.282）。修前这里手搓一个 `max_abs_corr=0.0` 的 dict，
+            # 于是「库里没有别的因子」在 stage_one/stage_two 读起来与「测过、完全不冗余」
+            # 逐位相同。现在走唯一的「没测到」形状（`None` + 理由 + 分母）。
+            production_similarity = zoo_report if zoo_report is not None else (
+                similarity_unmeasured(reason=SIM_UNMEASURED_NO_NEIGHBOR)
+            )
+
             similarity_report = production_similarity
 
             # ── 候选 registry 相似度（在会话域 panel 上对已有候选 DSL 重新求值）──
@@ -1186,11 +1196,17 @@ class FactorSubmitService:
             corr_result = self.checker.stage_one_correlation(production_similarity)
             stage_one_ok = corr_result.passed
             stage_one_reasons = corr_result.fail_reasons
+        # `max_corr` 的第三态同屏落盘（缺陷 OR，docs §70.282）：修前这一行印 `0.0`
+        # 有三重来源——真测到 0、缺键、正式库为空——日志里分不开。
+        _sim_rec = production_similarity or {}
         log_step(
             "submit.stage_one",
             name,
             passed=stage_one_ok,
-            max_corr=(production_similarity or {}).get("max_abs_corr"),
+            max_corr=_sim_rec.get("max_abs_corr"),
+            max_corr_unmeasured=_sim_rec.get("unmeasured_reason"),
+            max_corr_n_compared=_sim_rec.get("n_compared"),
+            max_corr_n_candidates=_sim_rec.get("n_candidates"),
             fail=stage_one_reasons or None,
             ms=_stage_ms(),
         )
