@@ -251,14 +251,48 @@ D:\Quant\quant_ui\.venv\Scripts\python.exe C:\Users\zhoubw\Desktop\quant\overnig
 
 ### 效果诊断与缺陷索引（改判定/指标/准入门槛前必读）
 
-- `docs/alphaagent_defect_index.md` — **329 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
+- `docs/alphaagent_defect_index.md` — **330 个已定位缺陷**（编号 / 描述 / 最终状态 / 正文行号）
   ＋ **24 条复核问**。**生成物，不要手改**：正文改了跑
   `.venv\Scripts\python.exe scripts\gen_defect_index.py` 重新生成，
   `--check` 校验一致性。**写文档时别把两字母大写词（如 `IC`）放进表格首列**——
   索引生成器会把 `| **XX** |` 形状的表行当缺陷编号收进去。缺陷状态注记写在标题括号里时
   **要留 `，YYYY-MM-DD 已修` 这个形状**（描述取标记之前的正文，标记后面那段日期只作注记）。
-- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.5k 行，§1–§70.288）。
+- `docs/alphaagent_effect_diagnosis_20261203.md` — 诊断正文（38.6k 行，§1–§70.289）。
   **读之前先看索引**，别从第一行读。
+- **缓存命中率算过三遍、第三态两个方向都有人站：174 个 run 里 36 个把「没测到」写成「命中率 0%」（§70.289，缺陷 OY，2026-12-12 已修）**：
+  `cache_hit_rate` 在仓里被算过**三遍**，三处对同一个真实情况（**这一轮根本没调用模型**）给出互斥答案：
+  读侧 `run_metrics.py:204`（scorecard / 报表）回 **`None`**，写侧
+  `agentscope_run.py::_cache_hit_rate`（`usage_total` 事件 + `run_summary.json` 的 `usage` 块）与
+  `infra/cli_stream.py:298`（逐调用 `usage` 事件）都回 **`0.0`**——而 `0.0` 是命中率**最差**的一格，
+  这不是保守，是把缺测伪装成坏消息。**真语料一手读数**（只读 `run_summary.json` / `*.jsonl`）：
+  带 `usage` 块的 run **174** 个，`calls=0` / `input_tokens=0` / `cache_hit_rate=0.0` 的 **36 个（20.7%）**、
+  正读数的 138 个、**显式 `None` 的 0 个**（写侧返回类型就是 `float`，它**构造不出**第三态）；
+  `usage_total` 事件 **13971** 条里 `input_tokens == 0` 的 **0 条**（事件路径上假零分支不可达=潜伏），
+  `cache_hit_rate == 0.0` 的 105 条**全部** `input_tokens > 0`（真零，必须继续给 `0.0`）。
+  于是同一个 run 两个答案：`run_summary.json` 写「命中率 0%」、同目录 scorecard 写「没测到」。
+  **处置**：新建 `alphaagent/factor/mining/usage.py` 作**唯一实现**
+  （`cache_hit_rate(totals) -> float | None`：`input_tokens` 缺测/0/非有限 ⇒ `None`；分母测到、分子测到
+  为 0 ⇒ `0.0`；**分母测到而分子缺测 ⇒ `None`**（纪律 379 的比值版）；`_token_count()` 把
+  `bool`/`None`/`NaN`/`inf`/负数/不可解析一次归位；`CACHE_RATE_DIGITS=4` 让保留位数成为具名口径），
+  四处读点全改走它（`run_metrics.py` 的 scorecard 段与实时段、`agentscope_run._cache_hit_rate` 改成
+  **只转发**、`cli_stream.py` 的逐调用事件）。读侧与前端本来就按三态写
+  （`MetricsPanel.vue` 是 `== null ? '-'`，`AgentThread.vue` 用真值判断）⇒ 改成 `None` **显示中性**。
+  回归 `tests/test_usage_cache_rate_three_state.py`（**31 项**：15 格三态真值表 / 三处 import 结构锁 /
+  「不许第二次除法」结构锁 / 转发函数体只允许一行 / 真语料不变式），
+  `test_usage_capture.py::test_cache_hit_rate_guard_zero_input` **改口径**（`== 0.0` → `is None`，
+  并在用例里写明这是换到正确的一侧、真零仍回 `0.0`），相关组 **74 项全绿**（1 skip）。
+  **顺带否证**：`coverage` vs `factor_coverage` 的读点偏好分歧在真实语料上**不是活缺陷**——
+  `candidate_main` 152 条记录里 `factor_coverage` 在场 **0** 次、`coverage` 152/152（全 float）
+  ⇒ `.get("factor_coverage", metrics.get("coverage"))` 与 `_lab_metric` 的「键不在就 continue」都正确回落，
+  记**潜伏**（真坑是「旧键在场但为 `None`」，那时 `.get` 不回落、`_lab_metric` 会读成 `non_finite`）。
+  **未动**：存量 36 个 `usage.cache_hit_rate=0.0` 不回填（不可反推）；`llm_calls`/`llm_gen_minutes_est`
+  缺 `usage_total` 时仍写 0（58/245 个 run 逐个查过事件全是**真没调用**，只有 `13790110a0db` 一个
+  有 `agent_thinking`+`assistant_message`+`tool_call_start` 却无 `usage_total` ⇒ 同文件自相矛盾，
+  记**下一轮候选**）；阈值与判定链一个没动 ⇒ §70.53 四窗基线不用重跑。
+  **纪律 401**：同一个比率的第三态必须**一起**统一，钉住旧行为的单测要跟着改并写明是改口径；
+  **纪律 402**：读侧已经正确不构成写侧可以不正确的理由（判据是「同一个真实情况、同一个量，
+  两处读出同一个答案」）；**纪律 403**：缺省值不许往坏侧落——「最差的一格」看着保守，
+  实际上是把缺测伪装成坏消息，比缺测更难查。
 - **「最不冗余」那个 0.0 在第三处读点上还活着，而撤销工具正靠它决定谁出库（§70.288，缺陷 OX，2026-12-13 已修）**：
   `max_abs_corr` 在仓里有**三处读点**：stage_one（候选门 0.50）、stage_two（正式门 0.40）、
   `scripts/audit_delivered_library.py`（**撤销正式库成员的唯一入口**，不可逆动作）。§70.282 修了产出方与

@@ -38516,3 +38516,121 @@ v2 独有 6 个 argparse 开关（`--stall-warn-minutes` / `--stall-kill-minutes
 **纪律 400**：**工具输出的读数必须带出处**（`0.3961(candidate)`，不是 `0.3961`）。
 跨来源取数不自报来源，下一个人就分不清「这份档案自己的读数」与「从邻居那份借来的」，
 而这两个数在离门 0.0039 的位置上指向完全相反的结论。
+
+## §70.289 缓存命中率算过三遍、第三态两个方向都有人站：174 个 run 里 36 个把「没测到」写成「命中率 0%」（缺陷 OY，2026-12-12 已修）
+
+### 一、量级
+
+`cache_hit_rate`（= 命中 tokens / 总 input tokens，OpenAI 口径 prompt 含 cached）在仓里被
+算了**三遍**，而三处对同一个真实情况给出**互斥**的第三态：
+
+- `alphaagent/factor/mining/run_metrics.py:204`（读侧 scorecard / 报表）：
+  `input_tokens` 为 0 ⇒ **`None`**；
+- `alphaagent/factor/mining/agent/agentscope_run.py::_cache_hit_rate`（写侧
+  `usage_total` 事件 + `run_summary.json` 的 `usage` 块）：`input_tokens` 为 0 ⇒ **`0.0`**；
+- `alphaagent/factor/mining/infra/cli_stream.py:298`（写侧逐次调用的 `usage` 事件）：同上 **`0.0`**。
+
+那个真实情况是「**这一轮根本没调用模型**」。读侧答「没测到」，写侧答「命中率 0%」。
+`0.0` 是命中率**最差**的一格，所以这不是保守，是把缺测伪装成坏消息。
+
+真实语料一手读数（只读 `run_summary.json` / `*.jsonl`，`logs/factor_mining/ui` 与桌面
+`logs` 两个根）：
+
+- 带 `usage` 块的 run **174** 个；其中 `calls=0` / `input_tokens=0` /
+  `cache_hit_rate=0.0` 的 **36 个（20.7%）**，`cache_hit_rate` 为正的 138 个，
+  **显式 `None` 的 0 个** —— 写侧那个函数的返回类型就是 `float`，它**构造不出** `None`
+  （不是「偶尔写错」，是这条链路上没有第三态这个词）。
+- `usage_total` 事件 **13971** 条：`input_tokens == 0` 的 **0 条** ⇒ 事件路径上的假零分支
+  **不可达**（潜伏）；`cache_hit_rate == 0.0` 的 105 条**全部** `input_tokens > 0`，
+  是**真零**（这一轮确实有输入、确实一次没命中），必须继续给 `0.0`。
+
+同一批 run 于是可以同时读出两个答案：`run_summary.json` 里 `usage.cache_hit_rate = 0.0`、
+同一目录的 scorecard 里 `cache_hit_rate = None`。纪律 398 说的正是这件事——同一个量的
+每一处读点都要走唯一实现，而这里的「实现」连**状态词表**都不统一。
+
+### 二、处置
+
+新增 `alphaagent/factor/mining/usage.py` 作为**唯一实现**：
+
+- `cache_hit_rate(totals) -> float | None`，三态：`input_tokens` 缺测 / 为 0 / 非有限 ⇒
+  `None`；`input_tokens` 测到 > 0、`cache_input_tokens` 测到为 0 ⇒ `0.0`（真零）；
+  两者都测到 ⇒ 比值；**分母测到而分子缺测 ⇒ `None`**（分母有了不等于分子有了，纪律 379
+  的比值版）。
+- `_token_count()` 把 `bool` / `None` / `NaN` / `inf` / 负数 / 不可解析一次归位成 `None`
+  （`bool` 是 `int` 的子类，`True` 会被算成 1 个 token，先拒）；
+- `CACHE_RATE_DIGITS = 4` 把保留位数也变成一个具名口径。
+
+四处读点全部改走它（纪律 398 要求「每一处」，不是「主要的几处」）：
+
+- `run_metrics.py` 的 scorecard 段与 `build_metrics_snapshot` 的实时段；
+- `agentscope_run._cache_hit_rate` 改成**只转发**（保留函数名，既有 import 与单测不用改），
+  返回值类型随之变成 `float | None`；
+- `cli_stream.py` 的逐调用 `usage` 事件。
+
+读侧（`backend/routers/alphaagent.py::_weighted_cache_hit_rate`）与前端本来就按三态写：
+`MetricsPanel.vue` 是 `total_cache_hit_rate == null ? '-' : ...`，`AgentThread.vue` 用真值
+判断（`0.0` 与 `None` 同样不显示「命中 x%」）⇒ 把写侧的 `0.0` 改成 `None` **显示中性**，
+不产生新的空白格。
+
+### 三、验证
+
+新增 `tests/test_usage_cache_rate_three_state.py`（**31 项**）：
+
+- 15 格三态真值表（空 dict / 分母 0 / 分子缺测 / `bool` / `NaN` / `inf` / 负数 /
+  纯数字字符串 / 真零 / 正常读数），**真零那一格单独立断言**；
+- 三处读点必须 `from alphaagent.factor.mining.usage import cache_hit_rate`（结构锁，
+  纪律 398 的可执行版）；
+- 「不许第二次除法」结构锁：扫三个文件里 `cache_input_tokens` 与 `/ …input_tokens`
+  同现的行——三份实现就是这么长出来的，这条锁让第四份长不出来；
+- 转发函数体锁：`agentscope_run._cache_hit_rate` 去掉文档字符串后**只允许一行**
+  `return cache_hit_rate(totals)`，同时文档字符串必须在（写明第三态与出处）；
+- 真语料不变式（只读 JSON）：分母测到的 run 必须有读数，没调用的 run 只允许
+  `None` 或存量 `0.0`。
+
+既有 `tests/test_usage_capture.py::test_cache_hit_rate_guard_zero_input` **改口径**：
+修前断言 `== 0.0`，钉住的正是「把没测到写成最差读数」那一侧；修后断言 `is None`，
+并把「真零仍回 `0.0`」补成同一条用例里的第二组断言——这不是放宽，是换到正确的那一侧。
+相关组 `test_summary_rate_mother_population` / `test_alphaagent_metrics` /
+`test_usage_capture` / `test_usage_cache_rate_three_state` / `test_alphaagent_smoke`
+共 **74 项全绿**（1 项 skip：桌面语料目录不存在）。
+
+### 四、顺带否证与未动
+
+**否证 A（覆盖率键名分歧不是活缺陷）**：`coverage` 与 `factor_coverage` 的读点偏好确实
+不统一（`backend/alphaagent_service.py:2208` 与 `:2653`、`_dispatch.py:300/630/672/1797`、
+`mcp_server/tools.py:541`、`scripts/calibrate_slow_tier_thresholds.py:61` 都偏好
+`factor_coverage`），看起来是纪律 380 第二实例。**但真实语料里 `factor_coverage` 在
+`candidate_main/mining_candidate_registry.json` 的 152 条记录中在场 **0** 次，`coverage`
+在场 152/152（全是 float）** ⇒ `.get("factor_coverage", metrics.get("coverage"))` 回落正确，
+`_lab_metric` 的「键不在就 `continue`」也正确。记**潜伏**：真正的坑是「旧键在场但为
+`None`」——那时 `.get` 不回落、`_lab_metric` 会把它读成 `non_finite`（理由还指错地方），
+一旦有产出方写出 `factor_coverage: null` 就立刻成立。
+
+**否证 B（纸上账户 staleness）**：`core/paper/*` 那套「最后估值日」读数早已修过
+（`details.py` / `rebalance.py` 有 `last_processed` 暴露与对应回归），本轮不动。
+
+**未动**：
+
+- 存量 36 个 `run_summary.json` 的 `usage.cache_hit_rate = 0.0` **不回填**——`0.0` 与
+  `None` 在盘上不可反推（分不清「当年就没调用」与「当年写侧无第三态」），只让新写的对不对。
+- `llm_calls` / `input_k_tokens` / `llm_gen_minutes_est` 在缺 `usage_total` 时仍写 `0` /
+  `0.0`：语料 245 个 run 里 58 个没有 `usage_total`，逐个查过事件内容——36 个是
+  `session_error`、9 个只有 `preflight`、8 个只有 `jit_warmup_*`、2 个 `preflight_failed`，
+  都是**真没调用**；只有 **1 个**（`13790110a0db`）有 `agent_thinking` +
+  `assistant_message` + `tool_call_start` 却没有 `usage_total`，即**同一个文件里用量为 0 与
+  「发生过模型调用」自相矛盾**。这 1 个记**下一轮候选**（缺陷级：用量读数没有任何自检），
+  本轮不扩范围。
+- `factor_coverage` 的读点偏好、`min_coverage` 的 `<=` 边界、`min_eval_days=None`、
+  `REPLACEMENT_CORR_TRIGGER`、`factor_reviewer.py` 的第三份 `1e-9` 守卫：全部不动。
+
+只动读数与一个新建模块 ⇒ §70.53 的四窗基线**不用重跑**。
+
+### 五、纪律
+
+- **纪律 401**：同一个比率的第三态必须**一起**统一。`0.0` 和 `None` 都是「答案」，但只有
+  一个能表示「没测到」；钉住旧行为的单测要跟着改，并在用例里写明这是**改口径**而不是
+  放宽断言（否则下一个人只看到断言变了）。
+- **纪律 402**：读侧已经正确，不构成写侧可以不正确的理由。判据是「同一个真实情况、同一个
+  量，两处读出同一个答案」——分工不同不改变这一点。
+- **纪律 403**：缺省值不许往坏侧落。「最差的一格」看着保守，实际上是把缺测伪装成坏消息，
+  比缺测更难查（缺测会被追问，坏读数会被当成结论）。
