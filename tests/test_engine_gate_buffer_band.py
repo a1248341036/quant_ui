@@ -600,9 +600,14 @@ def test_delivery_checker_turnover_gate_unknown_daily_is_conservative_fail():
         "candidate": {"enforce_turnover_gate": True, "turnover_thresholds_by_freq": {"daily": 0.5}}
     })
     res = DeliveryChecker(enabled).stage_one_stats(metrics, rebalance_freq="daily")
-    reasons = " | ".join(res.fail_reasons)
-    assert "avg_daily_side_turnover 不可判定" in reasons, reasons
-    assert "1.50 > 0.50" not in reasons, reasons
+    # 2026-12-13（缺陷 OZ，§70.290）**改口径**：判据名进 `fail_reasons`，人读句子进
+    # `extra["gate_notes"]`。断言的两个语义一字未改：「不可判定」要出现、且**不许**
+    # 把调仓口径的 1.50 拿去和日频门槛 0.50 比。
+    assert res.fail_reasons == ["turnover_unmeasured"]
+    notes = " | ".join(res.extra["gate_notes"])
+    assert "avg_daily_side_turnover 不可判定" in notes, notes
+    assert "1.50 > 0.50" not in notes, notes
+    assert res.extra["gate_numbers"]["turnover"] is None
 
 
 def test_turnover_gate_spec_roundtrip_and_validation():

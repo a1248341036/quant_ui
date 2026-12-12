@@ -32,6 +32,12 @@ def _make_run_dir(tmp_path: Path) -> Path:
         "2026-09-06 00:02:00 |INFO| turn=0 | submit.stage_two | f1 | passed=False | ms=1",
         "2026-09-06 00:03:00 |INFO| turn=0 | submit.engine_gate | f2 | passed=False | fail=[excess_annual,tail_stability] | ms=1",
         "2026-09-06 00:04:00 |INFO| turn=0 | submit.promoted | f3 | passed=True | ms=1",
+        # 缺陷 OZ（§70.290）**改口径**：盲测的成败只看这一行（裁决行）。
+        # 修前 `blind_fail` 数的是下面那条 `submit_result` 行里的 `skipped=blind_test_failed`
+        # ——那只是「这次提交因为盲测失败被跳过」的一行摘要，不是裁决本身；
+        # 真语料 285 条盲测失败只数到 80（漏 71.9%），且通过态完全没有读数。
+        "2026-09-06 00:04:30 |INFO| turn=0 | submit.blind_test | f4 | test_ic=-0.0101 | retention=4.408 | sign=False | fail=[blind_test_abs_ic] | ms=1",
+        "2026-09-06 00:04:40 |INFO| turn=0 | submit.blind_test | f5 | test_ic=0.0212 | retention=0.812 | sign=True | passed=True | ms=1",
         "2026-09-06 00:05:00 |INFO| turn=0 | submit_result | f4 | skipped=blind_test_failed:blind_ic | error=BlindTestError",
     ])
     (d / "steps.log").write_text(steps, encoding="utf-8")
@@ -53,6 +59,9 @@ def test_compute_run_metrics(tmp_path) -> None:
     f = m["funnel"]
     assert f["stage_one_pass"] == 1 and f["stage_two_fail"] == 1
     assert f["gate_fail"] == 1 and f["promoted"] == 1 and f["blind_fail"] == 1
+    # 缺陷 OZ（§70.290）：盲测从此有分母（修前只有失败的分子，而且是错的分子）。
+    # `submit_result` 里那条 `skipped=blind_test_failed` 不许再被数成裁决。
+    assert f["blind_pass"] == 1
     assert m["gate_fail_reasons"] == {"excess_annual": 1, "tail_stability": 1}
     assert m["minutes_per_delivered"] == 60.0
     assert m["output_tokens_per_delivered_k"] == 11.0

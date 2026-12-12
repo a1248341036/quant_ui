@@ -99,8 +99,15 @@ def test_stage_one_turnover_gate():
 
     assert ok.passed
     assert not bad.passed
-    assert any("avg_daily_side_turnover=1.20 > " in r for r in bad.fail_reasons), bad.fail_reasons
+    # 2026-12-13（缺陷 OZ，§70.290）**改口径**：`fail_reasons` 从此只出**判据名**，
+    # 读数/门槛/人读句子挪到 `extra["gate_notes"]`（修前是
+    # `avg_daily_side_turnover=1.20 > 0.50 (…)` 一整句话，报表按它做直方图时同一个
+    # 判据会被按读数拆成 N 格）。断言的**语义没变**：仍然是「读数与门槛都要在」。
+    assert bad.fail_reasons == ["avg_daily_side_turnover"]
+    assert any("avg_daily_side_turnover=1.20 > " in n for n in bad.extra["gate_notes"]), bad.extra
     assert not no_data.passed
-    assert any("不可判定" in r for r in no_data.fail_reasons), no_data.fail_reasons
+    assert no_data.fail_reasons == ["turnover_unmeasured"]
+    assert any("不可判定" in n for n in no_data.extra["gate_notes"]), no_data.extra
     assert not reb_only.passed
-    assert any("不可判定" in r for r in reb_only.fail_reasons), reb_only.fail_reasons
+    assert reb_only.fail_reasons == ["turnover_unmeasured"]
+    assert any("不可判定" in n for n in reb_only.extra["gate_notes"]), reb_only.extra

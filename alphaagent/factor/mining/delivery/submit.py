@@ -967,6 +967,10 @@ class FactorSubmitService:
             increment_track=stage_one_extra.get("increment_track") or None,
             raw_gate_failed=stage_one_extra.get("raw_gate_failed") or None,
             fail=gate_reasons or None,
+            # 缺陷 OZ（§70.290）：`fail=` 从此只出判据名（可聚合），人读的句子与读数
+            # 走 `fail_notes` / `fail_numbers`——两样都在，谁都不丢（纪律 388）。
+            fail_notes=stage_one_extra.get("gate_notes") or None,
+            fail_numbers=stage_one_extra.get("gate_numbers") or None,
             ms=_stage_ms(),
         )
         if gate_reasons:
@@ -984,6 +988,9 @@ class FactorSubmitService:
                 name,
                 passed=False,
                 fail=list(gate_reasons),
+                # 缺陷 OZ（§70.290）：判据名之外，人读的句子与读数同行走。
+                fail_notes=stage_one_extra.get("gate_notes") or None,
+                fail_numbers=stage_one_extra.get("gate_numbers") or None,
                 ms=_stage_ms(),
             )
             payload = {
@@ -1071,6 +1078,11 @@ class FactorSubmitService:
         log_step(
             "submit.blind_test",
             name,
+            # 缺陷 OZ（§70.290）：这一行是盲测裁决的**唯一**轨迹，修前它连
+            # `passed=` 都不打（通过态只有「没有 fail=」这一个反证），于是读数侧
+            # 只能靠猜——`run_metrics` 当时猜的是 `submit_result` 行里的
+            # `skipped=blind_test_failed`（285 条失败只数到 80）。裁决行自己说清楚。
+            passed=bool(blind_result.passed),
             test_ic=test_report.get("ic"),
             retention=test_report.get("ic_retention"),
             sign=test_report.get("sign_consistent"),

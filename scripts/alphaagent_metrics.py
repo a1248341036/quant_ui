@@ -62,14 +62,18 @@ def _print_table(rows: list[dict]) -> None:
                 cells += f"{v:>{w}}"
         print(f"{m['run_id'][:14]:14s}{cells}")
     print()
-    print("漏斗（评估→提交→stage1→stage2→gate→晋升 / 盲测失败）与 gate 失败分布：")
+    print("漏斗（评估→提交→stage1→stage2→gate→晋升 / 盲测拦÷裁决数）与 gate 失败分布：")
     for m in rows:
         f = m["funnel"]
+        # 缺陷 OZ（§70.290）：盲测这一格修前只有一个数，而且数错了（判据是
+        # `submit_result` 行里的 `skipped=blind_test_failed`，真语料 285 条失败只数到 80）。
+        # 现在只数裁决行，并给出分母——单看分子读不出「拦得住还是拦不住」。
+        blind_n = f["blind_fail"] + f["blind_pass"]
         print(f"  {m['run_id'][:14]:14s} eval={m['n_eval']} submit={m['n_submit']} "
               f"s1={f['stage_one_pass']}/{f['stage_one_pass'] + f['stage_one_fail']} "
               f"s2={f['stage_two_pass']}/{f['stage_two_pass'] + f['stage_two_fail']} "
               f"gate={f['gate_pass']}/{f['gate_pass'] + f['gate_fail']} "
-              f"晋升={f['promoted']} 盲测拦={f['blind_fail']} "
+              f"晋升={f['promoted']} 盲测={f['blind_fail']}/{blind_n} "
               f"gate失败项={m['gate_fail_reasons'] or '-'}")
     print()
     print("工具错误分布（ToolArgumentsError=参数/契约违规；eval 类=表达式求值失败；"

@@ -54,6 +54,76 @@ def _iter_run_events(run_dir: Path) -> list[dict]:
     return events
 
 
+# ── 失败原因归一化（缺陷 OZ，docs §70.290）──────────────────────────────
+# `fail=[...]` 里的元素在仓里有两种形状：**判据名**（`ic` / `icir` / `max_drawdown`）
+# 和**人读的句子**（`avg_daily_side_turnover=0.81 > 0.65 (rebalance_freq=weekly；…组合
+# 换手过高，实盘不可交付)`）。直方图要的是「同一判据聚到同一格」，句子不是键。
+# 真语料实测：245 个 run / 246 份 `steps.log` 里 stage_one 的 `fail=[...]` 原文有
+# **191 个不同值**，而判据只有 8 个（`ic` 79 / `icir` 217 / `cs_autocorr` 18 /
+# `max_cs_corr` 17 / `coverage` 3 / 换手类 224 / 分箱塌缩 23 …）；按逗号切分还会把
+# 一句话切两半（`组合日单边换手过高，实盘不可交付)` 38 次）。
+REASON_UNPARSED_KEY = "unparsed_reason"
+_REASON_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+# 存量句子没有前导键名 ⇒ 按关键字归位（宁可按已知判据收口，也不许留 191 个桶）。
+_LEGACY_REASON_HINTS: tuple[tuple[str, str], ...] = (
+    ("换手", "avg_daily_side_turnover"),
+    ("塌缩", "decile_collapse_ratio"),
+    ("分箱", "decile_bins"),
+)
+
+
+def _split_fail_list(raw: str) -> list[str]:
+    """按**顶层**逗号切分 `fail=[...]` 的括号内容（括号内的逗号不切）。
+
+    修前是裸 `raw.split(",")`：`avg_daily_side_turnover=0.81 > 0.65 (
+    rebalance_freq=weekly, 组合日单边换手过高，实盘不可交付)` 被切成一段「丢了下半句
+    的裸读数」＋一段「丢了读数的裸句子」，两段各占直方图一格。
+    """
+    out: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in str(raw or ""):
+        if ch in "(（":
+            depth += 1
+        elif ch in ")）":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            out.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    out.append("".join(buf))
+    return out
+
+
+def normalize_fail_reason(reason: Any) -> str:
+    """把一条失败 reason 归一成**判据名**（可枚举、可聚合）。
+
+    - 以键名开头的（`ic` / `icir` / `cs_autocorr` / `avg_daily_side_turnover=0.81 > …` /
+      `cs_autocorr<0.18`）⇒ 取前导键名；
+    - 存量人读句子（`组合日单边换手过高，实盘不可交付)`）⇒ 按 `_LEGACY_REASON_HINTS`
+      归位到已知判据；
+    - 两条都不命中 ⇒ `unparsed_reason`（**计数可见**，不许静默丢弃，纪律 226）。
+    """
+    text = str(reason or "").strip().strip("'\"")
+    if not text:
+        return ""
+    m = _REASON_KEY_RE.match(text)
+    if m:
+        return m.group(0)
+    for hint, judge in _LEGACY_REASON_HINTS:
+        if hint in text:
+            return judge
+    return REASON_UNPARSED_KEY
+
+
+def _count_reasons(hist: dict[str, int], raw: str) -> None:
+    for piece in _split_fail_list(raw):
+        judge = normalize_fail_reason(piece)
+        if judge:
+            hist[judge] = hist.get(judge, 0) + 1
+
+
 def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
     """steps.log → (漏斗判定, gate 失败原因分布, stage_one 失败原因分布)。"""
     stage: dict[str, int] = {
@@ -67,6 +137,10 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
         "gate_fail": 0,
         "promoted": 0,
         "blind_fail": 0,
+        # 缺陷 OZ（§70.290）：盲测通过数。修前只有 `blind_fail` 且判据是子串
+        # `blind_test_failed` —— 那是 `submit_result` 行里的 `skipped=` 值，不是盲测
+        # 裁决行；真语料 285 条盲测失败只数到 80（漏 71.9%），而分母（通过数）压根不存在。
+        "blind_pass": 0,
         # 缺陷 LZ（§70.211）：「进了候选池」≠「过了引擎门」。`submit.py` 的顺序是
         # 先 `write_candidate_registry` 打 `submit.candidate_stored`，再对**上一次已算好**
         # 的引擎裁决下判断（`engine_gate_result` 在候选入库前统一预演）⇒ 门判失败的候选
@@ -97,10 +171,7 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
             if " passed=False" in line:
                 fm = re.search(r"fail=\[([^\]]*)\]", line)
                 if fm:
-                    for reason in fm.group(1).split(","):
-                        r = reason.strip().strip("'\"")
-                        if r:
-                            stage_one_fails[r] = stage_one_fails.get(r, 0) + 1
+                    _count_reasons(stage_one_fails, fm.group(1))
         elif "submit.orthogonality |" in line:
             # 缺陷 LX（§70.209）：这条分支此前**不存在**——`submit.py` 在正交性检查
             # 不通过时直接 return，一行日志都不打，于是「海选过了却消失」在
@@ -118,10 +189,7 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
             if " passed=False" in line:
                 fm = re.search(r"fail=\[([^\]]*)\]", line)
                 if fm:
-                    for reason in fm.group(1).split(","):
-                        r = reason.strip().strip("'\"")
-                        if r:
-                            gate_fails[r] = gate_fails.get(r, 0) + 1
+                    _count_reasons(gate_fails, fm.group(1))
         elif "submit.review |" in line:
             # 缺陷 MC：提交期裁决分布。`verdict=none`（reviewer 缺席或被缓存短路）
             # 与 `verdict=revise` 必须分开计——把 none 混进 revise 会把「没人审」
@@ -141,8 +209,16 @@ def _parse_steps(run_dir: Path) -> tuple[dict, dict, dict]:
                 stage["gate_fail_after_store"] += 1
         elif "submit.promoted" in line:
             stage["promoted"] += 1
-        elif "blind_test_failed" in line:
-            stage["blind_fail"] += 1
+        elif "submit.blind_test |" in line:
+            # 缺陷 OZ（§70.290）：盲测裁决行本身一直在这里（664 行），但修前**没人读它**
+            # —— 旧判据 `"blind_test_failed" in line` 命中的是 `submit_result` 行里的
+            # `skipped=blind_test_failed:<理由>`，于是：①通过态完全不可见（没有分母）；
+            # ②只在 submit_result 打了 `skipped=` 的那部分被数到（真语料 285 条失败只有
+            # 80 条有这一行，漏 205 条 = 71.9%）。
+            # 现在的判据只看**裁决行自己**：`passed=False` 或带 `fail=[...]` ⇒ 失败；
+            # 其余（`passed=True` 或存量不打 `passed=` 也不带 `fail=`）⇒ 通过。
+            failed = (" passed=False" in line) or ("fail=[" in line)
+            stage["blind_fail" if failed else "blind_pass"] += 1
     return stage, gate_fails, stage_one_fails
 
 

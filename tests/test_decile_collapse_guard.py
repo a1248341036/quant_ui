@@ -30,7 +30,14 @@ def test_stage_one_rejects_decile_collapse_bins():
 
     res = checker.stage_one_stats(metrics_collapsed)
     assert not res.passed
-    assert any("decile_bins=5 < 8" in r for r in res.fail_reasons)
+    # 缺陷 OZ（docs §70.290）**改口径**：`fail_reasons` 从此只出**判据名**
+    # （修前这里出的是 `decile_bins=5 < 8 (等频十分位严重塌缩…)` 这种「判据名+读数+
+    # 说明」拼在一句话里的字符串，报表按它做直方图时同一个判据会被按读数拆成 N 格）。
+    # 读数与说明没有丢，挪到 `extra["gate_numbers"]` / `extra["gate_notes"]`。
+    assert res.fail_reasons == ["decile_bins"]
+    assert res.extra["gate_numbers"]["decile_bins"] == 5
+    assert res.extra["gate_numbers"]["decile_bins_min"] == 8
+    assert any("decile_bins=5 < 8" in n for n in res.extra["gate_notes"])
 
 
 def test_stage_one_rejects_high_collapse_ratio():
@@ -50,7 +57,11 @@ def test_stage_one_rejects_high_collapse_ratio():
 
     res = checker.stage_one_stats(metrics_high_collapse)
     assert not res.passed
-    assert any("decile_collapse_ratio=0.60 > 0.30" in r for r in res.fail_reasons)
+    # 同上一处改口径（缺陷 OZ，§70.290）：判据名进 `fail_reasons`，读数进证据面。
+    assert res.fail_reasons == ["decile_collapse_ratio"]
+    assert res.extra["gate_numbers"]["decile_collapse_ratio"] == 0.60
+    assert res.extra["gate_numbers"]["decile_collapse_ratio_max"] == 0.30
+    assert any("decile_collapse_ratio=0.60 > 0.30" in n for n in res.extra["gate_notes"])
 
 
 def test_stage_one_passes_healthy_deciles():

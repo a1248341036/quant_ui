@@ -125,6 +125,32 @@ def _count_or_none(v: Any) -> int | None:
 
 COVERAGE_KEYS = ("coverage", "factor_coverage")
 
+# ── 失败原因必须是**判据名**（缺陷 OZ，docs §70.290）────────────────────
+# `fail_reasons` 有三个消费面：①`submit.py` 写 `fail=[...]` 日志、②registry 的
+# `promotion_fail_reasons`、③报表的失败原因直方图（`run_metrics._parse_steps`）。
+# 消费面③要的是「同一个判据聚合到同一格」，所以 element 只能是**可枚举的判据名**；
+# 读数/门槛/说明属于证据，进 `extra`（纪律 388：裁决随身带尺子，但尺子不等于裁决）。
+#
+# 修前 `stage_one_stats` 有 4 条 reason 把三样东西拼在一句话里：
+#   `avg_daily_side_turnover=0.81 > 0.65 (rebalance_freq=weekly；…组合换手过高，实盘不可交付)`
+# 真语料（245 个 run / 246 份 steps.log）实测 **191 个不同 token 对应 8 个判据**，
+# 且按逗号切分还会把一句话切成两半（`组合日单边换手过高，实盘不可交付)` 38 次、
+# `avg_daily_side_turnover=0.81 > 0.65 (rebalance_freq=weekly` 5 次）。
+REASON_TURNOVER_UNMEASURED = "turnover_unmeasured"      # 缺日频读数（开门时保守拒绝）
+REASON_DECILE_BINS = "decile_bins"                      # 十分位组数不足
+REASON_DECILE_COLLAPSE = "decile_collapse_ratio"         # 分箱塌缩占比过高
+STAGE_ONE_STATS_REASONS = (
+    REASON_TURNOVER_UNMEASURED,
+    TURNOVER_GATE_METRIC,
+    REASON_DECILE_BINS,
+    REASON_DECILE_COLLAPSE,
+    # 下面四个来自 `StageOneStats` 子阶段（同一条 reason 通道）
+    "ic",
+    "icir",
+    "coverage",
+    "cs_autocorr",
+)
+
 
 def coverage_of(metrics: Any) -> tuple[float | None, str | None]:
     """覆盖率读数（唯一实现；缺陷 OS，docs §70.283）。
@@ -928,29 +954,43 @@ class DeliveryChecker:
         # 同一批 144 条候选在周频档上两种口径给出相反结论的有 74 条。
         # 断言：`daily↔1d` 时两口径数值相同，历史 daily 记录读数逐位不变。
         turnover, turnover_caliber = daily_side_turnover(qp if isinstance(qp, dict) else None)
+        # 证据面（缺陷 OZ，§70.290）：`gate_notes` 收人读的句子，`gate_numbers` 收读数与
+        # 门槛；`fail_reasons` 只出判据名。三样东西分三个通道，谁都不丢。
+        gate_notes: list[str] = []
+        gate_numbers: dict[str, Any] = {}
         # 按 freq 分档取门槛；未匹配时回落到 max_avg_daily_side_turnover。
         # 2026-10-26 ML 终局口径：enforce_turnover_gate=False（默认）时整段跳过——
         # 候选池是 ML 样本源，单因子换手由组合层消化，不再阻断交付。
         if self.criteria.candidate.enforce_turnover_gate:
             thresholds = self.criteria.candidate.turnover_thresholds_by_freq or {}
             max_t = thresholds.get(rebalance_freq, self.criteria.candidate.max_avg_daily_side_turnover)
+            gate_numbers.update({
+                "turnover": None if turnover is None else float(turnover),
+                "turnover_threshold": float(max_t),
+                "turnover_caliber": turnover_caliber,
+                "rebalance_freq": rebalance_freq,
+            })
             if turnover is None:
                 # 开门时的保守口径（与 harness_mine._flags / mcp_server._gate_fails 同构）：
                 # 「未验证」不得当成「通过」。只有调仓口径时也不能拿它顶日频去比。
-                reasons.append(
-                    f"{TURNOVER_GATE_METRIC} 不可判定（缺日频读数，可能是旧记录或只有"
-                    f"调仓口径；开门时按保守拒绝处理，rebalance_freq={rebalance_freq}）"
+                reasons.append(REASON_TURNOVER_UNMEASURED)
+                gate_notes.append(
+                    f"{TURNOVER_GATE_METRIC} 不可判定（缺日频读数，可能是旧记录或只有调仓"
+                    f"口径；开门时按保守拒绝处理，rebalance_freq={rebalance_freq}，"
+                    f"门槛={float(max_t):.2f}）"
                 )
             elif float(turnover) > max_t:
                 diag = qp.get(TURNOVER_DIAGNOSTIC_METRIC) if isinstance(qp, dict) else None
-                diag_txt = (
-                    f"；诊断（不参与判定）{TURNOVER_DIAGNOSTIC_METRIC}={float(diag):.2f}"
-                    if diag is not None else ""
-                )
-                reasons.append(
-                    f"{TURNOVER_GATE_METRIC}={float(turnover):.2f} > {max_t:.2f} "
-                    f"(rebalance_freq={rebalance_freq}；门槛与判断同为日频刻度={turnover_caliber}，"
-                    f"组合换手过高，实盘不可交付{diag_txt})"
+                if diag is not None:
+                    gate_numbers[TURNOVER_DIAGNOSTIC_METRIC] = float(diag)
+                reasons.append(TURNOVER_GATE_METRIC)
+                gate_notes.append(
+                    f"{TURNOVER_GATE_METRIC}={float(turnover):.2f} > {float(max_t):.2f} "
+                    f"(rebalance_freq={rebalance_freq}；门槛与判断同为日频刻度="
+                    f"{turnover_caliber}，组合换手过高，实盘不可交付"
+                    + (f"；诊断（不参与判定）{TURNOVER_DIAGNOSTIC_METRIC}="
+                       f"{float(diag):.2f}" if diag is not None else "")
+                    + ")"
                 )
 
         # 分箱塌缩防御（2026-09-15，decile_collapse_spec）：
@@ -958,11 +998,30 @@ class DeliveryChecker:
         dml = metrics_train.get("decile_mean_label")
         if isinstance(dml, (list, dict)):
             n_bins = len(dml)
+            gate_numbers["decile_bins"] = n_bins
+            gate_numbers["decile_bins_min"] = 8
             if n_bins < 8:
-                reasons.append(f"decile_bins={n_bins} < 8 (等频十分位严重塌缩，极端组失真不可信)")
+                reasons.append(REASON_DECILE_BINS)
+                gate_notes.append(
+                    f"decile_bins={n_bins} < 8 (等频十分位严重塌缩，极端组失真不可信)"
+                )
         collapse_ratio = qp.get("collapse_ratio") if isinstance(qp, dict) else None
-        if collapse_ratio is not None and np.isfinite(float(collapse_ratio)) and float(collapse_ratio) > 0.30:
-            reasons.append(f"decile_collapse_ratio={float(collapse_ratio):.2f} > 0.30 (截面常数簇扎堆导致分箱频繁塌缩)")
+        if collapse_ratio is not None and np.isfinite(float(collapse_ratio)):
+            gate_numbers["decile_collapse_ratio"] = float(collapse_ratio)
+            gate_numbers["decile_collapse_ratio_max"] = 0.30
+            if float(collapse_ratio) > 0.30:
+                reasons.append(REASON_DECILE_COLLAPSE)
+                gate_notes.append(
+                    f"decile_collapse_ratio={float(collapse_ratio):.2f} > 0.30 "
+                    f"(截面常数簇扎堆导致分箱频繁塌缩)"
+                )
+        if gate_notes:
+            extra["gate_notes"] = gate_notes
+        if gate_numbers:
+            # 与子阶段的 `gate_numbers`（缺陷 OS）合流：先写者优先，不覆盖。
+            merged = dict(gate_numbers)
+            merged.update(extra.get("gate_numbers") or {})
+            extra["gate_numbers"] = merged
         return StageResult(passed=len(reasons) == 0, fail_reasons=reasons, extra=extra)
 
     def stage_one_val_retention(
