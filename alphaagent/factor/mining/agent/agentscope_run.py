@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
 import sys
 import traceback
@@ -420,6 +421,67 @@ def submitted_expression_keys(submit_records: list[dict[str, Any]]) -> set[str]:
         if expr:
             keys.add(canonical_hash(expr))
     return keys
+
+
+# ── 「训练过线未提交」审计清单的单条形状（2026-12-13，缺陷 PC）───────────────────
+# 修前 `run_summary.json` 的 `unsubmitted_promising` 里 `expression` 取的是 ``arguments_raw``
+# ——``tool_call_rows`` 上**没有这个键**（行上叫 ``expression``，值来自解析后的
+# ``multi_line_expr``，见本文件 1416 行），于是真语料 174 份 run_summary 里 **3,876 条
+# 审计记录 100% 写的是 ``null``**：清单读得出「漏了几个」，读不出「漏了谁」，
+# 而它存在的唯一理由就是回答后者（steps.log 只印前 8 个名字、rescue 用的是内存行）。
+#
+# ``criterion`` 必须随记录落盘：这个数只执法到**训练集海选线**（``train_passed`` /
+# 旧名 ``promising``，见 memory/constants.py），**不是**通过交付门的因子数——bench 的
+# 「未交付过线率」用的是另一条链（评估 payload 的 ``passed``，同一 run 实测 618 vs 17，
+# 差 21~36 倍）。两个数都合法，混读则全错（纪律 400：读数带出处）。
+UNSUBMITTED_PROMISING_CRITERION = "train_screen"
+
+
+def _finite_number(value: Any) -> float | None:
+    """``bool``/``None``/``NaN``/``inf``/不可解析一次归位成 ``None``（``0.0`` 如实返回）。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def unsubmitted_promising_payload(
+    rows: list[dict[str, Any]] | None,
+    *,
+    criterion: str = UNSUBMITTED_PROMISING_CRITERION,
+) -> tuple[list[dict[str, Any]], int]:
+    """把"训练过线但未提交"的行压成**可复现**的落盘清单。
+
+    返回 ``(记录列表, 缺表达式条数)``。缺表达式**必须让调用方看见**：清单的全部价值就是
+    表达式本身，写 ``null`` 等于交出一张空壳（这里把条数回给调用方去打告警，不静默）。
+    同时带上 ``expression_sha256``（去重键）与 ``train_ic``/``train_icir``（
+    ``rescue_unsubmitted_promising`` 的排序键）——审计清单要与补交逻辑同源，否则
+    "为什么补交的是这 3 个"在盘上无法复算。
+    """
+    out: list[dict[str, Any]] = []
+    missing = 0
+    for r in rows or []:
+        expr = str(r.get("expression") or r.get("arguments_raw") or "").strip()
+        metrics = r.get("metrics") if isinstance(r.get("metrics"), dict) else {}
+        if not expr:
+            missing += 1
+        out.append(
+            {
+                "factor_name": r.get("factor_name"),
+                "expression": expr or None,
+                "expression_sha256": r.get("expression_sha256"),
+                "verdict": r.get("verdict"),
+                "train_ic": _finite_number(metrics.get("ic")),
+                "train_icir": _finite_number(metrics.get("icir")),
+                "criterion": criterion,
+            }
+        )
+    return out, missing
 
 
 async def run_factor_mining_agentscope(
@@ -2087,6 +2149,17 @@ async def run_factor_mining_agentscope(
     times = [r["elapsed_seconds"] for r in tool_call_rows if r.get("elapsed_seconds") is not None]
     submitted_factors = [r for r in submit_records if r.get("stored")]
     submit_failures = [r for r in submit_records if not r.get("stored")]
+    # 审计清单在这里成型（缺陷 PC）：形状与出处一次定好，summary 里只放成品。
+    unsubmitted_promising_records, _unsub_missing_expr = unsubmitted_promising_payload(
+        unsubmitted_promising_unique
+    )
+    if _unsub_missing_expr:
+        log_step(
+            "unsubmitted_promising",
+            f"{_unsub_missing_expr}/{len(unsubmitted_promising_records)} 条审计记录拿不到表达式"
+            "（tool_call_rows 缺 expression）——清单读得出个数、读不出是谁",
+            level=logging.WARNING,
+        )
     summary = {
         "schema_version": 2,
         "run_id": log_dir.name,
@@ -2127,10 +2200,9 @@ async def run_factor_mining_agentscope(
         "usage": {**usage_total, "cache_hit_rate": _cache_hit_rate(usage_total)},
         "submitted_factors": submitted_factors,
         "submit_failures": submit_failures,
-        "unsubmitted_promising": [
-            {"factor_name": r.get("factor_name"), "expression": r.get("arguments_raw")}
-            for r in unsubmitted_promising_unique
-        ],
+        "unsubmitted_promising": unsubmitted_promising_records,
+        # 执法线声明（纪律 400）：这个数只到训练集海选线，不是「通过交付门的因子数」。
+        "unsubmitted_promising_criterion": UNSUBMITTED_PROMISING_CRITERION,
         "messages_snapshot": str(snapshot),
         "manifest": str(log_dir / "run_manifest.json"),
     }

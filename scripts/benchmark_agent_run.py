@@ -106,7 +106,9 @@ def print_scorecard(sc: dict[str, Any]) -> None:
     print(f"  - 独特尝试训练:      {u_eval} 次")
     print(f"  - 入候选池:          {cand} 个 (海选过线率: {_pct_text(s1_yield)})")
     print(f"  - 晋升正式库:        {prod} 个 (实盘存活率: {_pct_text(g_surv)})")
-    print(f"  - 决策断层 (未提交): {fn.get('unsubmitted_promising', 0)} 个训练过线因子被 LLM 遗漏")
+    print(f"  - 决策断层 (未提交): {fn.get('unsubmitted_promising', 0)} 个训练海选过线的因子没提交"
+          f"（口径=train_screen，只到海选线，不等于通过交付门；同一 run 的"
+          f"「未交付过线率」用的是评估 passed 那条链，两个数不可混读）")
     print(f"  - 近海选线因子数:    {fn.get('near_miss_count', 0)} 个 (差临门一脚)")
     print(f"  - 样本外过拟合嫌疑:  {'是 [!] (存在方向反转或衰减>90%)' if fn.get('overfit_suspected') else '否 [OK]'}")
     med_ret = oos.get("median_ic_retention")
