@@ -23,20 +23,38 @@ class ReorderReq(StrictRequestModel):
 
 
 def _clean_value(v):
+    """把一个单元格值洗成 JSON 安全的值（缺陷 JU）。
+
+    三个必须显式处理的类型，缺一个就会以「静默错值」或「整条响应 500」收场：
+
+    - **numpy 标量**：`np.int64` / `np.int32` / `np.bool_` **不是** Python
+      `int` / `bool` 的子类 ⇒ 原样返回会让 `json.dumps` 直接 `TypeError`
+      （`np.float64` 恰好是 `float` 子类才侥幸能过）。走 `iterrows` 的行在
+      「全数值列」时值的类型就是 numpy 标量；本仓三张表的行都带字符串列、
+      行 dtype 退化成 object 才一直没炸 ⇒ 是 latent，不是活的。
+    - **`pd.NaT`**：它有 `isoformat` ⇒ 旧实现返回**字符串 `"NaT"`**，
+      前端「最近回测时间」就会印出 `NaT` 三个字母，而不是空白。
+    - **字符串形态的数字**：旧实现对任何 `float()` 能解析的值做有限性检查，
+      于是 `"nan"` / `"inf"` / `"NaN"` 这些**文本字段**被洗成 `null`。
+      数值清洗只该作用在真正的数值类型上（`"600000"` 这类本身就该原样留着）。
+    """
     if v is None:
         return None
     if isinstance(v, dict):
         return {k: _clean_value(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
         return [_clean_value(x) for x in v]
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
+    if isinstance(v, (int, np.integer)):
+        return int(v)
+    if isinstance(v, (float, np.floating)):
+        f = float(v)
+        return f if math.isfinite(f) else None
+    if not (v == v):  # NaT / 其它 NaN 语义的标量：`NaT == NaT` 是 False
+        return None
     if hasattr(v, "isoformat"):
         return v.isoformat()
-    try:
-        f = float(v)
-        if np.isnan(f) or np.isinf(f):
-            return None
-    except (TypeError, ValueError):
-        pass
     return v
 
 
@@ -88,7 +106,10 @@ def add(req: NameReq):
 def restore(req: NameReq):
     if not configured():
         return {"ok": False, "error": "PG 未配置"}
-    return {"ok": sp.restore_from_trash(req.name)}
+    ok = sp.restore_from_trash(req.name)
+    if not ok:
+        return {"ok": False, "error": f"回收站中不存在: {req.name}"}
+    return {"ok": True}
 
 
 @router.post("/remove")
@@ -96,7 +117,10 @@ def remove(req: NameReq):
     """从配置池移除（只影响页面策略下拉，全量池保留）。"""
     if not configured():
         return {"ok": False, "error": "PG 未配置"}
-    return {"ok": sp.remove_from_pool(req.name), "moved_to_trash": False}
+    ok = sp.remove_from_pool(req.name)
+    if not ok:
+        return {"ok": False, "error": f"不在配置池: {req.name}", "moved_to_trash": False}
+    return {"ok": True, "moved_to_trash": False}
 
 
 @router.post("/full-delete")
@@ -117,7 +141,10 @@ def full_delete(req: NameReq):
 def purge(req: NameReq):
     if not configured():
         return {"ok": False, "error": "PG 未配置"}
-    return {"ok": sp.purge_from_trash(req.name)}
+    ok = sp.purge_from_trash(req.name)
+    if not ok:
+        return {"ok": False, "error": f"回收站中不存在: {req.name}"}
+    return {"ok": True}
 
 
 @router.post("/trash/empty")

@@ -1983,6 +1983,71 @@ panel → 引擎长表入口，它自己现算 `am20` / `turn20`。三处病：
 贴的，一旦在它前面插进一次 `sort_values`/`reset_index`，整列就静默错位——`probe_gate_matrix.py`
 的 `is_st` 正好卡在这个位置，本轮把它挪到排序之前才躲过去。
 
+### 1.47 `backend/routers/strategy_pool.py`：失败只回一个裸布尔，前端读不到原因 ⇒ 移除失败静默（缺陷 JU）
+
+全模块 135 行通读 + 前端消费侧逐行核对 + numpy/pandas 标量取证
+（`.temp\au_r19_npscalar.py`、`tests\test_strategy_pool_router_payload.py`）。
+十个端点都在入口挡 `if not configured(): return {"ok": False, "error": "PG 未配置"}`，
+这一层的错误面是对的；问题出在**动作端点**上。
+
+**病 1（活缺陷，本轮修）：三个端点只回裸布尔。** `add` / `full_delete` 失败时都带中文
+`error`（且 `add` 还把异常 `repr` 塞进去），而 `remove` / `restore` / `trash/purge` 三处
+是 `return {"ok": sp.xxx(name)}` ——**失败只说「没成」，不说为什么**。前端
+`static/src/views/Pool.vue:161-176` 的失败分支是
+`if (r && r.ok) ok++; else err = (r && r.error) || ''`，然后 `if (err) alert('移除失败：' + err)`：
+`r.error` 缺键 ⇒ `err` 是**空串** ⇒ `if (err)` 恒假 ⇒ **点了「从配置池移除」，池子没变、
+页面不报错、刷新后那行还在**，与「点漏了」在界面上完全同形。这是纪律 403 家族的又一实例，
+只是这次缺的不是缺测值而是**失败原因**。
+
+**病 2（latent，同轮一并收口）：`_clean_value` 的数值清洗作用在错的对象上。**
+旧实现是「`float(v)` 能过就查 `nan`/`inf`，否则原样返回」，两处漏：
+
+- **numpy 标量原样透传**：`np.int64` / `np.int32` / `np.bool_` **不是** Python
+  `int`/`bool` 的子类，`json.dumps` 会直接 `TypeError: Object of type int64 is not JSON
+  serializable` ⇒ 整条响应 500。实测 `np.float64` 恰好是 `float` 子类才一直侥幸没炸。
+  **现网不可达**（`full_pool()`/`pool_rows()`/`trash_rows()` 的行都带字符串列，
+  `iterrows` 出来是 object dtype，取值是 Python `int`/`bool`）⇒ 记 latent，
+  触发条件是「将来某一列全是数值、行 dtype 不退化成 object」。
+- **`pd.NaT` 被写成字符串 `"NaT"`**：它有 `isoformat`，分支在数值检查之前
+  ⇒ 缺失的 `last_run_at` 会在页面上印出 `NaT` 三个字母（「读不出来」被印成一个具体值）。
+  现网同样不可达（`last_run_at` 来自 `backtest_runs.created_at`，非空）。
+- 顺带：`float(v)` 对**文本**也生效，`"nan"`/`"inf"` 这类字符串单元格会被洗成 `null`。
+
+**修法**：`_clean_value` 改成按类型分派（`bool/np.bool_` → `bool`、`int/np.integer` →
+`int`、`float/np.floating` → 有限性检查后 `float`、`not (v == v)` 兜 NaT/NaN 语义的标量、
+最后才 `isoformat`），**字符串一律不做数值清洗**；三个动作端点在失败时补
+`error`（`不在配置池: <名>` / `回收站中不存在: <名>`），成功分支保持
+`{"ok": True}` / `{"ok": True, "moved_to_trash": False}` 原形（前端只读 `ok`/`error`，
+不新增键）。注意 `bool` 必须先于 `int` 判——`isinstance(True, int)` 为真，走 `int` 分支会把
+`ascending: true` 洗成 `1`，前端 `ascending === true` 立刻失效。
+
+**回归**：`tests\test_strategy_pool_router_payload.py`（**48 项**）——12 格
+`_clean_value` 类型真值表（含 `np.int64/np.int32/np.uint8/np.bool_/np.float64/np.float32/True/False`
+逐个 `json.dumps` 通过）、5 格非有限数值、`pd.NaT → None` / `Timestamp → isoformat`、
+5 格「文本 `nan`/`inf` 保持原样」、嵌套 dict/list 递归、`_clean_df` 空输入与
+真实行形状全量序列化、三端点「失败必带 `error`」+「成功不带 `error`」双向锁、
+`add`/`full-delete` 原因形状不变、五个端点 `PG 未配置` 形状不变、两条源码结构锁
+（不许再出现 `return {"ok": sp.` 与旧 `np.isnan(f) or np.isinf(f)` 写法）。
+相关组 `test_strategy_pool_router_payload + test_strategy_types + test_request_finite_guard`
+**83 passed**；`backend.main` 导入通过（路由注册无环）。
+
+**未改 / 记录在案**：`static/src/store/index.js:145-147` 的
+`this.pool[p] = r.items || []` **把 `ok` / `error` 整个丢掉** —— PG 未配置时后端明明回了
+`{"ok": false, "error": "PG 未配置", "items": []}`，页面却只是**显示空池**，
+与「真的一策略都没有」同形（同族：README 里记的「读不出来 ≠ 没有」）。修它要动前端
+bundle（构建必须走独立 worktree），本轮只记录，等下次因别的原因动前端时一起做。
+另：同类「JSON 安全化」在 backend 有 6 份副本（`routers/stock.py:16`、
+`qweave_runner.py:72`、`composite_factor_service.py:186`、`ic_significance_view.py:65`、
+`stacking_ops_service.py:406/424`、`strategy_pool.py:36`），只是重复、不构成数值错误，
+本轮不合并。
+
+**纪律 457**：**失败原因不是可选的装饰**——动作端点回 `{"ok": bool}` 时，前端
+`r.error || ''` 那条链会把「失败」与「没点到」折叠成同一屏；判据是「把 `ok` 改成 `false`，
+页面上有没有任何一处文字跟着变」。
+**纪律 458**：**JSON 清洗必须按类型分派，不许先 `float()` 再看值**——`float()` 对
+numpy 标量、`NaT`、数字形态的字符串都"成功"，于是三类完全不同的东西走进同一条分支；
+分派顺序还必须 `bool` 在 `int` 之前（`True` 是 `int` 的子类，顺序写错就把布尔洗成 1）。
+
 ---
 
 ## 2. 待修（按严重度）
