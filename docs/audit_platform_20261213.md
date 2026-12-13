@@ -2248,6 +2248,61 @@ nan/inf/-inf/"nan"` → `None`；`0/0.0/"0.0"→0.0`、`"1e3"→1000.0`、`np.fl
 等于没有守卫；判据是「把同一个缺值喂进去，所有分支必须回同一个答案」，做不到就说明守卫
 散落在业务分支里，该收口成一个函数。
 
+### 1.50 `core/sqldb.py` + `core/paper/storage.py`：模拟盘落库每条语句一个新连接，一次重放白花 11 秒（缺陷 JX）
+
+**病症**：`core/paper/storage.py::_ex` / `_ex_id` 是模拟盘所有写操作的唯一出口
+（`_add_order` / `_add_trade` / `_set_position` / `_add_snapshot` / `_add_event` /
+`_update_account_dates` 全走它），修前**每条语句**都 `with pg.get_conn() as conn, conn.cursor() as cur`
+——而 `pg.get_conn()` 每次 new 一个 `_ConnWrapper`、`__exit__` 立刻 `close()`，
+`_connect()` 里还要重跑三条 PRAGMA（WAL / `busy_timeout=5000` / `synchronous=NORMAL`）。
+一次 748 天重放要落 7~9 百条估值 + 上千条订单/成交/持仓/事件 ⇒ **≈2800 次「建连接 + 关连接」**。
+
+**一手实测**（`.temp/au_r22_conn.py`，同 pragma 的临时库，N=2000 条 INSERT）：
+
+| 写法 | 总耗时 | 每条 |
+|---|---|---|
+| 每条语句一次连接（修前） | 7444.8 ms | **3.722 ms** |
+| 单连接、不显式事务 | 58.8 ms | 0.029 ms（126.6×） |
+| 单连接 + 单事务（修后） | 6.8 ms | 0.003 ms（1088×） |
+
+⇒ 纯连接开销 ≈ **10 秒/账户**，与 SQL 复杂度无关（同一条 INSERT 换个包装快 3 个数量级）。
+
+**修法**（只改「怎么开连接」，一条 SQL 的语义都没动）：
+- `core/sqldb.py` 新增 `transaction()` 上下文管理器：`_connect()` + `BEGIN` → yield 游标 →
+  异常 `ROLLBACK`（吞 `sqlite3.Error`）后原样 `raise` / 正常 `COMMIT` / `finally close()`。
+- `core/paper/storage.py` 新增 `batch_writes(label="落库")`：线程级 `threading.local()` 持有批游标，
+  **嵌套调用直接复用最外层事务**；异常时 `print(f"[paper] {label}事务回滚（整段未提交，无半成品状态）：…")`
+  再 re-throw（纪律 464）。
+- `_ex` / `_ex_id` 开头检测线程内批游标：命中就 `cur.execute`（`_ex_id` 再 `cur.fetchone()`），
+  否则保持原逐条连接行为 ⇒ **批外语义零变化**，批内才合并。
+- 两条重放路径（事件腿 `:338`、因子腿 `:608`）各自把「清空 → 重放 → 估值 → 持仓 → 记事件 →
+  推进日期」整段包一层。
+
+**修后实测**（`.temp/au_r22_after.py`，走**真实** storage/details 函数而非裸 SQL，
+2000 条估值 + 2000 条订单）：**16001.6 ms → 19.6 ms（818×）**、4.000 → 0.005 ms/条 ⇒
+一次 748 天重放**省 ≈11.2 秒/账户**。
+
+**边界（刻意留下）**：批内**只允许写**。`_q` 仍另开连接，因此**读不到本批未提交的行**——
+重放段本身不读自己刚写的东西（已用 AST 结构锁钉住：每个 `with batch_writes(...)` 块内必含
+`_add_snapshot`、必不含 `_q`）。想放宽这条边界就必须先证明某段读的是本批写入，否则会出现
+「有的分支看得见、有的看不见」的半提交视图。
+
+**顺带的正确性收益**：一段落库现在**要么全落、要么全不落**。修前「前 800 条估值写进去、
+第 801 条抛错」会留下半成品账户状态（估值序列缺尾、持仓与快照不同步），下一次重放再叠加一遍。
+异常仍被 `run_paper_trade :75-83` 的按账户 `try/except` 兜住并落失败事件（缺陷 OU），
+不中断整批账户。
+
+回归 `tests/test_paper_write_batch.py`（7 项：批内 N 条只开 1 个连接 / 批外仍每条一次（对照组）/
+提交后另一连接可见 / 中途抛错行数归 0 且回滚可见 / 嵌套复用最外层 / `_ex_id` 批内自增 id /
+两条重放路径的结构锁），`pytest -k paper` **205 passed / 2 skipped**。
+
+**纪律 464**：**批量事务的回滚必须打印**——事务比逐条提交多出一个新的失败形态（整段作废），
+而 `except: return {}` 式的静默会让「什么都没写」与「本来就该是空的」同形；判据是
+「故意在批中间抛一次，屏幕上有几句话」。
+**纪律 465**：**性能修复要先量「连接数」再谈 SQL**——写路径慢先数 `get_conn()` 调了几次
+（`n_statement × 建连成本`），不要一上来优化语句本身；本例把 4000 条语句的连接成本从 16.0 s
+压到 0.02 s，SQL 一个字没改。
+
 ---
 
 ## 2. 待修（按严重度）
@@ -2260,14 +2315,21 @@ nan/inf/-inf/"nan"` → `None`；`0/0.0/"0.0"→0.0`、`"1e3"→1000.0`、`np.fl
 > `[高]` 只报告（他人在途文件）；`[中]` 已实测量级（<0.1pp）并给出「不改」的依据，
 > 不是未查。
 
-### [高] `core/paper/rebalance.py` 模拟盘持仓由成交回放累加，不施除权股数缩放
+### ~~[高] `core/paper/rebalance.py` 模拟盘持仓由成交回放累加，不施除权股数缩放~~ 已修（缺陷 ER，`9b088686`）→ 见 §3 复核表
 
-> **状态：只报告，未动**——该文件在共享工作区有他人在途未提交改动，按工作区纪律不代改。
-
-引擎侧（`core/engine/simulate.py`）在除权日按 `r = adjfactor[t]/adjfactor[t-1]` 缩放股数且
-**不产生 trades 记录**；模拟盘从 trades 反推持仓 ⇒ 10 转 10 之后股数少一半，且每次全量重放
-都重犯（无法自愈）。最小修复：回放里同步维护 ratio 账（消费引擎 `corp_ratio`），
-或直接消费引擎 `positions_history`。
+> **状态订正（2026-12-13）**：本条原记「只报告，未动」，**已过期**。缺陷 ER 已落地并带回归，
+> 复核记录在 `docs/alphaagent_effect_diagnosis_20261203.md` §70.69，本文档此前只漏了收口。
+>
+> 修法即原记的最小修复第二种：不自己维护 ratio 账，直接**消费引擎 `positions_history[-1]` 作股数真源**
+> （`_align_shares_with_engine`，`core/paper/rebalance.py:168-207`），`avg_cost` 按同一 `factor`
+> 反缩放保持「持股总成本」不变，`|factor-1| ≤ 1e-9` 时不动、不动不告警，动了几只就打一行
+> `[paper] 持仓股数按引擎对齐 N 只（企业行为缩放，缺陷 ER）`。
+>
+> **本轮复核（两条落库路径都覆盖，非抽查）**：`_replay_event_positions` 的调用点全仓只有两处——
+> 事件策略 `:342→:343` 与因子策略 `:608→:609`，**两处都紧跟 `_align_shares_with_engine`**；
+> `_replay_event_positions` 无第三条调用点（`core/paper/*.py` + `backend/routers/paper.py` 全扫）。
+> 回归 `tests/test_paper_position_shares.py`（`_align` 直测 10 转 10 加倍、`avg_cost` 反缩放、
+> 无企业行为不动不告警、引擎缺该代码/股数为 0 不动）。
 
 ### [中] `core/risk_model.py` / `core/engine/simulate.py` 预算分子分母不同日 —— **已量化，量级不足，暂不改**
 
@@ -2310,19 +2372,36 @@ nan/inf/-inf/"nan"` → `None`；`0/0.0/"0.0"→0.0`、`"1e3"→1000.0`、`np.fl
 | `core/engine/prepare.py` 基准 `o2o` 漏 `(1+r)`（critical） | 已是 `o2o = (1.0+o2o)*corp_ratio_mat - 1.0`，**已修**（且 `c2c` 同改） |
 | `resolution.py` σ 仍由「几何年化 ÷ 算术夏普」反解（高） | 已有 `excess_sigma_ann(nav, bench)` + `resolution_stats(sigma_ann=...)`，**已修**（§70.57 落地） |
 | `dsl/core/ast.py` 变量回溯死循环 | 已修（`c9318a6`）；但 `_prefilter.py` 副本未跟 ⇒ 本轮补（§1.2） |
+| `core/paper/rebalance.py` 模拟盘持仓不施除权股数缩放（高，原 §2 待修） | 已修 `9b088686`（缺陷 ER / §70.69）：`_align_shares_with_engine` 用引擎 `positions_history[-1]` 作股数真源，两条落库路径都调用；回归 `tests/test_paper_position_shares.py`，**§2 那条已过期** |
 
 ---
 
-## 4. 性能热点（未改，按收益排序）
+## 4. 性能热点（按收益排序；本轮结项 ①③）
 
-1. **模拟盘每次执行全量重跑回测（O(N²)）** — `core/paper/rebalance.py` 日频回放 N 天跑 N 次
-   `run_backtest`；748 天 × 1~3s ≈ 12~37 分钟纯重复计算。改法：缓存 `prep`（面板 pivot /
-   adjfactor / limit flags / 因子矩阵只算一次）+ 按 `last_processed_date` 增量推进。
+1. ~~**模拟盘每次执行全量重跑回测（O(N²)）** — 日频回放 N 天跑 N 次 `run_backtest`~~
+   — **本条已过期（round 22 静态定案，代码里不存在 O(N²)）**：`core/paper/rebalance.py`
+   全文只有两处 `run_backtest` 调用——事件腿 `:342-347`、因子腿 `:483`，都是**一次跑完整区间**
+   （`res = run_backtest(panel=..., start=start_date, end=exec_ts...)`）；`run_paper_trade :28`
+   的循环在**账户维度**（`for acc in accounts`，`:69`），两个 `for i, dt in enumerate(dates_out)`
+   （`:360`/`:641`）是**读引擎结果落库**（`_add_snapshot`），不再触发引擎。原文「748 天 × 1~3s
+   ≈ 12~37 分钟纯重复计算」没有代码依据；真实的重复成本是**面板载入**（每账户一次，走
+   `load_data` 的 single-flight + LRU，§1.3 已修）与**落库连接开销**（第 3 项，本轮已修）。
 2. ~~`FactorZoo.open` 每次 submit 重建~~ — **本轮已修（§1.6）**：`open_cached` 按文件戳复用，
    实测 1241ms → 0.37ms；`backend/services/factor_repository.py` 同轮改为共用该缓存。
-3. **逐行写库 / JSON 全量重写** — `core/paper/details.py` 每次新建 sqlite 连接（autocommit），
-   750 条估值 = 上千次连接 + fsync；JSON 分支每条读写整份文件。改法：一段重放一个连接 + 事务
-   + `executemany`。
+3. ~~**逐行写库 / JSON 全量重写** — 每次新建 sqlite 连接（autocommit）~~ — **本轮已修（缺陷 JX）**：
+   `_ex` / `_ex_id` 修前每条语句都 `pg.get_conn()` = 新连接 + 三条 PRAGMA。实测（`.temp/au_r22_conn.py`，
+   本机 WAL / `synchronous=NORMAL`，2000 条 INSERT）：每条一次连接 **3.722 ms/条**、单连接不显式事务
+   **0.029 ms（126.6×）**、单连接 + 单事务 **0.003 ms（1088×）**。走**真实 storage/details 函数**的
+   复测（`.temp/au_r22_after.py`，2000 条估值 + 2000 条订单）：**16001.6 ms → 19.6 ms（818×）**、
+   4.000 → 0.005 ms/条 ⇒ 一次 748 天重放（≈2800 条语句）**省 11.2 秒/账户**。修法：`core/sqldb.py`
+   新增 `transaction()`（一个连接 + BEGIN/COMMIT/ROLLBACK，异常原样抛出），`core/paper/storage.py`
+   新增 `batch_writes(label)`（线程级复用、嵌套共用最外层事务、回滚**可见打印**后 re-throw）；
+   `_ex` / `_ex_id` 检测到线程内批连接就复用、否则保持原行为；两条重放路径的「清空 → 重放 → 估值 →
+   持仓 → 记事件 → 推进日期」整段各包一层（`:338`/`:608`）。**批内只允许写**（读仍走 `_q` 另开
+   连接，读不到本批未提交行）——重放段本身不读自己刚写的东西，已由结构锁钉住。语义副作用是好的
+   那一侧：一段落库要么全落、要么全不落，不再出现「前 800 条估值写进去、第 801 条抛错」的半成品
+   （异常照旧被 `run_paper_trade :75-83` 的按账户隔离兜住并落失败事件）。回归
+   `tests/test_paper_write_batch.py`（7 项），`-k paper` 组 **205 passed / 2 skipped**。
 4. ~~`load_data` 无 single-flight~~ — **本轮已修（§1.3）**：per-key 锁 + double-check + LRU 缓存。
 5. **`core/paper/rebalance.py::_last_close` 逐持仓全 panel 布尔扫描** — 10 持仓 × 80 万行/账户/交易日。
    改法：`groupby("code")["close"].last()` 建一次 map。
