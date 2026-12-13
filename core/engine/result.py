@@ -524,10 +524,24 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
     # `name_shortfall` 三个键停在初始化值上，与告警行里的数字不一致。
 
     cand = row.dropna()
-    valid = (am_row[cand.index].notna() & (turn_row[cand.index] > 0)
-             & close_row[cand.index].notna())
+    # 缺陷 S4：`am20`/`turnover`/`adx` 的宽表列集**各自独立**（`pivot()` 用
+    # `dropna(axis=1, how="all")` 丢掉整列全 NaN 的代码），与 `close` 的列集不是同一个
+    # ⇒ 修前 `am_row[cand.index]` 用 list 索引一个缺 label 的 Series 会直接
+    # `KeyError: "['000020.SZ'] not in index"`（`/signals`、`/signals/orders` 500）。
+    # 触发条件不罕见：窗口内一次都没算出 am20 的次新股（close/turnover 都有值）。
+    # 口径：缺列 = 该票**不可买**（与上面 `amount_q` 分支的 `.reindex(...).fillna(True)`
+    # 及引擎 `_liquidity_buyable` 的 `~isnan(am20)` 同义），由下一名补位。
+    _am = am_row.reindex(cand.index)
+    _turn = turn_row.reindex(cand.index)
+    _missing = cand.index.difference(am_row.index)
+    if len(_missing) > 0:
+        print(f"警告: 名单链路可买集合里有 {len(_missing)} 只票在 am20 宽表里整列缺失"
+              f"（窗口内无 am20，多为次新股）⇒ 按不可买处理（缺陷 S4）",
+              file=sys.stderr)
+    valid = (_am.notna() & (_turn > 0)
+             & close_row.reindex(cand.index).notna())
     if adx_row is not None:
-        valid = valid & (adx_row[cand.index] >= adx_filter)
+        valid = valid & (adx_row.reindex(cand.index) >= adx_filter)
     # ascending 就是「买低」：True 升序（分数最小的排前），False 降序（分数最大的排前）。
     # 排序方向与取头尾必须自洽——修前 `sort_values(ascending=ascending)` 配
     # `tail() if not ascending`，买高类因子取到的是分数**最低**的 top_n（缺陷 FN）。
