@@ -38,6 +38,9 @@ DEFAULT_LOOKBACK = 10          # Rank IC 回看天数
 DEFAULT_MIN_IC = 0.02          # |IC| 低于此值的因子淘汰
 DEFAULT_MAX_CORR = 0.7         # 因子间 |corr| 高于此值视为冗余
 DEFAULT_IC_EMA_SPAN = 5        # IC 的 EMA 平滑窗口（0 = 不平滑）
+# 前瞻收益周期（交易日）。`_compute_fwd_returns(horizon=H)` 的第 t 行是 t→t+H 的收益，
+# 在 signal 日收盘时**尚未实现** ⇒ IC 窗口只能算到 `signal_idx - H`（§1.33，前视一日）。
+IC_FWD_HORIZON = 1
 
 
 # ── 因子族 → regime 偏好映射 ────────────────────────────────
@@ -263,25 +266,37 @@ def screen_factors(
     regime_dist = regime_summary(regime_up_to, measured=mask_up_to)
 
     # ── 2. 计算各因子近期 Rank IC ──────────────────────────
-    # IC 窗口：信号日往前 lookback 天的截面 IC
+    # IC 窗口：信号日往前 lookback 天的截面 IC。
+    # 前瞻收益第 t 行是 t→t+H 的收益，在 signal 日收盘时还没实现 ⇒ 窗口末行只能到
+    # signal_idx - H（§1.33）。修前是 `end_i = signal_idx`，即把「信号日之后那一天的
+    # 涨跌」算进了因子权重 —— 与 core/performance.py `forward_returns` 自称的
+    # 「不含当日，天然避免前视」相反。真实面板实测（12 个量价因子 / lookback 10 /
+    # min_ic 0.02）：含信号日那行让 |IC| 均值 +1.46%、10 个抽样日里 6 天通过集合不同、
+    # 两窗 IC 秩相关中位 0.9161（最小 0.5524）。
     start_i = max(0, signal_idx - lookback)
-    end_i = signal_idx
-    fwd_ret = _compute_fwd_returns(close, horizon=1, adjfactor=adjfactor)
+    end_i = signal_idx - IC_FWD_HORIZON
+    fwd_ret = _compute_fwd_returns(close, horizon=IC_FWD_HORIZON, adjfactor=adjfactor)
+    ic_window_short = end_i < start_i
 
     factor_ic: dict[str, float] = {}
-    for fname, fmat in factor_frames.items():
-        sub_factor = fmat.iloc[start_i:end_i + 1]
-        sub_ret = fwd_ret.iloc[start_i:end_i + 1]
-        ic = _daily_rank_ic(sub_factor, sub_ret, min_cs)
-        if ic is not None and np.isfinite(ic):
-            factor_ic[fname] = float(ic)
+    if not ic_window_short:
+        for fname, fmat in factor_frames.items():
+            sub_factor = fmat.iloc[start_i:end_i + 1]
+            sub_ret = fwd_ret.iloc[start_i:end_i + 1]
+            ic = _daily_rank_ic(sub_factor, sub_ret, min_cs)
+            if ic is not None and np.isfinite(ic):
+                factor_ic[fname] = float(ic)
 
     # ── 3. 阈值过滤 + 族偏好 boost ─────────────────────────
     # 没测到（current_regime is None）时 boost_map 为空 ⇒ 所有族 boost=1.0。
     # 「没测到」不许落到任何一个偏好映射上：那等于凭空给某一族加权（§70.258）。
     boost_map = FACTOR_FAMILY_BOOST.get(current_regime, {}) if config.use_family_boost else {}
     factor_scores: dict[str, float] = {}
-    rejected: dict[str, str] = {}
+    rejected: dict[str, str] = (
+        {n: f"IC 窗口不足：signal_idx={signal_idx} 之前没有已实现的 {IC_FWD_HORIZON} 日前瞻收益"
+         for n in factor_frames}
+        if ic_window_short else {}
+    )
 
     for fname, ic in factor_ic.items():
         if abs(ic) < config.min_ic:

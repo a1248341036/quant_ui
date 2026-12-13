@@ -896,6 +896,57 @@ sum(dropped) − n_dropped`。四个理由的收口收进一个内嵌 `_drop()`�
 **纪律 424**：同一函数里「命中」与「新增命中」分开记——只在剔除链的**首次归属**处计一次，
 其余理由记命中数，两者同时下发并各自带分母。
 
+### §1.33 `core/screener.py` 的 IC 窗口吃进「信号日之后才实现」的前瞻收益（前视一日）
+
+**现象**：`screen_factors` 的 Rank IC 窗口是 `iloc[start_i : signal_idx + 1]`，而
+`_compute_fwd_returns` 是 `pct_change(h).shift(-h)`（h=1）—— 第 `signal_idx` 行是
+`close[sig] → close[sig+1]` 的收益，**在 signal 日收盘做决策时还没实现**。于是 screener
+给因子定的权重与方向读了未来一天的信息。
+
+**源码实证**（修前 `core/screener.py:267-275`）：`end_i = signal_idx`，
+`fwd_ret = _compute_fwd_returns(close, horizon=1, ...)`，两者拼起来窗口末行必然包含
+未实现收益。同一份 `core/performance.py:38` 的 `forward_returns` docstring 写着
+「不含当日，天然避免前视」—— 那句话对**历史 IC 评估**成立（只需窗口尾早于决策日 H 天），
+对 screener 这个**决策时点的实时权重**不成立，本仓因此踩到同型漏项。
+
+**真实面板一手读数**（`.temp\au_screener_lookahead.py`，895 日 / 5274 列 / 12 个量价因子 /
+lookback 10 / min_ic 0.02 / 10 个抽样信号日）：
+
+| 指标 | 含信号日行（旧） | 到 `sig-1`（新） |
+|---|---|---|
+| 过阈值因子数 均值 | 9.90 | 9.40 |
+| 截面 \|IC\| 均值 | 0.05982 | 0.05896（旧虚高 +1.46%） |
+| 两窗 IC 秩相关 | — | 中位 0.9161 / 最小 0.5524 |
+| 通过集合不同的天数 | — | 6 / 10 |
+
+端到端对拍（`.temp\au_screener_ab.py`，真实面板、旧窗口 vs 新窗口、6 个信号日）：
+**选中因子集合不同 2/6**、权重秩相关中位 0.9429（最小 0.8857）、权重绝对差均值
+**0.0279**（最大 0.0667）。
+
+**处置**：新增模块常量 `IC_FWD_HORIZON = 1`（前瞻收益周期与窗口尾的**同一个**量），
+`end_i = signal_idx - IC_FWD_HORIZON`；窗口不足（`end_i < start_i`，即 `signal_idx == 0`）
+时不再静默回空，逐因子写 `rejected["<名>"] = "IC 窗口不足：…"`；相关性去重的两处切片
+同步走 `end_i`。**判定链与门槛一字未动**（`min_ic` / `max_corr` / `FACTOR_FAMILY_BOOST`
+全原样），动的只有窗口右端一行。
+
+**未动清单**：`use_screener` 默认仍是 `False`（`core/engine/factor_matrix.py:114`），
+⇒ **默认回测读数不受影响，无需重跑**；打开该开关的存量 run 里，screener 权重是**旧口径
+（前视一日）**，与本轮之后的读数不可同表比较；`max_corr` 去重窗口本身不含前瞻收益
+（前视不成立），但与 IC 共用一个 `end_i` 以免两把尺子；`_daily_rank_ic` 的
+`min_cross_section` 跳天逻辑、`spearmanr` 调用、`pct_change` 的 `fill_method` 默认值
+（既有 FutureWarning）都不在本轮范围。
+
+回归 `tests/test_screener_ic_lookahead.py`（**7 项**：拖后数据扰动读数逐位不变 /
+窗口末行与手算逐位对齐 / **teeth**「被排除那一行确有信息」/ `signal_idx=0` 窗口不足披露 /
+`signal_idx=1` 不算不足 / 四条源码结构锁），配 `test_screener_regime_three_state.py`
+与 6 个 screener 下游消费端测试文件 ⇒ **89 项全绿**。
+
+**纪律 425**：**「避免前视」的成立条件是「窗口尾相对决策日」而不是「窗口里没有当日行」**
+——`shift(-h)` 的收益天然包含 t→t+h，任何一个把 `signal_idx` 当窗口右端的实时读者都在读未来；
+写这种窗口时把周期做成具名常量，让「右端该减多少」在代码里看得见。
+**纪律 426**：**前视缺陷的方向是单向的**（只能删不能加），所以量级小不构成不修的理据——
+本处 |IC| 只虚高 1.46%，但 60% 的信号日会换掉选中因子集合，权重差最多 6.7pp。
+
 ---
 
 ## 2. 待修（按严重度）
