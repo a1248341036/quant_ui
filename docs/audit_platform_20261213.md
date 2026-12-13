@@ -698,6 +698,91 @@ top10 买入命中 ST **13.66%** ⇒ 这条不是纸面缺陷，但**本轮所�
 `test_engine_st_mask` + `test_engine_pivot_column_linkage` + `test_limit` 全绿，
 仅 `test_engine_gate_delivery_entry` 两项仍红（旧代码同样红，属既有失败项）。
 
+### 1.27 缺陷 S4：名单链路把「宽表缺列」当 KeyError ⇒ `/signals` 必 500
+
+**位置**：`core/engine/result.py::latest_signals`（原 `:527-530`，现走 `.reindex()`）。
+
+**病根**：同一个函数里 `close` / `am20` / `turnover` / `adx` 四张宽表各自由自己的
+`pivot(...).dropna(axis=1, how="all")` 决定列集——**整列全 NaN 的代码会被丢掉**，
+于是四张表的列集互不相同。修前随后用 `am_row[cand.index]` / `turn_row[cand.index]` /
+`close_row[cand.index]` / `adx_row[cand.index]` 做 **list 索引**：只要候选集里出现
+一只在 `am20` 宽表里不存在的票，就是 `KeyError: "['000020.SZ'] not in index"`，
+`/signals`、`/signals/orders` 一起 500。
+
+**触发条件**：窗口内一次都没算出 `am20` 的票（次新股、长期停牌/ST）。
+技术因子全部由 `close` 派生（`mom20` / `vol20` / `ma_cross*`），`close` 有值而
+`am20` 整列缺失的票**天然落进候选集** ⇒ 走 close 派生因子的路径必然命中。
+
+**真实面板读数**（`.temp\au_sig_am20_real.py`，w2 窗 2024-07-01~2024-12-31 / 125 日 /
+5,138 只）：`am20` 与 `turnover` 宽表各 **5,072 列**，比 `close` 少 **66 只（1.28%）**，
+其中多数在面板里有完整 125 行（代表：`000004.SZ 000023.SZ 000040.SZ 300029.SZ
+600083.SH 688287.SH`）。
+**可达性铁证**（`.temp\au_sig_am20_real2.py`）：同窗口直接调
+`latest_signals(frame, codes, "mom20", ...)` ⇒ 「**48 只**票在 am20 宽表里整列缺失」
+告警，名单正常出 10 只，`universe_names=5093 / buyable_names=5045 / selected_names=10`。
+> 之前用生产 `scores.parquet` 做的可达性脚本读数「0 只有分数」是**探针错觉**：scores 列名是
+> 6 位、`close.columns` 带 `.SZ` 后缀，`reindex` 全空。修正列名后该截面 4,957/5,138 有分数，
+> 但「无 am20 却有分数」仍 0 只（生产 scores 已被 `am20<5e6` 掩码）⇒ **scores 路径不可达，
+> 只能用 close 派生因子证明可达**。
+
+**修法**：缺列 = 该票**不可买**（与同函数 `amount_q` 分支的 `.reindex(...).fillna(True)`、
+`simulate._liquidity_buyable` 的 `~isnan(am20)` 同义）。四处 list 索引改 `.reindex()`，
+缺口由下一名补位、`top_n` 名数不缩水；缺口非空时往 stderr 打**一行带只数**的告警
+（纪律 79：降级必须可见），不再静默。
+
+**双向验证**：`git stash push -- core/engine/result.py` ⇒ `tests\test_signals_missing_wide_columns.py`
+**3/4 项红**（第 4 项按设计仍绿，它锁的是「不许再出现裸 list 索引」）；`git stash pop` 后
+`Get-FileHash` 与备份逐字节相同，4 项全绿。合成最小用例 `.temp\au_sig_am20.py` 修前
+`KeyError: "['000020.SZ'] not in index"`。
+
+**回归**：`tests\test_signals_missing_wide_columns.py`（4 项）——缺 `am20` 不崩且被剔、
+缺口由下一名补上、`caliber` 三个计数正确、stderr 有两段关键词；缺 `turnover` 同病；无缺列时
+名单**逐位不变且不打告警**；源码层锁「`am_row[cand.index]` 等四处裸 list 索引不复存在」
+（按行剥掉 `#` 注释后断言，否则会被自己的说明文字绊红）。
+
+**顺带修一条自己的回归**：`tests\test_name_shortfall_visible.py` 的 `_policy()` 桩对象在
+`7b5ac13d`（S1/S2/S3）之后缺 `gate_mask` / `order_by_quality` ⇒ 该用例自那笔起
+`AttributeError`（不是测到东西，是桩过时）。已补 `gate_mask=全放行` 与
+`order_by_quality=SelectionPolicy.order_by_quality`（真实现，避免把位次口径测成假的）。
+
+### 1.28 名单排序的「第二把尺子」：已量化，**不改**
+
+`latest_signals` 的名单排序走 `Series.sort_values`（quicksort，不稳定、无 code 次键），
+与引擎 `SelectionPolicy.order_by_quality`（`np.lexsort((code_idx, -key))`）**不是同一判据**。
+本轮先量化再决定（`.temp\au_tie_freq.py`，w2 窗最后 40 个交易日 × 4 个因子，
+判据是「第 `top_n` 名与第 `top_n+1` 名分数相等」）：
+
+| 因子 | 截面日数 | 截断处同分日数 | 同分票数合计 | 截面不同取值数（均值） | 有效名数（均值） |
+|---|---|---|---|---|---|
+| `mom20` | 40 | **0** | 0 | 4,970.6 | 5,087.0 |
+| `ma_cross20_60` | 40 | **0** | 0 | 5,007.3 | 5,008.0 |
+| `ma_cross5_10` | 40 | **0** | 0 | 5,083.0 | 5,087.0 |
+| `pred`（ML 分数） | 40 | **0** | 0 | 4,955.1 | 4,956.0 |
+
+覆盖面 **160/160 个截面对零同分**，且「不同取值数 ≈ 有效名数」⇒ 现役因子全为连续量
+（`ma_cross` 是 EMA 差、不是 ±1 离散），**两把尺子在真实数据上不存在可比分歧**。
+⇒ 记文档、**不改代码**：改它要么把面板路径改成走 `SelectionPolicy`（多一层依赖、
+`/signals` 每次多一次 lexsort），要么给面板补 code 次键（同分概率近 0，收益为零）。
+若将来接入 ±1 类离散因子（如某条 `gate`/`breakout` 布尔因子直接当分数用），
+**这条要重测**——判据就一句：截断位同分日数是否仍为 0。
+
+### 1.29 `core/portfolio.py` 审计：优化器是**死代码**，仅记 latent
+
+全仓调用面：`weights_from_returns` / `risk_parity_weights` / `mean_variance_weights` /
+`max_diversification_weights` 的调用点只有 `core/selftest.py`（3 处），
+**生产路径只用 `portfolio_vol`**（`core/selection.py:432`，vol targeting 的 σ_p）。
+两个 latent（**不改**，因为没有调用方，改了只有风险没有收益）：
+
+1. `mean_variance_weights` 的目标函数里 `w = w / w.sum()` **没有零和守卫**——SLSQP 的
+   边界 `(0, cap)` 一旦把试探点推成全 0，`w.sum()=0` ⇒ NaN 目标 ⇒ 优化器退化成
+   「未收敛 + 等权兜底」（有告警，不会静默），但会白掉一次 `maxiter=200`。
+2. `weights_from_returns` 末尾 `if wi > 1e-8` **丢小权重但不重新归一化** ⇒ Σw < 1，
+   调用方若当「满仓权重」用会少投一点。同样只影响 `selftest.py`。
+
+`portfolio_vol`（唯一活的）本轮复核**无缺陷**：`pct_change(fill_method=None)` 不前向填充、
+停牌日被逐日等权均值剔除、`min_obs` 不足/全非有限一律 `NaN`（调用方退化为 scale=1）、
+σ_p 恰为 0 时返回 0.0 并注明「零波动=数据不可信」。
+
 ---
 
 ## 2. 待修（按严重度）
