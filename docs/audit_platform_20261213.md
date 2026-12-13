@@ -1015,6 +1015,78 @@ stdout 不被污染 / `missing_factor_message` 分流 / `risk_neutral` 4-7 告�
 **纪律 428**：**同一文件内的降级可见性必须同标准**——`industry_neutral` 已经告警，
 `risk_neutral` 不许静默；一个文件里出现两种降级风格，说明作者知道要告警、只是漏了一处。
 
+### §1.35 账户账本：入金被读成盈亏、两套成本基、缺价与超卖静默（缺陷 IA）
+
+`core/ledger.py` 的 `compute_equity` / `current_positions` 是「账户」页与「持仓」页的
+**唯一**读数来源，四个接口（`/api/ledger/transactions|deposits|equity|positions`）全部走它。
+合成面板取证（`.temp/au_ledger_probe.py`、`.temp/au_ledger_key.py`；`600000/000001`、
+6 个交易日、两笔买入各 fee 5、首日入金 2 万 + 第 4 天再入 1 万）：
+
+| # | 缺陷（修前源码） | 修前实测 |
+|---|---|---|
+| ① | `pnl = equity - equity.iloc[0]`（用**首个估值日权益**当盈亏基准） | 真实盈亏 **+740.00**；代码印 `pnl=+10745.00`、`pnl_pct=+53.7384%`，差额 **+10005.00** |
+| ② | `cost_total = h["cost"] - h["fee"]`（持仓侧不含费、equity 侧含费） | positions 盈亏 **+750.00** vs equity **+740.00**，差 **10.00** = 累计费用 |
+| ③ | `if t["action"] == "buy"` 之外**一律**走卖出分支 | 一笔 `action='BUY'` 被读成卖出：现金 9995 → **29995**、持仓变负、市值 0，**零告警** |
+| ④ | 卖出不校验持仓量 | 持 1000 股卖 5000 股 ⇒ 现金 **60490**、equity 从 19995 跳到 **60490**（凭空造钱） |
+| ⑤ | `if not np.isnan(px)` 无 else 分支 | 面板里没有 600000 ⇒ 1000 股按 0 估值，equity 假跌 **10000**，`n_unpriced` 概念不存在 |
+| ⑥ | `transactions.groupby("date")` 与 `close.index`（midnight）键空间不同 | 同一笔买入改写成 `2024-07-01 15:00:00` ⇒ 现金不动 20000、持仓 0、equity 平线 20000，**零告警** |
+
+**生产活样本**（`.temp/au_ledger_live.py`）：PG `ledger_deposits` 现有 **3 行 / 累计 15000 /
+全部落在 `2026-08-16`**、交易 **0 笔** ⇒ ①⑤⑥ 目前是潜伏态（没有第二天入金、没有持仓、
+没有带时刻的流水），但**再追加任何一行次日入金就当场失真**；③④ 只要前端传一次大写
+action 或一次超额卖出立刻生效。
+
+**处置（一条记账链，改动集中在读数侧）**：
+
+- 新增 `_apply_tx(holdings, cash, row, warn)`，`compute_equity` 与 `current_positions`
+  **共用**：方向按 `lower().strip()` 归一，只认 `buy`/`sell`（`"BUY"`、`" Sell "` 现在记对账），
+  其余方向与 `shares<=0` **不记账并告警**；卖出超持仓**截到持仓量并告警**；`cost` 统一为
+  **含费成本**（买入累加 `shares*price+fee`，卖出按 `shares/held` 比例摊销，清仓归零）
+  ⇒ `market_value − Σcost` 与 `equity − 累计净流入` 成为**同一个盈亏口径**。
+- `_day_key()` 把流水与入金日期 `normalize()` 到日 ⇒ 两侧键空间一致（⑥ 消失）。
+- `compute_equity` 输出新增 `net_deposit` / `n_unpriced`：`pnl = equity − net_deposit`，
+  `pnl_pct = pnl / net_deposit`（净流入 `<=0` ⇒ `NaN`，不出 `inf`）。
+- `_num()` 收口 `fee`/`price`/`shares` 的 `"-"`/`NaN`/空串（按 0），CSV 手改后不许把
+  现金链变成 NaN。
+- 告警走 `_warn_ledger()`：**逐条前 5 条 + 一行「另有 N 条同类告警未列出」**（纪律 427 的
+  有界版；缺价 36 次不会刷屏、也藏不住）。
+- `backend/routers/ledger.py` 的 `/equity` items 增列 `net_deposit`/`n_unpriced`，summary
+  同落两键（`services._to_float`）⇒ 前端能自证 `pnl == equity − net_deposit`，不必盲信
+  后端算出来的那个数。
+
+**修后同口径实测**（同一批脚本，逐格对照上表）：①`pnl=+740.00`、`pnl_pct=+2.4667%`，
+差额 **+0.00**；②positions 与 equity 都是 **+740.00**，两套成本基之差 **0.00**；③`'BUY'`
+正确记为买入，`'买入'`/`'B'` **不记账 + 告警「方向非法」**；④超卖按 1000 股记账并告警
+「卖出超过持仓（持有 1000 / 卖出 5000）」，现金不再虚增；⑤`n_unpriced=1` 且逐条
+「持仓 600000 无收盘价」；⑥`15:00:00` 与 `00:00:00` 两版流水 `assert_frame_equal`
+**逐位相同**（入金侧同）。
+
+**口径变更（旧值 → 新值）**：`scripts/selftest.py` 记账段「持仓成本 3050」→
+**「持仓成本 3052.5（含费）」**。买入 `800×6.10+4 = 4884`；卖出 `300/800 = 0.375` 按比例
+摊销 `−1831.5` ⇒ **3052.5**；旧值 3050 是不含费的 `500×6.10`。同段新增一条恒等式断言
+「`pnl == equity − net_deposit`」。首日现金 116、市值 `800×当日收盘`、盈利 > 0 三条不受影响。
+
+**回归** `tests/test_ledger_accounting.py`（**22 项**：中途入金不进 pnl / 恒等式逐日成立 /
+入金当天 pnl 只随行情 / positions 与 equity 同源 / 部分卖出含费摊销 3052.5 / 方向四种写法
+归一 / 四种非法方向不记账且告警 / 非正数量跳过 / 超卖截到持仓 / 超卖不产生负持仓 / 缺价
+计数+告警 / 告警条数有界（36 条只打 6 行）/ 流水与入金各一条「15:00 与 00:00 逐位相同」/
+净流入 0 时 `pnl_pct` 为 NaN / 空表列名契约 / fee 脏值不清空现金），配
+`test_bench_ledger_cell_parse.py`、`test_blind_ledger.py`、`test_pending_delivery_ledger.py`
+⇒ **38 项全绿**；`-k 'ledger or 记账 or account'` **70 项全绿**（1 skip）。
+
+**未动清单**：`add_transaction` / `add_deposit` 的**写侧**（PG 路仍 `pd.Timestamp(date).date()`、
+CSV 路仍保留时刻——读数侧 `_day_key` 已兜住，写侧归一留待下一轮）、CSV/PG 落盘格式、存量
+`transactions.csv` / `deposits.csv` / PG 里那 3 行入金（**不需要迁移**：口径在读数侧统一）、
+前端展示列（多两列属附加信息，不读也不报错）、**不再**给 `_POSITION_COLS` 加 `fee` 单列
+（含费成本已对齐口径，`avg_cost` 就是含费摊薄价）。
+
+**纪律 429**：**出现在首个估值日之后的现金流不是收益**——盈亏的分母必须是**累计净流入**，
+不是期初净值；判据是「往第 2 天再入一笔钱，`pnl` 会不会跳」，跳了就是口径错，而曲线本身
+永远自洽、永远查不出来。
+**纪律 430**：**同一次记账两处实现 = 两套账**（`compute_equity` 与 `current_positions` 各算
+一遍成本基，差一个累计费用）；**日粒度事件必须在入口或出口归一到日**，键空间不归一的
+`groupby` / `join` 会**静默丢掉整笔**，表现是「这笔交易没发生」而不是报错。
+
 ---
 
 ## 2. 待修（按严重度）
