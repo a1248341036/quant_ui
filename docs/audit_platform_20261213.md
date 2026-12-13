@@ -320,6 +320,78 @@ o2o 收益矩阵 (82 × 5,274) **max|diff| = 0.000e+00**、脚本退出码 0。
 复盘脚本：`.temp/phase_time2.py`（阶段 + 单项计时）、`.temp/probe_sort_dup.py`
 （duplicated/sort/set_index/lexsort 对比）、`.temp/ab_o2o_real.py OUT.json`（A/B + 逐位比对）。
 
+### 1.17 `perf(selection)`: 全序位次只算一次（提交 `1dcaf97f`）
+
+`PortfolioBuilder.rank_select` 每次调用都在 `order` 上重排全池再逐元素 `int()`；
+一次 `build_targets` 里要按多个键（分数、am20 掩码）各排一遍。改为把排序结果与位次
+字典**算一次复用**、`tolist()` 一次拿到原生 int（逐元素 `int()` 在 4,970 个元素上
+≈3ms，`tolist()` 近 0）。`run_backtest` 实测 **−18ms**，nav 逐位相同。
+`equal_weights` 是 `staticmethod`（不可被 `setattr` 包 wrapper），改的是调用方而非它本身。
+
+### 1.18 `perf(engine)`: `build_limit_flags` 改纯 numpy，并顺手修掉 ST 缺列的 object 退化（提交 `434efbd0`）
+
+修前 `_prepare_backtest` 的 limit 段 16.2ms，三段改造（**判定口径一字未动**）：
+
+1. **ST 对齐改「交集位置 + `np.ix_` 赋值」**。原写法 `st_mask.reindex(...)` +
+   `to_numpy(dtype=bool, na_value=False)` 有个**真 bug**：bool 表 reindex 出缺失列时
+   dtype 退化成 `object`，`na_value` 不生效 ⇒ `bool(nan) == True`，**缺 ST 标记的票
+   反被当成 ST**（`tests/test_limit.py::test_st_mask_missing_column_falls_back_to_board`
+   修前直接红）。改成先求两表列交集、再按位置整体赋值，缺列天然落在「非 ST」侧。
+2. **涨跌停判据改两段布尔或**：删掉 `ratios = np.where(st_np, _ST_RATIO, base_ratios)`
+   这个 float 比值矩阵（4.34M 元素纯分配，~4ms），改
+   `limit_up_mat = open_ret >= base_ratios - 0.005` 再 `|= st_np & (open_ret >= _ST_RATIO - 0.005)`。
+   等价性：`st_band(0.045) ≤ band(≥0.095)` 恒成立 ⇒ ST 单元格 OR 结果正好取 `st_band`，
+   与旧 `np.where` 逐位相同；ETF（`limit_ratio == 1.0`）已被 `st_np &= base_ratios < 1.0` 排除。
+3. `limit_ratio` 加 `@lru_cache(maxsize=8192)`（纯函数，单次回测 4,970 次 `startswith`，
+   网格回测里跨臂复用）。
+
+**读数**：`build_limit_flags` **16.2 → 10.0ms**；`run_backtest` 配对交替实测
+**349/348 → 326/327ms（−22ms / −6.4%）**；A/B 对账 nav `max|diff| = 0.0`、
+`metrics diff = {}`、末值 `1.2154544029267573`；`test_limit.py` 等 5 个文件 **65 项全绿**。
+
+### 1.19 `perf(engine)`: prepare 入口筛选再省 20ms（提交 `bb581a8f`）
+
+入口筛选修前 49ms = 日期掩码 14.5ms + 取数 15.1ms + `[isin].copy()` 15.4ms。
+
+1. **日期掩码改「判序 + searchsorted + 填一段 True」**：面板实测
+   `is_monotonic_increasing=True`（判序 5ms），排序成立时只需两条边界。
+   **坑（必须记住）**：把 ns 精度的 `np.datetime64` 直接喂 `searchsorted`，numpy 会把整列
+   提升到 `[ns]`（4.34M×8B = 35MB 复制）⇒ **0.19ms 变成 28.1ms**；把右值
+   `.astype(_dates.dtype)` 显式落到列的 `[ms]` 单位才是 0.19ms。未排序时退回逐元素比较，
+   两分支掩码用 `np.array_equal` 验过**逐位相同**。
+2. **去掉 `sub[ism].copy()`**：`sub` 在函数内全程只读（只有列访问与 `to_numpy`，
+   返回值 dict 里没有 sub），落成视图，省一次 486k×11 整块复制（~5ms）。
+
+**读数**：`date_mask` **14.5 → 5.2ms**、`[isin].copy()` **15.4 → 11.8ms**；
+`run_backtest` 配对 **304/310 vs 326/327ms ⇒ −20ms**；A/B 同上（`max|diff| 0.0`）。
+
+### 1.20 `perf(engine)`: `_long_to_wide_keys` 两处建表改 `factorize`（提交 `4be4cb09`）
+
+行号与列号原来各要两趟哈希（`unique` 12.5 + `get_indexer` 11.6；行号还要
+`astype("datetime64[ns]")` 复制 486k×8B）。改各一趟 `pd.factorize`：
+
+- 列号：`factorize` 直接给编码 + 去重值，字典序靠 4,900 个元素的 `argsort` 还原成 rank，
+  `col = rank[编码]` ⇒ **23.9 → 18.2ms**；
+- 行号：`factorize(date)` 只有 98 个唯一日期，只对这 98 个查 cal 再按编码取 ⇒ **6.0 → 3.2ms**。
+
+**硬约束**：列序必须仍等于 `pd.Index(unique).sort_values()`（`codes_used` 顺序参与并列时的
+稳定排序），已用 `Index.equals` 验过 True；映射用 `np.array_equal` 验过逐位相同。
+配对实测 **229/235 vs 234/248ms ⇒ −5ms**；A/B 同上。
+
+### 1.21 累积读数（配对交替，同进程条件，`1dcaf97f^` → `4be4cb09`）
+
+| 项 | 基线 | 现在 | 变化 |
+|---|---|---|---|
+| `run_backtest` wall | 353 / 359ms | **230 / 233ms** | **1.54×，−35%** |
+| `prepare(total)` | 189ms | **120ms** | −36% |
+| `build_limit_flags` | 16.2ms | 10.0ms | −38% |
+| 入口筛选 | 49ms | 29ms | −41% |
+| `_long_to_wide_keys` | 30ms | 21ms | −30% |
+
+四个提交全部 nav `max|diff| = 0.0`、`metrics diff = {}`、末值
+`1.2154544029267573` ⇒ **纯提速，零口径漂移**。剩余壁钟里 `prepare` 52.8%
+（`_pivot_columns` 24.3ms 是它内部最大单块）、`_simulate` 约 32%、`_finalize_result` 约 12%。
+
 ---
 
 ## 2. 待修（按严重度）
@@ -403,6 +475,10 @@ o2o 收益矩阵 (82 × 5,274) **max|diff| = 0.000e+00**、脚本退出码 0。
    逐位相同。**§1.16 再往下走一步**：`unstack` 本身连同它的 `duplicated`/`sort_values`/`set_index`
    前置全删，改纯 numpy 散射，`_pivot_columns` **68.4ms → 30.9ms**、`prepare` 整段 **288→189ms**。
    **顺带订正这条的旧判断**：pivot 整段在真实面板上只占 **0.27s**，不是「回测主要耗时」。
+   **§1.17–§1.20 再往下走三步**（selection 位次 / limit 纯 numpy / 入口筛选 / keys 建表），
+   `run_backtest` 从 **353~359ms 降到 230~233ms（1.54×）**、`prepare` **189 → 120ms**，
+   四次 A/B 全部 `nav max|diff| = 0.0`；此刻 `prepare` 仍占壁钟 **52.8%**，其中
+   `_pivot_columns` 24.3ms 是最大单块，`_simulate` 逐日循环约占 32%。
    **§1.14 的 profile 把「大头在哪」彻底钉住**：3.03s 里 **1.61s（54%）** 是
    `factors.py::build_factor_frames` 在被丢弃的技术因子帧上做宽表 rolling，`simulate` 的逐日循环
    与阶段 1 准备都不在前两位 ⇒ 此前「大头在 simulate」的定性作废（该结论只在技术因子单因子
