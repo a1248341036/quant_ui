@@ -55,8 +55,13 @@ FACTORS: dict[str, FactorSpec] = {
                                 "MA20 相对 MA30 乖离", ("stock", "etf", "fund")),
     "ma_cross20_60": FactorSpec("ma_cross20_60", "双均线 20/60",
                                 "MA20 相对 MA60 乖离", ("stock", "etf", "fund")),
+    # 缺陷 JK（§1.44）：`brk20` 只在 stock/etf 分支产出（`build_factor_frames` 的
+    # `fund_nav` 分支只算净值类因子）。修前这里的 types 含 "fund" ⇒ 场外基金组合能选到它、
+    # 也能通过 `_validate_composite_for_universe`（该校验读的就是这张表的 types），
+    # 直到引擎 `build_composite_factor` 才抛「未知因子: brk20」——用户看到的是因子名错，
+    # 而不是「该因子不适用于基金」。突破新高在净值序列上也没有量价语义。
     "brk20": FactorSpec("brk20", "趋势突破(20日)", "收盘创20日新高强度",
-                        ("stock", "etf", "fund")),
+                        ("stock", "etf")),
     "brk20_vol": FactorSpec("brk20_vol", "放量突破(20日)",
                             "量比≥1.5 的 20 日新高突破", ("stock", "etf")),
     # ── 股票/ETF 专属（基金面板 am20/turn20 恒 1.0 无区分度）────────

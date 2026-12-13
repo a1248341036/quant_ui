@@ -1760,6 +1760,95 @@ rowcount——`SELECT` 一下就知道。实测在 `data/db/quant.db` 副本上�
 
 ---
 
+### 1.44 `core/factor_registry.py` + `core/engine/factor_matrix.py`：注册表把「基金能用」写在了产不出来的因子上、组合路径整份重算因子帧、参数化双均线在组合里没人补（缺陷 JK / JL / JM）
+
+三个案发现场在**同一条链路上**（注册表声明 → 前置校验 → 引擎建帧），一起改、一起交。
+
+**JK：`brk20` 声明 `types=("stock","etf","fund")`，而 `fund_nav` 分支根本不产出它。**
+`build_factor_frames` 的 fund 分支（`core/engine/factors.py:182-246`）只算净值类因子
+（`mdd20`/`mdd60`/`sharpe20`/`sharpe60`/`sortino20`/`mom_accel`/`nav_stability` + 量价通用那
+8 个均线/动量），`brk20` 在 `:251` 才建、`:264` 才进 dict，**全都在 stock/etf 分支里**。
+声明与实现相反以后，一次实测把整条错误路径走完了：拿基金面板建帧 → `brk20` **不在** dict 里；
+`_validate_composite_for_universe({"brk20": 1.0}, "场外基金")` 读的就是这张注册表
+（`backend/routers/backtest.py:131`），于是**回 `None` 放行**；真跑到引擎才
+`ValueError: 未知因子: brk20`（`factors.py:428-434` 的 `missing_factor_message`）。
+用户看到的是「因子名写错了」，而真因是「这个因子不适用于基金」——**报错信息把用户带偏**。
+而且「突破 20 日新高」在净值序列上没有量价语义，不是漏实现，是本来就不该提供。
+
+实测（探针 `.temp/au_r16_registry2.py`）：修前 `factor_spec("brk20").types` =
+`('stock','etf','fund')`、`fund_nav` 帧**无** `brk20`、基金+`brk20` 组合确定抛上句；
+逐因子 types 校验里**唯一**违反者是 `[('brk20','fund')]`（其余 27 条全一致）。
+`brk20` 的整条引用面（`core/selection.py:30` 只是 docstring 举例、前端不硬编码、
+`tests/test_engine_factor_adjfactor.py` 走的是 stock 面板）⇒ 改 `types` 零副作用。
+
+**存量数据是干净的**（只读取证）：`data/stocks/composites.json` **不存在**；
+`data/db/quant.db` 的 `backtest_runs` **39 行 / params 含 `brk20` 的 0 行** ⇒ 这是
+**潜在缺陷**（手工配一次组合即命中），不是「存量回测已被污染」。故**不回填、不需要迁移**。
+
+**JL：组合路径把已建好的因子帧整份重算一遍。** `_build_factor_matrix` 在 `:107` 已经
+`factors = builder(close, am20, turn20)` 建好全部帧，组合分支（修前 `:115-121`）却把
+`factor_builder=builder` 传给 `build_composite_factor`，后者在 `:423` 又
+`factors = builder(close, am20, turn20)` 建了**同一份**（20 余个 rolling/max/std）。
+实测（`.temp/au_r16_verify.py`，`build_composite_factor` 两种传法对比）：
+
+| 面板 | 建帧 | 旧组合段 | 新组合段 | 省 |
+|---|---|---|---|---|
+| 750d × 400 列 | 164 ms | 226 ms | 63 ms | **163 ms（−72%）** |
+| 1500d × 800 列 | 566 ms | 858 ms | 265 ms | **593 ms（−69%）** |
+
+判据是**净值必须逐位相同**：`np.nan_to_num` 逐元素 `array_equal` 在 750d/1500d 两档都
+**`True`**（口径只删了一次白算，没动任何计算式）。修法是 `factor_builder=lambda c,a,t:
+dict(factors)` —— **浅拷贝**是必须的，`build_composite_factor` 内部 `factors.update(
+extra_factors)`（`:424-425`）会就地改传进去的字典，直接传 `factors` 会污染调用方的帧表。
+
+**JM：参数化双均线 `ma_cross{fast}_{slow}` 在组合路径没人补，前置校验还一律放行。**
+`_ensure_ma_cross_factor` 只在单因子路径被调（`:114`），组合路径的**每个权重名**此前无人过问，
+而 `build_composite_factor` 自己不做这件事。叠加 `_validate_composite_for_universe:131` 对
+**未收录名一律 `continue`**（代码注释写着「引擎负责兼容动态因子」）⇒ API 传
+`{"ma_cross10_120": 1.0}` 能过所有前置校验，到引擎抛 `未知因子: ma_cross10_120`。
+这是一条**合法输入 + 合理组合**（10/120 日双均线是常见参数）被拒，且拒在错误的位置。
+修法：进组合分支前 `for _w_name in factor_weights: _ensure_ma_cross_factor(...)`，与单因子路径同口径
+（`1 <= fast < slow <= 500` 的守卫复用同一个函数，非法参数照旧不补、照旧报错）。
+
+**没改校验的原因**（避免下一个人再修一遍）：`_validate_composite_for_universe` 的 `continue`
+在语义上是对的——它只挡「注册表里有、但类型不符」（实测 `mdd20` 拒 A股+ETF、`am20` 拒基金，
+都对），**不该由它承担「动态因子是否存在」**（那需要算一遍）。真正该做的是让引擎把动态因子
+补齐，与单因子路径保持一致。它挡不住拼写错误（`totally_bogus` 三资产全放行）是**已知设计缺口**，
+记 `docs §2 待修` 的口径问题，不在本轮范围。
+
+**回归 `tests/test_factor_registry_engine_parity.py`（新增，13 项全绿）**：
+① 注册表声明 ⊆ 引擎产出（stock/etf/fund 三分参数化，豁免 `EXTERNALLY_INJECTED={"pred"}`
+——`pred` 由 `_inject_pred_factor` 外部注入，不在 `build_factor_frames` 里）② 引擎产出 ⊆ 注册表
+（参数化 `ma_cross` 豁免）③ `brk20.types == ("stock","etf")` 且仍在 `factor_options()` 里
+（组合编辑器对股票/ETF 仍能选）④ `spec.name == key`（28 条逐条）⑤ `brk20` 在「场外基金」被拒、
+在「A股」「ETF」放行 ⑥ `ma_cross10_120` 可动态补但不在注册表，三个非法参数（`10_5`/`0_120`/
+`624_120`）不补 ⑦ `build_composite_factor` 传 `ma_cross10_120` 能算出非空 ⑧ **端到端
+`run_backtest(factor="composite", factor_weights={...})` 里 `build_factor_frames` 只被调 1 次**
+（monkeypatch `fm.build_factor_frames` 计数，修前为 2 —— 这条是 JL 的回归锁）⑨ 源码结构锁
+（`inspect.getsource(fm._build_factor_matrix)` 必须含 `for _w_name in factor_weights`、不含
+`factor_builder=builder`、含 `factor_builder=lambda`）。
+
+相关组**四批 217 项全绿**：`test_factor_registry_engine_parity` + `test_factor_registry` +
+`test_engine_factor_frames_lazy` + `test_engine_factor_adjfactor` + `test_signals_composite_branch`
++ `test_composite_ingest_comparison` + `test_backtest_caliber`（74 项）；`test_composite_library_caliber`
++ `test_composite_repro_command` + `test_backtest_archive_caliber` + `test_engine_gate_caliber_defaults`
++ `test_signals_pool_caliber`（27 项）。`py_compile` 三文件 exit 0。
+
+**纪律 448**：**能力声明必须与实现同向，且报错要报在「为什么不能」而不是「名字对不对」**。
+注册表不是文档，它是前置校验的输入——一条 types 写宽，用户会在**两个界面之外**（引擎深处）
+收到一个把真因藏起来的异常。判据：对每个 `(factor, asset_type)` 组合，声明「可用」就必须真有帧，
+声明「不可用」就必须在**提交前**被拒。
+
+**纪律 449**：**同一次调用里已经算出来的东西，不许在下一层再算一遍**。判据是「把已经拿到手的
+结果换成惰性回调传下去，输出是否逐位不变」——变了说明两层算的不是同一件事（那是另一个 bug）；
+不变就只是白算。配套：传共享字典时必须浅拷贝，否则下游的 `update` 会改回上层的状态。
+
+**纪律 450**：**「校验放行」与「引擎补齐」是一条链的两端，只做一半就是延迟崩溃**。
+动态生成的合法名字（参数化因子名）要么在校验层能查存在性，要么在引擎层统一补齐；
+`continue`（不知者不罪）只有在下游**一定有兜底**时才成立——本处的下游兜底恰恰没写。
+
+---
+
 ## 2. 待修（按严重度）
 
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、

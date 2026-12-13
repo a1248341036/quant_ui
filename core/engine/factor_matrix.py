@@ -113,10 +113,21 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
                         reading_start=prep.get("start_ts"))
     _ensure_ma_cross_factor(factors, close, factor, adjfactor=adjf)
     if factor_weights:
-        # 多因子自由组合：权重合成后的得分矩阵
+        # 缺陷 JL（§1.44）：参数化双均线 `ma_cross{fast}_{slow}` 只补 `factor` 自己不够——
+        # 组合路径的每个权重名此前无人补齐（`build_composite_factor` 不做这件事），而前置
+        # 校验 `_validate_composite_for_universe` 对未收录名是 `continue`（放行，注释写着
+        # 「引擎负责兼容动态因子」）⇒ API 传 `ma_cross10_120` 能过校验，到引擎抛
+        # 「未知因子: ma_cross10_120」。这里对权重名逐个补齐，与单因子路径同口径。
+        for _w_name in factor_weights:
+            _ensure_ma_cross_factor(factors, close, _w_name, adjfactor=adjf)
+        # 多因子自由组合：权重合成后的得分矩阵。
+        # 复用上面已经建好的帧：修前把 `builder` 传下去，`build_composite_factor` 内部
+        # 又整份重算一遍（缺陷 JL 第二处，实测 750d×400 白算 165 ms、1500d×800 白算 537 ms，
+        # 占组合路径该段 82~85%）。返回浅拷贝，避免下游 `factors.update(extra_factors)`
+        # 改到这里的帧字典。
         combo = build_composite_factor(
             close, am20, turn20, factor_weights, factor_directions,
-            factor_builder=builder,
+            factor_builder=lambda c, a, t: dict(factors),
             extra_factors={"pred": factors["pred"]} if "pred" in factors else None,
         )
         fmat = combo.values
