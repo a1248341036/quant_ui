@@ -154,11 +154,10 @@ class PortfolioBuilder:
     industry_cap: int | None = None
     # ── vol targeting 数据通道（engine 路径由 prepare 注入，默认 None=不启用）──
     # close_history：收盘价宽表（全窗口）；signal_dates：调仓信号日（升序）。
-    # build_targets 每次调用按顺序消费一个信号日，切片出"截至该信号日"的
-    # 窗口估 σ_p——消费日期 ≤ 真实信号日，故无前视。已知局限：某信号日
-    # 无有效候选时 simulate 跳过调用，该信号日由后续调用按序补位消费，
-    # σ_p 截止日可能滞后若干个调仓期（只会滞后、绝不前视）；滞后到窗口
-    # 不足时安全退化为 scale=1。显式传 close_wide 可绕过该通道。
+    # build_targets 用 `as_of`（本次调仓的信号日）切片出"截至该信号日"的窗口
+    # 估 σ_p（缺陷 S5），与调用次数无关，故无前视、也不会因"某日没调用"而错位。
+    # 未给 as_of 时才退回按顺序消费 signal_dates 的旧游标口径（库外调用/旧单测）。
+    # 显式传 close_wide 可绕过该通道。
     close_history: pd.DataFrame | None = None
     signal_dates: list | None = None
     _vol_cursor: int = field(default=0, init=False, repr=False, compare=False)
@@ -310,6 +309,7 @@ class PortfolioBuilder:
         buffer_ratio: float = 0.0,
         max_swaps: int = 0,
         close_wide: pd.DataFrame | None = None,
+        as_of=None,
     ) -> tuple[list[int], dict[int, float]]:
         """选股流水线唯一入口：门控 → 排名计数 → 等权 → 弱市/波动率叠加。
 
@@ -325,8 +325,10 @@ class PortfolioBuilder:
         vol_scale = clip(target/σ_p, lo, hi)，与弱市 regime_scale 相乘后整体
         clip 到 [vol_target_lo, vol_target_hi]。close_wide 为显式传入的收盘价
         窗口（须已截到信号日，供库外调用/单测使用，优先于 builder 通道）；
-        缺省走 builder 的 close_history+signal_dates 通道（prepare 注入，按
-        调用顺序消费信号日切片，无前视）。
+        缺省走 builder 的 close_history+signal_dates 通道（prepare 注入）。
+        `as_of` = 本次调仓的**信号日**：给出时切片 `close_history.loc[:as_of]`
+        （缺陷 S5，与调用顺序无关，无前视）；不给出才退回按调用顺序消费信号日
+        游标的旧口径。
         """
         cand = np.asarray(candidates)
         sc = np.asarray(scores, dtype=float)
@@ -427,7 +429,7 @@ class PortfolioBuilder:
             if hist is None and self.close_history is not None:
                 # 引擎通道：每次调用对应一个调仓信号日，消费切片"截至当日"
                 # 的窗口（无前视）；空选股调用也消费，保持游标与信号日对齐。
-                hist = self._consume_signal_slice()
+                hist = self._consume_signal_slice(as_of)
             if targets:
                 sigma = (portfolio_vol(hist, window=policy.vol_target_window,
                                        codes=[self.codes[k] for k in chosen])
@@ -447,13 +449,27 @@ class PortfolioBuilder:
             targets = {k: v * scale for k, v in targets.items()}
         return chosen, targets
 
-    def _consume_signal_slice(self) -> pd.DataFrame | None:
-        """按调用顺序消费下一个调仓信号日，返回截至该日的收盘价窗口。
+    def _consume_signal_slice(self, as_of=None) -> pd.DataFrame | None:
+        """返回「截至信号日」的收盘价窗口（供 σ_p 估计）。
 
-        signal_dates 未注入（None/空）时返回 None——拒绝在全窗口上估 σ_p，
-        避免把未来数据泄漏进早期调仓（前视）；消费位置越过末尾时钳制在
-        最后一个信号日（方向安全：最多滞后，不会前视）。
+        缺陷 S5（已修）：原实现只按**调用顺序**消费 `signal_dates` 游标，隐含
+        「每次调仓恰好调用一次 build_targets」这个前提，而它不成立——引擎在
+        候选集合为空的日子（预热、全池停牌、ADX/流动性过滤清空）根本不会调用
+        `build_targets`，门控把候选清空时它也在第 339 行提前 return。任一处漏
+        一次，游标就与真实信号日错位一格，此后每次 σ_p 都停在更早的窗口上；
+        末尾 `min(cursor, len-1)` 钳制还会把它永久钉在最后一个信号日。方向安全
+        （只读更早的数据，不前视）但读数系统性偏旧。
+
+        `as_of` 给出时按日期切片（`close_history.loc[:as_of]`），与调用次数
+        无关；未给出（库外调用/单测旧口径）才退回游标消费。
+
+        `close_history`/`signal_dates` 未注入时返回 None——拒绝在全窗口上估
+        σ_p，避免把未来数据泄漏进早期调仓（前视）。
         """
+        if as_of is not None:
+            if self.close_history is None:
+                return None
+            return self.close_history.loc[:as_of]
         if not self.signal_dates:
             return None
         pos = min(self._vol_cursor, len(self.signal_dates) - 1)

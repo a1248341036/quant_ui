@@ -390,7 +390,7 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                     chosen_list, sel_targets = portfolio_builder.build_targets(
                         selection_policy, cand, scores, market_adx,
                         buffer_keep=buf_keep, buffer_ratio=buf_ratio,
-                        max_swaps=max_swaps)
+                        max_swaps=max_swaps, as_of=dates[sig])
                     targets.update(sel_targets)
                     # 策略仓位缩放：剩余 (1-scale) 留作现金（按 0 收益计）。
                     # 只在 < 1.0 时介入，1.0 路径与历史回测逐位一致。
