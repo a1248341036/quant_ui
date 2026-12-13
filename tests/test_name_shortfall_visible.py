@@ -26,7 +26,7 @@ import pandas as pd
 
 from core.engine import run_backtest
 from core.engine.result import latest_signals
-from core.selection import PortfolioBuilder
+from core.selection import PortfolioBuilder, SelectionPolicy
 from conftest import CODES, END, START
 
 
@@ -87,6 +87,12 @@ def _policy(**kw) -> SimpleNamespace:
         top_n=10, count_mode="top_n", pct=0.10, min_positions=1,
         max_positions=None, ascending=False, weight_mode="equal",
         gate=lambda cand, scores: cand,
+        # 缺陷 S1/S3 起 `build_targets` 走 `policy.gate_mask`（位置掩码一次算完），
+        # 桩对象必须同形提供，否则这里会 `AttributeError` 而不是测到东西。
+        gate_mask=lambda cand, scores: np.ones(len(cand), dtype=bool),
+        # 同上：`build_targets` 还走 `policy.order_by_quality`（全序位次一次算），
+        # 直接挂真实现（`staticmethod`，未经绑定）以免桩对象把口径测成假的。
+        order_by_quality=SelectionPolicy.order_by_quality,
         scale_for_regime=lambda adx: 1.0, vol_target_annual=None,
     )
     base.update(kw)
