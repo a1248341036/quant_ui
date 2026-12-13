@@ -10,7 +10,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from core.engine.prepare import PIVOT_COLUMNS, _pivot_columns
+from core.engine.prepare import (
+    PIVOT_COLUMNS,
+    _long_to_wide_keys,
+    _pivot_columns,
+    _st_mask_from_panel,
+)
 
 
 def _legacy_pivot(sub: pd.DataFrame, col: str, cal: pd.DatetimeIndex) -> pd.DataFrame:
@@ -131,14 +136,101 @@ def test_duplicate_keys_keep_last_row():
     assert mats["close"].iloc[0, 0] == pytest.approx(999.0)
 
 
+def test_duplicate_keys_beyond_sorted_index_keep_last():
+    """numpy 散射路径：不再去重/排序也要 keep="last"（后写覆盖前写）。
+
+    上面那条走的是 `_prepared`（已去重）的路径，覆盖不到「重复键直接进散射」这件事。
+    """
+    dates = pd.bdate_range("2024-01-01", periods=2)
+    frame = _panel(dates, ["000001.SZ", "000002.SZ"], ["close", "open"])
+    extra = frame.iloc[[1, 3]].copy()
+    extra[["close", "open"]] = 1234.0
+    flat = pd.concat([frame, extra], ignore_index=True)   # 交替重复、未排序
+    cal = pd.DatetimeIndex(sorted(flat["date"].unique()))
+    reference = _prepared(flat)[0]
+
+    mats = _pivot_columns(flat, ["close", "open"], cal)
+
+    for col in ("close", "open"):
+        pd.testing.assert_frame_equal(mats[col], _legacy_pivot(reference, col, cal))
+    # 具体到被覆盖的那两条：最后写入的值生效
+    assert mats["close"].loc[dates[0], "000002.SZ"] == pytest.approx(1234.0)
+
+
+def test_row_order_does_not_matter():
+    """打乱行序后结果逐位不变（散射是按 (日, 代码) 定位，不依赖行序）。"""
+    dates = pd.bdate_range("2024-01-01", periods=5)
+    codes = ["000001.SZ", "000002.SZ", "600000.SH"]
+    flat = _panel(dates, codes, list(PIVOT_COLUMNS))
+    cal = pd.DatetimeIndex(sorted(flat["date"].unique()))
+    baseline = _pivot_columns(flat, list(PIVOT_COLUMNS), cal)
+
+    shuffled = flat.sample(frac=1.0, random_state=7).reset_index(drop=True)
+    mats = _pivot_columns(shuffled, list(PIVOT_COLUMNS), cal)
+
+    for col in PIVOT_COLUMNS:
+        pd.testing.assert_frame_equal(mats[col], baseline[col], check_exact=True)
+
+
+def test_shared_keys_are_reusable():
+    """`keys` 复用（_prepare_backtest 只算一次）与内部自算必须逐位一致。"""
+    dates = pd.bdate_range("2024-01-01", periods=4)
+    flat = _panel(dates, ["000001.SZ", "000002.SZ"], ["close", "open"])
+    cal = pd.DatetimeIndex(sorted(flat["date"].unique()))
+    keys = _long_to_wide_keys(flat, cal)
+
+    shared = _pivot_columns(flat, ["close", "open"], cal, keys)
+    fresh = _pivot_columns(flat, ["close", "open"], cal)
+
+    for col in ("close", "open"):
+        pd.testing.assert_frame_equal(shared[col], fresh[col], check_exact=True)
+
+
+def test_non_numeric_column_falls_back_to_unstack():
+    """非数值列走 unstack 回落路径（Object dtype 不进 `mat[row, col] =`）。"""
+    dates = pd.bdate_range("2024-01-01", periods=3)
+    flat = _panel(dates, ["000001.SZ", "000002.SZ"], ["close"])
+    flat["industry"] = ["银行", "地产", "银行", "地产", "银行", "地产"]
+    cal = pd.DatetimeIndex(sorted(flat["date"].unique()))
+
+    mats = _pivot_columns(flat, ["industry"], cal)
+
+    assert mats["industry"].loc[dates[0], "000001.SZ"] == "银行"
+    assert mats["industry"].shape == (3, 2)
+
+
+def test_st_mask_built_from_flat_frame_matches_unstack():
+    """`_st_mask_from_panel` 不再要求 sub 已 set_index；两种形态结果逐位相同。"""
+    dates = pd.bdate_range("2024-01-01", periods=4)
+    codes = ["000001.SZ", "000002.SZ", "600000.SH"]
+    flat = _panel(dates, codes, ["close"])
+    flat["is_st"] = [0, 1, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0]
+    cal = pd.DatetimeIndex(sorted(flat["date"].unique()))
+    cols = pd.Index(codes)
+
+    from_flat = _st_mask_from_panel(flat, cal, cols)
+    from_indexed = _st_mask_from_panel(
+        flat.set_index(["date", "code"]), cal, cols)
+    legacy = (pd.to_numeric(flat.set_index(["date", "code"])["is_st"], errors="coerce") > 0.5)
+    legacy = legacy.astype(float).unstack().reindex(index=cal, columns=cols).fillna(0.0) > 0.5
+
+    assert from_flat is not None and from_indexed is not None
+    pd.testing.assert_frame_equal(from_flat, legacy, check_names=False)
+    pd.testing.assert_frame_equal(from_flat, from_indexed, check_names=False)
+    assert from_flat.to_numpy().dtype == bool
+
+
 def test_prepare_backtest_uses_single_shot_pivot():
     """结构锁：_prepare_backtest 里不许再出现逐列 Series.unstack 的 8 连调。"""
     import inspect
     import core.engine.prepare as prep
 
     src = inspect.getsource(prep._prepare_backtest)
-    assert "mats = _pivot_columns(sub, PIVOT_COLUMNS, cal)" in src
-    # 逐列 unstack 只允许出现在 _widen 回落路径里（adjfactor 等未进 PIVOT_COLUMNS 的列）
-    assert src.count("frame.unstack()") == 1
-    assert "sub[col].unstack()" not in src
+    # ① 8 列一次性展宽、且行/列号只算一次并复用（keys 同时喂 _pivot_columns 与 st_mask）
+    assert "mats = _pivot_columns(sub, PIVOT_COLUMNS, cal, keys)" in src
+    assert src.count("keys = _long_to_wide_keys(sub, cal)") == 1
+    assert "_st_mask_from_panel(sub, cal, close.columns, keys)" in src
+    # ② 逐列 unstack 已整段消失：_widen 也走 _pivot_columns（2026-12-13 改为 numpy 散射）
+    assert "unstack()" not in src
+    assert "_pivot_columns(sub, [name], cal, keys)[name]" in src
     assert src.count('pivot("adjfactor")') == 1

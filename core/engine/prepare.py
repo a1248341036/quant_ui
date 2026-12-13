@@ -55,10 +55,33 @@ def _open_to_open_returns(open_mat: np.ndarray, valid_open: np.ndarray) -> np.nd
     return out
 
 
+def _long_to_wide_keys(
+    flat: pd.DataFrame,
+    cal: pd.DatetimeIndex,
+) -> tuple[np.ndarray, np.ndarray, pd.Index]:
+    """长表 → 宽表散射用的 (行号, 列号, 列名)，口径与 `unstack` 完全一致。
+
+    行号：`cal` 就是 `flat["date"].unique()` 的排序结果，`searchsorted` 必然命中；
+    列号：列序必须是 code 的字典序（`unstack` 如此），用 pandas 排序保证同一口径。
+
+    ⚠ 列号必须走 `Index.get_indexer`（哈希表），**不能用 `np.searchsorted` 查 string
+    数组**——object dtype 的 searchsorted 是 Python 级逐元素比较，实测把 8 列散射的
+    总收入从 20ms 拖到 167ms（比它替换掉的 unstack 还慢）。
+    """
+    cal_i8 = cal.values.view("int64")
+    row = np.searchsorted(cal_i8, flat["date"].to_numpy().astype("datetime64[ns]").view("int64"))
+    col_codes = pd.Index(flat["code"].unique()).sort_values()
+    col = col_codes.get_indexer(flat["code"])
+    if col.min() < 0:  # -1 = 没配上，绝不该发生（code 全取自同一批 flat）
+        raise ValueError("代码列定位失败：_long_to_wide_keys 收到不匹配的 flat")
+    return row, col, col_codes
+
+
 def _pivot_columns(
     sub: pd.DataFrame,
     cols: tuple[str, ...] | list[str],
     cal: pd.DatetimeIndex,
+    keys: tuple[np.ndarray, np.ndarray, pd.Index] | None = None,
 ) -> dict[str, pd.DataFrame]:
     """把 sub 里若干列一次性展成 {列名: 宽表}（行=cal 交易日，列=code）。
 
@@ -67,22 +90,47 @@ def _pivot_columns(
     全 NaN 列（如新上市代码的 am20）在此丢弃，调用方随后统一 reindex 回 close 列；
     全 NaN 行（如 am20 前 20 个交易日）经 reindex(cal) 回到交易日历。
 
-    性能：`DataFrame.unstack` 只对 (date, code) 做一次因式分解，逐列 `Series.unstack`
-    会把这一步重复 N 次。实测 2.4M 行 × 8 列 1.037s → 0.374s。整表在函数返回时释放，
-    调用方只持有各列切面，稳态内存与逐列版相同。
+    性能（三轮迭代，真实面板 485k 行 × 8 列 / 98 日 × 4,970 只）：
+      ① 逐列 `Series.unstack` 8 次 → 一次 `DataFrame.unstack`：1.037s → 0.374s
+         （因式分解只做一次）；
+      ② 之后剩下的成本其实全在「让 unstack 能用」的前置步骤上：`duplicated` 28ms +
+         `sort_values` 37ms + `set_index` 37ms + `unstack` 40ms ≈ **142ms**；
+      ③ 现在改为**纯 numpy 散射**（行号 = `searchsorted(cal)`，列号 =
+         `searchsorted(代码列序)`，`mat[r, c] = 值`）：重复键天然「后写覆盖前写」
+         = `keep="last"`；缺失的 (日, 代码) 组合天然留 NaN；全 NaN 列用
+         `np.isnan(...).all(axis=0)` 丢弃。**不再要求 sub 已排序/已去重/已建索引**，
+         实测 8 列合计 ≈ 20ms。
+
+    `sub` 既可以是带 `date`/`code` 列的长表，也可以是老的 `set_index(["date","code"])`
+    形态（内部会 reset_index 一次），保证既有调用方与单测不用改。
     """
     base = [c for c in cols if c in sub.columns]
     if not base:
         return {}
-    wide = sub[base].unstack().reindex(cal).sort_index()
-    lvl0 = wide.columns.get_level_values(0)
+    flat = sub
+    names = tuple(sub.index.names)
+    if "date" not in sub.columns and len(names) >= 2 and set(names[:2]) == {"date", "code"}:
+        flat = sub.reset_index()
+
+    row, col, col_codes = keys if keys is not None else _long_to_wide_keys(flat, cal)
+
     out: dict[str, pd.DataFrame] = {}
-    for col in base:
-        frame = wide.loc[:, lvl0 == col]
-        frame.columns = frame.columns.droplevel(0)
+    for name in base:
+        values = flat[name]
+        if values.dtype.kind not in "fiub":
+            # 非数值列（实际未出现）退回 unstack，语义完全一致，只是慢。
+            wide = flat.set_index(["date", "code"])[name].unstack()
+            out[name] = wide.dropna(axis=1, how="all").reindex(cal).sort_index()
+            continue
+        mat = np.full((len(cal), len(col_codes)), np.nan, dtype="float64")
+        mat[row, col] = values.to_numpy(dtype="float64")
         # 逐列 dropna：close 全 NaN 的代码必须被丢弃（codes_used 由它定），
         # 其余列丢掉的也会在调用方 reindex(columns=close.columns) 里对齐回 NaN。
-        out[col] = frame.dropna(axis=1, how="all")
+        keep = ~np.isnan(mat).all(axis=0)
+        frame = pd.DataFrame(mat[:, keep], index=cal, columns=col_codes[keep])
+        # 轴名与 unstack 产出一致（下游有 check_names 的等价测试与列名拼接依赖它）。
+        frame.index.name, frame.columns.name = "date", "code"
+        out[name] = frame
     return out
 
 
@@ -90,6 +138,7 @@ def _st_mask_from_panel(
     sub: pd.DataFrame,
     cal: pd.DatetimeIndex,
     cols: pd.Index,
+    keys: tuple[np.ndarray, np.ndarray, pd.Index] | None = None,
 ) -> pd.DataFrame | None:
     """从引擎面板的 ``is_st`` 列构造 st_mask（index=交易日, columns=代码, True=ST）。
 
@@ -102,10 +151,18 @@ def _st_mask_from_panel(
     flag = pd.to_numeric(sub["is_st"], errors="coerce")
     if not flag.notna().any():
         return None
-    wide = (flag > 0.5).astype(float).unstack()
-    if wide.empty:
+    # 与 `(flag > 0.5).astype(float).unstack()[...].fillna(0.0)` 逐位等价，但走 numpy
+    # 散射（27ms → 约 4ms），且不再要求 sub 已 set_index(["date","code"])。
+    flat = sub
+    names = tuple(sub.index.names)
+    if "date" not in sub.columns and len(names) >= 2 and set(names[:2]) == {"date", "code"}:
+        flat = sub.reset_index()
+    row, col, col_codes = keys if keys is not None else _long_to_wide_keys(flat, cal)
+    mat = np.zeros((len(cal), len(col_codes)), dtype="float64")
+    mat[row, col] = (flag.to_numpy() > 0.5).astype("float64")
+    if col_codes.empty:
         return None
-    wide = wide.reindex(index=cal, columns=cols).fillna(0.0)
+    wide = pd.DataFrame(mat, index=cal, columns=col_codes).reindex(columns=cols).fillna(0.0)
     mask = pd.DataFrame(wide.to_numpy() > 0.5, index=cal, columns=cols)
     if not bool(mask.to_numpy().any()):
         # 全 0 的掩码不是「全市场无 ST」，而是面板缺这一列的值（缺陷 EQ，§70.67）：
@@ -241,26 +298,24 @@ def _prepare_backtest(cfg) -> dict:
 
     cal = pd.DatetimeIndex(sorted(sub["date"].unique()))
 
-    # 排序/去重/建索引只做一次，8 列 pivot 共享（原先每列重复做是回测的主要耗时）。
-    # 日频面板 (date, code) 唯一时 set_index+unstack 与 pivot_table(aggfunc="last")
-    # 逐位等价；出现重复键时保留最后一条，与 aggfunc="last" 语义一致。
-    dup = sub.duplicated(["date", "code"], keep="last")
-    if dup.any():
-        sub = sub[~dup]
-    sub = sub.sort_values(["date", "code"], kind="stable").set_index(["date", "code"])
-
+    # 不再对 sub 做 duplicated / sort_values / set_index：展宽表已改成纯 numpy 散射
+    # （见 `_pivot_columns` 的 ③），重复键由「后写覆盖前写」保证 keep="last"，
+    # 行列顺序由 cal 与代码字典序保证。这三步在真实面板上合计 102ms（dup 28 +
+    # sort 37 + set_index 37），占 run_backtest 的 20%，现在整段消失。
     def _widen(frame: pd.Series | pd.DataFrame) -> pd.DataFrame:
         # unstack 会保留全 NaN 行/列（pivot_table 会丢弃），dropna+reindex 恢复其语义：
         # 全 NaN 列（如新上市代码的 am20）丢弃后由下方统一对齐回 close 列；
         # 全 NaN 行（如 am20 前 20 个交易日）经 reindex(cal) 回到交易日历。
-        out = frame.unstack()
-        out = out.dropna(axis=1, how="all")
-        return out.reindex(cal).sort_index()
+        name = frame.name
+        return _pivot_columns(sub, [name], cal, keys)[name]
 
     # 8 列一次性 unstack：DataFrame.unstack 只对 (date, code) 做一次因式分解，
     # 逐列 Series.unstack 会把这一步重复 8 次。实测 2.4M 行 × 8 列
     # 1.037s → 0.374s；整表在 _pivot_columns 内即释放，稳态持有量与逐列版相同。
-    mats = _pivot_columns(sub, PIVOT_COLUMNS, cal)
+    # keys（行号/列号/列序）只算一次，8 + N 列共用；code 列序的哈希建表是本函数的
+    # 主要固定成本（约 4ms），重复算会让散射优化的收益被吃掉。
+    keys = _long_to_wide_keys(sub, cal)
+    mats = _pivot_columns(sub, PIVOT_COLUMNS, cal, keys)
 
     def pivot(col: str) -> pd.DataFrame:
         """取单列宽表；缺列时退回逐列 unstack（如 adjfactor）。"""
@@ -484,7 +539,7 @@ def _prepare_backtest(cfg) -> dict:
     # 顺手也拿不到标记。标记与消费解耦：有任一消费者就构造。
     st_mask = None
     if limit_flags or exclude_st:
-        st_mask = _st_mask_from_panel(sub, cal, close.columns)
+        st_mask = _st_mask_from_panel(sub, cal, close.columns, keys)
         if st_mask is None:
             st_mask = _load_st_mask_for(cal, codes_used, calc_start, end_ts)
         if st_mask is None:
