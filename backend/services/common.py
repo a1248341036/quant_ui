@@ -492,22 +492,34 @@ def _configured_task_command(task_id: str, supplied: dict[str, Any]) -> list[str
         if supplied.get(name) in (None, ""):
             raise ValueError(f"missing required parameter: {name}")
     for name, type_name in task["params"].items():
-        if name not in supplied or supplied[name] in (None, "", False):
+        # 缺陷 JH：修前这里是 `supplied[name] in (None, "", False)`，而 Python 里
+        # `0 == False`、`0.0 == False` ⇒ **数值 0 / 0.0 被当成「没提供」静默丢弃**，
+        # 回落脚本默认值。直传 `{"sleep": 0}`（明确的「不节流」）会变成走
+        # TUSHARE_SLEEP 环境默认值；`{"limit": 0}` 恰好与默认值同义才没出事。
+        # 现在按「键在不在 + 是否空字符串」判存在性，布尔开关单独看 `is True`。
+        if name not in supplied:
             continue
         expected = _PARAM_TYPES.get(str(type_name))
         if expected is None:
             raise ValueError(f"unsupported parameter type: {type_name}")
         value = supplied[name]
+        if expected is not bool and (value is None or value == ""):
+            continue
         if expected is bool:
             if value is True:
                 argv.append("--" + name.replace("_", "-"))
             continue
-        if expected is int:
-            value = int(value)
-        elif expected is float:
-            value = float(value)
-        elif not isinstance(value, str):
-            raise ValueError(f"parameter {name} must be a string")
+        if value is False:
+            continue  # 非布尔参数收到 false：按未提供处理（旧行为）
+        try:
+            if expected is int:
+                value = int(value)
+            elif expected is float:
+                value = float(value)
+            elif not isinstance(value, str):
+                raise ValueError(f"parameter {name} must be a string")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"parameter {name} is not a valid {type_name}: {value!r}") from exc
         argv.extend(["--" + name.replace("_", "-"), str(value)])
     return argv
 
@@ -530,12 +542,30 @@ def run_configured_update_background(task_id: str, supplied: dict[str, Any] | No
         }
         CONFIG_UPDATE_STATES[task_id] = state
 
-    run_id = start_run(f"quant_ui:{task_id}", metadata={"task_id": task_id, "supplied": supplied})
+    # 缺陷 JH：`start_run` 修前在锁外且没有失败处理 —— 它抛异常时 state 会永远停在
+    # `running=True`，之后每次派发都被「already running」挡住，直到重启后端。
+    try:
+        run_id = start_run(f"quant_ui:{task_id}", metadata={"task_id": task_id, "supplied": supplied})
+    except Exception as exc:  # noqa: BLE001
+        with _config_update_lock:
+            CONFIG_UPDATE_STATES[task_id].update({
+                "running": False,
+                "status": "failed",
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "error": f"无法创建运行记录：{exc}",
+            })
+        raise
 
     def worker() -> None:
-        DATA_UPDATE_LOG_DIR.mkdir(parents=True, exist_ok=True)
-        log_path = DATA_UPDATE_LOG_DIR / f"{task_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+        # 缺陷 JH：修前 `DATA_UPDATE_LOG_DIR.mkdir(...)` 在 try **之外**，日志目录建不出来
+        # （只读盘 / 同名文件占位 / 权限）时线程直接死掉：state 永远 `running=True`、
+        # 前端按钮永久禁用、之后每次派发都被锁挡住、run_log 记录停在 running 且没人记账。
+        # 现在目录准备、子进程、记账全部在同一个 try/finally 里，`finally` 一定释锁。
+        log_path: Path | None = None
+        result: dict[str, Any] = {"status": "failed", "error": "worker 未开始执行"}
         try:
+            DATA_UPDATE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+            log_path = DATA_UPDATE_LOG_DIR / f"{task_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
             with log_path.open("w", encoding="utf-8") as log:
                 log.write("$ " + subprocess.list2cmdline(command) + "\n\n")
                 log.flush()
@@ -546,17 +576,22 @@ def run_configured_update_background(task_id: str, supplied: dict[str, Any] | No
                 raise RuntimeError(f"exit code {completed.returncode}")
             invalidate_data()
             result = {"status": "success", "error": None}
-            finish_run(run_id, status="success")
         except Exception as exc:  # noqa: BLE001
-            result = {"status": "failed", "error": str(exc)}
-            finish_run(run_id, status="failed", error_message=str(exc))
-        with _config_update_lock:
-            CONFIG_UPDATE_STATES[task_id].update({
-                "running": False,
-                "finished_at": datetime.now(timezone.utc).isoformat(),
-                "log": str(log_path),
-                **result,
-            })
+            result = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            try:
+                finish_run(run_id, status=str(result["status"]),
+                           error_message=result.get("error") if result["status"] != "success" else None)
+            except Exception as exc:  # noqa: BLE001
+                # 记账失败不许阻断释锁，但要把原因留在 state 上（否则又是静默）
+                result = {**result, "run_log_error": f"{type(exc).__name__}: {exc}"}
+            with _config_update_lock:
+                CONFIG_UPDATE_STATES[task_id].update({
+                    "running": False,
+                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                    "log": str(log_path) if log_path is not None else None,
+                    **result,
+                })
 
     threading.Thread(target=worker, daemon=True, name=f"data-update-{task_id}").start()
     return dict(state)

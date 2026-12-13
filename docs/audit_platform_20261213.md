@@ -1461,6 +1461,97 @@ first_date 严格 ISO = True   last_date 严格 ISO = True
 
 ---
 
+### 1.40 配置化更新的「0」被当没提供、线程死在 try 之外把功能永久锁死（缺陷 JH）
+
+`backend/services/common.py` 的两个入口，一个吞参数、一个吞异常，都在 `JG` 的同一条链上
+（`Data.vue` → `/api/data/update-configs/{task_id}` → `run_configured_update_background`）。
+
+**病 1：`supplied[name] in (None, "", False)` 把数值 `0` 当「没提供」**（`_configured_task_command`）。
+Python 里 `0 == False`、`0.0 == False` 为真 ⇒ 直连 JSON API 传 `{"sleep": 0}`（明确的
+「不节流」）时该参数**被静默丢弃**，回落脚本默认 `sleep=None` ⇒ 走 `TUSHARE_SLEEP`
+环境默认值，等于「我要关节流」被翻译成「按环境变量节流」，全程无任何提示。
+`.temp/au_jh_threadlock.py` A 段七格实证（修前 → 修后）：
+
+| 任务 | 传参 | 修前 | 修后 |
+|---|---|---|---|
+| `sync-basic` | `{"sleep": 0}` | **参数未出现** | `--sleep 0.0` |
+| `sync-basic` | `{"sleep": 0.0}` | **参数未出现** | `--sleep 0.0` |
+| `sync-basic` | `{"sleep": "0"}` | `--sleep 0.0` | `--sleep 0.0` |
+| `refresh-fund-fees` | `{"limit": 0}` | **参数未出现** | `--limit 0` |
+| `rebuild-panel` | `{"batch": 0}` | **参数未出现** | `--batch 0` |
+
+**可达性（不夸大）**：`static/src/views/Data.vue:76` 的 `<input v-model>` **没有 `.number`**
+⇒ `type=number` 输入框出来的值是**字符串** `"0"`，本来就能下发 ⇒ **UI 面不受影响**；
+这条只对「直连 JSON API 传数字」成立。`--limit` 默认就是 `0`（语义「不限」）⇒ 丢 `0`
+无行为变化；`--batch` 默认 200、`--workers` 默认 3 ⇒ `0` 本就非法。**唯一有实际后果的是
+`--sleep`**（默认 `None` = 用环境默认，丢 `0` 会从「不节流」变成「节流」）。定为**窄口潜伏 +
+一个真实后果**，不是 UI 级缺陷。
+
+**修后 `0` 传到哪里去了（逐个核过，不留「换了个错法」）**：`--limit 0` 是脚本自己的默认
+（语义「不限」，无变化）；`--sleep 0.0` 被 `type=float` 接住 = 真不节流；
+`--batch 0` 会走到 `rebuild_stock_panel_from_pg.py:129`
+`range(0, len(ts_codes), 0)` ⇒ `ValueError: range() arg 3 must not be zero`，脚本**当场
+失败并带 traceback**（退出码非 0 → state `failed` + 日志里能读到原因）。
+即「非法值变成可见失败」而不是修前的「非法值静默变成合法默认值」——这是本缺陷要的方向，
+因此**不额外给每个参数编一个范围表**：`--limit` 的 `0` 与 `--batch` 的 `0` 语义相反，
+一刀切「非正数即拒」会把合法的「不限」也砍掉。
+
+**病 2：worker 的 `DATA_UPDATE_LOG_DIR.mkdir()` 在 `try` 之外**（`run_configured_update_background`）。
+日志目录建不出来（只读盘 / 同名文件占位 / 权限）时线程在 `:536` 直接死掉，而
+`:531` 已经置了 `running=True`、`:533` 已经 `start_run` ⇒ ①`CONFIG_UPDATE_STATES[task_id]["running"]`
+**永久 True** ②`configured_update_tasks()` 把它当「在跑」⇒ 前端按钮**永久禁用**
+③此后每次派发都被 `:520` 的「another configured data update is already running」挡住
+⇒ **整个配置化更新功能到重启后端为止不可用** ④`finish_run` 从未调用，run_log 记录停在
+`running` 且 `error=None`（线程死了但没人记账）。`start_run` 同族：它修前在锁外且无
+失败处理，抛异常时同样把 state 留在 `running=True`。
+对照：`:545` 的「退出码非 0 → `raise RuntimeError` → `status="failed"`」这半边本来就对，
+**这个缺陷不在退出码侧**。
+
+`.temp/au_jh_threadlock.py` B 段把 `DATA_UPDATE_LOG_DIR` 指向一个**故意建成文件**的路径
+（`mkdir` 必抛 `FileExistsError`）后派发 `healthcheck`，1.5 s 后读状态：
+
+| 读数 | 修前 | 修后 |
+|---|---|---|
+| `state.running` | **True** | `False` |
+| `state.status` | **`running`** | `failed` |
+| `state.error` | **`None`** | `FileExistsError: [WinError 183] …` |
+| 第二次派发 | **`RuntimeError: already running`** | 成功 |
+| 前端 `configured_update_tasks().state.running` | **True（按钮 disabled）** | `False` |
+
+**修法**（只动读侧与线程收尾，判定/门槛一个没动）：
+1. `_configured_task_command` 的存在性判据改成「键在不在 + 是否 `None`/空串」，布尔参数
+   单独只看 `is True`（`False`/`0` 不发射 flag）；数值转换失败改成带参数名的
+   `ValueError`（路由已经把它转 400，修前 `int("abc")` 的报错看不出是哪个参数）。
+2. worker 里「目录准备 + 子进程 + 记账」全部进同一个 `try`，`finally` **无条件**释锁：
+   `finish_run` 自己也包一层（记账再失败就把原因落 `run_log_error`，不许阻断释锁），
+   失败态统一写成 `f"{type(exc).__name__}: {exc}"`。
+3. `start_run` 包 `try/except`：失败时把 state 落 `failed` + 「无法创建运行记录：…」再
+   向上抛，不许留在 `running`。
+
+**回归** `tests/test_configured_update_state.py`（**21 项**：`sleep` 的 `0`/`0.0`/`"0"` 三形态
+逐个必须进 argv、`limit=0`/`batch=0`、布尔只认 `True`、`None`/`""` 仍跳过、坏数值报错带
+参数名、目录不可用时 `running=False` 且第二次派发不 raise、`start_run` 抛异常时 state 释放、
+正常路径写日志 + `success`、退出码 3 落 `failed`、`finish_run` 抛错不阻断释锁、
+并发保护仍在（正在跑时第二个派发必须被拒），外加 **3 条源码结构锁**（不许出现
+`or supplied[name] in (`、`mkdir` 必须在 `try` 之后、`start_run` 必须被 `try` 包住）。
+相关组（update / run_log / backend guards / boards / 价格基准）**130 项全绿**，
+`py_compile` OK。
+
+**顺带**（独立小提交，无行为变化）：`backend/routers/ledger.py:106` 是一处**跨 3 行**的
+`json_safe(...)` 包装，而出口清洗结构锁 `test_json_out_guard.py` 只回看 2 行 ⇒ 该用例在
+`IZ`(9c713959) 之后一直是红的。把列清单收进两行、让 `.to_dict` 紧贴 `json_safe(`，
+代码语义与响应体逐位不变，`test_json_out_guard.py` 28 项 + ledger 57 项转绿。
+
+**纪律 439**：**存在性判据不许用 falsy 成员测试**——`x in (None, "", False)` 会把 `0`/`0.0`
+一起吃掉（`0 == False`），而「我要 0」与「我不要这个参数」是两个相反的意图；
+判据只能是 `x is None or x == ""`，布尔开关单独写 `if x is True`。
+
+**纪律 440**：**线程里的锁必须由 `finally` 释放**——`running=True` 与「谁来清它」必须在同一个
+`try/finally` 里，`try` 之前的任何一步（建目录、开文件、写运行记录）都算在临界区内；
+判据是「把这一步改成一抛就错，功能还能不能重来一次」，不能就是永久锁死。
+
+---
+
 ## 2. 待修（按严重度）
 
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、
