@@ -61,17 +61,30 @@ def _long_to_wide_keys(
 ) -> tuple[np.ndarray, np.ndarray, pd.Index]:
     """长表 → 宽表散射用的 (行号, 列号, 列名)，口径与 `unstack` 完全一致。
 
-    行号：`cal` 就是 `flat["date"].unique()` 的排序结果，`searchsorted` 必然命中；
+    行号：`cal` 就是 `flat["date"].unique()` 的排序结果，查表必然命中；
     列号：列序必须是 code 的字典序（`unstack` 如此），用 pandas 排序保证同一口径。
 
-    ⚠ 列号必须走 `Index.get_indexer`（哈希表），**不能用 `np.searchsorted` 查 string
-    数组**——object dtype 的 searchsorted 是 Python 级逐元素比较，实测把 8 列散射的
-    总收入从 20ms 拖到 167ms（比它替换掉的 unstack 还慢）。
+    ⚠ 列号不能用 `np.searchsorted` 查 string 数组——object dtype 的 searchsorted 是
+    Python 级逐元素比较，实测把 8 列散射的总收入从 20ms 拖到 167ms（比它替换掉的
+    unstack 还慢）。这里走 `pd.factorize` 的哈希表。
+
+    两次「一次哈希 + 一次取值」都收成了 `factorize`（真实面板 486k 行 / 4,900 只，
+    单测见 `.temp/micro_keys2.py`，两版映射与列序逐位相同）：
+      · 列号 23.9ms（`unique` 12.5 + `get_indexer` 11.6）→ **18.2ms**
+        （`unique+get_indexer` 是两趟哈希，`factorize` 一趟拿到编码与去重值，
+         字典序靠 4,900 个元素的 `argsort` 还原，rank 直接索引进编码）；
+      · 行号 6.0ms（`astype("datetime64[ns]")` 复制 486k×8B 再 searchsorted）
+        → **3.2ms**（`factorize` 得到 98 个唯一日期，只对这 98 个查 cal）。
     """
     cal_i8 = cal.values.view("int64")
-    row = np.searchsorted(cal_i8, flat["date"].to_numpy().astype("datetime64[ns]").view("int64"))
-    col_codes = pd.Index(flat["code"].unique()).sort_values()
-    col = col_codes.get_indexer(flat["code"])
+    d_i, d_uniq = pd.factorize(flat["date"])
+    row = np.searchsorted(cal_i8, d_uniq.astype("datetime64[ns]").view("int64"))[d_i]
+    c_i, c_uniq = pd.factorize(flat["code"])
+    order = np.argsort(c_uniq, kind="stable")
+    rank = np.empty(len(c_uniq), dtype=np.int64)
+    rank[order] = np.arange(len(c_uniq))
+    col_codes = pd.Index(c_uniq).take(order)
+    col = rank[c_i]
     if col.min() < 0:  # -1 = 没配上，绝不该发生（code 全取自同一批 flat）
         raise ValueError("代码列定位失败：_long_to_wide_keys 收到不匹配的 flat")
     return row, col, col_codes
