@@ -250,6 +250,76 @@ builder 不被绕过、源码结构锁）。相关 test 组只剩 4 条**修前�
 本来就是产品。复盘脚本：`.temp/prof_engine.py`（profile + callers）、
 `.temp/time_lazy.py`（计时）、`.temp/ab_lazy.py`（等价性）。
 
+### 1.15 方法论订正：cProfile 在 numpy 热路径上会虚高，改用阶段计时
+
+**先说结论**：本轮的优化排序**不再用 cProfile 的 cum 值定**。原因是一次实测反例——
+
+在真实面板（4 个月 × 4,983 列）上 `cProfile` 报 `pct_change` cum **0.413s、占 29%**，
+排在所有 pandas 方法第一位；但把同一段包进 `perf_counter` 直接计时，真实成本只有
+**~10ms**。差别在于 `DataFrame.pct_change` 内部对 4,983 列逐列调用 `Series.pct_change`
+⇒ cProfile 记到 **4,983 次** Python 帧进入/退出的开销（每次 ~80µs 的 profile hook），
+而真正的 numpy 减法不到 10ms。**凡是「一次调用 → 上千次 Python 级子调用」的方法，
+cProfile 的 cum 主要量的是它自己的开销。**
+
+替代方案（已脚本化，`.temp/phase_time2.py`）：把阶段函数用一层
+`func_times` 包裹，成功返回后按 `perf_counter` 累加，**跑 3 次取最优**（避免首次
+`import`/页错误/GC 抖动）。同时脚本里对争议方法做**单项计时**（`df.unstack` /
+`df.set_index` / `df.sort_values` / `df.duplicated` / `df.copy` / `df.reindex` /
+`df.dropna`），只信这一列，不信 cum。
+
+**诚实阶段表**（worktree、真实面板 `panel_v11_d0ce05c8…`、窗口 2024-07-01~10-31 ⇒
+`sub` 484,884 行 / 98 日 / 4,970 票；`factor="pred"` + `stacking/20261206_172139` 分数）：
+
+| 项 | 改前（`4e71f3e5` 父提交） | 改后（`a70c15cb`） | 变化 |
+|---|---|---|---|
+| `run_backtest` wall | 499ms | **445ms** | **1.12×** |
+| `prepare(total)` | 288.3ms | **188.7ms** | **−34.5%** |
+| `_pivot_columns` | 68.4ms | **30.9ms** | −55% |
+| ├ `df.unstack`（在 `_pivot_columns` 内） | 39.5ms | **0** | 散射替代 |
+| ├ `df.set_index` + `df.sort_values` + `df.duplicated` | 95.3ms | **0** | 三步整段删除 |
+| `_st_mask_from_panel` | 27.4ms | **6.1ms** | −78% |
+| `df.copy`（16 次） | 14.5ms | 6.6ms（8 次） | 去重/排序段删掉后次数减半 |
+| `df.reindex`（9 次） | 12.9ms | 10.4ms | — |
+| `df.dropna` | 6.3ms（8 次） | 0.4ms（1 次） | 逐列 dropna 归零 |
+
+wall 只降 1.12× 而 `prepare` 降 34.5%，是因为本窗口 `run_backtest` 里 `prepare` 只占
+57.8%，剩下的 `_simulate` + `_finalize_result` 一分没动 —— **这也是下一处该改的地方**
+（见 §4 第 1/5 项）。
+
+### 1.16 `perf(engine)`: 入口先按日筛再按票筛（1.70×）+ 展宽表改纯 numpy 散射
+
+**(a) 入口筛选顺序**（提交 `4e71f3e5`、回归 `tests/test_engine_prepare_entry_filter.py` 4 项）
+
+原入口先 `panel[panel["code"].isin(codes)]` 再按日期窗切片：`codes` 是 4,983 只，
+在 4.34M 行全历史上做 `isin` 建 4.15M 行中间表，随后才按窗口切到 485k 行 ——
+实测 `isin` 71ms + 取数 93ms + 再按日筛 29ms = **193ms**，占 `run_backtest` 的 28%。
+改成先按日筛（4.34M → 485k，布尔索引）再按票筛：**47ms**。两者都是布尔索引、都保持
+原行序，最终集合与顺序完全相同。`run_backtest` **0.829s → 0.488s（1.70×）**。
+
+**(b) 展宽表改纯 numpy 散射**（提交 `a70c15cb`）
+
+`unstack` 之前必须先对 `sub` 做 `duplicated(keep="last")` + `sort_values` +
+`set_index(["date","code"])`，真实面板上这三步 **102ms**，目的只是让 `unstack` 能吃。
+散射直接算：行号 = `searchsorted(cal)`、列号 = code 列序上的 `Index.get_indexer`、
+`mat[row, col] = values`。**重复键天然「后写覆盖前写」= keep="last"**；缺失的
+(日, 代码) 组合天然留 NaN；全 NaN 列用 `np.isnan(mat).all(axis=0)` 丢弃，与
+`dropna(axis=1, how="all")` 同口径。`adjfactor` 这类未进 `PIVOT_COLUMNS` 的列走同一个
+`_widen` ⇒ **`_prepare_backtest` 里 `unstack` 出现次数归零**。行/列号抽成
+`_long_to_wide_keys`，由调用方**只算一次**喂给 8 + N 列与 `st_mask`。
+
+**一个必须记住的坑**：列号不能用 `np.searchsorted` 查 object dtype 的 string 数组 ——
+它是 Python 级逐元素比较，实测把散射总收入从 20ms 拖到 **167ms**（比被替换掉的
+`unstack` 还慢）。必须用 `Index.get_indexer`（哈希表，~4ms）。
+
+**逐位等价证据（同面板、同分数、只差这一处）**：nav 82 点 **max|diff| = 0.000e+00**、
+`metrics` 全等（夏普 `1.8854757124993036`、超额年化 `−0.08418434230732785`）、
+o2o 收益矩阵 (82 × 5,274) **max|diff| = 0.000e+00**、脚本退出码 0。
+回归扩到 13 项：未排序重复键 keep=last、打乱行序逐位不变、`keys` 复用与自算一致、
+非数值列回落 `unstack`、`st_mask` 长表/索引两种形态逐位相同、结构锁改为
+「keys 只算一次 + 无 unstack」。相关 5 个 test 文件 **37 项全绿**。
+复盘脚本：`.temp/phase_time2.py`（阶段 + 单项计时）、`.temp/probe_sort_dup.py`
+（duplicated/sort/set_index/lexsort 对比）、`.temp/ab_o2o_real.py OUT.json`（A/B + 逐位比对）。
+
 ---
 
 ## 2. 待修（按严重度）
@@ -330,7 +400,9 @@ builder 不被绕过、源码结构锁）。相关 test 组只剩 4 条**修前�
    改法：`groupby("code")["close"].last()` 建一次 map。
 6. ~~`core/engine/prepare.py` 8 列各做一次 `pivot()`~~ — **本轮已修（§1.13）**：`_pivot_columns`
    一次 `DataFrame.unstack` 替掉 8 次 `Series.unstack`，真实面板实测 **0.265s → 0.093s（2.85×）**、
-   逐位相同。**顺带订正这条的旧判断**：pivot 整段在真实面板上只占 **0.27s**，不是「回测主要耗时」。
+   逐位相同。**§1.16 再往下走一步**：`unstack` 本身连同它的 `duplicated`/`sort_values`/`set_index`
+   前置全删，改纯 numpy 散射，`_pivot_columns` **68.4ms → 30.9ms**、`prepare` 整段 **288→189ms**。
+   **顺带订正这条的旧判断**：pivot 整段在真实面板上只占 **0.27s**，不是「回测主要耗时」。
    **§1.14 的 profile 把「大头在哪」彻底钉住**：3.03s 里 **1.61s（54%）** 是
    `factors.py::build_factor_frames` 在被丢弃的技术因子帧上做宽表 rolling，`simulate` 的逐日循环
    与阶段 1 准备都不在前两位 ⇒ 此前「大头在 simulate」的定性作废（该结论只在技术因子单因子
