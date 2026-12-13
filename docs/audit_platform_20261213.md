@@ -826,6 +826,28 @@ w2 面板 + `20261206_172139` 分数 / `vol_target_annual=0.20`、`window=60`；
 `as_of` 通道 ≡ 显式 `close_wide` 切片（相对误差 1e-12）/ 旧口径给出不同缩放/功能关
 恒等/空候选早退 + 一条源码结构锁 `as_of=dates[sig]`）。
 
+### 1.31 `core/regime.py` 复核：无活缺陷，记一条 latent（ATR=0 时落「没测到」）
+
+全模块 223 行通读 + 真实面板实测（`.temp\au_regime_atr0.py`）。唯一调用面是
+`core/screener.py:244/263`（`detect_regime_series_masked` + `regime_summary(mask=…)`），
+`detect_regime_series` 只是旧签名包装，`regime_summary` 的三态（`None` 而非 0）已按
+§70.258 / 缺陷 NS 修好，`_pct` / `current_regime` / `basis` 三条口径都对。
+
+**latent（不改代码）**：`compute_adx_series:68-79` 的 `di_sum == 0.0 → dx = 0` 只兜住了
+「`plus_di`/`minus_di` 都是 0」那一种分母为 0 的形态；**另一种是 `atr == 0`** —— 此时
+`plus_dm/atr` 是 `0/0 → NaN`，`di_sum` 是 NaN（不是 0.0），mask 兜不住 ⇒ `dx` NaN ⇒
+`adx` 全 NaN ⇒ `measured` False ⇒ 冻结行情被记成「没测到」而不是「测到且判为震荡」。
+合成序列复现：80 个交易日全平的收盘 ⇒ `measured` True 行数 **0**；半冻结（前 40 天不动）
+⇒ 首个已测到行号 59（=MA(60) 暖机），**前 40 天一律没测到**。
+
+**为什么不动**：真实面板两条 high/low 路径都零命中——生产口径（各股 high/low 截面均值）
+895 行里 `adx` NaN 只有暖机 **26** 行、暖机之外 `measured` False **0** 行；fallback 口径
+（close 滚动 max/min）`ATR == 0` **0 / 882** 行。触发它需要指数连续 14 个交易日
+`high == low == prev_close`（股票池均值意义上 = 全池冻结），结构上不可达；且退化方向安全
+——`measured=False` ⇒ screener 的 `current_regime=None` ⇒ `FACTOR_FAMILY_BOOST` 中性、
+标签印「未测到」，不会把冻结行情当趋势。⇒ 记 latent，等真有冻结行情数据源（停牌合成池、
+合成指数）时再兜。
+
 ---
 
 ## 2. 待修（按严重度）
