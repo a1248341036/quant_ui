@@ -64,7 +64,25 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
                                    adjfactor=adjf)
 
     builder = factor_builder or _default_builder
-    factors = builder(close, am20, turn20)
+    # 缺陷 KA（§1.14）：`factor="pred"` 且没有任何「要多个因子帧」的消费者时，
+    # 技术因子帧（20 余个 rolling/max/std）算完就地丢掉——引擎只取 `factors[factor]`
+    # 一格，而 pred 由 `_inject_pred_factor` 从外部分数注入。实测 4 个月×4,983 列
+    # 面板上这块占 `run_backtest` 的 **53%**（3.03s 里 1.61s，profile 见 §1.14），
+    # 省掉后同臂净值逐位相同（`tests/test_engine_factor_frames_lazy.py`）。
+    # 触发条件必须穷举「真的会读其它帧」的四条支路：
+    #   ① `factor_weights`  → `build_composite_factor` 要按名字取多个帧；
+    #   ② `use_screener`    → 默认 screener_factor_names = 全部帧；
+    #   ③ `risk_neutral`    → `build_exposures` 读 mom20/vol20/pb/roe/rev_yoy；
+    #   ④ 自定义 `factor_builder` → 行为未知，照旧全量构建。
+    # 命中时只注入 pred，`factors` 里没有的键一律走调用处的 `.get(...)` 回落。
+    lazy_pred_only = (
+        factor_builder is None
+        and not factor_weights
+        and not prep.get("use_screener", False)
+        and not risk_neutral
+        and factor == "pred"
+    )
+    factors = {} if lazy_pred_only else builder(close, am20, turn20)
     # 缺陷 HG（§70.159）：pred 覆盖画像随读数走——`used=False` 表示本次读数没有用
     # pred，与「用了但全覆盖」可区分（纪律 134）。
     pred_cov: dict = {"used": False}
@@ -295,4 +313,7 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
         "screener_log": [],
         "pred_coverage": pred_cov,
         "score_coverage": score_cov,
+        # 可观测性（纪律 234：省掉的成本要能随读数看见）：本次是否跳过了技术
+        # 因子帧构建 ⇒ `False` 表示这次读数只用了 pred 一格分数矩阵。
+        "factor_frames_built": not lazy_pred_only,
     }
