@@ -1907,6 +1907,82 @@ test_score_coverage / test_engine_corporate_actions` **175 项全绿**（唯一 
 **纪律 453**：**「读不出来」不许等同于「没有」**，尤其当调用方会拿这个「没有」去**覆盖**
 数据时。降级返回空值必须同时输出一行可见告警，并说清这次降级的后果。
 
+### 1.46 `core/panel_schema.py`：am20/turn20 的滚动结果取决于传入行序，docstring 还把 5 说成「与主链路同口径」（缺陷 JT）
+
+`alpha_panel_to_engine_frame` 是 engine_gate / topn_portfolio 等「因子挖掘域回测」的**唯一**
+panel → 引擎长表入口，它自己现算 `am20` / `turn20`。三处病：
+
+1. **滚动结果取决于行序**（主病）。`out.groupby("code", sort=False)[col].transform(
+   lambda s: s.rolling(...).mean())` 只在「同一 code 的行按日期升序」时才等于按日期滚动，
+   而这条前提**上游没有任何一处保证**：`alphaagent/data/adapters/plugins/stock_daily_wide.py`
+   的 `load()` 出口不排序（`sort_values`/`sort_index` 全零命中），四个调用方
+   （`scripts/engine_gate_full_pool.py` / `probe_amount_q_gate.py` / `verify_engine_gate_metrics.py` /
+   `alpha158_baseline.py`）也都不排序，`validate_alpha_panel` 只校验索引**层级名**、不校验单调性。
+   **实测**（`D:\Quant\quant_ui\.temp\au_r17_sort.py`，2 票 × 30 日合成面板，`random_state=3`
+   打乱行序）：`am20` **45/60 格数值变化**、最大相对差 **2.8%**，`turn20` 同样 45/60，
+   **没有一个字报警**。更硬的旁证：`alphaagent/factor/metrics/tradable.py::_am20_yuan_wide`
+   （`unstack("instrument")` 后按日期滚动，与行序**无关**）在同一份乱序面板上与本函数差
+   2.8%，而两者 docstring 都自称「同口径」——乱序输入下这句「同口径」是假的。
+2. **docstring 把 5 说成与主链路同口径**。原文「am20/turn20 按 code 滚动 20 日均值现算
+   （**与 `_finalize_stock_df` 同 min_periods**）」，而 `core/data/panel.py:227-228` 与
+   `core/fetcher/kline.py:139-140` 都是 `min_periods=15`，本函数是 **5**。实测（同脚本 ②）
+   本函数首个非 NaN 行号 **4**（0-based），15 口径应为 **14** ⇒ 每个回测窗口的前 10 个交易日
+   一处有 `am20`、一处没有。**两个数字都不该改**（主链路从库里拉全历史，15 只对应「上市不足
+   15 天」；本函数拿到的是窗口切片，序列起点即窗口首日，用 15 会让每个窗口前 14 个交易日的
+   `amount_q` 流动性门与 `am20` 因子整段无票可选），该改的是**把这句假声明写成真的**。
+3. `asset_type` 参数**空转**（记录，不改行为）：函数体从未引用它，stock/etf/fund 的 amount
+   都已归一化为元、`amount_mult` 恒 1.0 ⇒ 传什么值都不改变输出。这不是缺陷（当前口径确实
+   一致），但参数名承诺了差异化 ⇒ docstring 里写明「当前不改变换算，只为自述口径与未来
+   差异化保留」。
+
+**修法**（`core/panel_schema.py`，+45 −3；`scripts/probe_gate_matrix.py` +5 −1）：
+① 新增模块常量 `ROLLING_WINDOW = 20` / `ROLLING_MIN_PERIODS = 5`，并把「为什么这边是 5、
+主链路那边是 15、以及两边都刻意」写进常量区注释（连「`tradable.py` 与
+`probe_gate_matrix.py` 是按本口径复刻的，改这里必须同改那两处」一起写）；
+② 在 `reset_index` 之后、任何滚动之前加行序守卫：`if not df["date"].is_monotonic_increasing:`
+  → `print(..., file=sys.stderr)` 一行可见告警 → `df.sort_values(["code","date"], kind="stable")`。
+  日期主序的 panel 天然满足 `is_monotonic_increasing` ⇒ **日常路径零成本**（实测
+  `750,000` 行 `is_monotonic_increasing` **16.9 ms**，无条件 `sort_values` 则是 **85.8 ms**，
+  占现函数 441 ms 的 **+19%**，所以只做条件排序）；`instrument` 主序（日期在内层）会被这条
+  检查抓住。
+③ 两处 `rolling(20, min_periods=5)` 换成常量引用；docstring 订正为「最短观测
+  `ROLLING_MIN_PERIODS`，**这不是 `_finalize_stock_df` 的口径**（那边是 15）」并补 `asset_type` 说明。
+④ `scripts/probe_gate_matrix.py` 的 `_build_frame` 有同一个病且更隐蔽：它**先滚动
+  （102-104 行）、后排序（106 行）**，而 docstring 第 15 行写着「公式与
+  `core.panel_schema.alpha_panel_to_engine_frame` 逐字一致」⇒ 探针复现不出引擎读数时
+  会先怀疑引擎。改成排序在滚动之前，并顺手修掉一个连带陷阱：`is_st` 原本是**在重排之后**
+  按下标贴 numpy 数组，重排一旦前移就会整列错位 ⇒ 先把 `is_st` 并进 `out` 再排序。
+
+**回归** `tests/test_panel_schema_row_order.py`（**8 项全绿**）：打乱行序 `am20`/`turn20`/`close`
+逐格相同（`assert_series_equal`）；`instrument` 主序同样相同；乱序输入必须在 stderr 出声
+（含「缺陷 JT」字样）而有序输入**一个字都不许有**；与 `tradable._am20_yuan_wide` 在乱序输入上
+`rtol=1e-12` 逐格相等；口径常量 `(20,5)` 且首个非 NaN 行号 `== ROLLING_MIN_PERIODS-1`、
+非 NaN 计数 `== 20-5+1`；docstring 不许再出现「同 min_periods」；源码结构锁（函数体必须引用
+两个常量、不许出现字面量 `rolling(20` / `min_periods=5)`）。
+相关组（`test_panel_schema` / `test_engine_industry_map` / `test_pred_code_norm` /
+`test_engine_gate_buffer_band` / `test_engine_st_mask` / `test_engine_corporate_actions`）
+**67 项全绿**；`test_stock_daily_wide_units` 3 项仍红，原因是 worktree 内缺
+`CNEquity/configs/cnequity.quant_dataset.toml`（既有环境失败，与本轮无关，`FileNotFoundError`
+在 `cnequity/config/loader.py:265`）。`py_compile` 通过。
+
+**未改**：`ROLLING_MIN_PERIODS` 的取值本身（5 与 15 都是刻意的，只订正文档）、
+`core/data/panel.py` 与 `core/fetcher/kline.py` 的 15、`tradable._am20_yuan_wide` 的宽表实现
+（它本来就与行序无关，现在才真正同口径）、`asset_type` 参数（保留签名）、
+`validate_alpha_panel` 的校验范围（**故意**不在校验里加单调性要求：加了会让四个现役调用方
+在没排序时直接抛错，而静默重排 + 一行告警是更合适的落点）。
+
+**纪律 454**：**依赖行序的滚动必须自己保证行序**。`groupby(...).transform(rolling)` 的语义
+是「按 DataFrame 现有行的顺序开窗」，不是「按日期开窗」；上游「通常会排序」不构成保证，
+而这类错误的形状是「数值看着像对的、只是差了百分之几」——没有断言、没有告警，只有跨实现
+对账时才露头。判据：把这个函数的输入 `sample(frac=1.0)` 重跑一遍，输出必须逐格相同。
+**纪律 455**：**「与 X 同口径」是一句可证伪的断言，必须能逐字对上**。凡在 docstring 或
+注释里写下这句话，就要能指出 X 的那一行常量；指不出来就是在给下一个人埋陷——
+本仓库的 `min_periods` 就有 5 和 15 两个刻意的取值，而错的那句话恰好写在
+`alphaagent` 侧唯一入口上。
+**纪律 456**：**重排之前要把「按位置」的赋值全部做完**。`df[col] = numpy_array` 是**按下标**
+贴的，一旦在它前面插进一次 `sort_values`/`reset_index`，整列就静默错位——`probe_gate_matrix.py`
+的 `is_st` 正好卡在这个位置，本轮把它挪到排序之前才躲过去。
+
 ---
 
 ## 2. 待修（按严重度）

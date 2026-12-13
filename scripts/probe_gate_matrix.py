@@ -99,10 +99,15 @@ def load_engine_frame() -> pd.DataFrame:
         "turnover": (pd.to_numeric(df["turnover_rate"], errors="coerce") / 100.0).to_numpy(),
         "amount": pd.to_numeric(df["amount"], errors="coerce").to_numpy(),
     })
+    # am20/turn20 必须在「同 code 按日期升序」的行序上滚动（缺陷 JT）：
+    # 本函数此前先滚动、后（第 106 行）才按 date 排序，与 core/panel_schema
+    # 的修正同源——口径一致的前提不只是公式一致，行序也必须一致。
+    # is_st 必须在重排**之前**并进 out：重排后再按下标贴 numpy 数组会错位。
+    out["is_st"] = pd.to_numeric(df["is_st"], errors="coerce").to_numpy()
+    out = out.sort_values(["code", "date"], kind="stable").reset_index(drop=True)
     g = out.groupby("code", sort=False)
     out["am20"] = g["amount"].transform(lambda s: s.rolling(20, min_periods=5).mean())
     out["turn20"] = g["turnover"].transform(lambda s: s.rolling(20, min_periods=5).mean())
-    out["is_st"] = pd.to_numeric(df["is_st"], errors="coerce").to_numpy()
     out = out.sort_values(["date", "code"], kind="stable").reset_index(drop=True)
     return out
 

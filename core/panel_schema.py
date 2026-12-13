@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -40,6 +41,21 @@ AMOUNT_CNE_TO_ENGINE = 1000.0      # Tushare 原始 amount 千元 → 元（独�
 AMOUNT_TEN_THOUSAND_TO_ENGINE = 10000.0  # 腾讯行情 amount 万元 → 引擎元
 AMOUNT_ETF_TO_ENGINE = 1.0         # ETF panel amount 已是元（腾讯 qfq 口径）→ 引擎元 ×1（文档性常量，转换函数已统一 ×1）
 TURNOVER_PERCENT_TO_RATIO = 100.0  # turnover_rate 百分数 → 小数比例
+
+# ── am20 / turn20 的滚动口径（缺陷 JT）──────────────────────────────────
+# 窗口恒为 20；**最短观测数是本函数的独立口径 5**，与 Tushare 主链路
+# （core/data/panel.py::_finalize_stock_df、core/fetcher/kline.py）的 15 不同，
+# 且两边都是刻意的：
+#   - 主链路从库里拉全历史，序列起点是真上市起点，15 只是「上市不足 15 天」；
+#   - 本函数拿到的是**回测窗口切片**，序列起点 = 窗口第一天，用 15 会把每个
+#     回测窗口的前 14 个交易日整段变成 NaN（amount_q 流动性门与 am20 因子在
+#     那 14 天将无票可选）。取 5 是「窗口切片下仍可用」与「不足 20 日就拿均值
+#     当 am20 会偏噪」之间的折中。
+# 因此**不要把两处数字统一**，也不要在调用方硬编码 20/5：口径只有这一个来源
+# （alphaagent/factor/metrics/tradable.py::_am20_yuan_wide 与
+#  scripts/probe_gate_matrix.py 都按本口径复刻，改这里必须同改那两处）。
+ROLLING_WINDOW = 20
+ROLLING_MIN_PERIODS = 5
 
 
 @dataclass(frozen=True)
@@ -117,7 +133,12 @@ def alpha_panel_to_engine_frame(
     - etf：amount 已是元（腾讯 qfq 口径，见 etf_panel.parquet），×1 不换算；
       切勿按旧 stock 千元口径乘 1000，否则 1.2 亿元会被误放大 1000 倍。
     - turnover_rate：百分数 → 比例（/100），与 core/data.py 引擎面板口径一致。
-    - am20/turn20 按 code 滚动 20 日均值现算（与 _finalize_stock_df 同 min_periods）。
+    - am20/turn20 按 code 滚动 ROLLING_WINDOW 日均值现算，最短观测
+      ROLLING_MIN_PERIODS。**这不是 _finalize_stock_df 的口径**（那边是 15）：
+      本函数拿到的是回测窗口切片，序列起点即窗口首日，用 15 会让每个窗口的
+      前 14 个交易日整段无 am20（缺陷 JT，理由见常量区注释）。
+    - asset_type 当前不改变换算（stock/etf/fund 的 amount 都已归一化为元），
+      参数只为调用方自述口径与未来差异化保留。
 
     该函数是 engine_gate / topn_portfolio 等“因子挖掘域回测”的唯一转换入口；
     不要在别处再写一遍单位换算。
@@ -129,6 +150,22 @@ def alpha_panel_to_engine_frame(
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     if df["date"].isna().any():
         raise ValueError("alpha_panel_invalid_datetime")
+    # 行序决定滚动结果（缺陷 JT）：groupby("code").rolling 只在「同一 code 的
+    # 行按日期升序」时才等于按日期滚动。上游没有任何一处保证这件事
+    # （stock_daily_wide 插件出口不排序、调用方也不排序），而日期主序的 panel
+    # 天然满足它 ⇒ 只在序列不是日期升序时才排序，日常路径零成本。
+    # 静默不排序会让 am20/turn20 的值随传入行序漂移（实测同一份 2 票 × 30 日
+    # 面板打乱行序后 45/60 格数值变化、最大相对差 2.8%），且与 tradable.py 的
+    # 宽表实现（unstack 后按日期滚动，与行序无关）对不上。
+    if not df["date"].is_monotonic_increasing:
+        print(
+            f"警告: alpha panel 的行序不是日期升序（首个乱序位 near "
+            f"{df['date'].iloc[0]}），本次按 (code, date) 重排后再算 "
+            "am20/turn20；上游应保证 MultiIndex(datetime, instrument) 的顺序"
+            "（缺陷 JT）。",
+            file=sys.stderr,
+        )
+        df = df.sort_values(["code", "date"], kind="stable")
 
     # stock/etf panel amount 均为元（插件出口归一化），×1 不换算。
     # 注意：不要用 AMOUNT_CNE_TO_ENGINE（1000.0）——那是给直接拉 Tushare
@@ -155,9 +192,9 @@ def alpha_panel_to_engine_frame(
     })
     grouped = out.groupby("code", sort=False)
     out["am20"] = grouped["amount"].transform(
-        lambda s: s.rolling(20, min_periods=5).mean())
+        lambda s: s.rolling(ROLLING_WINDOW, min_periods=ROLLING_MIN_PERIODS).mean())
     out["turn20"] = grouped["turnover"].transform(
-        lambda s: s.rolling(20, min_periods=5).mean())
+        lambda s: s.rolling(ROLLING_WINDOW, min_periods=ROLLING_MIN_PERIODS).mean())
     # 可选执行口径列：is_st 供引擎按 5% 判 ST 涨跌停（缺陷 ED：面板口径
     # 覆盖率满，而 CNE trading_status 会整体取不到 ⇒ 静默退化为 10% 判限）；
     # adjfactor 供涨跌停/除权判定使用（缺陷 EC/EE 的修复入口）。缺失即不写入，
