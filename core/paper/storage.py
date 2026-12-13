@@ -1,9 +1,11 @@
 """底层读写：SQLite 优先 / JSON 回退。"""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -248,15 +250,61 @@ def _q(sql: str, params: tuple | None = None) -> pd.DataFrame:
     return pg.query_df(sql, params)
 
 
+# 缺陷 JX（§4 性能热点 ③）：一段落库共用一个连接 + 一个事务。
+# 修前 `_ex` / `_ex_id` 每条语句都 `pg.get_conn()` = 新连接 + 三条 PRAGMA，
+# 实测 **3.72 ms/次**（同连接 0.029 ms、同事务 0.003 ms）；模拟盘一次全量重放
+# 要落 7~9 百条估值 + 上千条订单/成交/持仓 ⇒ 纯连接开销 ≈ 10 秒以上，且
+# 「写到第 801 条抛错」会把半数状态留在库里。
+# 批内**只允许写**：读仍走 `_q`（另开连接），因此读不到本批未提交的行——这是
+# 刻意的边界，重放段本身不读自己刚写的东西。
+_BATCH = threading.local()
+
+
+def _batch_cursor():
+    return getattr(_BATCH, "cur", None)
+
+
+@contextlib.contextmanager
+def batch_writes(label: str = "落库"):
+    """把一段落库收进一个连接 + 一个事务（缺陷 JX）。
+
+    正常结束 COMMIT；抛错 ROLLBACK 并**原样重抛**（调用方 `run_paper_trade`
+    已经按账户隔离异常并落失败事件）。嵌套调用复用最外层事务。
+    """
+    if _batch_cursor() is not None:
+        yield _batch_cursor()
+        return
+    try:
+        with pg.transaction() as cur:
+            _BATCH.cur = cur
+            try:
+                yield cur
+            finally:
+                _BATCH.cur = None
+    except BaseException as exc:
+        print(f"[paper] {label}事务回滚（整段未提交，无半成品状态）："
+              f"{type(exc).__name__}: {exc}", flush=True)
+        raise
+
+
 def _ex(sql: str, params: tuple | None = None) -> None:
-    with pg.get_conn() as conn, conn.cursor() as cur:
+    cur = _batch_cursor()
+    if cur is not None:
         cur.execute(sql, params)
+        return
+    with pg.get_conn() as conn, conn.cursor() as cur2:
+        cur2.execute(sql, params)
 
 
 def _ex_id(sql: str, params: tuple | None = None) -> int:
-    with pg.get_conn() as conn, conn.cursor() as cur:
+    cur = _batch_cursor()
+    if cur is not None:
         cur.execute(sql, params)
         row = cur.fetchone()
+        return int(row[0])
+    with pg.get_conn() as conn, conn.cursor() as cur2:
+        cur2.execute(sql, params)
+        row = cur2.fetchone()
         return int(row[0])
 
 

@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from .storage import (
-    DEFAULT_RISK, _load_module, _ensure_columns, risk_caliber,
+    DEFAULT_RISK, _load_module, _ensure_columns, risk_caliber, batch_writes,
 )
 from .account import (
     list_accounts, get_account, _clear_account_state, _update_account_start,
@@ -332,51 +332,55 @@ def _run_one_event(
                 "message": f"dry-run：事件回放预览（成交 {len(trades)} 笔，"
                            f"涉及执行日 {len(exec_dates)} 天），未落库"}
 
-    # 重放落库：清空旧状态后整体重写，保证状态一致
-    _clear_account_state(aid)
-    if start_date != acc.get("start_date"):
-        _update_account_start(aid, start_date)
-        acc["start_date"] = start_date
+    # 缺陷 JX（§4 性能热点 ③）：整段落库收进一个连接 + 一个事务。
+    # 修前每条语句都新开连接（实测 3.72ms/次），7~9 百条估值 + 上千条成交
+    # ⇒ 纯连接开销十几秒；现在 COMMIT 一次，且失败整段回滚不留半成品。
+    with batch_writes(f"事件账户 {aid} 重放落库"):
+        # 重放落库：清空旧状态后整体重写，保证状态一致
+        _clear_account_state(aid)
+        if start_date != acc.get("start_date"):
+            _update_account_start(aid, start_date)
+            acc["start_date"] = start_date
 
-    exec_dates = {pd.Timestamp(t["date"]).date().isoformat() for t in trades}
-    positions = _replay_event_positions(aid, trades, exec_dates)
-    _align_shares_with_engine(
-        positions,
-        (res.get("positions_history") or [{}])[-1],
-        exec_ts.date().isoformat(),
-    )
+        exec_dates = {pd.Timestamp(t["date"]).date().isoformat() for t in trades}
+        positions = _replay_event_positions(aid, trades, exec_dates)
+        _align_shares_with_engine(
+            positions,
+            (res.get("positions_history") or [{}])[-1],
+            exec_ts.date().isoformat(),
+        )
 
-    capital = float(acc["capital"])
-    n_snaps = 0
-    dates_out = res.get("dates")
-    if dates_out is None:
-        dates_out = []
-    cash_hist = res.get("cash_history") or []
-    nav_s = res.get("nav")
-    for i, dt in enumerate(dates_out):
-        d = pd.Timestamp(dt).date()
-        if d < start_ts:
-            continue
-        nav_v = float(nav_s.iloc[i]) if nav_s is not None else 1.0
-        equity = nav_v * capital
-        cash = float(cash_hist[i]) if i < len(cash_hist) else equity
-        _add_snapshot(aid, {
-            "date": d.isoformat(), "cash": cash,
-            "market_value": max(0.0, equity - cash),
-            "equity": equity, "pnl": equity - capital,
-            "pnl_pct": (equity / capital - 1.0) if capital else 0.0,
-        })
-        n_snaps += 1
+        capital = float(acc["capital"])
+        n_snaps = 0
+        dates_out = res.get("dates")
+        if dates_out is None:
+            dates_out = []
+        cash_hist = res.get("cash_history") or []
+        nav_s = res.get("nav")
+        for i, dt in enumerate(dates_out):
+            d = pd.Timestamp(dt).date()
+            if d < start_ts:
+                continue
+            nav_v = float(nav_s.iloc[i]) if nav_s is not None else 1.0
+            equity = nav_v * capital
+            cash = float(cash_hist[i]) if i < len(cash_hist) else equity
+            _add_snapshot(aid, {
+                "date": d.isoformat(), "cash": cash,
+                "market_value": max(0.0, equity - cash),
+                "equity": equity, "pnl": equity - capital,
+                "pnl_pct": (equity / capital - 1.0) if capital else 0.0,
+            })
+            n_snaps += 1
 
-    for code, pos in positions.items():
-        _set_position(aid, code, pos["shares"], pos["avg_cost"],
-                      pos["updated_date"])
+        for code, pos in positions.items():
+            _set_position(aid, code, pos["shares"], pos["avg_cost"],
+                          pos["updated_date"])
 
-    _add_event(aid, exec_ts.date().isoformat(), "info",
-               f"事件策略回放完成：成交 {len(trades)} 笔，"
-               f"持仓 {len(positions)} 只，估值 {n_snaps} 条")
-    _update_account_dates(aid, exec_ts.date().isoformat(),
-                          exec_ts.date().isoformat())
+        _add_event(aid, exec_ts.date().isoformat(), "info",
+                   f"事件策略回放完成：成交 {len(trades)} 笔，"
+                   f"持仓 {len(positions)} 只，估值 {n_snaps} 条")
+        _update_account_dates(aid, exec_ts.date().isoformat(),
+                              exec_ts.date().isoformat())
 
     mv_display = 0.0
     for code, pos in positions.items():
@@ -598,66 +602,70 @@ def _run_one_factor(
                 "message": f"dry-run：因子回放预览（当日成交 {len(day_trades)} 笔，"
                            f"拒单 {len(day_rejects)} 笔；最近信号 {len(chosen)} 只），未落库"}
 
-    # 重放落库：清空旧状态后整体重写，保证状态与回测引擎一致
-    _clear_account_state(aid)
-    if start_date != acc.get("start_date"):
-        _update_account_start(aid, start_date)
-        acc["start_date"] = start_date
+    # 缺陷 JX（§4 性能热点 ③）：整段落库收进一个连接 + 一个事务。
+    # 修前每条语句都新开连接（实测 3.72ms/次），7~9 百条估值 + 上千条成交
+    # ⇒ 纯连接开销十几秒；现在 COMMIT 一次，且失败整段回滚不留半成品。
+    with batch_writes(f"因子账户 {aid} 重放落库"):
+        # 重放落库：清空旧状态后整体重写，保证状态与回测引擎一致
+        _clear_account_state(aid)
+        if start_date != acc.get("start_date"):
+            _update_account_start(aid, start_date)
+            acc["start_date"] = start_date
 
-    exec_dates = {pd.Timestamp(t["date"]).date().isoformat() for t in trades}
-    positions = _replay_event_positions(aid, trades, exec_dates, note="因子策略")
-    _align_shares_with_engine(
-        positions,
-        (res.get("positions_history") or [{}])[-1],
-        exec_ts.date().isoformat(),
-    )
+        exec_dates = {pd.Timestamp(t["date"]).date().isoformat() for t in trades}
+        positions = _replay_event_positions(aid, trades, exec_dates, note="因子策略")
+        _align_shares_with_engine(
+            positions,
+            (res.get("positions_history") or [{}])[-1],
+            exec_ts.date().isoformat(),
+        )
 
-    # 拒单也写入订单表，保持与引擎口径可见
-    for r in rejects:
-        rdate = pd.Timestamp(r["date"]).date().isoformat()
-        signal_d = (pd.Timestamp(r["signal_date"]).date().isoformat()
-                    if r.get("signal_date") else rdate)
-        _add_order(aid, {
-            "code": str(r.get("code", "")).zfill(6),
-            "side": r.get("side", "buy"),
-            "target_pct": None, "signal_date": signal_d, "exec_date": rdate,
-            "shares": 0, "status": "rejected",
-            "reject_reason": r.get("reason", ""),
-        })
+        # 拒单也写入订单表，保持与引擎口径可见
+        for r in rejects:
+            rdate = pd.Timestamp(r["date"]).date().isoformat()
+            signal_d = (pd.Timestamp(r["signal_date"]).date().isoformat()
+                        if r.get("signal_date") else rdate)
+            _add_order(aid, {
+                "code": str(r.get("code", "")).zfill(6),
+                "side": r.get("side", "buy"),
+                "target_pct": None, "signal_date": signal_d, "exec_date": rdate,
+                "shares": 0, "status": "rejected",
+                "reject_reason": r.get("reason", ""),
+            })
 
-    capital = float(acc["capital"])
-    n_snaps = 0
-    dates_out = res.get("dates")
-    if dates_out is None:
-        dates_out = []
-    cash_hist = res.get("cash_history") or []
-    nav_s = res.get("nav")
-    for i, dt in enumerate(dates_out):
-        d = pd.Timestamp(dt).date()
-        if d < start_ts:
-            continue
-        nav_v = float(nav_s.iloc[i]) if nav_s is not None else 1.0
-        equity = nav_v * capital
-        cash = float(cash_hist[i]) if i < len(cash_hist) else equity
-        _add_snapshot(aid, {
-            "date": d.isoformat(), "cash": cash,
-            "market_value": max(0.0, equity - cash),
-            "equity": equity, "pnl": equity - capital,
-            "pnl_pct": (equity / capital - 1.0) if capital else 0.0,
-        })
-        n_snaps += 1
+        capital = float(acc["capital"])
+        n_snaps = 0
+        dates_out = res.get("dates")
+        if dates_out is None:
+            dates_out = []
+        cash_hist = res.get("cash_history") or []
+        nav_s = res.get("nav")
+        for i, dt in enumerate(dates_out):
+            d = pd.Timestamp(dt).date()
+            if d < start_ts:
+                continue
+            nav_v = float(nav_s.iloc[i]) if nav_s is not None else 1.0
+            equity = nav_v * capital
+            cash = float(cash_hist[i]) if i < len(cash_hist) else equity
+            _add_snapshot(aid, {
+                "date": d.isoformat(), "cash": cash,
+                "market_value": max(0.0, equity - cash),
+                "equity": equity, "pnl": equity - capital,
+                "pnl_pct": (equity / capital - 1.0) if capital else 0.0,
+            })
+            n_snaps += 1
 
-    for code, pos in positions.items():
-        _set_position(aid, code, pos["shares"], pos["avg_cost"],
-                      pos["updated_date"])
+        for code, pos in positions.items():
+            _set_position(aid, code, pos["shares"], pos["avg_cost"],
+                          pos["updated_date"])
 
-    n_filled = len(trades)
-    n_rejected = len(rejects)
-    _add_event(aid, exec_ts.date().isoformat(), "info",
-               f"因子策略回放完成：成交 {n_filled} 笔，拒单 {n_rejected} 笔，"
-               f"持仓 {len(positions)} 只，估值 {n_snaps} 条")
-    _update_account_dates(aid, exec_ts.date().isoformat(),
-                          exec_ts.date().isoformat())
+        n_filled = len(trades)
+        n_rejected = len(rejects)
+        _add_event(aid, exec_ts.date().isoformat(), "info",
+                   f"因子策略回放完成：成交 {n_filled} 笔，拒单 {n_rejected} 笔，"
+                   f"持仓 {len(positions)} 只，估值 {n_snaps} 条")
+        _update_account_dates(aid, exec_ts.date().isoformat(),
+                              exec_ts.date().isoformat())
 
     mv_display = 0.0
     for code, pos in positions.items():
