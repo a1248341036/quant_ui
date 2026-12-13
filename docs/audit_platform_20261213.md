@@ -644,7 +644,7 @@ top10 买入命中 ST **13.66%** ⇒ 这条不是纸面缺陷，但**本轮所�
 - **基金腿收四个费用 kwarg 只 `print` 就丢**（`_fee` 系列在 ETF/基金分支未接线）。
 - **`core/paper/rebalance.py` 有同款买入预算与限流问题**，属模拟盘链路，本轮不动。
 
-#### 选股层三条（只报告，代码未动）
+#### 选股层三条（S1/S2/S3，已修，详见 §1.26）
 
 - **S1 `core/selection.py:146-149`**：`argsort(kind="mergesort")` 把 NaN 排末尾、
   `order[::-1]` 翻到首位；`gate()` 只在 `min_score is not None` 时过滤 ⇒ `ascending=False`
@@ -655,6 +655,48 @@ top10 买入命中 ST **13.66%** ⇒ 这条不是纸面缺陷，但**本轮所�
   偏向北交所/科创板；三种输入行序给三个不同选择集。修法 `np.lexsort((codes_idx, ±scores))`。
 - **S3 `:290`**：`sc[np.isin(cand, gated)]` 是值掩码，`cand` 含重复 code_idx 时 `IndexError`；
   修法是 `gate` 一并返回位置掩码。低危。
+
+### 1.26 选股层契约三条（S1 NaN / S2 同分 / S3 值掩码）
+
+三条都属「公开入口的契约缺陷」而非引擎可达缺陷：引擎侧 `simulate.py` 早已用 `valid`
+掩码剔掉 NaN 候选，所以**四臂指纹逐位不变**（下表）。但 `build_targets` /
+`rank_select` 是 19 个单测和外部 paper 脚本的入口，错在这里就是错在 API 上。
+
+#### 修法
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| S1 | `gate()` 在 `min_score is None` 时原样返回入参，NaN 不过滤；降序 `mergesort` 把 NaN 排末尾、`order[::-1]` 翻到首位 ⇒ **NaN 拿 100% 权重** | 新增 `gate_mask()`：`isfinite` 无条件生效，`min_score` 只叠加绝对阈值。`min_score=None` = 「没有绝对阈值」，不等于「不过滤」 |
+| S2 | `argsort(kind="mergesort")` + `order[::-1]`：稳定排序保的是**输入行序**，反转后同分等价「取行序最后 N 只」⇒ 选择集随面板行序漂移，且行序按交易所/代码段排 ⇒ **系统性偏向北交所与科创板** | 新增 `SelectionPolicy.order_by_quality` = `np.lexsort((code_idx, ±scores))`：同分按小 code_idx 优先；NaN 在键里恒排末尾、降序取 `-q` 后仍在末尾 |
+| S3 | `build_targets` / `simulate` 用 `sc[np.isin(cand, gated)]` 反推分数，候选含重复 code_idx 时 `IndexError` 或静默错配 | 两处改成同一个 `keep_mask`（位置掩码），顺带省掉每次 24µs 的 `isin` |
+
+#### 语义差异（实测）
+
+- 无同分、无 NaN 时：`old_argsort+s[::-1]` 与 `np.lexsort` 位次**逐位相同**（`np.array_equal == True`）。
+- 同分（`scores=[0.5,0.5,0.5,0.1]`、`cand=[10,11,12,13]`）：修前取 `[12,11]`、修后取 `[10,11]`。
+  同一个「降序取 2 只」在修前取决于面板行序，修后只取决于分数与代码。
+- 代价：4,970 元素 152.8µs → 161.6µs（**1.06×，+9µs/次**，每个调仓日只算一次）。
+  不为此加「有没有同分」的预检——预检本身比 9µs 贵。
+
+#### 引擎逐位不变（四臂指纹，`.temp\ab_fix.py`）
+
+| 臂 | w1_10w nav / fees | w2_100w nav / fees | w3_impact nav / fees |
+|---|---|---|---|
+| 修前（D 臂） | 1.215648 / 2349.205329 | 1.255410 / 26199.217033 | 1.209374 / 2326.613726 |
+| **修后** | **1.215648 / 2349.205329** | **1.255410 / 26199.217033** | **1.209374 / 2326.613726** |
+
+三窗 `nav_last` / `fees` / `n_trades`（82 / 125 / 82）全部逐位相同 ⇒ S1 的引擎不可达
+得到实证，S2 的差异只发生在本批分数没有同分的窗口里。
+
+#### 回归
+
+`tests\test_selection_gate_contract.py`（**7 项**）：NaN 降序 / 升序 / 整列 NaN 三个方向、
+同分下行序重排不改变选择集（升序与降序各一）、重复 code_idx 不抛且与 `gate` 取值掩码
+逐位一致、`order_by_quality` 与「按分数排序」等价。
+
+相关组：`tests\test_selection*.py` **67 项全绿**；`test_engine_gate*.py` +
+`test_engine_st_mask` + `test_engine_pivot_column_linkage` + `test_limit` 全绿，
+仅 `test_engine_gate_delivery_entry` 两项仍红（旧代码同样红，属既有失败项）。
 
 ---
 
