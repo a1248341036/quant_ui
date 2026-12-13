@@ -1,6 +1,7 @@
 """明细读取与写入。"""
 from __future__ import annotations
 
+import math
 from datetime import datetime
 
 import pandas as pd
@@ -14,6 +15,39 @@ from .. import trading_config
 
 
 # ---------- 明细读取 ----------
+
+#: 明细派生列的唯一数值取值器（缺陷 JW，审记 §1.49）。
+#:
+#: 修前 `details.py` 里同一件事有四种写法：`account_orders_with_names` 判了
+#: `sh is not None and px is not None`、`fills_by_order` 只判 `shares` 不判 `price`、
+#: `account_trades_with_names` 一个都不判（`float(r["shares"]) * float(r["price"])`）、
+#: `account_positions` 的 JSON 回退**过滤**用 `p.get("shares", 0)` 而**排序**用
+#: `p["shares"]`。四种写法在「缺值 / NaN / 空串 / 非数字」上给出四个不同答案：
+#: 订单页 `amount=None`、成交页直接抛 `TypeError`（接口 500）、持仓页 `KeyError`
+#: 或 `-str` 抛 `TypeError`，而 `nan` 会一路写进 JSON 变成非法字面量 `NaN`。
+#:
+#: 纪律 463：**同一个派生量只许有一个取值器**——兄弟分支各写一套守卫，等价于没有守卫；
+#: 判据是「把同一个缺值喂进去，所有分支回同一个答案」。
+def _finite(v) -> float | None:
+    """数值收口：`None` / 布尔 / 不可解析 / `±inf` / `NaN` 一律回 `None`。
+
+    `0.0` 是合法读数，必须原样返回（纪律 403：缺省值不许往坏侧落，也不许把真 0
+    折成缺测）。布尔不是读数（`True` 是 `int` 的子类，会静默变成 1 股）。
+    """
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _shares_of(pos: dict) -> float:
+    """持仓股数的唯一读取口径（过滤与排序共用；缺键/坏值 → 0.0）。"""
+    f = _finite(pos.get("shares"))
+    return 0.0 if f is None else f
+
 
 def account_orders(account_id: int) -> list[dict]:
     if pg.configured():
@@ -50,7 +84,7 @@ def account_positions(account_id: int) -> list[dict]:
     state = _json_state()
     return sorted(
         [p for p in state.get("positions", {}).get(str(account_id), {}).values()
-         if p.get("shares", 0) > 0], key=lambda p: -p["shares"])
+         if _shares_of(p) > 0], key=lambda p: -_shares_of(p))
 
 
 def account_equity(account_id: int) -> list[dict]:
@@ -78,6 +112,22 @@ def account_events(account_id: int) -> list[dict]:
     return [e for e in state.get("events", []) if e.get("account_id") == account_id]
 
 
+def _amount_of(shares, price, *, require_positive: bool = False) -> float | None:
+    """`股数 × 价格` 的唯一算法（订单页与成交页共用）。
+
+    任一侧缺测 ⇒ `None`，不是 `0`：`0` 元成交额是「真的没成交额」，缺测是「不知道」，
+    两者在页面上长得一样但含义相反（纪律 403 的同族）。订单页额外要求 `shares > 0`
+    ——历史订单里被拒的 `shares=0` 行不该算出 0 元成交额。
+    """
+    s = _finite(shares)
+    p = _finite(price)
+    if s is None or p is None:
+        return None
+    if require_positive and s <= 0:
+        return None
+    return s * p
+
+
 def account_orders_with_names(account_id: int) -> list[dict]:
     rows = account_orders(account_id)
     # 历史订单在 shares 列加入前生成，用成交表按 order_id 回填股数/金额
@@ -85,28 +135,27 @@ def account_orders_with_names(account_id: int) -> list[dict]:
     try:
         for tr in account_trades(account_id):
             oid = tr.get("order_id")
-            if oid is not None and tr.get("shares") is not None:
-                fills_by_order[int(oid)] = {
-                    "shares": float(tr["shares"]),
-                    "price": float(tr["price"]),
-                }
-    except Exception:
-        fills_by_order = {}
+            sh = _finite(tr.get("shares"))
+            px = _finite(tr.get("price"))
+            # 修前只判 `shares` 不判 `price`，`price` 缺测时 `float(None)` 抛异常，
+            # 外层 `except: fills_by_order = {}` 把**已经回填好的那些**一起丢掉。
+            if oid is not None and sh is not None and px is not None:
+                fills_by_order[int(oid)] = {"shares": sh, "price": px}
+    except Exception as exc:
+        print(f"[paper] 订单股数回填中断：{type(exc).__name__}: {exc}"
+              f"（已回填 {len(fills_by_order)} 条，其余订单 amount 为空）", flush=True)
     nm = _name_map()
     for r in rows:
         r["name"] = nm.get(str(r.get("code", "")), "")
         sh = r.get("shares")
         px = r.get("fill_price")
-        if (sh is None or px is None) and r.get("status") == "filled":
-            fb = fills_by_order.get(int(r["id"]))
+        if (_finite(sh) is None or _finite(px) is None) and r.get("status") == "filled":
+            fb = fills_by_order.get(int(r["id"])) if r.get("id") is not None else None
             if fb:
                 sh, px = fb["shares"], fb["price"]
                 r["shares"] = sh
                 r["fill_price"] = px
-        if sh is not None and px is not None and float(sh) > 0:
-            r["amount"] = float(sh) * float(px)
-        else:
-            r["amount"] = None
+        r["amount"] = _amount_of(sh, px, require_positive=True)
     return rows
 
 
@@ -115,33 +164,59 @@ def account_trades_with_names(account_id: int) -> list[dict]:
     nm = _name_map()
     for r in rows:
         r["name"] = nm.get(str(r.get("code", "")), "")
-        r["amount"] = float(r["shares"]) * float(r["price"])
+        # 修前是 `float(r["shares"]) * float(r["price"])`：`None` ⇒ TypeError（接口 500），
+        # `nan` ⇒ 金额写成 `nan`，JSON 里变成非法字面量 `NaN`。
+        r["amount"] = _amount_of(r.get("shares"), r.get("price"))
     return rows
 
 
 def _name_map() -> dict[str, str]:
+    """`代码 → 产品名`（订单/成交明细的 `name` 列）。
+
+    修前三处病（缺陷 JW）：①`load_universe` / `load_tech` 没有独立 try，任一失败就
+    跳进最外层 `except: return {}`，**把已经建好的部分一起丢掉**（名字整列为空）；
+    ②所有失败路径**没有一行日志**，页面上「名字全空」与「这些代码本来就没名字」
+    完全同形；③ETF/基金两个加载器各自 `except: continue`，与①②的不对称没人解释。
+
+    现在的规矩：**局部失败局部降级 + 降级必须可见**（纪律 462）——每个池单独 try，
+    其余池照常合入；失败打一行带池名的中文告警；四个池全空时额外打一行「整列为空」。
+    """
     try:
         from ..data import load_etf, load_fund, load_tech, load_universe
-        m = {}
-        for df in (load_universe(), load_tech()):
-            if "code" in df and "name" in df:
-                for c, n in zip(df["code"], df["name"]):
-                    c = str(c).zfill(6)
-                    if n and not pd.isna(n):
-                        m.setdefault(c, str(n))
-        # ETF/场外基金代码与股票池不重叠，后写覆盖保证模拟盘显示正确的产品名
-        for loader in (load_etf, load_fund):
-            try:
-                df = loader()
-            except Exception:
-                continue
-            for c, n in zip(df["code"], df["name"]):
-                c = str(c).zfill(6)
-                if n and not pd.isna(n):
-                    m[c] = str(n)
-        return m
-    except Exception:
+    except Exception as exc:  # 只有 import 本身坏了才走这里
+        print(f"[paper] 代码名映射不可用（数据层导入失败）："
+              f"{type(exc).__name__}: {exc}", flush=True)
         return {}
+    m: dict[str, str] = {}
+    loaded = 0
+    # (池名, 加载器, 是否覆盖已有键)
+    # ETF/场外基金代码与股票池不重叠，后写覆盖保证模拟盘显示正确的产品名
+    for pool, loader, overwrite in (("股票池", load_universe, False),
+                                    ("行业池", load_tech, False),
+                                    ("ETF", load_etf, True),
+                                    ("场外基金", load_fund, True)):
+        try:
+            df = loader()
+        except Exception as exc:
+            print(f"[paper] 代码名映射缺 {pool}：{type(exc).__name__}: {exc}"
+                  f"（该池的明细 name 列为空，其余池照常）", flush=True)
+            continue
+        if "code" not in df or "name" not in df:
+            print(f"[paper] 代码名映射缺 {pool}：返回的列里没有 code/name"
+                  f"（实际列：{list(df.columns)[:8]}）", flush=True)
+            continue
+        for c, n in zip(df["code"], df["name"]):
+            c = str(c).zfill(6)
+            if n and not pd.isna(n):
+                if overwrite:
+                    m[c] = str(n)
+                else:
+                    m.setdefault(c, str(n))
+        loaded += 1
+    if not m:
+        print(f"[paper] 代码名映射为空（{loaded}/4 个池加载成功但一行 code/name 都没取到）"
+              f"⇒ 明细表 name 列整列为空", flush=True)
+    return m
 
 
 # ---------- 写入明细 ----------

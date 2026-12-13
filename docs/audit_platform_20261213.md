@@ -2171,6 +2171,85 @@ message 含「外部分数矩阵」）、普通因子账户 `factor`/`external_s
 
 ---
 
+### 1.49 `core/paper/details.py`：四条派生列的四种守卫写法，同一份缺值四个答案（缺陷 JW）
+
+复核路径：`core/paper/details.py` 的四个读函数 + `backend/routers/paper.py:540/:545` 两个端点，
+探针 `.temp\au_r21_details.py`（修前读数）与 `.temp\au_r21_jw_after.py`（修后读数），
+新回归 `tests\test_paper_details_robust.py`（**51 项**）。相关组
+`pytest tests -k "paper"` = **198 passed / 2 skipped**。
+
+**病（同一个派生量没有唯一取值器）。** 页面上的两条派生列（`amount = shares × price`、
+`name = code → 产品名`）在同一个文件里有四种写法，而它们对「缺值 / NaN / 空串 / 非数字」
+给出**四个不同答案**：
+
+| 分支 | 修前写法 | 缺值时的结果 |
+|---|---|---|
+| `account_orders_with_names` | `if sh is not None and px is not None` | `amount=None`（正确的一支） |
+| 同函数 `fills_by_order` | 只判 `shares`，不判 `price` ⇒ `float(tr["price"])` | **`TypeError`**，被 `except Exception: fills_by_order = {}` **整表清空** |
+| `account_trades_with_names` | `float(r["shares"]) * float(r["price"])`，零守卫 | **`TypeError` ⇒ `/api/paper/trades` 500**；`nan` 写成 `nan`，进 JSON 成非法字面量 `NaN` |
+| `account_positions` JSON 回退 | 过滤 `p.get("shares", 0)`、排序 `p["shares"]` | **`KeyError`** / `-str` 抛 `TypeError`（同函数两套取键） |
+
+一手读数（`.temp\au_r21_details.py`，同一构造行 `shares=None, price=10.0` 喂两个读者）：
+`account_trades_with_names` **抛 `TypeError`**、`account_orders_with_names` 返 `None`
+⇒ **同一份数据同一个量，两个接口两个答案**，而且一个 500、一个静默留空。
+
+第二病（更贵的那个）：`fills_by_order` 的 `except: fills_by_order = {}` 把**半成功当整体失败**
+——只要成交表里有一行 `price` 为空，**所有历史订单的股数回填一起丢**，页面上表现为
+「这批老订单的 amount 全空」，而日志里一个字都没有。真实可达性：
+`paper_trades.shares/price` 都是 `REAL NOT NULL`（DDL 层面写不进空值），但 `paper_orders.shares`
+是 `storage.py:397` ALTER 追加的**可空列**、且历史订单本就早于该列 ⇒ 这条回填链路是**唯一**
+给老订单补股数的路径，它的降级没有任何可见痕迹。
+
+第三病：`_name_map()` 把四个池塞进**一个** `try`，任一 loader 抛异常就跳最外层
+`except: return {}` ⇒ ①**已经建好的名字一起丢掉**；②页面上「名字整列为空」与
+「这些代码本来就没名字」完全同形；③**一行日志都没有**。worktree 里现网可得真实现场：
+`.temp\au_r21_namemap.py` 实测 `load_universe`/`load_tech` 抛 `FileNotFoundError`
+（`D:\Quant\quant_ui\quant_data\panel\*.csv` 不存在）、`load_etf`/`load_fund` 返 0 行
+⇒ 修前 `_name_map()` 返 `{}`、`stdout` **0 行**、明细表 `name` 整列为空而无人知晓。
+（**注意**：「name 全空」本身不是缺陷——主仓库那份数据在，是环境；缺陷是**降级无痕**。）
+
+**修法。**
+1. `_finite(v)`：唯一数值收口——`None` / `bool` / 不可解析 / `±inf` / `NaN` → `None`，
+   `0.0` 原样返回（纪律 403）；布尔单列一条（`True` 是 `int` 子类，会静默变成 1 股）。
+2. `_amount_of(shares, price, *, require_positive=False)`：唯一金额算法，订单页与成交页共用；
+   任一侧缺测 → `None`（不是 `0`——缺测是「不知道」，`0` 是「真的没有」）；
+   订单页额外 `require_positive=True`（被拒的 `shares=0` 行不该算出 0 元成交额）。
+3. `_shares_of(pos)`：持仓股数唯一口径，过滤与排序**同一把尺子**，坏值 → `0.0`（不用 `or`）。
+4. `fills_by_order` 的逐行守卫改用 `_finite`（`price` 缺测就不再抛），
+   `except` 改成**保留已回填的部分** + 打一行带条数的告警：
+   `订单股数回填中断：… （已回填 N 条，其余订单 amount 为空）`。
+5. `_name_map()` 改**逐池 try**（股票池 / 行业池 / ETF / 场外基金各自一格），失败打
+   `代码名映射缺 <池>：<异常>`、缺列打「没有 code/name」，全部为空打
+   `代码名映射为空（N/4 个池加载成功但一行都没取到）⇒ 明细表 name 列整列为空`。
+
+**修后形状（`.temp\au_r21_jw_after.py` 实测）。** 真值表 17 格：`None/True/False/""/"abc"/[1]/{…}/
+nan/inf/-inf/"nan"` → `None`；`0/0.0/"0.0"→0.0`、`"1e3"→1000.0`、`np.float64→原值`。
+金额 9 格对称：`(None,10)/(100,None)/(nan,10)/(100,nan)/("abc",1)` 两个读者**都回 `None`**；
+`(0,10)` 成交页 `0.0`、订单页 `None`（有意分歧，见 docstring）。持仓回退喂
+`{"shares":"abc"}` / 缺键 / `nan` / `"0.0"` 四种坏行：**不抛**，只剩合法的 `100` 那条。
+`_name_map()` 在本 worktree 现在输出 **3 行**（股票池 + 行业池两条 `FileNotFoundError`，
+外加一行「映射为空 ⇒ name 列整列为空」）——同一份环境，修前 0 行。
+
+**记录不改（复核后确认不构成缺陷或够不着）。**
+- `snapshot_calendar` 的 `str(d)[:10]` 对 dict 不抛异常，只是把垃圾显示出来 ⇒ 记**显示问题**，不改。
+- `_update_account_dates` 换介质写：已复核后果仅 `last_processed_date` 读数停住
+  （`account_staleness` 的 `stale` 取 `last_snapshot`），且重放是整体重写、不会重复计价
+  ⇒ 降为中低，只记录。
+- `_add_order` 的 `"unique" in str(exc).lower()` 幂等判据：复核后**误判可达性弱**——
+  只有列名里恰好含 `unique_` 时才会把真错误当幂等放过。三条实测异常
+  （`column "unique_id" does not exist` / `table paper_orders has no column named unique_flag` /
+  `duplicate key value violates unique constraint`）里**前两条**确实会被误判成幂等，
+  但那种 DDL 差异在本仓不会出现 ⇒ **不足以当主缺陷**，只记录不改。
+
+**纪律 462**：**局部失败必须局部降级，降级必须可见**——把 N 个数据源塞进一个
+`try: … except: return {}`，等于让「一个源坏了」与「所有源都是空的」在盘上同形，而且
+**已经成功的那部分也一起丢**；判据是「关掉其中一个源，另外几个的产物还在不在、屏幕上有没有一句话」。
+**纪律 463**：**同一个派生量只许有一个取值器**——兄弟分支各写一套守卫（哪怕其中一套是对的）
+等于没有守卫；判据是「把同一个缺值喂进去，所有分支必须回同一个答案」，做不到就说明守卫
+散落在业务分支里，该收口成一个函数。
+
+---
+
 ## 2. 待修（按严重度）
 
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、
