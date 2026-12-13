@@ -2877,7 +2877,9 @@ def backtest_run(run_id: int):
 
 @router.delete("/backtest/runs/{run_id}")
 def backtest_run_delete(run_id: int):
-    return {"ok": backtest_archive.delete_run(run_id)}
+    deleted = bool(backtest_archive.delete_run(run_id))
+    # ok 与 deleted 同值但分两个键：调用方要能区分「删掉了」与「本来就没有」（缺陷 JJ）。
+    return {"ok": deleted, "deleted": deleted, "reason": None if deleted else "run_not_found"}
 
 
 @router.post("/backtest/quantstats")

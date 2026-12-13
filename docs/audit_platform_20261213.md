@@ -1684,6 +1684,82 @@ tmp 目录造真 parquet（`COPY … (FORMAT PARQUET)`）+ 两个 csv，monkeypa
 
 ---
 
+### 1.43 `core/backtest_archive.py`：删除说谎、一条坏行打死整张列表、指纹每条白读 205 MB（缺陷 JJ）
+
+**症状一：`delete_run` 无条件回 `True`。** `delete_run` 的注释写「DuckDB 不报告 rowcount
+（返回 -1），执行成功即视为删除完成」，于是 `:194` 直接 `return True`。但 `core/sqldb.py`
+是**SQLite** 包装（`_Cursor.execute` 已经把真 `rowcount` 抄过来），而且 `DELETE` 本来就不需要
+rowcount——`SELECT` 一下就知道。实测在 `data/db/quant.db` 副本上：`delete_run(999999)`（库里
+**没有**这条）→ **`True`**；`delete_run(45)` → `True` 且那行确实没了。上层
+`DELETE /api/backtest/runs/{id}` 原样返回 `{"ok": True}` ⇒ 调用方拿不到「删掉了」与
+「本来就没有」的区别。这是一次**不可逆动作**上的假成功。
+
+**症状二：一条坏 `params` 打死整张列表，而同一行 `get_run` 却容错。** `list_runs:124`
+是 `df[col].apply(lambda x: json.loads(x) if isinstance(x, str) else x)`（`params` / `summary`
+两列，**无 try**）。把副本某行 `params` 改成 `'{broken'` 之后：`list_runs(limit=5)` 抛
+`json.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2`；
+而 `get_run` 对**同一行**返回 `params='{broken'`（它那个 `try` 只捕 `JSONDecodeError` 并
+`pass`，行为上等于原样透传）。⇒ 同一个坏行，列表接口 500、详情接口正常。
+
+**症状三：每条归档白读一遍 205 MB，缺测还不吭声。** `data_snapshot_hash` 是在 `INSERT` 的
+参数元组里算的（`data_snapshot_hash or _data_snapshot_hash(params)`），而 `_data_snapshot_hash`
+对 `data/stock/panel.parquet`（**205,157,183 B**）做整份 sha256。实测：单次 **204.6 ms**
+（同轮复测；round 15 首测 161.7 ms，差在缓存温度），`save_run(...)` 不传 hash **150.7 ms**、
+传 hash **5.4 ms** ⇒ **每写一条归档白等 145.3 ms 的读盘**，而且这段读发生在
+`with pg.get_conn()` **内部**（写连接陪着读一遍整文件）。`backend/routers/backtest.py` 的
+**6 处** `save_run`（`:1465 :1839 :2690 :2729 :2779 :2830`）**没有一处**传
+`data_snapshot_hash` ⇒ 全部走这条路。另一面：文件不存在时 `_data_snapshot_hash` **静默
+`return None`**（worktree 里 `data/` junction 已删，不设 `QUANT_UI_DATA_DIR` 时直接 `None`），
+于是 `backtest_runs` **39 行里 21 行** `data_snapshot_hash` 为空，盘上没有任何提示。
+
+**已修**（只动这三个函数 + 一个路由，判定/口径零改动）：
+
+1. `delete_run` 先 `SELECT 1 FROM backtest_runs WHERE run_id = %s`，不存在直接 `False`，
+   存在才 `DELETE` 并 `True`；不依赖任何驱动的 rowcount 口径（注释同步改成真话）。
+   路由改成 `{"ok": deleted, "deleted": deleted, "reason": None | "run_not_found"}`，
+   `ok` 键保留（形状向后兼容），改的是「值」。**不存在的 run 不再报成功**。
+2. 新增 `_loads_lenient(value)`（解不动原样返回）作**唯一**的归档 JSON 读法，
+   `list_runs` 两列与 `get_run` 的全部字符串列都走它 ⇒ 一条坏行只影响它自己那一行
+   （`params` 保留原文 `'{broken'`，调用方至少知道这条记录存在），列表不再 500。
+3. `_data_snapshot_hash` 按 **(size, mtime_ns)** 缓存成 `_SNAPSHOT_CACHE`（进程内），
+   并把这次计算挪到 `pg.get_conn()` **之前**；文件缺失时打一行
+   `[backtest_archive] 数据快照指纹缺测：<path> 不存在 …`（`_SNAPSHOT_MISS_WARNED` 保证
+   同路径只喊一次，不刷屏）。**「没有指纹」从静默变成可见。**
+
+**修后同语料读数**（真实 `panel.parquet` + `quant.db` 副本）：
+指纹 冷 **204.6 ms** / 热 **0.000 ms**；`save_run` 连续三次 **10.0 / 5.5 / 5.0 ms**
+（首次含读盘，其后命中缓存；修前每条 150.7 ms）；`delete_run(999999)` → **`False`**、
+`delete_run(47)` → `True`、再来一次 → **`False`**；把 `run_id=44` 的 `params` 改坏后
+`list_runs(limit=3)` **正常返回 3 行**、坏行 `params='{broken'`（`str`）、`get_run(44)`
+同一口径 `'{broken'`。
+
+**未动**：`save_run` 的 6 个调用点（不传 hash 仍会算，现在只是不再每条重读）、
+`data_snapshot_hash` 的语义（整份文件 sha256，不是 mtime 指纹）、存量 21 条空指纹不回填
+（不可反推）、`_clean` 的 `np.floating` 抢先（语料 0 条 `NaN`，仍属潜伏）、
+`backfill_excess_metrics` 的读法（它本来就有 try）。回归
+`tests/test_backtest_archive_store.py`（**14 项**：删除三态 4 / 坏行容错与两入口同口径 4 /
+指纹缓存与缺测告警 3 / 三条源码结构锁），相关组
+（`test_backtest_archive_caliber` / `test_backtest_sweep_request` /
+`test_sweep_event_leg_knobs` / `test_json_out_guard`）**82 项全绿**。
+
+**纪律 445**：**不可逆动作的返回值必须区分「做成了」与「本来就不需要做」**。幂等不等于
+可以少一个状态——删除/撤销/清空类接口在「目标不存在」时回 `True`，等于把「我删了」和
+「我什么都没碰」印成同一句话，事后连「到底谁删的」都查不出来。判据：拿一个**不存在**的
+主键调一次，看返回值能不能和真删区分开。
+
+**纪律 446**：**同一个字段的容错必须在所有入口一致**。本处同一个坏 `params`，列表接口
+抛异常、详情接口透传原文——两套行为意味着「这个界面能不能打开」取决于走的是哪条路，
+而修复前谁也没发现，因为真实语料恰好 0 条坏 JSON。判据不是「我的数据是干净的」，
+而是「把这一行改坏，所有读这个字段的入口是不是都还活着，且给出同一个答案」。
+
+**纪律 447**：**摘要/指纹类计算的代价必须与文件体量解耦，缺测必须出声**。
+`205 MB` 整份 sha256 放在写路径上，单次 150 ms、每条归档都付一次——而 `(size, mtime_ns)`
+两个 stat 就能判断「文件没变」，命中后 0.000 ms。两条配套：①这类计算要算在**开连接之前**
+（别让写事务陪着读盘）；②文件不在时回 `None` 必须留一行可见告警——否则「没有指纹」
+与「有指纹但值为空」在盘上同形，`data_snapshot_hash` 列空掉 21/39 也没人知道。
+
+---
+
 ## 2. 待修（按严重度）
 
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、
