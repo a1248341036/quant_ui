@@ -1849,6 +1849,66 @@ extra_factors)`（`:424-425`）会就地改传进去的字典，直接传 `facto
 
 ---
 
+### 1.45 `core/composites.py` + `core/factor_registry.py`：组合保存对因子名零校验、坏配置被静默当成「没有组合」（缺陷 JS）
+
+§1.44 把「谁能用哪个因子」收进了注册表，但**组合的落盘入口**还是一个洞：`save_composite`
+（`core/composites.py:36`）只检查名字非空、权重非空，然后 `{str(k): float(v) for k, v in
+weights.items()}` 直接原子写盘——**任何字符串都能成为组合成员**。后果是一次实测就成立的
+延迟崩溃：`POST /api/composites {"weights":{"mom200":1.0}}` 当次回「成功」，此后每次用这个
+组合回测都在引擎深处收到 `未知因子: mom200`（`factors.py:428-434`），而用户手里握着的是
+一个「已保存」的组合。同一条链上 §1.44 的 JM 已经证明：**名字的正确性只有保存处能负责**，
+引擎只能报错、前置校验对未收录名一律放行。
+
+**第二处（同族，更贵）：坏文件被静默当成「没有组合」。** `load_composites` 对
+`JSONDecodeError` / `OSError` 一律 `return {}`，而 `save_composite` 拿这个 `{}` 当基底写盘
+⇒ **文件一旦损坏，下一次保存就把此前所有组合清零，且没有任何一行输出**。这条不是理论：
+`atomic_write_text` 只能保证单次写不撕裂，挡不住手改、外部工具、跨版本格式变化。
+按纪律「降级必须出声」，改成往 stderr 打一行警告，说清「本次按没有组合处理 + 保存会覆盖
+整份文件 + 请先修好或备份」。
+
+**修法（两处共用一个真源）**：
+1. `core/factor_registry.py` 新增 `MA_CROSS_PATTERN` / `MA_CROSS_MAX=500` /
+   `parse_ma_cross(name)` / `is_engine_factor_name(name)`——参数化双均线的**形状与取值区间**
+   从此只有一份。返回值沿用 `None` 表示「这个名字算不出来」（形状不符与越界同归，
+   因为对调用方而言它们没有区别：都不能算）。
+2. `core/composites.save_composite` 逐个权重名过 `is_engine_factor_name`，非法名一次性列出、
+   `ValueError` 说明合法形状与区间；权重转 `float` 失败单独报「因子 X 的权重不是数字」，
+   不再抛 Python 的裸 `could not convert string to float: 'abc'`。
+3. `core/engine/factors._ensure_ma_cross_factor` 改用 `parse_ma_cross`，**删掉自己那份
+   `re.fullmatch(...)+1<=fast<slow<=500`**（双份正则就是下一次口径漂移的入口，§1.44 的
+   JM 就是「两处各有一套补齐逻辑」的直接产物）。
+
+**行为变化边界**（谁会被这次改动挡住）：只用 `/api/backtest/factors` 列表里因子的调用方
+**零影响**（前端 `Composite.vue` 的 `collectComposite` 只从 `factorOptions` 取值，实测
+改完后 UI 路径一个名字都不会被拒）；被挡住的是「拼错的名字」和「参数越界的
+`ma_cross`」，这两类原本 100% 会在回测时报错。存量干净：`data/stocks/composites.json`
+**不存在**（§1.44 已取证），无组合需要回填或迁移。`pred` / `composite` 这类注册表里存在的
+名字照旧放行——组合保存只管「引擎认不认得这个名字」，注入与递归组合由运行期负责。
+
+**回归 `tests/test_composite_save_validation.py`（新增，52 项全绿）**：拼错名被拒且**不落盘** /
+一次列出全部非法名 / 五种非法 `ma_cross`（`10_5`、`0_120`、`624_120`、`1_1`、`10_`）逐个被拒 /
+权重非数字点名到因子 / `ma_cross10_120` 放行并回读一致 / **注册表每个 `composable` 因子都能保存**
+（参数化全量）/ `directions` 落盘成 `bool` / 空名与空权重仍拒 / 同名覆盖不产生第二条 /
+坏文件回 `{}` 且 **stderr 有警告**、缺文件则**不出声** / `is_engine_factor_name` 10 格真值表
+（含 `pred`/`composite`）/ **引擎实际补出来的集合 == 保存放行的集合**（7 个名字逐个对撞）/
+两条源码结构锁（区间只许在注册表一份、`save_composite` 必须调校验）。
+相关组 `test_factor_registry* / test_engine_factor_adjfactor / test_engine_factor_frames_lazy /
+test_signals_composite_branch / test_composite_ingest_comparison / test_composite_library_caliber /
+test_score_coverage / test_engine_corporate_actions` **175 项全绿**（唯一 warning 是
+`core/risk_model.py:172` 的既有空切片告警）。`py_compile` 通过。**未改**：注册表因子清单、
+`ma_cross` 的 `1<=fast<slow<=500` 区间本身、`_validate_composite_for_universe` 的
+`continue`（§1.44 已论证不改）、`GET /api/composites` 的返回形状。
+
+**纪律 451**：**名字的合法性必须在「写入」处判定**。读侧只能报错，读侧的报错永远晚一步、
+且报的是「引擎不认」而不是「你写错了」。判据：拿一个拼错的名字走完整条写入路径，
+看它能不能落盘。
+**纪律 452**：**解析规则（形状 + 区间）只能有一份实现**。两处各写一份正则，今天一致、
+明天一致，直到有人只改一处——§1.44 的 JM 与这里的 `ma_cross` 是同一个病的两个实例。
+**纪律 453**：**「读不出来」不许等同于「没有」**，尤其当调用方会拿这个「没有」去**覆盖**
+数据时。降级返回空值必须同时输出一行可见告警，并说清这次降级的后果。
+
+---
+
 ## 2. 待修（按严重度）
 
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、

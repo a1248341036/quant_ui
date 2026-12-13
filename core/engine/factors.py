@@ -1,7 +1,6 @@
 """因子构建函数。"""
 from __future__ import annotations
 
-import re
 import sys
 from collections.abc import Callable
 
@@ -450,16 +449,20 @@ def _ensure_ma_cross_factor(factors: dict, close: pd.DataFrame,
 
     与 `build_factor_frames` 同口径：给了 adjfactor 就在 `close × adjfactor` 上算
     （缺陷 EV），否则用原始价。
+
+    名字与参数区间走 `core.factor_registry.parse_ma_cross`（唯一真源）：组合保存
+    校验用的是同一个函数，两处对「这个名字能不能算出来」不会给出不同答案。
     """
     if factor in factors:
         return factors
-    m = re.fullmatch(r"ma_cross(\d{1,3})_(\d{1,3})", factor)
-    if m is not None:
-        fast, slow = int(m.group(1)), int(m.group(2))
-        if 1 <= fast < slow <= 500:
-            _, px = _price_frames(close, adjfactor)
-            factors[factor] = (px.rolling(fast).mean()
-                               / px.rolling(slow).mean() - 1.0)
+    from ..factor_registry import parse_ma_cross
+
+    parsed = parse_ma_cross(factor)
+    if parsed is not None:
+        fast, slow = parsed
+        _, px = _price_frames(close, adjfactor)
+        factors[factor] = (px.rolling(fast).mean()
+                           / px.rolling(slow).mean() - 1.0)
     return factors
 
 

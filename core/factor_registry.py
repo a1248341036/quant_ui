@@ -13,8 +13,14 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Iterable
+
+# 参数化双均线因子 `ma_cross{fast}_{slow}` 的合法区间（缺陷 JS）。
+# 引擎 `_ensure_ma_cross_factor` 与组合保存校验共用这一个来源；改这里 = 改口径。
+MA_CROSS_PATTERN = re.compile(r"ma_cross(\d{1,3})_(\d{1,3})")
+MA_CROSS_MAX = 500
 
 
 @dataclass(frozen=True)
@@ -140,3 +146,25 @@ def validate_factor_refs(factor_names: Iterable[str]) -> list[str]:
 
 def factor_spec(name: str) -> FactorSpec | None:
     return FACTORS.get(name)
+
+
+def parse_ma_cross(name: str) -> tuple[int, int] | None:
+    """解析参数化双均线名 `ma_cross{fast}_{slow}`。
+
+    形状不符或参数越界（要求 `1 <= fast < slow <= MA_CROSS_MAX`）一律回 `None`——
+    引擎与组合保存对「这个名字能不能算出来」必须给出同一个答案（缺陷 JS：
+    组合保存路径此前对因子名零校验，拼错的名字照样原子写进 composites.json，
+    此后每次回测都在引擎深处报「未知因子」，而保存当时是「成功」）。
+    """
+    m = MA_CROSS_PATTERN.fullmatch(str(name))
+    if m is None:
+        return None
+    fast, slow = int(m.group(1)), int(m.group(2))
+    if 1 <= fast < slow <= MA_CROSS_MAX:
+        return fast, slow
+    return None
+
+
+def is_engine_factor_name(name: str) -> bool:
+    """这个名字引擎算得出来吗（注册表因子 或 参数合法的 ma_cross）。"""
+    return known_factor(name) or parse_ma_cross(name) is not None
