@@ -783,6 +783,49 @@ top10 买入命中 ST **13.66%** ⇒ 这条不是纸面缺陷，但**本轮所�
 停牌日被逐日等权均值剔除、`min_obs` 不足/全非有限一律 `NaN`（调用方退化为 scale=1）、
 σ_p 恰为 0 时返回 0.0 并注明「零波动=数据不可信」。
 
+### 1.30 缺陷 S5：vol targeting 的 σ_p 窗口**按调用顺序**消费信号日 ⇒ 漏一次调用永久错位
+
+`PortfolioBuilder._consume_signal_slice()` 修前只吃游标 `_vol_cursor`：每次
+`build_targets` 取 `signal_dates[cursor]` 并 `cursor += 1`，隐含前提是
+**「每次调仓恰好调用一次 `build_targets`」**。这个前提在两处不成立：
+
+1. `core/engine/simulate.py:379` 的守卫 `if len(cand) > 0:` —— 候选集合为空的日子
+   （预热、全池停牌、`price_ceiling`/`amount_q`/ADX 过滤清空）**根本不调用**；
+2. `core/selection.py:339` 的 `if len(gated) == 0: return [], {}` —— 门控把候选清空时
+   提前返回，也不消费游标。
+
+任一处漏一次，游标就与真实信号日错位一格，**此后每天**的 σ_p 都停在前一个信号日的
+窗口上；末尾 `min(cursor, len-1)` 钳制还会把它永久钉在最后一个信号日。方向安全
+（只读更早的数据、不前视），但 `vol_scale = clip(target/σ_p, lo, hi)` 整条链都在错的
+σ 上做仓位缩放。
+
+**真实读数**（2024-07-01~2024-12-31 / 125 日 / 资本 100 万 / `top_n=10` / 日频 /
+w2 面板 + `20261206_172139` 分数 / `vol_target_annual=0.20`、`window=60`；
+`.temp\au_vol_cursor_real.py` A/B，只替换 `_consume_signal_slice` 一个方法）：
+
+| 臂 | 年化 | 夏普 | 超额年化 | 最大回撤 |
+|---|---|---|---|---|
+| A 修后（按信号日切片） | **+50.62%** | **1.594** | **−3.54%** | −8.87% |
+| B 修前（游标，漏一天后整体滞后） | +47.47% | 1.510 | −5.56% | −9.00% |
+| C vol targeting 关（参照） | +56.45% | 1.537 | +0.19% | −10.11% |
+
+终值比 **A/B = 1.0108**、nav 最大绝对差 **1.329e-02**。机制当场可数：
+`build_targets` 实际调用 **123 次**，而该窗 `exec_set` 有 **124** 个调仓日——差的正是
+日志里那条 `现金支路可买候选 0 只 → 选出 0 只`（缺陷 JY）的空候选日，它之后每一天
+的 σ_p 窗口都落在前一天上。
+
+**修复**：`build_targets` 新增 `as_of`（本次调仓的信号日，引擎传 `dates[sig]`），
+`_consume_signal_slice(as_of)` 改 `close_history.loc[:as_of]`——与调用次数无关、不再有
+末尾钳制；未给 `as_of`（库外调用/旧单测）时**原样退回**游标口径，行为不变。
+`close_wide` 显式传参通道优先级不变。
+
+**未改**：`vol_target_annual` 默认仍 `None`（功能关，默认路径逐位不变）、
+`vol_target_lo/hi/window` 三个默认值、`portfolio_vol` 与 `vol_scale_for` 的实现、
+`scale_for_regime`。回归 `tests/test_vol_target_signal_alignment.py`（**11 项**：
+`as_of` 切片/无 `signal_dates` 可用/旧游标错位与钳制逐条钉死/端到端
+`as_of` 通道 ≡ 显式 `close_wide` 切片（相对误差 1e-12）/ 旧口径给出不同缩放/功能关
+恒等/空候选早退 + 一条源码结构锁 `as_of=dates[sig]`）。
+
 ---
 
 ## 2. 待修（按严重度）
