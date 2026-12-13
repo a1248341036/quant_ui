@@ -1300,6 +1300,85 @@ first_date 严格 ISO = True   last_date 严格 ISO = True
 而「名数」这个读数直接决定用户对「选股面有多宽」的理解；判据是「这个数字换一次源会不会
 变，变了调用方知不知道」。
 
+### 1.38 `core/run_log.py`：失败原因被从头部截断，异常行（唯一有用的一行）被切掉（缺陷 JB）
+
+**修前**：`RunContext.__exit__` 把 `f"{exc_val}\n{traceback.format_exc()}"` 直接
+`error_message[:2000]` 写进 `manifest.db`。这看着像「预算 2000 字符的合理保护」，实际是
+**截错端**：`traceback.format_exc()` 的顺序是「**最外层 frame → 最内层 frame → 异常行**」，
+异常类名与消息**永远在最后一行** ⇒ 头部切片把诊断价值最高的一行扔掉，留下的是「谁调了谁」
+这半截 frame 链。
+
+**实测（`.temp\au_runlog_len.py`，8 条真实失败链）**：
+
+| 失败 | traceback 长度 | 异常行落在 `[:2000]` 里 |
+|---|---|---|
+| `pd.read_parquet` 缺文件 | 1198 | 有 |
+| `pd.read_csv` 缺文件 | 1390 | 有 |
+| `groupby.apply` 缺列 | 2196 | 有（勉强） |
+| `pd.to_datetime` 脏值 | 2243 | 有（勉强） |
+| **`astype` 类型不符** | **3739** | **没有** |
+| `merge` 缺键 | 1150 | 有 |
+| **`.loc` 缺列** | **2088** | **没有** |
+| 项目链 4 层 + `read_parquet` | 1767 | 有 |
+
+⇒ 8 例里 **2 例（25%）落库的失败原因是半句 frame 链、连 `ValueError:` 都没有**，
+而且溢出的是**最普通的操作**（列类型不符、列名缺失），不是极端嵌套。另实测「只保尾部
+2000 字符」也不够：尾部策略下异常行确实在，但 `[Errno 2] No such file...` 这类**异常自带
+消息在头部**的信息会丢 ⇒ 必须**头尾都保**（头部 400 / 尾部 1400）。
+
+**修法**（`core/run_log.py`）：
+
+1. 新常量 `ERROR_MESSAGE_MAX_CHARS=2000` / `ERROR_MESSAGE_HEAD_CHARS=400` /
+   `ERROR_MESSAGE_TAIL_CHARS=1400`；
+2. 新函数 `clip_error_message(message, max_chars=2000)`：不超长**原样返回不加标记**（避免
+   给正常记录塞噪声）；超长返回 `头 400 + "\n…[省略 N 字符]…\n" + 尾部余量`；
+   `max_chars <= HEAD` 时退化成纯尾部切片；
+3. **`finish_run` 是唯一写入口**，裁剪统一在这一层做（`RunContext.__exit__` 的 `[:2000]`
+   删除，`backend/services/common.py` 里直接调 `finish_run` 的路径同样被覆盖）；
+4. **顺带修同一模块的第二个静默故障**：`_resolve_manifest` 的 `_init_error` 修前是
+   「置位即永久返回 `None`」——CNE 起晚一次或配置临时不可读，整个 uvicorn 进程此后**一条
+   运行记录都不写**，且只有一行 `warning`（多数启动方式下没配 logging，等于静默）。改为
+   **冷却 60s 后重试**（新全局 `_init_error_at` / `_init_attempts`），成功时清空标记；
+   `_init_error_at` 缺失时保守不重试（外部直接置位的老路径行为不变）。
+
+**回归** `tests\test_run_log_error_message.py`（**21 项**）：`clip_error_message` 真值表
+（短串原样 / `None` / `''` / 长串保末行 / 长度 ≤ 预算 / 省略数自洽 / 头部入口上下文保留 /
+预算小于头部时退化为纯尾部）、**用真实 pandas `astype` 失败链**断言「修前头部切片里没有
+异常行、修后一定有」、`finish_run` 三层（长串被裁 / 短串原样 / `run_id` 为 `None` 时不写）、
+`RunContext` 端到端（失败记 `status='failed'` 且末行就是那条异常、超长失败仍带
+`ValueError`、成功记 `None`、`set_rows` 覆盖语义）、`_init_error` 冷却重试三态
+（冷却内不重试 / 冷却后成功并清标记 / 无时间戳保守不重试）、两条源码结构锁
+（`__exit__` 里不许再出现 `error_message[:2000]`、`finish_run` 必须经 `clip_error_message`）。
+同组 `test_mining_runlog.py` / `test_runs_api_tail_cache.py` / `test_archive_all_runs.py` /
+`test_backtest_archive_caliber.py` / `test_finalize_run.py` **合计 56 项全绿**。
+
+**为什么存量语料证明不了它**：`CNEquity\...\meta\manifest.db` **本机根本不存在**
+（全盘 `-Depth 6` 无结果）⇒ `run_log` 的记录在本环境从不落盘；`logs\` / `data_status\`
+共 400 个日志文件里 `Traceback (most recent call last)` **0 命中**。所以这条只能靠上面的
+**隔离实测链**成案，不能靠翻历史记录。
+
+**顺带记录两条潜伏（本轮未改，不构成缺陷）**：
+
+- `core\backtest_archive.py::_clean` 的 `isinstance(np.floating)` 抢在 `nan` 判断之前
+  ——库层面成立（`np.float64('nan')` 会输出非法 JSON 字面量 `NaN`），但**真语料普查 0/39**
+  （按 `run_id+col+递归路径` 扫 `params/metrics/bench_metrics/nav/bench/drawdown/holdings/
+  trades/summary` 九列），且端到端实测 `compute_metrics` / `compute_excess_metrics` 在
+  退化输入下产出的 nan **全是原生 `float`**、走另一分支变 `null`，`_dumps` 严格 JSON
+  全通过 ⇒ 当前**无写入点产出 np 标量**，`isinstance` 抢先属潜伏，等真出现 np 标量再动。
+- `core\sqldb.py::configured()` **恒返回 True** ⇒ `backtest_archive.save_run` 返回 `None`
+  只剩「异常被吞」一义，而 8 处调用方都把它当「没归档」处理（不报错、不重试）。
+
+**纪律 435**：**失败原因字段必须保尾部——异常行是唯一有诊断价值的一行**
+——`traceback.format_exc()` 把异常行放在最后，任何「从头截 N 字符」的保护都会在最普通的
+失败上（列类型不符 3739 字符、列名缺失 2088 字符）先切掉异常本身；判据是「把裁剪结果
+`strip()` 后的最后一行打印出来，它是不是 `SomeError: ...`」。
+
+**纪律 436**：**一次性的临时失败不许永久置位缓存**
+——`_init_error` 修前是「错一次、本进程终生放弃」，代价不是「少写几条日志」，而是整个
+服务再来数据也不留任何运行记录，且失败只有一行 warning；凡是把「失败」缓存成永久状态的
+懒加载都必须带**冷却重试**与**成功清位**，判据是「这个标记有没有任何代码路径能把它清回
+初值」。
+
 ---
 
 ## 2. 待修（按严重度）

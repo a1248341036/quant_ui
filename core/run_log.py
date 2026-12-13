@@ -40,6 +40,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,46 @@ _CNE_CONFIG = _CNE_ROOT / "configs" / "cnequity.quant_dataset.toml"
 _manifest: Any = None
 _manifest_path: Path | None = None
 _init_error: str | None = None
+_init_error_at: float | None = None
+_init_attempts: int = 0
+
+# 失败原因落库的长度预算（缺陷 JB / §1.38）。`traceback.format_exc()` 的顺序是
+# 「最外层 frame → 最内层 frame → 异常行」，**真正的异常类名与消息永远在最后一行**；
+# 因此从头部截会把唯一有诊断价值的那一行切掉（实测 `astype` 失败的 traceback 3739 字符、
+# `.loc` 缺列 2088 字符，`[:2000]` 里连 `ValueError:` 都不剩）。改为「保头部上下文 +
+# 保尾部异常行」，超长时中间用标记说明省略了多少字符。
+ERROR_MESSAGE_MAX_CHARS = 2000
+ERROR_MESSAGE_HEAD_CHARS = 400
+ERROR_MESSAGE_TAIL_CHARS = 1400
+
+# 初始化失败后多久允许重试（秒）。修前 `_init_error` 一旦置位就**永久**返回 None：
+# CNE 起晚/配置临时不可读一次，整个 uvicorn 进程此后一条运行记录都不写，且只有一行
+# warning（多数启动方式下没配 logging，等于静默）。
+INIT_RETRY_SECONDS = 60.0
+
+
+def clip_error_message(message: str | None, max_chars: int = ERROR_MESSAGE_MAX_CHARS) -> str | None:
+    """把失败原因裁到 ``max_chars`` 内，**保证尾部（异常行）优先保留**。
+
+    - 不超长：原样返回，不加任何标记。
+    - 超长：``头 400 字符 + 省略标记 + 尾 (预算余下) 字符``；尾部含
+      ``ValueError: ...`` 这类真正的失败原因，头部保留「哪一层先出事」。
+    """
+    if message is None:
+        return None
+    if len(message) <= max_chars:
+        return message
+    head = message[:ERROR_MESSAGE_HEAD_CHARS]
+    tail_budget = max_chars - ERROR_MESSAGE_HEAD_CHARS
+    # 标记本身占位，先按最长形态预留，再定实际尾部长度
+    marker = f"\n…[省略 {len(message)} 字符中的中段]…\n"
+    tail_budget -= len(marker)
+    if tail_budget <= 0:  # 预算被压到比标记还小：只留尾部
+        return message[-max_chars:]
+    tail = message[-tail_budget:]
+    omitted = len(message) - len(head) - len(tail)
+    marker = f"\n…[省略 {omitted} 字符]…\n"
+    return f"{head}{marker}{tail}"
 
 
 def _resolve_manifest() -> Any:
@@ -62,11 +103,17 @@ def _resolve_manifest() -> Any:
     cnequity.__init__ 的链式 import（会拉起 polars/pyarrow）。
     Manifest 类本身只用 sqlite3 + 标准库，无第三方依赖。
     """
-    global _manifest, _manifest_path, _init_error
+    global _manifest, _manifest_path, _init_error, _init_error_at, _init_attempts
     if _manifest is not None:
         return _manifest
     if _init_error is not None:
-        return None
+        # 修前：置位即永久返回 None（一次临时失败 = 本进程终生不记运行）。
+        # 现在按 INIT_RETRY_SECONDS 冷却重试；冷却中不重试，避免每次调用都去打日志。
+        if _init_error_at is None:
+            return None  # 标记在但没记时间（外部直接置位）⇒ 保守不重试
+        if (time.monotonic() - _init_error_at) < INIT_RETRY_SECONDS:
+            return None
+    _init_attempts += 1
     try:
         import importlib.util
 
@@ -97,11 +144,18 @@ def _resolve_manifest() -> Any:
             if alt.exists():
                 _manifest_path = alt
         _manifest = Manifest(_manifest_path)
+        _init_error = None
+        _init_error_at = None
         logger.info("run_log: manifest.db @ %s", _manifest_path)
         return _manifest
     except Exception as exc:  # noqa: BLE001
         _init_error = str(exc)
-        logger.warning("run_log: manifest.db 初始化失败，运行记录将不写入: %s", exc)
+        _init_error_at = time.monotonic()
+        logger.warning(
+            "run_log: manifest.db 初始化失败（第 %d 次尝试，%s 秒后允许重试），"
+            "本次运行记录将不写入: %s",
+            _init_attempts, INIT_RETRY_SECONDS, exc,
+        )
         return None
 
 
@@ -129,12 +183,18 @@ def finish_run(
     rows_written: int = 0,
     error_message: str | None = None,
 ) -> None:
-    """结束一个 run；run_id 为 None 时直接跳过。"""
+    """结束一个 run；run_id 为 None 时直接跳过。
+
+    ``error_message`` 在这里统一裁剪（缺陷 JB / §1.38）：所有写入口
+    （``RunContext`` 与 ``services.common`` 的直接调用）都必须经过这一层，
+    裁剪规则见 :func:`clip_error_message`——**保尾部异常行**，不保头部 frame 链。
+    """
     if run_id is None:
         return
     m = _resolve_manifest()
     if m is None:
         return
+    error_message = clip_error_message(error_message)
     try:
         m.finish_run(
             run_id,
@@ -163,6 +223,12 @@ class RunContext:
         return self._run_id
 
     def set_rows(self, rows_read: int = 0, rows_written: int = 0) -> None:
+        """设置本次 run 的读取/写入行数。
+
+        **覆盖语义，不是累加**：多次调用只有最后一次生效。目前 5 个调用点
+        （`scripts/refresh_*.py`）都只在块尾调一次，所以是潜伏行为，未改；
+        若将来分阶段上报，必须同时改成 ``+=``（见 docs §1.38）。
+        """
         self._rows_read = rows_read
         self._rows_written = rows_written
 
@@ -178,7 +244,9 @@ class RunContext:
                 status="failed",
                 rows_read=self._rows_read,
                 rows_written=self._rows_written,
-                error_message=error_message[:2000] if error_message else None,
+                # 裁剪在 finish_run 内统一做（缺陷 JB / §1.38）；此处不再 `[:2000]`，
+                # 那个切片保的是 frame 链头部、丢的是最后那行异常消息。
+                error_message=error_message or None,
             )
         else:
             finish_run(
