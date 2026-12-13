@@ -373,18 +373,19 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
         low = low.reindex(columns=close.columns)
         # 缺陷 JD：先算全表，取哪一行由下面的 `sig_pos` 决定（与分数同一个截面）。
         adx_full = _compute_adx(high, low, close)
-    from ..financial import FINANCIAL_FACTORS, financial_factor_frames
+    from ..financial import FINANCIAL_FACTORS, load_financial_frames_or_warn
     need_financial = use_financial or factor in FINANCIAL_FACTORS
     if factor_weights:
         need_financial = need_financial or any(
             n in FINANCIAL_FACTORS for n in factor_weights)
-    financial_frames = None
+    # 缺陷 OG（§1.34）：名单链路与回测链路同病——修前 `except Exception: None` 让
+    # 「财务表读不动」与「本次不要财务因子」在下游同形，随后 `factors[factor]` 抛一个
+    # 光秃秃的 `KeyError: 'ep'`（页面 500）。降级照样降级，但要说得出原因（纪律 427）。
+    financial_frames: dict = {}
     if need_financial:
-        try:
-            financial_frames = financial_factor_frames(
-                close.columns.tolist(), close.index, close)
-        except Exception:
-            financial_frames = None
+        financial_frames = load_financial_frames_or_warn(
+            close.columns.tolist(), close.index, close,
+            purpose=f"最新名单链路（factor={factor}）")
     factors = build_factor_frames(close, am20, turn20,
                                   financial=financial_frames,
                                   asset_type=asset_type,
@@ -407,6 +408,11 @@ def latest_signals(panel: pd.DataFrame, codes: list[str], factor: str,
         score_block = combo
         factor = "composite"
     else:
+        if factor not in factors:
+            # 缺陷 OG（§1.34）：名单链路原本在这里抛裸 `KeyError: 'ep'`（页面 500，
+            # 文本里读不出「财务表缺」）。真因写进异常，见 `missing_factor_message`。
+            from ..financial import missing_factor_message
+            raise ValueError(missing_factor_message(factor))
         score_block = factors[factor]
     # 缺陷 JD（§70.164）：日期主语与分数主语必须是同一个截面。修前恒取 `.iloc[-1]`
     # （面板右端），pred 停在旧日期时整行 NaN ⇒ 空名单被贴上「今天」的日期标签。

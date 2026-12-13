@@ -427,7 +427,11 @@ def build_composite_factor(
     total: pd.DataFrame | None = None
     for name, w in weights.items():
         if name not in factors:
-            raise ValueError(f"未知因子: {name}")
+            # 缺陷 OG（§1.34）：财务因子缺席时这里原本抛「未知因子: ep」——`ep` 明明在
+            # `FINANCIAL_FACTORS` 里注册着，被指错方向的是人（去改因子名）。
+            # `missing_factor_message` 会把真因（财务表加载不到）写进同一句里。
+            from ..financial import missing_factor_message
+            raise ValueError(missing_factor_message(name))
         mat = factors[name]
         rank = mat.rank(axis=1, pct=True)
         if directions.get(name, False):

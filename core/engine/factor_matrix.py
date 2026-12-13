@@ -18,6 +18,25 @@ from ..industry import lookup_industry
 from ..screener import screen_factors, ScreenerConfig
 
 
+# `risk_neutral` 的「风格」一侧共 7 维（`core/risk_model.build_exposures`）：
+# liquidity/momentum/volatility/turnover 来自价格，value/quality/growth 只来自财务帧。
+RISK_STYLE_FINANCIAL_KEYS = ("pb", "roe", "rev_yoy")
+RISK_STYLE_PRICE_KEYS = ("liquidity", "momentum", "volatility", "turnover")
+
+
+def _warn_missing_risk_styles(factors: dict) -> list[str]:
+    """`risk_neutral` 缺财务风格时打一行可见告警，返回缺失的因子名（缺陷 OG）。"""
+    missing = [n for n in RISK_STYLE_FINANCIAL_KEYS if n not in factors]
+    if not missing:
+        return []
+    from ..financial import financial_unavailable_reason
+    print(f"警告: risk_neutral 要求「风格+行业」中性化，但 {','.join(missing)} 不可用"
+          f"（{financial_unavailable_reason() or '财务帧未构建'}）⇒ 本次只按 "
+          f"{'/'.join(RISK_STYLE_PRICE_KEYS)} {len(RISK_STYLE_PRICE_KEYS)} 个风格中性化，"
+          f"value/quality/growth 三项没有生效（缺陷 OG）", file=sys.stderr)
+    return missing
+
+
 def _build_factor_matrix(cfg, prep: dict) -> dict:
     """阶段 2 因子矩阵:财务帧、因子构建、pred 注入、composite 与中性化。"""
     close = prep["close"]
@@ -42,17 +61,20 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
     factor_builder = cfg.factor_builder
     use_financial = cfg.use_financial
 
-    from ..financial import FINANCIAL_FACTORS, financial_factor_frames
+    from ..financial import FINANCIAL_FACTORS, load_financial_frames_or_warn
     need_financial = use_financial or factor in FINANCIAL_FACTORS
     if factor_weights:
         need_financial = need_financial or any(
             n in FINANCIAL_FACTORS for n in factor_weights)
-    financial_frames = None
+    # 缺陷 OG（§1.34）：修前这里是 `try: ... except Exception: financial_frames = None`，
+    # 一处没有日志的吞异常——财务表缺/读不动与「本次本来不要财务因子」在下游完全同形。
+    # 现在走 `load_financial_frames_or_warn`：降级照样降级，但 stderr 必须有一行说清
+    # 「哪几个因子没进来 + 为什么」（纪律 427）。
+    financial_frames: dict = {}
     if need_financial:
-        try:
-            financial_frames = financial_factor_frames(codes_used, cal, close)
-        except Exception:
-            financial_frames = None
+        financial_frames = load_financial_frames_or_warn(
+            codes_used, cal, close,
+            purpose=f"回测因子矩阵（factor={factor}）")
 
     _asset_type = profile.asset_type
 
@@ -104,6 +126,11 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
             quality = factor_quality(combo, close, horizon=20, groups=5, min_n=10,
                                      adjfactor=adjf)
     else:
+        if factor not in factors:
+            # 缺陷 OG（§1.34）：财务因子取不到时这里原本抛裸 `KeyError: 'ep'`，
+            # 页面/日志里看不出是「财务表缺」还是「因子名写错」。把真因写进异常。
+            from ..financial import missing_factor_message
+            raise ValueError(missing_factor_message(factor))
         fmat = factors[factor].values
         quality = None
         if analyze:
@@ -209,6 +236,12 @@ def _build_factor_matrix(cfg, prep: dict) -> dict:
     _X_risk: np.ndarray | None = None
     _risk_names: list[str] = []
     if risk_neutral and industry_map:
+        # 缺陷 OG（§1.34）第二半：`risk_neutral` 的「风格」一侧有 7 个维度，其中
+        # value/quality/growth 三项**只来自财务帧**。财务表不可用时 `factors` 里没有
+        # pb/roe/rev_yoy，`build_exposures` 收 None 静默跳过 ⇒ 实际只按 4 个风格中性化，
+        # 而结果里没有任何一处能看出「少中性化了三项」。与 industry_neutral 分支的
+        # 处理对齐（那里缺行业会告警），降级必须可见。
+        _warn_missing_risk_styles(factors)
         from ..risk_model import (build_exposures, neutralize)
         _X_risk, _risk_names = build_exposures(
             close.values, am20.values, turn20.values,
