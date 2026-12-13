@@ -102,6 +102,73 @@ class _CashExecutionAdapter:
     def _fee(self, amount: float, rate: float) -> float:
         return max(amount * rate, self.min_commission) if amount > 0 else 0.0
 
+    def _lots_affordable(self, cap_value: float, px: float) -> int:
+        """在 `cap_value` 元现金/预算上限内、按 `px` 成交价能买几手（**含实扣费用**）。
+
+        缺陷（2026-12-14）：旧买入段用 `gross = px*(1+buy_cost)` 估单手成本，
+        只含佣金率，漏掉**最低佣金兜底**与**过户费**，而实扣走
+        `buy_fee()`（`max(金额×费率, 5.0) + 金额×过户费率`）。
+        10 万本金 `top_n=10` 时每单约 1 万元，`max(·,5.0)` 恒生效 ⇒ 每一笔都少估
+        2.6 元量级，现金会被打成负数（实测 `cash=1001`、单手 1000 元 ⇒ 成交后 −4.01），
+        破坏「现金≥0」不变式并污染「现金不足」拒单计数。
+
+        费用在金额上不是线性的（最低佣金有台阶），故从「不计费的乐观上界」往下
+        回退到第一个真付得起的整数手；台阶只差 1~2 手，回退循环实际很短。
+        """
+        lot = self.lot_size
+        lot_value = px * lot
+        if (not np.isfinite(cap_value) or cap_value <= 0
+                or not np.isfinite(lot_value) or lot_value <= 0):
+            return 0
+        n = int(cap_value // lot_value)
+        while n > 0:
+            amount = n * lot_value
+            if amount + self.buy_fee(amount) <= cap_value + 1e-9:
+                return n
+            n -= 1
+        return 0
+
+    def _sell_cap_shares(self, shares: float, px: float,
+                         adv_value: float | None) -> float:
+        """卖出口径的流动性上限（可与 `max_participation` 相乘的 ADV 约束）。
+
+        缺陷（2026-12-14）：`max_participation` **只约束买入段**
+        （`liq_lots = ADV×参与率/单手成本`），清仓 / 减仓 / 止损三条卖出路径
+        全额成交、零流动性约束。实测 ADV=1 万元时买入段被拒（`liq_lots=0`），
+        同一只票 100 万元卖出却照单全收 ⇒ 参与率上限只允许 1,000 元时超额成交
+        1,000 倍，且不产生任何拒单。大额减仓/清仓在模型里等于没有冲击成本。
+
+        返回本次最多可成交的股数（整手向下）；无法成交回 0.0 由调用方记拒单。
+        """
+        if shares <= 0:
+            return 0.0
+        if (self.max_participation <= 0
+                or adv_value is None or not np.isfinite(adv_value) or adv_value <= 0
+                or not np.isfinite(px) or px <= 0):
+            return shares
+        cap_value = adv_value * self.max_participation
+        cap_shares = int(cap_value / (px * self.lot_size)) * self.lot_size
+        return float(min(shares, max(cap_shares, 0)))
+
+    def _buy_plan(self, budget: float, cash: float, px: float,
+                  adv_value: float | None) -> int:
+        """预算 / 现金 / 参与率三重限制后的可买手数（唯一实现）。
+
+        `_lots_affordable` 负责「含最低佣金与过户费的实付能力」，
+        本函数再加上 ADV×参与率上限；三处买入路径（股票腿、ETF 腿、
+        顺延补位）都走这里，避免各自复制一套算式再各自漂移。
+        """
+        lots = min(self._lots_affordable(budget, px),
+                   self._lots_affordable(cash, px))
+        if self.max_participation > 0:
+            liq_lots = 0
+            if adv_value is not None and np.isfinite(adv_value) and adv_value > 0:
+                per_lot = px * self.lot_size * (1.0 + self.buy_cost)
+                if per_lot > 0:
+                    liq_lots = int(adv_value * self.max_participation / per_lot)
+            lots = min(lots, liq_lots)
+        return max(lots, 0)
+
     def _duty_at(self, exec_idx: int) -> float:
         """该执行日的印花税率（标量 / 逐日数组 / None ⇒ 0）。"""
         sd = self.stamp_duty
@@ -184,17 +251,36 @@ class _CashExecutionAdapter:
             if self.limit_down is not None and self.limit_down[exec_idx, k]:
                 continue
             px = float(self.open_mat[exec_idx, k]) * (1.0 - self.slippage - self.spread)
-            amount = shares * px
+            adv = (float(self.am20_mat[signal_idx, k])
+                   if np.isfinite(self.am20_mat[signal_idx, k]) else None)
+            # 止损是策略里最集中的大额卖出通道；旧版只扣滑点与价差、**不套冲击**
+            # （清仓段有），实测同一笔 100 万元卖出，止损路径少记 2.0% 冲击成本
+            # ⇒ 「止损」在回测里系统性偏乐观。
+            px *= (1.0 - self._impact(shares * px, adv))
+            # 参与率上限与买入段、清仓段同口径（旧版卖出三路径完全没有流动性约束）。
+            sell_shares = self._sell_cap_shares(shares, px, adv)
+            if sell_shares <= 0:
+                result.rejections.append({
+                    "date": self.dates[exec_idx].date().isoformat(),
+                    "signal_date": self.dates[signal_idx].date().isoformat(),
+                    "code": self.codes[k], "side": "sell",
+                    "status": "rejected", "reason": "流动性不足(参与率)",
+                })
+                continue
+            amount = sell_shares * px
             fee = self.sell_fee(amount, exec_idx)
             result.cash += amount - fee
-            result.positions.pop(k)
+            if sell_shares < shares:
+                result.positions[k] = shares - sell_shares
+            else:
+                result.positions.pop(k)
             result.sell_amount += amount
             result.sold_codes.append(self.codes[k])
             result.trades_detail.append({
                 "date": self.dates[exec_idx],
                 "signal_date": self.dates[signal_idx],
                 "code": self.codes[k], "side": "sell",
-                "shares": float(shares), "price": px, "fee": fee,
+                "shares": float(sell_shares), "price": px, "fee": fee,
                 "amount": amount, "status": "filled", "reason": "chandelier",
             })
         return result
@@ -258,19 +344,31 @@ class StockExecutionAdapter(_CashExecutionAdapter):
                 })
                 continue
             px = float(self.open_mat[exec_idx, k]) * (1.0 - self.slippage - self.spread)
-            impact = self._impact(shares * px,
-                                  float(self.am20_mat[signal_idx, k])
-                                  if np.isfinite(self.am20_mat[signal_idx, k]) else None)
+            adv = (float(self.am20_mat[signal_idx, k])
+                   if np.isfinite(self.am20_mat[signal_idx, k]) else None)
+            impact = self._impact(shares * px, adv)
             px *= (1.0 - impact)
-            amount = shares * px
+            # 参与率上限（旧版清仓段全额成交、零流动性约束，与买入段不对称）。
+            sell_shares = self._sell_cap_shares(shares, px, adv)
+            if sell_shares <= 0:
+                result.rejections.append({
+                    "date": exec_date, "signal_date": signal_date,
+                    "code": self.codes[k], "side": "sell",
+                    "status": "rejected", "reason": "流动性不足(参与率)",
+                })
+                continue
+            amount = sell_shares * px
             fee = self.sell_fee(amount, exec_idx)
             result.cash += amount - fee
             result.sell_amount += amount
-            result.positions.pop(k)
+            if sell_shares < shares:
+                result.positions[k] = shares - sell_shares
+            else:
+                result.positions.pop(k)
             result.sold_codes.append(self.codes[k])
             result.trades_detail.append({
                 "date": self.dates[exec_idx], "signal_date": self.dates[signal_idx],
-                "code": self.codes[k], "side": "sell", "shares": float(shares),
+                "code": self.codes[k], "side": "sell", "shares": float(sell_shares),
                 "price": px, "fee": fee, "amount": amount, "status": "filled",
             })
 
@@ -313,10 +411,20 @@ class StockExecutionAdapter(_CashExecutionAdapter):
                     continue  # 差额不足一手：整手向下取整后不动
                 shares_sell = lots * self.lot_size
                 px = px_raw * (1.0 - self.slippage - self.spread)
-                impact = self._impact(shares_sell * px,
-                                      float(self.am20_mat[signal_idx, k])
-                                      if np.isfinite(self.am20_mat[signal_idx, k]) else None)
+                adv = (float(self.am20_mat[signal_idx, k])
+                       if np.isfinite(self.am20_mat[signal_idx, k]) else None)
+                impact = self._impact(shares_sell * px, adv)
                 px *= (1.0 - impact)
+                # 参与率上限（旧版减仓段同样零约束）：超限只减到上限，差额留在
+                # 持仓里等下一个调仓日 —— 不做「今天卖不完就当没卖」的静默放弃。
+                shares_sell = self._sell_cap_shares(shares_sell, px, adv)
+                if shares_sell <= 0:
+                    result.rejections.append({
+                        "date": exec_date, "signal_date": signal_date,
+                        "code": self.codes[k], "side": "sell",
+                        "status": "rejected", "reason": "流动性不足(参与率)",
+                    })
+                    continue
                 amount = shares_sell * px
                 fee = self.sell_fee(amount, exec_idx)
                 result.cash += amount - fee
@@ -397,18 +505,18 @@ class StockExecutionAdapter(_CashExecutionAdapter):
                 if budget <= 0:
                     continue  # 已在目标之上/恰在目标：买 0，不做负买入
             px = float(self.open_mat[exec_idx, k]) * (1.0 + self.slippage + self.spread)
-            # 冲击按目标预算额近似（整手股数未定前的名义金额）
-            impact = self._impact(budget,
-                                  float(self.am20_mat[signal_idx, k])
-                                  if np.isfinite(self.am20_mat[signal_idx, k]) else None)
-            px *= (1.0 + impact)
-            gross = px * (1.0 + self.buy_cost)
-            want_lots = int(budget // gross // self.lot_size)
-            cash_lots = int(result.cash // gross // self.lot_size)
-            lots = min(want_lots, cash_lots)
-            if self.max_participation > 0:
-                liq_lots = int((am20v * self.max_participation) / gross) // self.lot_size
-                lots = min(lots, liq_lots)
+            px0 = px
+            adv = (float(am20v) if np.isfinite(am20v) else None)
+            # 冲击率按**实际成交额**计（缺陷 2026-12-14）：旧版按名义 budget 加价，
+            # 而参与率随后又把成交额砍到 ADV×上限 ⇒ 被限流的大单仍按目标预算收
+            # 冲击（实测高估 2.3 倍），系统性抑制大额建仓。
+            # 两步收敛：先按名义预算估手数，再用该手数的成交额重算冲击率重估手数；
+            # 冲击只让 px 变高 ⇒ 手数只会更少，不会突破预算。
+            px = px0 * (1.0 + self._impact(budget, adv))
+            lots = self._buy_plan(budget, result.cash, px, adv)
+            if lots > 0 and self.impact_coef > 0:
+                px = px0 * (1.0 + self._impact(lots * self.lot_size * px0, adv))
+                lots = self._buy_plan(budget, result.cash, px, adv)
             if lots <= 0:
                 if reject_fallback:
                     # 顺延补位：静默跳过，改试候选队列的下一只（不记拒单，
