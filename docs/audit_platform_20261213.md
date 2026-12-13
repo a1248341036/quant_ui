@@ -392,6 +392,71 @@ o2o 收益矩阵 (82 × 5,274) **max|diff| = 0.000e+00**、脚本退出码 0。
 `1.2154544029267573` ⇒ **纯提速，零口径漂移**。剩余壁钟里 `prepare` 52.8%
 （`_pivot_columns` 24.3ms 是它内部最大单块）、`_simulate` 约 32%、`_finalize_result` 约 12%。
 
+### 1.22 `perf(engine)`: `weight_history` 稀疏化（提交 `71ca9522`）
+
+前四条都落在 `prepare` 侧。这一条是**profile 反过来指着收尾段**的结果：`prepare` 那几笔做完
+以后重跑 cProfile，`_finalize_result` 一次就吃掉 tottime **42ms**，比 `_simulate` 本体
+（13ms）还大；顺着排下去，`builtins.abs` 竟有 **408,360 次调用 / 23ms**——这个数量等于
+`nav_len × K = 82 × 4,970 = 407,540`，指纹非常明确：
+
+```python
+weight_history = [{codes_used[k]: float(v) for k, v in enumerate(h) if abs(v) > 1e-9}
+                  for h in wh_list]
+```
+
+逐日 `enumerate` 整个 (T × K) 持仓矩阵，而每天真正非零的只有持仓那 10 只：
+**输入规模 O(T·K) = 40.7 万格，实际信息量 O(T·持仓数) = 810 个键**。改法是先用
+`np.nonzero(h)[0]` 把候选位置压到 O(持仓)，再按 `|w| > 1e-9` 筛，最后
+`dict(zip(keys, vals))` 一次建出。
+
+等价性靠两件事守住，都写进代码注释：
+- `np.nonzero` 返回**升序**下标，与 `enumerate` 的 k 递增同序 ⇒ 字典插入顺序不变
+  （`weight_history` 的消费方有直接按序取首个的，顺序不是装饰）；
+- 阈值 `1e-9`、`float(v)`、键类型 `codes_used[k]` 一个字没动；`keep.all()` 时跳过筛选分支，
+  省掉一次 4,970 长的布尔索引。
+
+A/B（同进程、新旧交替、每臂 3 次）：
+`wall 0.3005/0.3028 → 0.2137/0.2103`（best **−0.093s，−31%**）；
+`weight_history` 逐日 `sha256` 全等（**n_entries 810 / n_days 82 全等**，指纹用
+`json.dumps(list(row.items()))` 生成 ⇒ **插入顺序也验过**）；`nav_last`
+`1.2154544029267573`、`nav_sum` `82.69701378223871`、`metrics diff {}`、`n_trades 82` 全等。
+单测 8 个文件 66 项全绿（`test_attribution_ep.py` 与 `test_engine_cash_history.py` 都直接读
+`weight_history`）。
+
+**这条的教训**：§1.15 记的「cProfile 在 numpy 热路径上虚高」是**局部**结论——挡住的是
+「按 cProfile 排 numpy 调用」，不是「不看 cProfile」。恰恰相反，`builtins.abs` 这种
+**调用次数本身就是读数**的内建函数（40.7 万次 = T×K，不可能是巧合）是 cProfile 最不会
+骗人的地方：它在告诉你「有一个 Python 级循环跑遍了整个矩阵」。判据是
+「`ncalls` 能不能被数据形状整除」。
+
+### 1.23 累积读数（配对交替，`3fb06309` → `71ca9522`，六个提交）
+
+同进程、同面板、同 kwargs、新旧交替、每臂 3 次取 best：
+
+| 项 | 基线 `3fb06309` | 现在 `71ca9522` | 变化 |
+|---|---|---|---|
+| `run_backtest` wall（本轮窗口） | 453.8 / 456.4ms | **272.7 / 270.7ms** | **1.67×，−40%** |
+| `run_backtest` wall（§1.21 那个窗口） | 353 / 359ms | 230 / 233ms（前五笔） | 1.54× |
+| `prepare(total)` | 189ms | 120ms | −36% |
+| `_finalize_result` | 76ms cum | ~**10ms** | −87% |
+| `build_limit_flags` | 16.2ms | 10.0ms | −38% |
+| 入口筛选 | 49ms | 29ms | −41% |
+| `_long_to_wide_keys` | 30ms | 21ms | −30% |
+
+六个提交**全部** nav 末值 `1.2154544029267573`、`metrics diff = {}`、`weight_history` 指纹
+全等 ⇒ **纯提速，零口径漂移**（跨基线臂与 HEAD 臂直接对比也逐位相同）。
+
+**机器负载会漂**：同一个 HEAD 在 1 小时内 best 从 0.207 漂到 0.271（+31%），
+所以 `1.67×` 与 `1.54×` 不是矛盾，各自只在**自己的配对窗口内**成立。
+只报绝对值不报配对窗口的加速比在本机上是没有意义的。
+
+剩下的壁钟已经没有单块 >35ms 的了：`_pivot_columns` 26ms、`_long_to_wide_keys` 的
+`pd.factorize` 22ms（这是 §1.20 换来的，比 `unique+get_indexer` 的 23.9ms 只快一点，
+但那次同时省了行号表）、`build_targets` 81 次共 52ms（内含 `argsort` 22ms，
+每天对 4,970 个分数排一次全序——要动它得改选股语义，不做）、`execute_targets` 13ms。
+**再往下走只有结构性一条路**（`prepare` 结果跨 arm 缓存），那是「改架构」不是「改实现」，
+归 §4。
+
 ---
 
 ## 2. 待修（按严重度）
@@ -478,7 +543,11 @@ o2o 收益矩阵 (82 × 5,274) **max|diff| = 0.000e+00**、脚本退出码 0。
    **§1.17–§1.20 再往下走三步**（selection 位次 / limit 纯 numpy / 入口筛选 / keys 建表），
    `run_backtest` 从 **353~359ms 降到 230~233ms（1.54×）**、`prepare` **189 → 120ms**，
    四次 A/B 全部 `nav max|diff| = 0.0`；此刻 `prepare` 仍占壁钟 **52.8%**，其中
-   `_pivot_columns` 24.3ms 是最大单块，`_simulate` 逐日循环约占 32%。
+   `_pivot_columns` 24.3ms 是最大单块。
+   **§1.22 把「`_simulate` 占 32%」这条定性订正了一次**：profile 复测 `_simulate` 逐日循环
+   cum 只有 **85ms**、`build_targets` 81 天合计 **37ms**（≈6.4ms 净自耗），真正可砍的大头在
+   收尾段的 `_finalize_result`（`weight_history` 的 O(T×K) Python 循环，一笔 −93ms）。
+   此后壁钟已无单块 >35ms，六个提交累计 **1.67×（−40%）**，明细见 §1.23。
    **§1.14 的 profile 把「大头在哪」彻底钉住**：3.03s 里 **1.61s（54%）** 是
    `factors.py::build_factor_frames` 在被丢弃的技术因子帧上做宽表 rolling，`simulate` 的逐日循环
    与阶段 1 准备都不在前两位 ⇒ 此前「大头在 simulate」的定性作废（该结论只在技术因子单因子
