@@ -848,6 +848,54 @@ w2 面板 + `20261206_172139` 分数 / `vol_target_annual=0.20`、`window=60`；
 标签印「未测到」，不会把冻结行情当趋势。⇒ 记 latent，等真有冻结行情数据源（停牌合成池、
 合成指数）时再兜。
 
+### 1.32 `core/buyable.py` 剔除披露：四个理由可重叠，加总读「剔了多少只」多算 45%
+
+**现象**：`signal_universe_mask` 返回的 `caliber["dropped"]` 是四个理由（`st` / `board` /
+`halted` / `price`）**各命中多少个名字**，四者可重叠——同一只票既可能 ST、又在双创、又超价格
+上限，于是在这里被数三次。生产消费面是实时信号页 `/signals/alpha` 与观察池掩码页
+（`backend/routers/backtest.py:2635`），`dropped` 随 `caliber` 原样下发。
+
+**源码实证**（真实面板 `load_engine_frame()` 末日截面，`.temp\au_buyable_disc2.py`）：
+
+| 口径 | `n_raw` | `sum(dropped)` | 真剔除 `n_dropped` | 重叠 | 多算 |
+|---|---|---|---|---|---|
+| `main`，无价格上限 | 5108 | 2069 | **2039** | 30 | +1.5% |
+| `main` + `price_ceiling=10`（**低价池生产口径** `GATE_PRICE_CEILING=10`） | 5108 | **5124** | **3530** | 1594 | **+45%** |
+| `main_chinext` + `price_ceiling=10` | 5108 | 3759 | 3224 | 535 | +16.6% |
+
+低价池那行最刺眼：`sum(dropped) = 5124` **大于总名数 5108**，而 `n_kept = 1578` 就在同一份
+披露体里（`n_raw − n_kept = 3530`）——同一段读数自相矛盾（纪律 417 的教科书形态）。
+逐理由：`price` 命中 **3055** 只，但**净新增剔除只有 1491 只**（其余 1564 只已先被 `board`
+剔掉：低价股集中在双创/北交所），`st` 命中 124 只里 30 只同时在双创。
+
+**处置**：`dropped` 语义与取值**一字不动**（要「各类占比」仍读它），另加三键：
+`dropped_exclusive`（按 `SIGNAL_DROP_KEYS` 固定顺序 `st → halted → board → price` **首次归属**，
+四者之和恒等于 `n_dropped`）、`n_dropped = n_raw − n_kept`、`drop_overlap =
+sum(dropped) − n_dropped`。四个理由的收口收进一个内嵌 `_drop()`（`dropped` 收命中数、
+`dropped_exclusive` 收 `hit & keep`），`keep &= ~hit` 全文件只剩一处。修后同语料：
+低价池口径 `n_dropped=3530`、`dropped_exclusive={st:124, halted:0, board:1915, price:1491}`、
+`drop_overlap=1594`（=45% 那个数，现在是个**读数**而不是读者脑补）。
+
+**顺带补一条静默**：`price_ceiling` 开启时 `close` 缺格按「不超上限」放行（行为正确，缺价不等于
+超价），但此前**不披露**——与 `is_st` 缺格（已披露）不对称。现在补 `not_delivered` 一行
+`price_ceiling（close 缺格 N 行按不超上限处理）`；`is_trade` / `close` 缺列的两条既有披露不动。
+
+**未改**：四个理由的判定本身（`is_st > 0.5`、`is_trade < 0.5`、板块解析、`close > ceiling`）、
+`SIGNAL_DROP_KEYS` 的键与顺序、`boards="all"` 时 `board` 恒 0 的既有行为、前端不读 `dropped`
+（`CaliberCard.vue` 只渲染 `not_delivered` 与开关取值）⇒ 页面读数不变、API 只多三个键。
+
+回归 `tests/test_buyable_caliber_counts.py`（**9 项**：无重叠时两表相等 / 重叠时不膨胀 /
+归属顺序 `board` 先于 `price`、`st` 先于 `board` / `exclude_st` 关时不变式仍成立 /
+`close` 缺格披露且名字不被价格剔 / 缺 `close` 列披露 / 三板块口径 × 价格上限的参数化不变式 /
+两条源码结构锁 `keep &= ` 与 `dropped[` 各只出现一次），相关组
+（`test_buyable_caliber_counts` + `test_signals_alpha_masks` + `test_ops_watchlist_masks`）
+**25 项全绿**。
+
+**纪律 423**：**可重叠的计数表旁边必须有非重叠表与重叠量**——「各理由命中数」与「一共少了多少」
+是两个问题，只发布前者时读者一定会去加总，加出来的数可以大于母数（本题 +45%）。
+**纪律 424**：同一函数里「命中」与「新增命中」分开记——只在剔除链的**首次归属**处计一次，
+其余理由记命中数，两者同时下发并各自带分母。
+
 ---
 
 ## 2. 待修（按严重度）

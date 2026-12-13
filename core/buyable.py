@@ -63,13 +63,35 @@ def signal_universe_mask(
     (masked_snap, caliber)
         `masked_snap` 保持原排序；`caliber` 是「这次读数被改了什么」的披露体
         （纪律 79）：每个开关的取值、剔除个数、以及做不到的项。
+
+        **两张剔除表，口径不同，都不可省**（缺陷 NX，§70.300）：
+
+        · `dropped`：每个理由**各命中多少个名字**。四个理由**可重叠**——同一只票既可能是
+          ST、又在双创、又超价格上限，于是在这里被数三次。真实面板单日实测：低价池口径
+          （`boards=main` + `price_ceiling=10`）`n_raw=5108`、`sum(dropped)=5124`（**大于
+          总名数**）而真被剔掉的是 **3530**（`price` 与 `board` 重叠 1560、`st` 与 `board`
+          重叠 30）⇒ **把它加起来读「剔了多少只」会多算 45%**。
+        · `dropped_exclusive`：按 `SIGNAL_DROP_KEYS` 的**固定顺序**首次归属，四者之和恒等于
+          `n_dropped = n_raw − n_kept`；`drop_overlap = sum(dropped) − n_dropped` 就是重叠量。
+
+        要「各类占比」读 `dropped`，要「一共少了多少 / 净影响」读 `dropped_exclusive`
+        与 `n_dropped`（纪律 417：同名量的两套口径必须同时下发，且各自带分母）。
     """
     from core import boards as boards_mod
 
     idx = snap.index
     keep = np.ones(len(idx), dtype=bool)
     dropped = {k: 0 for k in SIGNAL_DROP_KEYS}
+    dropped_exclusive = {k: 0 for k in SIGNAL_DROP_KEYS}
     not_delivered: list[str] = []
+
+    def _drop(reason: str, hit) -> None:
+        """记一次剔除：`dropped` 收命中数（可重叠），`dropped_exclusive` 收首次归属数。"""
+        nonlocal keep
+        hit = np.asarray(hit, dtype=bool)
+        dropped[reason] = int(hit.sum())
+        dropped_exclusive[reason] = int((hit & keep).sum())
+        keep &= ~hit
 
     if exclude_st:
         st = _panel_col(snap_panel, "is_st", idx)
@@ -77,9 +99,7 @@ def signal_universe_mask(
             not_delivered.append("exclude_st（面板无 is_st 列）")
         else:
             # 缺格按非 ST 处理并计数披露：NaN 不等于 ST，静默当真会把名字全删掉
-            hit = (st.fillna(0.0) > 0.5).to_numpy()
-            dropped["st"] = int(hit.sum())
-            keep &= ~hit
+            _drop("st", (st.fillna(0.0) > 0.5).to_numpy())
         st_nan = None if st is None else int(st.isna().sum())
         if st_nan:
             not_delivered.append(f"exclude_st（is_st 缺格 {st_nan} 行按非 ST 处理）")
@@ -88,14 +108,11 @@ def signal_universe_mask(
     if trade is None:
         not_delivered.append("halted（面板无 is_trade 列）")
     else:
-        hit = (trade.fillna(1.0) < 0.5).to_numpy()
-        dropped["halted"] = int(hit.sum())
-        keep &= ~hit
+        _drop("halted", (trade.fillna(1.0) < 0.5).to_numpy())
 
     allowed = boards_mod.resolve_boards(boards)
     off_board = np.array([not boards_mod.in_boards(c, allowed) for c in idx], dtype=bool)
-    dropped["board"] = int(off_board.sum())
-    keep &= ~off_board
+    _drop("board", off_board)
 
     ceiling = float(price_ceiling or 0.0)
     if ceiling > 0.0:
@@ -103,19 +120,27 @@ def signal_universe_mask(
         if px is None:
             not_delivered.append("price_ceiling（面板无 close 列）")
         else:
-            hit = (px > ceiling).fillna(False).to_numpy()
-            dropped["price"] = int(hit.sum())
-            keep &= ~hit
+            _drop("price", (px > ceiling).to_numpy())
+            px_nan = int(px.isna().sum())
+            if px_nan:      # 缺价按「不超上限」放行：不静默，报出来（纪律 53/54）
+                not_delivered.append(
+                    f"price_ceiling（close 缺格 {px_nan} 行按不超上限处理）")
 
+    n_raw = int(len(idx))
+    n_kept = int(keep.sum())
+    n_dropped = n_raw - n_kept
     caliber = {
         "universe": "signal",
         "exclude_st": bool(exclude_st),
         "boards": list(allowed),
         "board": str(boards),
         "price_ceiling": ceiling,
-        "n_raw": int(len(idx)),
-        "n_kept": int(keep.sum()),
+        "n_raw": n_raw,
+        "n_kept": n_kept,
+        "n_dropped": n_dropped,
         "dropped": {k: int(v) for k, v in dropped.items()},
+        "dropped_exclusive": {k: int(v) for k, v in dropped_exclusive.items()},
+        "drop_overlap": int(sum(dropped.values()) - n_dropped),
         "not_delivered": not_delivered,
     }
     return snap[keep], caliber
