@@ -65,14 +65,64 @@ class SelectionPolicy:
         s = np.asarray(scores, dtype=float)
         return -s if self.ascending else s
 
-    def gate(self, candidates, scores) -> np.ndarray:
-        """绝对阈值门控：保留质量分 >= min_score 的候选（不过线宁缺毋滥）。"""
+    def gate_mask(self, candidates, scores) -> np.ndarray:
+        """门控的**位置掩码**版本（缺陷 S3）：与 ``gate`` 同一判据，返回 bool 数组。
+
+        分出来是为了让调用方能同时拿到「过滤后的候选」和「过滤后的分数」——修前
+        ``build_targets`` 用值掩码 ``sc[np.isin(cand, gated)]`` 反推，候选里出现重复
+        code_idx 时长度对不上（``IndexError`` 或静默错配）。
+
+        两条硬口径（缺陷 S1）：①非有限质量分**永不过线**（NaN 没有「够不够好」的语义，
+        任何阈值下都必须剔除，否则降序排序会把 NaN 甩到首位并拿满权重）；②``min_score``
+        为 None 只表示「没有绝对阈值」，不等于「不过滤」。
+        """
         cand = np.asarray(candidates)
-        if self.min_score is None or len(cand) == 0:
-            return cand
+        if len(cand) == 0:
+            return np.zeros(0, dtype=bool)
         q = self.quality(scores)[:len(cand)]
-        keep = np.isfinite(q) & (q >= float(self.min_score))
+        keep = np.isfinite(q)
+        if self.min_score is not None:
+            keep &= q >= float(self.min_score)
+        return keep
+
+    def gate(self, candidates, scores) -> np.ndarray:
+        """绝对阈值门控：保留有限且质量分 >= min_score 的候选（不过线宁缺毋滥）。
+
+        无候选或全部保留时**原样返回入参**（``np.asarray`` 对 ndarray 不复制 ⇒
+        调用方可用 ``gated is cand`` 判快路径，省掉一次对齐）。
+        """
+        cand = np.asarray(candidates)
+        if len(cand) == 0:
+            return cand
+        keep = self.gate_mask(cand, scores)
+        if keep.all():
+            return cand
         return cand[keep]
+
+    @staticmethod
+    def order_by_quality(candidates, scores, ascending: bool) -> np.ndarray:
+        """全序位次（缺陷 S2）：同分按 **code_idx 升序**决胜负。
+
+        旧的 `np.argsort(scores, mergesort)` + 降序时 `order[::-1]` 组合有两个坑：
+        ①``mergesort`` 是稳定排序，保的是**输入行序**，整体反转后同分等价于「取行序最后
+        N 只」⇒ 选择集随面板行序漂移（同一天三种行序三个结果），且行序通常按交易所/代码段
+        排列，等于系统性偏向北交所与科创板；②NaN 被 stable sort 排到末尾、反转后到首位
+        ⇒ 降序时 NaN 拿 100% 权重。
+
+        ``np.lexsort`` 的次键改成候选自身的 code_idx：同分时小索引优先，与输入行序无关；
+        NaN 在键里恒排末尾，降序（取 ``-q``）后依然在末尾 ⇒ 天然剔除。
+        """
+        cand = np.asarray(candidates)
+        key = np.asarray(scores, dtype=float)[:len(cand)]
+        if not ascending:
+            key = -key
+        if len(cand) != len(key):
+            return np.argsort(key, kind="stable")
+        try:
+            tie = cand.astype(np.intp, copy=False)
+        except (TypeError, ValueError):      # 非数值候选（自定义标签）退化为行序次键
+            tie = np.arange(len(cand))
+        return np.lexsort((tie, key))
 
     def scale_for_regime(self, market_adx) -> float:
         """弱势环境下的权重缩放系数（1.0 = 不减仓）。"""
@@ -135,18 +185,17 @@ class PortfolioBuilder:
     ) -> list[int]:
         """按信号排序并应用行业约束，返回原始列索引。
 
-        ``order``：可选的**已算好全序位次**（`np.argsort(scores, mergesort)`，
-        非升序时已取反）。调用方（``build_targets``）本来就要这份全序来建补位
-        队列，传进来可省掉一次 4,970 元素的 mergesort argsort（实测 146µs/日）。
-        传入的位次必须作用在 ``scores`` 上——不是 ``candidates`` 上。
+        ``order``：可选的**已算好全序位次**（`SelectionPolicy.order_by_quality` 的产物：
+        `np.lexsort((code_idx, ±scores))`，同分按 code_idx 升序决胜负、NaN 恒排末尾）。
+        调用方（``build_targets``）本来就要这份全序来建补位队列，传进来可省掉一次
+        4,970 元素的 argsort（实测 146µs/日）。传入的位次必须作用在 ``scores`` 上
+        ——不是 ``candidates`` 上。
         """
         cand_arr = np.asarray(candidates)
         if len(cand_arr) == 0:
             return []
         if order is None:
-            order = np.argsort(scores, kind="mergesort")
-            if not ascending:
-                order = order[::-1]
+            order = SelectionPolicy.order_by_quality(cand_arr, scores, ascending)
         # `[int(cand_arr[o]) for o in order]` 在同规模下是 424µs（4,970 次
         # Python 级下标 + int()），`tolist()` 走 C 循环只要 47µs（9 倍），
         # 且产出同为 Python int 列表 ⇒ 与逐元素写法等价（int() 与 astype 都是截断）。
@@ -281,18 +330,19 @@ class PortfolioBuilder:
         """
         cand = np.asarray(candidates)
         sc = np.asarray(scores, dtype=float)
-        gated = policy.gate(cand, sc)
+        # 位置掩码一次算完（缺陷 S1/S3）：修前「无 min_score 时 gate 原样返回、有阈值时
+        # 返回值掩码」两条路都要靠 `isin` 反推分数，重复 code_idx 会错配；NaN 也只在
+        # 有阈值时才被剔。两条口径一并收进 gate_mask。
+        keep_mask = policy.gate_mask(cand, sc)
+        all_keep = bool(keep_mask.all())
+        gated = cand if all_keep else cand[keep_mask]
         if len(gated) == 0:
             self.last_ordered = []
             return [], {}
-        # `policy.gate` 在无 min_score 时原样返回入参（`gated is cand`），此时
-        # 分数已与候选逐位对齐，省掉一次 4,970 元素的 isin（24µs/日）。
-        g_scores = sc if gated is cand else sc[np.isin(cand, gated)]
+        g_scores = sc if all_keep else sc[keep_mask]
         # 全序位次**只算一次**：rank_select 内部本来要算同一份 argsort，而本函数
         # 还要用它建补位队列（`ordered_all`/`last_ordered`）。修前算两遍。
-        order = np.argsort(g_scores, kind="mergesort")
-        if not policy.ascending:
-            order = order[::-1]
+        order = policy.order_by_quality(gated, g_scores, policy.ascending)
         chosen = self.rank_select(
             gated, g_scores, policy.ascending,
             policy.top_n, policy.count_mode, policy.pct,

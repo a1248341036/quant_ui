@@ -656,10 +656,13 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                             cand = np.array([], dtype=int)
                             scores = np.array([])
                     if len(cand) > 0:
-                        gated = selection_policy.gate(cand, scores)
-                        if len(gated) > 0:
-                            scores = scores[np.isin(cand, gated)]
-                            cand = gated
+                        # 位置掩码版门控（缺陷 S1/S3，§1.26）：修前用 `gate` 的值掩码再
+                        # `isin` 反推分数，候选含重复 code_idx 时会静默错配；且无
+                        # `min_score` 时 NaN 不过滤 ⇒ 降序排序把 NaN 甩到首位。
+                        keep_mask = selection_policy.gate_mask(cand, scores)
+                        if not keep_mask.all():
+                            cand = cand[keep_mask]
+                            scores = scores[keep_mask]
                     if len(cand) > 0:
                         long_n = PortfolioBuilder.selection_count(
                             len(cand), top_n, selection_mode, selection_pct,
