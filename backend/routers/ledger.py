@@ -100,10 +100,10 @@ def equity():
     return {
         # 缺价（停牌/退市/面板切片不含该票）时 compute_equity 的 market_value 是
         # NaN ⇒ 修前 response 直接 500；数值一律走 json_safe，summary 走 _to_float。
-        "items": json_safe(
-            eq[["date", "cash", "market_value", "equity", "net_deposit",
-                "pnl", "pnl_pct", "n_unpriced"]]
-            .to_dict(orient="records")),
+        # 逐行 `to_dict` 必须紧贴 `json_safe(`（出口清洗结构锁只看上一行，
+        # 列清单跨行时不要把 `.to_dict` 甩到第 3 行之外）。
+        "items": json_safe(eq[["date", "cash", "market_value", "equity", "net_deposit",
+                               "pnl", "pnl_pct", "n_unpriced"]].to_dict(orient="records")),
         "summary": {
             "latest_equity": services._to_float(eq["equity"].iloc[-1]),
             "cash": services._to_float(eq["cash"].iloc[-1]),
