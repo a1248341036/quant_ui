@@ -20,6 +20,41 @@ PIVOT_COLUMNS = ("close", "open", "turnover", "am20", "turn20",
                  "high", "low", "volume")
 
 
+def _ffill_last_valid(mat: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """按列（时间轴）把无效点替换为最近一次有效值；此前无有效值处保持 NaN。
+
+    与 `frame.mask(~valid).ffill()` 逐位等价（含「首段全无效 ⇒ NaN」），但纯 numpy
+    一次 `maximum.accumulate` 求最近有效行号 + 一次 `take_along_axis` 取值，
+    不建 pandas 中间对象。O(T·K) 内存、无 Python 循环。
+    """
+    T, _ = mat.shape
+    idx = np.where(valid, np.arange(T)[:, None], 0)
+    np.maximum.accumulate(idx, axis=0, out=idx)
+    filled = np.take_along_axis(mat, idx, axis=0)
+    filled[~np.maximum.accumulate(valid, axis=0)] = np.nan
+    return filled
+
+
+def _open_to_open_returns(open_mat: np.ndarray, valid_open: np.ndarray) -> np.ndarray:
+    """基准「开盘对开盘」收益矩阵：`open[.where(>0).ffill()].pct_change()` 的等价实现。
+
+    第 0 行恒 0（无前值）；停牌/缺失（open 为 NaN 或 ≤0）按上一有效价结转，跨停牌
+    区间一次性结转（与 `pct_change` 语义一致）；任一端无有效价时记 0，不产生 inf
+    （防御除零/极小价）。浮点除法只有一次，与 pandas 路径逐位相同。
+    """
+    T, K = open_mat.shape
+    filled = _ffill_last_valid(open_mat, valid_open)
+    out = np.zeros((T, K), dtype=float)
+    if T < 2:
+        return out
+    prev = filled[:-1]
+    cur = filled[1:]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where((prev > 0) & (cur > 0), cur / prev - 1.0, 0.0)
+    out[1:] = np.nan_to_num(ratio, nan=0.0, posinf=0.0, neginf=0.0)
+    return out
+
+
 def _pivot_columns(
     sub: pd.DataFrame,
     cols: tuple[str, ...] | list[str],
@@ -385,10 +420,13 @@ def _prepare_backtest(cfg) -> dict:
     if T < 5:
         raise ValueError("数据区间太短")
 
-    open_ff = open_.where(open_ > 0).ffill()
-    o2o = open_ff.pct_change().values  # t>=1
-    # 停牌/缺失日 open 为 0 时 pct_change 会产生 inf，与 NaN 一起归零，避免污染等权基准
-    o2o = np.nan_to_num(o2o, nan=0.0, posinf=0.0, neginf=0.0)
+    # 基准开盘对开盘收益（§1.15）：等价改写为纯 numpy。原实现
+    # `open_.where(open_ > 0).ffill().pct_change()` 在真实面板（125 日 × 4,983 列）
+    # 上实测 **0.413s**，占整个 `run_backtest` 的 29%——pandas 的宽表 where/ffill/
+    # pct_change 每一步都要建一整张同形 DataFrame 再做块对齐，而这里要的只是
+    # 「每列按时间 ffill 后相邻相除」。数值逐位相同（同一个除法、同一处 nan_to_num），
+    # 停牌/缺失日 open=0 时 inf 一并归零，避免污染等权基准。
+    o2o = _open_to_open_returns(open_mat, valid_open)
     if corp_ratio_mat is not None:
         # 基准同口径（总回报）：总回报收益率 = (1+ret)·r − 1，**不是** ret·r（缺陷 EM）。
         # r 是比值（adjfactor[t]/adjfactor[t−1]），o2o 是收益率，量纲不同不能直接相乘：
