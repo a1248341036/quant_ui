@@ -195,3 +195,40 @@ def test_one_word_is_subset_of_limit():
     assert not (one_up & ~up).any()
     assert not (one_down & ~down).any()
     assert not one_up[1, 0]
+
+
+def test_st_mask_does_not_shrink_chinext_star_band():
+    """缺陷（2026-12-14）：ST 的 5% 只属于主板，不许套到创业板/科创板/北交所。
+
+    交易所自有涨跌停价的隐含比例是独立真值（2025+ 实测中位）：主板 ST 0.0501、
+    创业板/科创板 ST **0.2000**（n=15031，0.199~0.202 占 96.9%）。
+    旧实现 `st_np &= base_ratios < 1.0` 把 5% 套到所有非基金板块 ⇒ 双创 ST 在开盘
+    涨 4.5%~19.5% 时被误判涨停（买不进）、跌同样幅度被误判跌停（卖不出）。
+    """
+    dates = pd.date_range("2024-01-02", periods=3)
+    # 第 2 行：300001(创业板) +20%、688001(科创板) +12%、830001(北交所) +25%
+    close = pd.DataFrame({"300001": [10.0, 10.0, 12.0],
+                          "688001": [10.0, 10.0, 11.2],
+                          "830001": [10.0, 10.0, 12.5]}, index=dates)
+    open_ = close.copy()
+    st = pd.DataFrame({c: [False, False, True] for c in close.columns}, index=dates)
+    up, _, _, _ = build_limit_flags(close, open_, st_mask=st)
+    assert up[2, 0] == True    # 创业板 ST +20% 才是涨停（旧版 +5% 就封）
+    assert up[2, 1] == False   # 科创板 ST +12% 不是涨停
+    assert up[2, 2] == False   # 北交所 ST 30% 带，+25% 不是涨停
+
+
+def test_st_mask_main_board_still_five_percent():
+    """主板 ST 仍然是 5%（修复不许把这条带一起放开）。"""
+    dates = pd.date_range("2024-01-02", periods=3)
+    close = pd.DataFrame({"600000": [10.0, 10.0, 10.5],
+                          "000001": [10.0, 10.0, 10.5]}, index=dates)
+    open_ = close.copy()
+    st = pd.DataFrame({c: [False, False, True] for c in close.columns}, index=dates)
+    up, down, _, _ = build_limit_flags(close, open_, st_mask=st)
+    assert up[2, 0] == True and up[2, 1] == True
+
+    close_dn = pd.DataFrame({"600000": [10.0, 10.0, 9.5],
+                             "000001": [10.0, 10.0, 9.5]}, index=dates)
+    _, down2, _, _ = build_limit_flags(close_dn, close_dn, st_mask=st)
+    assert down2[2, 0] == True and down2[2, 1] == True

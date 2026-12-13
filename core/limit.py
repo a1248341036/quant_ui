@@ -15,6 +15,8 @@ from __future__ import annotations
 板块限制：沪深主板 10%，创业板/科创板 20%，北交所 30%。
 ST 股 5%：当调用方传入逐日 ST 标记（st_mask）时按 5% 判定，
 缺标记（无 ST 数据源 / 历史早于 ST 覆盖）退化为按板块比例近似。
+**5% 只适用于主板**（缺陷 2026-12-14）：创业板/科创板 ST 仍是 20%、北交所 ST 仍
+与普通票同带，交易所自有涨跌停价的隐含比例可直证（见 `_ST_APPLIES_TO_BASE`）。
 """
 
 from functools import lru_cache
@@ -38,6 +40,14 @@ def limit_ratio(code: str) -> float:
 
 
 _ST_RATIO = 0.05
+
+# ST 的 5% 只对「基础比例 0.10」的板块（沪深主板）成立。
+# 交易所自有 `up_limit/pre_close−1` 是这套规则的独立真值来源，2025+ 实测中位：
+# 主板ST **0.0501**、主板非ST **0.1000**、创业板/科创板ST **0.2000**（n=15031，
+# 0.199~0.202 占 96.9%）、创业板/科创板非ST 0.2000 ⇒ 把 5% 套到所有非基金板块
+# 会让双创 ST 在开盘涨 4.5%~19.5% 时被误判涨停（买不进）、跌同样幅度误判跌停
+# （卖不出）。7 年口径实测多打出 1058 个假标记（51724 → 50666）。
+_ST_APPLIES_TO_BASE = 0.10
 
 
 def build_limit_flags(
@@ -88,8 +98,10 @@ def build_limit_flags(
         if keep_r.any() and keep_c.any():
             src = st_mask.to_numpy(dtype=bool)[np.ix_(keep_r, keep_c)]
             st_np[np.ix_(st_idx[keep_r], st_cols[keep_c])] = src
-        # ST 5% 只对真实有涨跌停的板块生效；ETF/基金（limit_ratio=1.0）不受影响
-        st_np &= base_ratios < 1.0
+        # ST 5% 只对**主板**（基础比例 0.10）生效。旧写法是 `base_ratios < 1.0`，
+        # 把 5% 套到了创业板/科创板（0.20）与北交所（0.30）⇒ 双创 ST 在开盘涨
+        # 4.5%~19.5% 时被误判涨停（买不进）、跌同样幅度误判跌停（卖不出）。
+        st_np &= np.isclose(base_ratios, _ST_APPLIES_TO_BASE)
         if not st_np.any():
             st_np = None
 
