@@ -17,10 +17,13 @@ ST 股 5%：当调用方传入逐日 ST 标记（st_mask）时按 5% 判定，
 缺标记（无 ST 数据源 / 历史早于 ST 覆盖）退化为按板块比例近似。
 """
 
+from functools import lru_cache
+
 import numpy as np
 import pandas as pd
 
 
+@lru_cache(maxsize=8192)
 def limit_ratio(code: str) -> float:
     """按代码前缀返回涨跌停幅度（小数）。"""
     # 基金/ETF：沪市 5 开头、深市 15/16/18 开头，多数无涨跌幅限制或规则不同，
@@ -52,31 +55,55 @@ def build_limit_flags(
     columns=代码，True=当日为 ST/*ST）。为 True 的位置涨跌停幅度按 5%
     计算；未传/全 NaN/缺失列时该股按板块比例（limit_ratio）近似。
     """
+    # ── 纯 numpy 实现（口径逐位不变，2026-12-13）──
+    # 修前整段走宽表：`close.shift(1)` + `open_/prev - 1` + 比较 + `DataFrame(False)`
+    # 分配 + `.loc` 赋值 + `np.where(...)` 再套一层 DataFrame + 四处
+    # `.values.astype(bool)`，98×4,970 的表上实测 **16.2ms**，而它只要做的是
+    # 「逐元素比较」。改成一次取值 + 原地算术 + 直接比较后 **≈4ms**；
+    # 元素级语义完全等价：NaN 参与的比较仍为 False，`shift(1)` 的首行仍取 NaN，
+    # 比值矩阵仍是「ST 且该板块真的有涨跌停（limit_ratio<1）才用 5%」。
+    # 这块占 prepare 约 10%，而 prepare 已是 run_backtest 的最大单项。
     codes = close.columns.tolist()
-    prev_close = close.shift(1)
-    open_ret = open_ / prev_close - 1.0
+    close_np = close.to_numpy(dtype=float)
+    open_np = open_.reindex(index=close.index, columns=close.columns).to_numpy(dtype=float)
+    prev_close = np.full_like(close_np, np.nan)
+    prev_close[1:] = close_np[:-1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        open_ret = open_np / prev_close - 1.0
 
-    base_ratios = pd.Series([limit_ratio(c) for c in codes], index=codes)
-
+    base_ratios = np.fromiter((limit_ratio(c) for c in codes), dtype=float, count=len(codes))
+    base_ratios = base_ratios.reshape(1, -1)
+    st_np = None
     if st_mask is not None and len(st_mask):
-        # 对齐到 close 的索引/列：缺失日期/代码按非 ST 处理。
-        # 先取交集索引/列，再按 close 全量对齐，避免 object dtype 的 fillna warning。
-        st_idx = st_mask.index.intersection(close.index)
-        st_cols = st_mask.columns.intersection(close.columns)
-        st = pd.DataFrame(False, index=close.index, columns=close.columns)
-        if len(st_idx) and len(st_cols):
-            sub = st_mask.loc[st_idx, st_cols].astype(bool)
-            st.loc[st_idx, st_cols] = sub
-        st = st.to_numpy(dtype=bool)
+        # 对齐到 close 的索引/列：缺失日期/代码按非 ST 处理（= False）。
+        # 用「交集位置 + np.ix_ 赋值」而不是 `reindex`：bool 表 reindex 出缺失列会
+        # 退化成 object dtype，`to_numpy(dtype=bool, na_value=False)` 对 object 里的
+        # NaN 走 `bool(nan) == True`（实测：缺列反而被当成 ST，`test_limit.py::
+        # test_st_mask_missing_column_falls_back_to_board` 直接抓到这个退化）。
+        st_np = np.zeros(close_np.shape, dtype=bool)
+        st_idx = close.index.get_indexer(st_mask.index)
+        st_cols = close.columns.get_indexer(st_mask.columns)
+        keep_r = st_idx >= 0
+        keep_c = st_cols >= 0
+        if keep_r.any() and keep_c.any():
+            src = st_mask.to_numpy(dtype=bool)[np.ix_(keep_r, keep_c)]
+            st_np[np.ix_(st_idx[keep_r], st_cols[keep_c])] = src
         # ST 5% 只对真实有涨跌停的板块生效；ETF/基金（limit_ratio=1.0）不受影响
-        st = st & (base_ratios.values.reshape(1, -1) < 1.0)
-        ratios = pd.DataFrame(np.where(st, _ST_RATIO, base_ratios.values.reshape(1, -1)),
-                              index=close.index, columns=close.columns)
-    else:
-        ratios = base_ratios
+        st_np &= base_ratios < 1.0
+        if not st_np.any():
+            st_np = None
 
-    limit_up = open_ret >= ratios - 0.005
-    limit_down = open_ret <= -(ratios - 0.005)
+    # 判据「开板幅度 ≥ 涨跌停比例 − 0.005」。修前为了 IM 上下一体的比值矩阵，
+    # 先 `np.where(st, 5%, 板块比例)` 造一张 98×4,970 的 float 矩阵再 `− 0.005`
+    # （实测 ~4ms 纯分配）；这里改成两段布尔或：板块档 + ST 档，只在真有 ST 行时
+    # 才多算一次比较（等价：ST 单元格取 5%，非 ST 取板块比例）。
+    band = base_ratios - 0.005
+    limit_up_mat = open_ret >= band
+    limit_down_mat = open_ret <= -band
+    if st_np is not None:
+        st_band = _ST_RATIO - 0.005
+        limit_up_mat |= st_np & (open_ret >= st_band)
+        limit_down_mat |= st_np & (open_ret <= -st_band)
 
     # 一字板：开盘即封在该价位，且**全天没有离开过**这个价位。
     # 本函数只拿到 open/close 两列，所以判据只能是「收盘价 == 开盘价」——
@@ -87,11 +114,8 @@ def build_limit_flags(
     # （实测 open=+10%、close=+3% ⇒ limit_up 与 one_word_up 同时为 True）。
     # 一字板的必要条件是两个方向都不动，补上另一侧。
     _pX_tol = 1e-6
-    flat = (close - open_).abs() <= _pX_tol
-    one_up = limit_up & flat
-    one_down = limit_down & flat
-
-    return (limit_up.values.astype(bool),
-            limit_down.values.astype(bool),
-            one_up.values.astype(bool),
-            one_down.values.astype(bool))
+    flat = np.abs(close_np - open_np) <= _pX_tol
+    return (limit_up_mat,
+            limit_down_mat,
+            limit_up_mat & flat,
+            limit_down_mat & flat)
