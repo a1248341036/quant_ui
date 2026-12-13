@@ -199,8 +199,11 @@ class TestFailureLeavesTrace:
         assert src.count('"processed": "error"') == 1
         body = src[src.index("def _failed("):src.index("def _run_one_event(")]
         assert '"processed": "error"' in body
-        # 失败分支都改成调 `_failed` 了（六个 → 至少 8 处调用点）
-        assert src.count("return _failed(") == 10
+        # 失败分支都改成调 `_failed` 了（六个 → 至少 8 处调用点）。
+        # 缺陷 JV（§1.48）新增第 11 处：alpha 账户没拿到外部分数矩阵时必须在
+        # `run_backtest` 之前就报失败，不许回落到 `factor=<因子库 id>` 硬跑。
+        # 锁改成下界——这条锁守的是「失败必须有痕迹」，不是「调用点恰好有几个」。
+        assert src.count("return _failed(") >= 11
 
     def test_success_events_stay_info_only_for_ok_paths(self):
         """成功路径仍是 `info`：本缺陷只加失败痕迹，不改成功事件的级别。"""

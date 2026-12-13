@@ -454,33 +454,32 @@ def paper_run(req: RunRequest):
             end_dt = pd.Timestamp(req.exec_date) if req.exec_date else pd.Timestamp.today()
             start = (end_dt - pd.Timedelta(days=800)).date().isoformat()
 
+            # 缺陷 JV：`codes_map`/`panel` 此前在 for 循环**里面** ⇒ N 个 alpha 账户
+            # 就把同一份 800 天全市场面板拉 N 遍（每次都是同一批代码、同一个日期）。
+            # 面板与候选域与账户无关，提出来只拉一次。
+            codes_map = _stock_codes_by_universe()
+            all_codes = sorted(set().union(*codes_map.values()))
+            panel = _stock_panel(all_codes, req.exec_date)
+            # 缺陷 JV：外部分数走 `alpha_scores` 显式参数（引擎侧 = `external_scores`
+            # + `factor="pred"`），不再 melt 进 panel 造 `_alpha_<aid>` 列、也不再往
+            # 账户 dict 里塞 `_override_factor`（`paper_core._accounts` 根本不存在，
+            # 那一行修前必然 AttributeError → 500；且它写进 JSON/PG 后会经
+            # `GET /api/paper/accounts` 泄漏出去、永不清理）。
+            alpha_scores: dict[int, pd.DataFrame] = {}
             for acc in alpha_accs:
                 aid = acc["id"]
                 fid = acc.get("factor", "")
-                lib = acc.get("alpha_library", "candidate")
-                codes_map = _stock_codes_by_universe()
-                all_codes = sorted(set().union(*codes_map.values()))
-                panel = _stock_panel(all_codes, req.exec_date)
+                lib = acc.get("alpha_library") or "candidate"
                 try:
-                    factor_df = _eval_alpha_factor(fid, lib, panel, start, end_dt.date().isoformat())
+                    alpha_scores[aid] = _eval_alpha_factor(
+                        fid, lib, panel, start, end_dt.date().isoformat())
                 except Exception as exc:
                     out_accounts.append({"id": aid, "error": f"因子求值失败: {exc}"})
-                    continue
-                # 把因子矩阵 melt 成扁平行并 merge 到 panel
-                factor_col_name = f"_alpha_{aid}"
-                flat = factor_df.reset_index().melt(id_vars="date", var_name="code",
-                                                     value_name=factor_col_name).dropna()
-                flat["date"] = flat["date"].astype(str)
-                panel["date"] = panel["date"].astype(str)
-                panel = panel.merge(flat[["date", "code", factor_col_name]],
-                                    on=["date", "code"], how="left")
-
-                # 覆盖 factor 字段让 paper_core 用我们的列排名
-                paper_core._accounts[aid]["_override_factor"] = factor_col_name
-
+            if alpha_scores:
                 res = paper_core.run_paper_trade(
-                    panel, codes_map, account_ids=[aid],
+                    panel, codes_map, account_ids=list(alpha_scores),
                     exec_date=req.exec_date, dry_run=req.dry_run,
+                    alpha_scores=alpha_scores,
                 )
                 run_date = res.get("run_date")
                 out_accounts += res.get("accounts", [])

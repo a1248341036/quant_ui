@@ -32,12 +32,19 @@ def run_paper_trade(
     account_ids: list[int] | None = None,
     exec_date: str | None = None,
     dry_run: bool = False,
+    alpha_scores: dict[int, pd.DataFrame] | None = None,
 ) -> dict:
     """对启用账户执行一次日级模拟盘。
 
     panel: 全市场日线面板；codes_by_universe: {universe: codes}。
     exec_date: 目标交易日（默认面板最新交易日）。
     dry_run: 只输出将要执行的订单，不落库。
+    alpha_scores: {账户 id: date×code 因子矩阵}，AlphaAgent 因子账户的**外部分数**。
+        缺陷 JV：修前路由层把 DSL 求值结果 melt 进 panel 造一列 `_alpha_<aid>`，再把
+        列名塞进 `_accounts[aid]["_override_factor"]` —— 而 `_accounts` 这个模块属性
+        **根本不存在**（写入当场 AttributeError），`_override_factor` 全仓也没有任何读点，
+        且 `run_paper_trade` 每次都重新 `list_accounts()`（路由侧改字典对它不可见）。
+        外部分数走显式参数（引擎侧就是 `external_scores` 那条既成通道），无隐式键、无落盘。
     """
     dates = pd.DatetimeIndex(sorted(panel["date"].unique()))
     if len(dates) == 0:
@@ -60,12 +67,14 @@ def run_paper_trade(
 
     out: list[dict] = []
     for acc in accounts:
+        _scores = (alpha_scores or {}).get(int(acc["id"]))
         # 缺陷 OU：一个账户抛异常曾经会中断**整批**——`_run_one` 只兜住引擎调用那一段，
         # 落库段（`_replay_event_positions`/`_align_shares_with_engine`/`_add_snapshot`）
         # 抛出的异常会一路穿过 `run_paper_trade`：同批后面的账户一个都不跑，HTTP 层也只
         # `except ValueError` ⇒ 500。账户之间必须隔离，且失败要落事件（见 `_failed`）。
         try:
-            out.append(_run_one(acc, panel, codes_by_universe, exec_ts, dry_run))
+            out.append(_run_one(acc, panel, codes_by_universe, exec_ts, dry_run,
+                                alpha_scores=_scores))
         except Exception as exc:
             msg = f"回放中断: {type(exc).__name__}: {exc}"
             print(f"[paper] 账户 {acc.get('id')} {msg}", flush=True)
@@ -389,6 +398,7 @@ def _run_one_factor(
     exec_ts: pd.Timestamp,
     dry_run: bool,
     base: dict,
+    alpha_scores: pd.DataFrame | None = None,
 ) -> dict:
     """因子账户：重放 core.engine.run_backtest(cash_mode=True) 的完整结果。
 
@@ -452,6 +462,20 @@ def _run_one_factor(
         start_ts = exec_ts.date()
         start_date = start_ts.isoformat()
 
+    # 缺陷 JV：AlphaAgent 因子账户的分数是**外部矩阵**（路由层按 DSL 在 CNE 面板上
+    # 求值得到 date×code），引擎侧的既成通道是 `external_scores` + `factor="pred"`
+    # —— `core/engine/factors.py::_inject_pred_factor` 把它 reindex 到 close 索引后
+    # 写进 `factors["pred"]`，覆盖率画像（`pred_cov`）与尾部缺口告警都是现成的。
+    # 修前路由层走的是另一条路（melt 进 panel 造 `_alpha_<aid>` 列 + 把列名塞进
+    # 账户 dict 的 `_override_factor`），那条路三个环节全死：`_accounts` 属性不存在、
+    # `_override_factor` 无读点、`run_paper_trade` 内部重新 `list_accounts()`。
+    if (acc.get("strategy_type") or "factor") == "alpha" and alpha_scores is None:
+        return _failed(
+            aid, exec_ts, base,
+            f"AlphaAgent 因子账户缺少外部分数矩阵（factor={acc['factor']}）："
+            "调用方必须经 run_paper_trade(alpha_scores={账户 id: date×code 矩阵}) 传入")
+    external_scores = alpha_scores
+    factor_name = "pred" if external_scores is not None else acc["factor"]
     try:
         from ..engine import run_backtest
         from ..assets import ETF_PROFILE, STOCK_PROFILE
@@ -459,7 +483,9 @@ def _run_one_factor(
         res = run_backtest(
             panel=panel,
             codes=codes,
-            factor=acc["factor"],
+            factor=factor_name,
+            # 缺陷 JV：外部分数（仅 alpha 账户非空）。引擎把它 inject 成 `factors["pred"]`。
+            external_scores=external_scores,
             ascending=bool(acc["ascending"]),
             start=start_date,
             end=exec_ts.date().isoformat(),
@@ -653,6 +679,7 @@ def _run_one(
     codes_by_universe: dict[str, list[str]],
     exec_ts: pd.Timestamp,
     dry_run: bool,
+    alpha_scores: pd.DataFrame | None = None,
 ) -> dict:
     aid = acc["id"]
     is_event = str(acc.get("strategy_type") or "factor") == "event"
@@ -698,7 +725,7 @@ def _run_one(
         return _run_one_event(acc, panel, codes_by_universe, exec_ts,
                               dry_run, base)
     return _run_one_factor(acc, panel, codes_by_universe, exec_ts,
-                           dry_run, base)
+                           dry_run, base, alpha_scores=alpha_scores)
 
 
 def _last_close(panel: pd.DataFrame, exec_ts: pd.Timestamp, code: str) -> float:

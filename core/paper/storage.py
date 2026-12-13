@@ -385,6 +385,10 @@ def _ensure_columns() -> None:
                 ("module", "TEXT"),
                 ("event_strategy", "VARCHAR(64)"),
                 ("start_date", "DATE"),
+                # 缺陷 JV：AlphaAgent 因子账户的因子取自哪个库（candidate/production）。
+                # 老表没有这一列 ⇒ 建户时 INSERT 会脏在「列不存在」，而 `SELECT *` 读回
+                # 也永远缺这个键，运行侧只能盲取 candidate。
+                ("alpha_library", "VARCHAR(16)"),
             ):
                 if col not in have:
                     cur.execute(f"ALTER TABLE paper_accounts ADD COLUMN {col} {ddl}")

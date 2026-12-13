@@ -14,6 +14,13 @@ from ..store import TECH_UNIVERSE, normalize_universe
 from .. import sqldb as pg
 
 
+# 缺陷 JV：AlphaAgent 因子账户能用的因子库，与 `alphaagent_service.get_factor_detail`
+# 的 `library` 参数同域。建户校验与运行侧读取共用这两个常量（纪律：可枚举的取值只有
+# 一处真源），否则「建户时写 candidate、运行时可被改成别的」这类漂移无人发现。
+ALPHA_LIBRARIES: tuple[str, ...] = ("candidate", "production")
+ALPHA_DEFAULT_LIBRARY = "candidate"
+
+
 def create_account(
     name: str,
     strategy_name: str,
@@ -28,16 +35,31 @@ def create_account(
     module: str | None = None,
     event_strategy: str | None = None,
     start_date: str | None = None,
+    alpha_library: str | None = None,
 ) -> dict:
     if not name.strip():
         raise ValueError("账户名称不能为空")
     universe = normalize_universe(universe)
     if freq not in ("daily", "weekly", "monthly", "semiannual"):
         raise ValueError("freq 仅支持 daily/weekly/monthly/semiannual")
-    if strategy_type not in ("factor", "event"):
-        raise ValueError("strategy_type 仅支持 factor/event")
+    # 缺陷 JV：`alpha` 必须在白名单里。API 的 `POST /api/paper/accounts` 早在
+    # `a350e8c3` 就支持「AlphaAgent 因子驱动账户」，白名单是 `9c3fe758` 后加的
+    # ⇒ 后加的校验打死了既有功能：前端 `Paper.vue` 的 alpha 分支选完因子必然报
+    # 「strategy_type 仅支持 factor/event」。
+    if strategy_type not in ("factor", "event", "alpha"):
+        raise ValueError("strategy_type 仅支持 factor/event/alpha")
     if strategy_type == "event" and (not module or not event_strategy):
         raise ValueError("事件策略账户需要 module 与 event_strategy")
+    # alpha 账户的 `factor` 列存的是因子库 id（不是引擎内置因子名），运行时由路由层
+    # 用 DSL 求值成 date×code 矩阵当外部分数喂给引擎；`alpha_library` 记它取自哪个库
+    # ——两个库是分开的，同名 id 可以同时存在，不记就永远只能读 candidate。
+    if strategy_type == "alpha":
+        if not factor:
+            raise ValueError("AlphaAgent 因子账户需要 factor（因子库 id）")
+        alpha_library = str(alpha_library or ALPHA_DEFAULT_LIBRARY)
+        if alpha_library not in ALPHA_LIBRARIES:
+            raise ValueError(
+                f"alpha_library 仅支持 {'/'.join(ALPHA_LIBRARIES)}")
     if start_date:
         pd.Timestamp(start_date)  # 校验格式
     _ensure_columns()
@@ -58,12 +80,13 @@ def create_account(
                 "INSERT INTO paper_accounts"
                 "(name, status, strategy_type, strategy_name, factor, ascending,"
                 " module, event_strategy, start_date, universe, capital, top_n,"
-                " freq, risk_config)"
-                " VALUES (%s,'active',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                " freq, risk_config, alpha_library)"
+                " VALUES (%s,'active',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+                " RETURNING id",
                 (name.strip(), strategy_type, strategy_name, factor,
                  bool(ascending), module, event_strategy, start_date, universe,
                  float(capital), int(top_n), freq,
-                 json.dumps(risk, ensure_ascii=False)),
+                 json.dumps(risk, ensure_ascii=False), alpha_library),
             )
             return get_account(aid)
         except Exception as exc:
@@ -84,6 +107,9 @@ def create_account(
         "ascending": bool(ascending), "universe": universe,
         "module": module, "event_strategy": event_strategy,
         "start_date": start_date,
+        # 缺陷 JV：因子库必须随账户落盘——运行侧 `paper_run` 读它去查因子表达式，
+        # 不落盘就永远回落到 candidate，production 库的因子永远取不到。
+        "alpha_library": alpha_library,
         "capital": float(capital), "top_n": int(top_n), "freq": freq,
         "risk_config": risk,
         "created_at": datetime.now().isoformat(),

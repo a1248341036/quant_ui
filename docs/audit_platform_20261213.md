@@ -2048,6 +2048,127 @@ bundle（构建必须走独立 worktree），本轮只记录，等下次因别�
 numpy 标量、`NaT`、数字形态的字符串都"成功"，于是三类完全不同的东西走进同一条分支；
 分派顺序还必须 `bool` 在 `int` 之前（`True` 是 `int` 的子类，顺序写错就把布尔洗成 1）。
 
+### 1.48 AlphaAgent 因子驱动的模拟盘账户：建户 500、`_accounts` 幽灵属性、因子库从未落盘（缺陷 JV）
+
+三条链路逐层取证：`core/paper/account.py` 建户校验 + 落盘、`backend/routers/paper.py`
+的 alpha 分支、`core/paper/rebalance.py` 的因子回放出口，配合修前/修后探针
+（`.temp\au_r20_alpha.py` / `.temp\au_r20_alpha_after.py`）与新回归
+`tests\test_paper_alpha_account.py`（**13 项**）。
+
+**病 1（活缺陷，堵死整条功能）：后加的白名单打死了先有的分支。**
+`POST /api/paper/accounts` 的 alpha 分支是 `a350e8c3`（2026-08-25）加的，它给
+`create_account` 穿了一个 `alpha_library=` 关键字；而 `create_account` 的形参表
+（修前 13 个）里**从来没有这个参数**。白名单 `if strategy_type not in ("factor","event")`
+是 `9c3fe758`（2026-08-31）**后加**的 ⇒ 前端 `Paper.vue:18-20/:283-286` 选完
+AlphaAgent 因子点「建户」，必然依次撞两枪：
+①`ValueError: strategy_type 仅支持 factor/event`；②即便放行，
+`TypeError: create_account() got an unexpected keyword argument 'alpha_library'`。
+而 `account_create` 只 `except ValueError` / `except OSError`
+⇒ **FastAPI 500**，前端拿到的是「服务器错误」，看不出是校验问题。实测栈到
+`backend/routers/paper.py:331`。
+**校验的通过集合与被校验对象的实际取值域没有做过差集**——这是纪律家族里最贵的一种：
+新写的守卫把**既有**合法输入判成非法，且因为报错发生在最外层，现场读起来像「功能没做」。
+
+**病 2（活缺陷，写入即崩）：`paper_core._accounts` 与 `_override_factor` 都是幽灵。**
+alpha 账户的运行参数（DSL 求值出来的 date×code 因子矩阵）修前走的是**隐式旁路**：
+路由层把矩阵 `melt` 成 800 天全市场面板上的一列 `_alpha_<aid>`，再把列名塞进
+`paper_core._accounts[aid]["_override_factor"]`。三重死因叠加：
+
+- `_accounts` 这个模块属性**全仓只有这一处引用、没有任何定义** ⇒ 写入当场
+  `AttributeError` ⇒ 500（与病 1 的表现完全同形，容易误诊成同一个 bug）；
+- `_override_factor` **全仓没有任何读点** —— `_run_one_factor` 硬编码
+  `factor=acc["factor"]`，而 `acc["factor"]` 存的是**因子库 id**（`fid_x`），
+  引擎拿它当内置因子名去查，`factor_matrix.py:140-150` 直接
+  `ValueError(missing_factor_message)`。即便 `_accounts` 存在，这一枪也躲不过；
+- `run_paper_trade` 每次都重新 `list_accounts()`（`rebalance.py:43`）
+  ⇒ 路由侧改的那个字典对它**完全不可见**，跨模块改内存态这条路本来就不通。
+
+顺带一条性能账：`melt` 那条路把 `codes_map`/`all_codes`/`panel` 放在 for 里
+**每个账户重拉一遍**同一份面板（N 个 alpha 账户 = N 次全市场面板加载），
+只为了给每个账户各造一列。
+
+**病 3（活缺陷，静默取错数）：`alpha_library` 从未落盘。**
+候选库与正式库是**两个分开的库**，同名因子 id 可以同时存在。`alpha_library` 既不在
+`create_account` 的 INSERT 列里、也不在 JSON 回退的 acc dict 里 ⇒ 用户选 production 库
+建户，运行侧 `acc.get("alpha_library") or "candidate"` **永远读回 candidate**
+⇒ **静默取到同名的另一个因子**，净值与回测不可对账，且现场没有任何一处报警。
+这正是纪律「`return None` 式降级必须在调用处留可见告警」的反面：`.get(k, 默认)`
+把「没存」和「存的就是默认值」折叠成同一个读数。
+
+**修法**：不新建通道，把外部分数接到引擎**既成**的 `external_scores` 通道上。
+`core/engine/config.py:278` 早就有这个形参（`:304` 声明、`:417` 透传），
+`prepare.py:279/684` → `factors.py:363-395 _inject_pred_factor` 会把它
+`reindex(index=close.index, columns=close.columns)` 注入成 `factors["pred"]`
+（`factor_matrix.py:140-150` 缺列即报错）——**列名对齐天然成立**：引擎宽表列来自
+`prepare.py:58 _long_to_wide_keys` 的 `flat["code"]` 原值，而 `_eval_alpha_factor`
+走 `core/score_matrix.py:62 scores_to_engine_matrix` 输出 6 位纯代码、`bt_codes` 同源
+`.split(".")[0].zfill(6)`，两端口径一致（已核，不需要额外的列名归一）。
+
+四处改动：
+
+1. `core/paper/account.py`：新增 `ALPHA_LIBRARIES = ("candidate","production")` +
+   `ALPHA_DEFAULT_LIBRARY`（建户校验与运行侧读**共用这两个常量**，可枚举取值只有一处
+   真源）；`create_account` 形参表末尾加 `alpha_library: str | None = None`；
+   白名单补 `"alpha"`；alpha 段校验 `factor` 必填 + `alpha_library` 归一并查白名单；
+   PG INSERT 补 `freq, risk_config, alpha_library` 三列（14 占位符 + `RETURNING id`）、
+   JSON 回退 acc dict 同步补 `"alpha_library"`。
+2. `core/paper/storage.py`：`_ensure_columns` 加 `("alpha_library", "VARCHAR(16)")`
+   ——`_acc_row` 不白名单键、`list_accounts` 是 `SELECT *`，少了这一列存量库读回来就是 `None`。
+3. `core/paper/rebalance.py`：`run_paper_trade(..., alpha_scores: dict[int, pd.DataFrame] | None)`
+   → 循环内 `_scores = (alpha_scores or {}).get(int(acc["id"]))` → `_run_one` → 
+   `_run_one_factor(..., alpha_scores=...)`；在 `try` **之前**判定
+   `strategy_type == "alpha" and alpha_scores is None` → `_failed(..., "缺少外部分数矩阵…")`
+   （**必须在调引擎之前**报，否则就是拿因子库 id 当引擎因子名硬跑 = 静默取错）；
+   然后 `external_scores = alpha_scores`、`factor_name = "pred" if external_scores is not None
+   else acc["factor"]`，`run_backtest(factor=factor_name, external_scores=external_scores, ...)`
+   其余 kwarg 一律未动。
+4. `backend/routers/paper.py`：`codes_map`/`all_codes`/`panel` 提到 for 外只拉一次；
+   删掉 melt + `_accounts[` 整段；for 内 `lib = acc.get("alpha_library") or "candidate"`
+   + `alpha_scores[aid] = _eval_alpha_factor(fid, lib, panel, start, end)`（`except` 记
+   `{"id": aid, "error": "因子求值失败: …"}`，**不 `continue`**——循环体只剩这一句）；
+   for 后一次性 `run_paper_trade(..., account_ids=list(alpha_scores), alpha_scores=alpha_scores)`。
+
+**修后形状**（`.temp\au_r20_alpha_after.py` 实测）：A 段
+`create_account(strategy_type="alpha", alpha_library="production")` 建户成功
+`alpha_library='production'`；B 段端点返回
+`strategy_type='alpha' / alpha_library='production' / factor='fid_y'`（不再 500）；
+C1 段 `run_backtest` 收到 `factor='pred'` 且 `external_scores is scores`（**同一对象**，
+未复制未重采样）；C2 段缺矩阵时 `run_backtest` **一次都没被调用**、
+message = `AlphaAgent 因子账户缺少外部分数矩阵（factor=fid_z）：调用方必须经
+run_paper_trade(alpha_scores={账户 id: date×code 矩阵}) 传入`。
+
+**回归**：`tests\test_paper_alpha_account.py`（**13 项**）——alpha 建户放行 +
+库别经 `_json_save` 落盘 + 省缺归一 candidate、`_ensure_columns` 列声明锁、
+三条校验仍在（非法 `strategy_type` / 缺 `factor` / 非法 `alpha_library`）、
+`_run_one_factor` 双向（有矩阵 ⇒ `factor='pred'` + 同对象透传；无矩阵 ⇒ 引擎零调用 +
+message 含「外部分数矩阵」）、普通因子账户 `factor`/`external_scores` 一字不变、
+`run_paper_trade` 按 id 分派矩阵（两个 alpha 各拿自己的、第三个 factor 账户拿 `None`
+——串号会在这里炸）、两条源码结构锁（`backend/routers/paper.py` 去注释后不许出现
+`_accounts[` / `_override_factor` / `.melt(`，且必须出现 `alpha_scores=`）。
+相关组 `test_paper* + test_strategy_pool_router_payload` **189 passed / 2 skipped**；
+`backend.main` 导入通过。
+
+**未改 / 记录在案**：
+`tests\test_paper_staleness.py:203` 有一条 `return _failed(` 的**精确计数锁**（原 `== 10`），
+本轮新增第 11 处失败出口（缺矩阵），已改成 `>= 11` 并在原地写明理由——这条锁守的是
+「失败必须有痕迹」，不是「调用点恰好有几个」，精确计数会在每次新增失败分支时误报。
+另：前端 `Paper.vue` 的 alpha 分支本来就已就绪，本轮**只记录**、不动 `static/dist`
+（构建必须走独立 worktree）。
+
+**纪律 459**：**后加的校验必须回头验一遍它踩的是不是既有分支**——判据不是「新校验看起来
+对不对」，而是「把它的通过集合与被校验对象在实际调用点传入的取值域做差集，差集非空就是
+打死了既有功能」。本处 alpha 分支比白名单早 6 天，白名单把自家功能判成非法，报错却发生在
+最外层（500），现场读起来像「功能没做」。
+**纪律 460**：**写入一个跨层传递的键之前，先确认它有定义、且有读点**——
+`paper_core._accounts` 全仓只有一处引用、零处定义（AttributeError），
+`_override_factor` 有写点、零读点（写了等于没写）。**「写一个没人读的键」比崩溃更坏**：
+崩溃至少出声，幽灵通道会让你以为参数已经传下去了。判据：跨层参数要么进函数签名，
+要么在接收侧 grep 得到读点，否则就是幽灵。
+**纪律 461**：**带「来源/库别」的字段必须与实体同一条 INSERT 落盘**——读侧
+`.get(k, 默认)` 会把「没存」与「存的就是默认值」折叠成同一个读数：`alpha_library`
+不落盘 ⇒ 用户选 production、运行时永远读 candidate ⇒ **静默取到同名的另一个因子**，
+净值不可对账且无一处报警。凡 `X.get("k") or 默认` 出现，先问「这个键历史上有没有写进去过」。
+
 ---
 
 ## 2. 待修（按严重度）
