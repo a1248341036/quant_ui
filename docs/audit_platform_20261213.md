@@ -1550,6 +1550,138 @@ Python 里 `0 == False`、`0.0 == False` 为真 ⇒ 直连 JSON API 传 `{"sleep
 `try/finally` 里，`try` 之前的任何一步（建目录、开文件、写运行记录）都算在临界区内；
 判据是「把这一步改成一抛就错，功能还能不能重来一次」，不能就是永久锁死。
 
+### 1.41 `core/db.py`：重试装在了不会失败的一侧，`duck.db` 刷新失败还被吞成退出码 0（缺陷 JI）
+
+`duck.db` 的刷新方式是「写 tmp → `os.replace` 原子替换」，`query()` 为此写了 3 次重试并
+注释「文件可能正被原子替换」。**重试装反了**：真正会被读者挡住的是写侧那一句
+`os.replace`（`core/db.py:107`），它零重试；而读侧那 3 次重试救不了写侧——文件没被换掉，
+读到的永远是旧文件，重试只会拿到同一个旧的正确答案。
+
+**Windows 上的硬事实（实测，`.temp/au_duck_swap.py` / `au_duck_swap2.py`）**：只要任何进程或
+线程持有 `duck.db` 的只读连接，`os.replace` 立刻抛 `PermissionError: [WinError 5] 拒绝访问`；
+子进程挂一条只读连接 6 秒时，`[try1]/[try2]/[try3]` 全败，读者一退出 `[after-reader-exit]`
+立刻成功 ⇒ **锁在写侧、跨进程生效**。同一进程里换配置开写连接则报
+`ConnectionException: Can't open a connection to same database file with a different configuration`。
+读者窗口不长（`data/db/duck.db` 274,432 B / 18 个视图；`backend/routers/data.py` 那条
+panel-info 五子查询聚合实测 **0.073 s / 0.072 s**，`SELECT count(*) FROM panel` 0.002 s），
+所以单次冲突概率不高——**真正的可达路径是冷启动并发**。
+
+**第二条病：建库路径没有进程内互斥，tmp 名只带 pid**
+（`f".{DUCKDB_FILE.name}.{os.getpid()}.tmp"`）。同进程两个线程同时发现 `duck.db` 缺失，
+拿到**同一个** tmp 路径——实测 4 线程冷启动 **5/5 轮全失败**（`.temp/au_duck_race.py`）：
+3 个 `TransactionException: Catalog write-write conflict on create with "…View\0main\0v0"` +
+1 个 `FileNotFoundError`（先完成者已经把 tmp 替换走了）。也就是说，「新机器/清掉 duck.db 后
+第一波并发请求」不是偶发失败，是**全部失败**；而 `backend/routers/data.py:153` 的
+`except Exception` 会把它折成面板缺数据，用户只看到「日期/行数没出来」。
+
+**第三条病：失败对机器不可见。** `scripts/import_local_data.py` 的用途就是「服务运行中导入，
+让新数据立刻可见」（docstring 原文），而它的刷新段是
+`try: db.refresh_views() except Exception as exc: print(...)` 然后
+`return 0 if imported else 1`——**退出码只看文件导入**。于是视图没刷新这件事，对同步脚本、
+退出码、日志扫描全都等于「成功」，而 `_pg_parquet_view_sql` 对不存在的 parquet 返回 `None`
+⇒ 新上线一份数据表的视图要等**下一次成功刷新**才出现，失败则永远缺
+（现值取证：盘上 21 个 parquet（含 `report_rc.parquet`）对 18 个视图，`index_weight` 无文件
+故无视图，`文件在但视图缺 = []` —— 这一刻没缺，缺的是「失败之后一直缺」的形态）。
+
+**处置**
+
+1. `core/db.py`：新增 `REPLACE_ATTEMPTS=20` / `REPLACE_BACKOFF_S=0.05` /
+   `REPLACE_BACKOFF_MAX_S=0.5`（总预算 ≈7 s，覆盖一条面板查询的 0.073 s）与
+   `_BUILD_LOCK = threading.Lock()`；新增 `_replace_with_retry(src, dst)`：`FileNotFoundError`
+   直接上抛（那是更上层的竞争，不该被读成「被占用」），其余 `OSError`（含 `PermissionError`）
+   按 `min(0.05·(n+1), 0.5)` 退避，耗尽抛
+   `RuntimeError("duck.db 视图文件替换失败：20 次尝试均被拒绝……多半是有进程/线程正持有
+   duck.db 的只读连接")` 并用 `from last_exc` 串原始异常；`_build_db_file(force=True)` 整体进
+   `_BUILD_LOCK`、tmp 名加 `threading.get_ident()`、替换走 `_replace_with_retry`；
+   `get_conn`/`query`/`tables` 的「文件不存在才补建」改传 `force=False`（后来者看到文件已存在
+   直接返回，不会重复注册 18 个视图），`refresh_views()` 保持强制重建。
+2. `scripts/import_local_data.py`：刷新段置 `views_ok=False`、stderr 打
+   `f"duckdb view refresh failed: {type(exc).__name__}: {exc}"`；`imported and not views_ok` 时
+   再打一条明确告警并 **`return 3`**（文件已替换 ⇒ 不能用 1 冒充「什么都没导入」）。
+3. `tests/test_duck_view_refresh.py`（**10 项**）：无占用直通 / 读者 0.3 s 后释放 ⇒ 重试最终成功 /
+   读者永不释放 ⇒ `RuntimeError` 含 `duck.db`+`只读连接`+尝试次数、`__cause__` 是 `OSError`、
+   tmp 已清理 / 冷启动补建 / **8 线程并发冷启动全部成功且替换只发生 1 次** /
+   导入脚本刷新失败 `main()` 返回 **3** 且日志含异常类型 / 刷新成功仍返回 0 /
+   三条源码结构锁（`os.replace` 只许出现在 `_replace_with_retry` 内、`_build_db_file` 内有
+   `with _BUILD_LOCK`、三处补建都传 `force=False`、导入脚本必须有 `return 3`）。
+
+**未动**：`data/db/duck.db`（盘上现有文件不重建，视图名册与现值逐条一致）、读侧那 3 次重试
+（它对「读者撞上替换的瞬时窗口」确实有用，保留）、`REPLACE_ATTEMPTS` 之外没有任何行为开关。
+
+**纪律 441**：**重试必须装在会被挡住的那一侧**——判断方法不是「哪边看起来危险」，而是
+「把另一侧的重试全部删掉，故障还在不在」：这里删掉读侧重试，慢一点但仍正确；删掉写侧，
+文件永远是旧的。凡是「谁都不可能失败，所以我给另一边加了重试」，先怀疑自己认错了方向。
+
+**纪律 442**：**替换类失败不许吞成一行 stderr + 退出码 0**——「文件已更新」与「派生索引
+已更新」是两个可独立失败的阶段，后者失败必须改变退出码（本处 3），否则下游（同步脚本、
+CI、日志扫描）读到的是「全成功」，而新上线的表在查询面上长期不存在。
+
+**补记（同日实测，见 §1.42）**：这条纪律在本仓库**不是理论风险**——写路径的真正死因是
+`index` 视图的读法错配（每次都抛 `InvalidInputException`），而它被导入脚本吞了整整
+三个半月；`refresh_views()` 直到修完 §1.42 之后才第一次在本机成功返回。
+
+---
+
+### 1.42 `core/db.py`：`index` 视图用 CSV 读器读 parquet，写路径一次都没成功过（缺陷 JK）
+
+`store.py:42` 早已是 `INDEX_FILE = STOCK_DIR / "index.parquet"`（注释写明「由 CNE
+`step_index_bars_external` 维护」，改于 `47f91ab4` / 2026-08-27），而 `core/db.py::_view_sql`
+只有一条通用分支：**非 `panel` 一律 `read_csv(..., header=true, columns={...})`**（原 `:69-79`）
+⇒ 建库时对 `index.parquet` 做 CSV 嗅探，DuckDB 直接抛
+`InvalidInputException: Error when sniffing file "…\data\stock\index.parquet" … It was not
+possible to automatically detect the CSV parsing dialect`。
+
+**这条异常出在建库的中途**：`_register` 逐条执行语句，前 3 条（panel / universe / tech）
+已建好，第 4 条抛错 ⇒ `_build_db_file` 的 `finally` 删掉 tmp ⇒ **本次刷新一条视图都没写进去**
+（不是「少一个 index 视图」，是**全部作废**）。而它唯一的调用方 `scripts/import_local_data.py`
+把异常压成一行 stderr、退出码 0（§1.41 病 3）⇒ 从 2026-08-27 到 2026-12-13，写路径**一次都没
+成功过**，盘上 `duck.db` 的 mtime 仍是 2026-08-22 15:43:21。
+
+**盘上现役视图为什么还能查**：它的 SQL 是**建库时烧进去的旧绑定**，指向当时的
+`stock\index.csv`——
+`CREATE VIEW "index" AS … read_csv('D:\Quant\quant_ui\data\stock\index.csv', …)`（`duckdb_views()`
+实测原文）。那份 CSV 还在盘上，视图就一直能 `count(*) = 9539`，**但它早就停更了**：
+
+| 口径 | 行数 | 末日 | 代码数 |
+|---|---|---|---|
+| 现役视图（旧 `index.csv`） | 9,539 | **2026-08-26** | 6 |
+| 真实文件（`index.parquet`） | **9,965** | **2026-12-11** | 6 |
+
+差 **426 行 / 71 个交易日**，即指数序列少了三个半月的尾巴，而 `SELECT count(*)` 一切正常、
+无任何告警。
+
+**处置**：`_view_sql` 改为**按文件后缀选读器**——`.parquet` → `read_parquet(path)`（schema
+由 parquet 自带，不再传 `columns`），其余 → `read_csv(path, header=true, columns={…})`；
+`panel` 的特判随之删除（它本来就是 parquet，走同一条分支，行为逐位不变）。
+`refresh_views()` 在真实数据上第一次成功：**0.06 s / 18 视图 / `index` 9,965 行 /
+无 tmp 残留**（这也是 §1.41 那套互斥+重试的端到端验收）。
+
+回归 `tests/test_duck_view_refresh.py` 新增 2 项：①`_view_sql` 后缀选择（parquet → 
+`read_parquet`、csv → `read_csv`、文件不存在 → `None`）；②**真 `_register` 端到端**——用
+tmp 目录造真 parquet（`COPY … (FORMAT PARQUET)`）+ 两个 csv，monkeypatch 四个模块级路径后
+调未打桩的 `_register`，断言 4 视图齐备且能读值。**修前这条必红**（就是上面那个
+`InvalidInputException`）。该文件合计 **12 项**，全绿。
+
+**影响面（如实）**：仓内 **没有**代码消费 `index` 视图——`FROM "index"` 全仓源码 grep 零命中，
+`data_status/status.py:40` 的 `("index", _file_entry(...))` 是**文件清单**不是视图查询，
+`backend/routers/data.py:157-165` 的 panel-info 只查 `stock_daily` ⇒ 这次损失没有通过任何面板
+暴露出来。真正的伤害是「**任何视图都刷不进去**」——新上线/改名的数据表在 DuckDB 里长期不可见，
+以及任何走 SQL 控制台 / `scripts/query_db.py --sql` 查指数的人拿到停更 3.5 个月的序列。
+
+**未动**：`data\stock\index.csv`（旧文件留在盘上，回滚与对账用）、阈值、其他 17 个视图、
+`_pg_parquet_view_sql` 的 glob 逻辑。生产 `duck.db` 已被 `refresh_views()` **就地刷新**，
+这是修复后的正确状态（`index` 从此绑 parquet），不是实验污染；旧文件可随时重建。
+
+**纪律 443**：**文件换了格式，读法必须跟着换——「路径存在」不等于「能按老读法读」**。
+判据不是「盘上那个库还能不能查」（视图 SQL 是建库时烧进去的，能查只说明当时能建），
+而是「**在一台从没建过库的机器上，这条 SQL 能不能建出来**」——本处一条 `refresh_views()`
+就够，可它被吞了 3.5 个月。
+
+**纪律 444**：**「视图查得出数」不是「视图是对的」**。绑错文件时 `count(*)` 照常返回，
+只是数据悄悄停更——这比报错更贵。任何 `CREATE VIEW` 的源路径必须与产线**写入**的路径是同一个
+文件名；名字若曾迁移（`index.csv` → `index.parquet`），迁移的那个提交必须同时改读器，并在
+视图名下能取回 `sql` / 源文件 mtime 供对账。
+
 ---
 
 ## 2. 待修（按严重度）

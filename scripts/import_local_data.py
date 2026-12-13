@@ -87,6 +87,7 @@ def main() -> int:
         imported.append(rel)
         print(f"  import: {rel}", flush=True)
 
+    views_ok = True
     if not imported:
         print("nothing imported", flush=True)
     else:
@@ -94,12 +95,21 @@ def main() -> int:
             from core import db
             db.refresh_views()
             print("duckdb views refreshed", flush=True)
-        except Exception as exc:
-            print(f"duckdb view refresh failed: {exc}", file=sys.stderr, flush=True)
+        except Exception as exc:  # noqa: BLE001 - 必须记账，但不能中断已完成的文件替换
+            views_ok = False
+            print(f"duckdb view refresh failed: {type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
 
     print(f"imported={len(imported)} missing={len(missing)}", flush=True)
     if missing:
         print("missing in staging:", ", ".join(missing), flush=True)
+    if imported and not views_ok:
+        # 退出码 3：文件已替换（数据是新的），但 DuckDB 视图名册可能少了新上线的表。
+        # 修前这里仍是 0，于是「视图没刷新」对外表现与「全部成功」一模一样。
+        print("!! duck.db 视图未刷新：新上线/改名的数据表在 DuckDB 里仍不可见；"
+              "待读者释放后重跑本脚本（不需重传文件，重跑即可只做刷新）",
+              file=sys.stderr, flush=True)
+        return 3
     return 0 if imported else 1
 
 
