@@ -290,9 +290,28 @@ def _prepare_backtest(cfg) -> dict:
     # 取数 93ms + 再按日筛 29ms = **193ms**，占整个 run_backtest 的 28%）。
     # 先按日筛（4.34M → 485k）再按票筛只需 **47ms**，两者都是布尔索引、都保持
     # 原行序，最终集合与顺序完全相同（下游还要 drop 重复键 + 稳定排序）。
-    date_mask = (panel["date"] >= calc_start) & (panel["date"] <= end_ts)
+    # 日期掩码：两次全列比较要在 4.34M 个 datetime64 上各扫一遍（实测 14.5ms）。
+    # 面板正常是按日排好的（真实面板实测 `is_monotonic_increasing=True`），此时
+    # 只需 searchsorted 取两条边界再填一段连续 True。**右值必须显式落到与列相同
+    # 的时间单位**：把 ns 精度的 datetime64 拿去 searchsorted，numpy 会把整列提升
+    # 到 [ns]（4.34M×8B = 35MB 复制，实测 0.19ms 变成 28.1ms）；落成列的 [ms] 单位
+    # 后是 0.19ms。未排序时退回逐元素比较（结果逐位相同，两版都验过）。
+    dates = panel["date"]
+    if dates.is_monotonic_increasing:
+        _dates = dates.to_numpy()
+        _lo = int(np.searchsorted(
+            _dates, np.datetime64(calc_start.to_datetime64()).astype(_dates.dtype), "left"))
+        _hi = int(np.searchsorted(
+            _dates, np.datetime64(end_ts.to_datetime64()).astype(_dates.dtype), "right"))
+        date_mask = np.zeros(len(_dates), dtype=bool)
+        date_mask[_lo:_hi] = True
+    else:
+        date_mask = ((dates >= calc_start) & (dates <= end_ts)).to_numpy()
     sub = panel[date_mask]
-    sub = sub[sub["code"].isin(codes)].copy()
+    # 不再 `.copy()`：sub 之后全程只读（本函数内对 sub 只有列访问与 to_numpy，
+    # 无任何写入；返回值也不带 sub），省掉一次 486k×11 的整块复制（实测 5ms），
+    # 改为与上面那张 486k 行中间表共享缓冲。
+    sub = sub[sub["code"].isin(codes)]
     if sub.empty:
         raise ValueError("所选区间/股票池内没有数据")
 
