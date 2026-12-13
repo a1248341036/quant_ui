@@ -58,11 +58,15 @@ def test_matches_legacy_per_column(cols):
                                       check_names=True)
 
 
-def test_all_nan_column_is_dropped_per_column():
-    """某代码的 am20 全 NaN：旧实现按列 dropna 丢掉，新实现必须丢得一样。
+def test_all_nan_column_is_dropped_per_anchor():
+    """某代码的 am20 全 NaN：列集**只由 close 裁决**，所以该代码在每帧都占位（值为 NaN）。
 
-    close 侧不受影响（codes_used 由 close 决定），两列因此列集不同——
-    这正是「逐列 dropna」而不是「整表如何」的原因。
+    口径变更（2026-12-13）：改造前每列各自 `dropna(axis=1, how="all")`，列集因此逐列不同，
+    再由 `_prepare_backtest` 逐列 `reindex(columns=close.columns)` 对齐回来。现在那次
+    reindex 已删，`_pivot_columns` 自身必须给出同一套列位，否则下游按列号取数会错位。
+    净结果与旧路径相同：旧路径「本列有值但 close 全 NaN」的代码先被保留、随后被 reindex
+    丢掉，等价于现在直接散射不到（`remap = -1`）；「close 有值但本列全 NaN」旧路径本来
+    就被 reindex 补成 NaN 列，现在直接是 NaN 列。
     """
     dates = pd.bdate_range("2024-01-01", periods=4)
     codes = ["000001.SZ", "000002.SZ", "000003.SZ"]
@@ -71,10 +75,13 @@ def test_all_nan_column_is_dropped_per_column():
 
     mats = _pivot_columns(sub, PIVOT_COLUMNS, cal)
 
-    assert "000003.SZ" not in mats["am20"].columns
     assert "000003.SZ" in mats["close"].columns
+    assert "000003.SZ" in mats["am20"].columns
+    assert mats["am20"]["000003.SZ"].isna().all()
     for col, frame in mats.items():
-        pd.testing.assert_frame_equal(frame, _legacy_pivot(sub, col, cal))
+        # 与「legacy 逐列语义 + reindex 到 close 列」逐位相同（旧调用方的净效果）
+        want = _legacy_pivot(sub, col, cal).reindex(columns=mats["close"].columns)
+        pd.testing.assert_frame_equal(frame, want)
 
 
 def test_all_nan_close_column_is_dropped():

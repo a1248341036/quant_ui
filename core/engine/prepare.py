@@ -95,6 +95,8 @@ def _pivot_columns(
     cols: tuple[str, ...] | list[str],
     cal: pd.DatetimeIndex,
     keys: tuple[np.ndarray, np.ndarray, pd.Index] | None = None,
+    *,
+    column_source: str | None = "close",
 ) -> dict[str, pd.DataFrame]:
     """把 sub 里若干列一次性展成 {列名: 宽表}（行=cal 交易日，列=code）。
 
@@ -110,9 +112,14 @@ def _pivot_columns(
          `sort_values` 37ms + `set_index` 37ms + `unstack` 40ms ≈ **142ms**；
       ③ 现在改为**纯 numpy 散射**（行号 = `searchsorted(cal)`，列号 =
          `searchsorted(代码列序)`，`mat[r, c] = 值`）：重复键天然「后写覆盖前写」
-         = `keep="last"`；缺失的 (日, 代码) 组合天然留 NaN；全 NaN 列用
-         `np.isnan(...).all(axis=0)` 丢弃。**不再要求 sub 已排序/已去重/已建索引**，
-         实测 8 列合计 ≈ 20ms。
+           = `keep="last"`；缺失的 (日, 代码) 组合天然留 NaN；全 NaN 列用
+          `np.isnan(...).all(axis=0)` 丢弃。**不再要求 sub 已排序/已去重/已建索引**，
+          实测 8 列合计 ≈ 20ms。
+      ④ 列集**只由 `column_source`（默认 close）判定一次**：其余列不再各做一遍
+          `np.isnan(mat).all(axis=0)`，也不再各复制一份 `mat[:, keep]`，并且调用方
+          原先逐列 `reindex(columns=close.columns)` 的全表 take 一并消失。语义不变：
+          旧路径里某列「本列有值但 close 全 NaN」的代码先被本列留下、随后被那次
+          reindex 丢掉，净结果与现在「散射时就落在 -1 位」完全相同。
 
     `sub` 既可以是带 `date`/`code` 列的长表，也可以是老的 `set_index(["date","code"])`
     形态（内部会 reset_index 一次），保证既有调用方与单测不用改。
@@ -127,20 +134,43 @@ def _pivot_columns(
 
     row, col, col_codes = keys if keys is not None else _long_to_wide_keys(flat, cal)
 
+    n_cal, n_code = len(cal), len(col_codes)
+    # 锚列（默认 close）先算：只有它需要判定「哪些代码整列全 NaN」，其余列直接散射到
+    # 它定下的列位上。单列调用（`_widen` 的 adjfactor 等回落路径）没有可共享的列集，
+    # 保持旧行为（本列自己 dropna）。
+    anchor = column_source if (column_source in base and len(base) > 1) else None
+    order = list(base)
+    if anchor is not None:
+        order.remove(anchor)
+        order.insert(0, anchor)
+
     out: dict[str, pd.DataFrame] = {}
-    for name in base:
+    cols_used = col_codes
+    remap: np.ndarray | None = None  # 旧列号 → 新列号（-1 = 该代码在本窗口被丢弃）
+    for name in order:
         values = flat[name]
         if values.dtype.kind not in "fiub":
             # 非数值列（实际未出现）退回 unstack，语义完全一致，只是慢。
             wide = flat.set_index(["date", "code"])[name].unstack()
             out[name] = wide.dropna(axis=1, how="all").reindex(cal).sort_index()
             continue
-        mat = np.full((len(cal), len(col_codes)), np.nan, dtype="float64")
-        mat[row, col] = values.to_numpy(dtype="float64")
-        # 逐列 dropna：close 全 NaN 的代码必须被丢弃（codes_used 由它定），
-        # 其余列丢掉的也会在调用方 reindex(columns=close.columns) 里对齐回 NaN。
-        keep = ~np.isnan(mat).all(axis=0)
-        frame = pd.DataFrame(mat[:, keep], index=cal, columns=col_codes[keep])
+        vals = values.to_numpy(dtype="float64")
+        mat = np.full((n_cal, len(cols_used)), np.nan, dtype="float64")
+        if remap is None:
+            mat[row, col] = vals
+        else:
+            c2 = remap[col]
+            sel = c2 >= 0
+            mat[row[sel], c2[sel]] = vals[sel]
+        if name is anchor:
+            # close 全 NaN 的代码必须被丢弃（codes_used 由它定）。
+            keep = ~np.isnan(mat).all(axis=0)
+            if not keep.all():
+                cols_used = col_codes[keep]
+                remap = np.full(n_code, -1, dtype=np.int64)
+                remap[keep] = np.arange(int(keep.sum()), dtype=np.int64)
+                mat = mat[:, keep]
+        frame = pd.DataFrame(mat, index=cal, columns=cols_used)
         # 轴名与 unstack 产出一致（下游有 check_names 的等价测试与列名拼接依赖它）。
         frame.index.name, frame.columns.name = "date", "code"
         out[name] = frame
@@ -363,16 +393,10 @@ def _prepare_backtest(cfg) -> dict:
     high = pivot("high") if "high" in sub.columns else None
     low = pivot("low") if "low" in sub.columns else None
     volume_w = pivot("volume") if "volume" in sub.columns else None
-    # 新上市/新发代码可能在部分因子矩阵中无列（如 am20 全 NaN 被 pivot 丢弃），
-    # 统一对齐到 close 列，缺失列补 NaN 后由 valid 掩码过滤为不可交易。
-    open_ = open_.reindex(columns=close.columns)
-    turnover = turnover.reindex(columns=close.columns)
-    am20 = am20.reindex(columns=close.columns)
-    turn20 = turn20.reindex(columns=close.columns)
-    if high is not None:
-        high = high.reindex(columns=close.columns)
-    if low is not None:
-        low = low.reindex(columns=close.columns)
+    # 新上市/新发代码可能在部分因子矩阵中整列全 NaN（如 am20 前 20 个交易日）——
+    # 这些代码的**列位**已由 `_pivot_columns` 的锚列（close）统一裁决，各列直接散射到
+    # 同一套列位上，此处不再逐列 `reindex(columns=close.columns)`（等价，省一次全表 take）。
+    # 单列回落路径（`_widen`，如 adjfactor）仍按自己的列集返回，见下方 reindex。
     codes_used = close.columns.tolist()
 
     # ── 行业字典解析（缺陷 FE）──
