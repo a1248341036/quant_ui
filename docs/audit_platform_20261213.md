@@ -947,6 +947,74 @@ lookback 10 / min_ic 0.02 / 10 个抽样信号日）：
 **纪律 426**：**前视缺陷的方向是单向的**（只能删不能加），所以量级小不构成不修的理据——
 本处 |IC| 只虚高 1.46%，但 60% 的信号日会换掉选中因子集合，权重差最多 6.7pp。
 
+### §1.34 财务表缺失被四处静默吞掉：告警没有、口径退化、报错还指错方向（缺陷 OG）
+
+**现象**：本环境请求财务因子（`ep`/`pb`/`roe`/`gross_margin`/`rev_yoy`/`np_yoy`）时，
+回测给出的是 `ValueError: 未知因子: ep`；名单链路（`/signals`）给出裸 `KeyError('ep')`
+⇒ 界面 500，文本里读不出「财务表没加载」。而开 `risk_neutral=True` 时，缺财务表也不报警，
+静默只按 4 个风格中性化。
+
+**源码实证（四层，逐层都有证据）**：
+
+1. **供给方静默吞因**：`core/financial.py::financial_factor_frames` 缺表 `return {}`
+   （原 docstring 明写「表缺失时返回空 dict，引擎自动降级」）——「为什么没有」当场丢掉。
+2. **两个读点裸吞异常**：`core/engine/factor_matrix.py:52-55` 与
+   `core/engine/result.py:381-387` 各有一份**逐字复制**的
+   `try: ... except Exception: financial_frames = None`，无 log、无 stderr。
+3. **口径静默退化（最重）**：`risk_neutral=True` 时 `core/risk_model.py::build_exposures`
+   对 `None` 参数**逐项跳过**（`:66-86`）⇒ 财务缺失只按
+   **4 个风格**（liquidity/momentum/volatility/turnover）中性化，而
+   `core/engine/config.py:370` 承诺的是「风格+行业」**7 个**（缺 value/quality/growth），
+   零告警。同文件的兄弟分支 `industry_neutral`（`factor_matrix.py:228-238`）**一直 print
+   到 stderr** ⇒ **同文件内标准不一致**。
+4. **报错误导**：`core/engine/factors.py:430` 抛 `未知因子: {name}`、`result.py` 的
+   `factors[factor]` 抛 `KeyError('ep')` —— 而 `ep` 明明在
+   `core/financial.py:21 FINANCIAL_FACTORS` 里注册着，被指错方向的是人（去改因子名）。
+
+**修前一手读数**（`.temp\au_fina_silent.py`）：
+`financial_factor_frames(...) -> 0 个因子: []`（本环境确实缺表，返回 `{}` 而非抛错）；
+`build_composite_factor({'ep': 1.0}) -> ValueError: 未知因子: ep`；
+AST 证据：`factor_matrix.py:52-55` 的 `except Exception` 体内**只有** `financial_frames = None`。
+
+**处置**（`core/financial.py` 成为唯一真源）：
+
+- `_load_raw()` 把三种失败原因写进 `_CACHE["raw_reason"]`：表不在（带两个文件名与目录）/
+  读取抛错（带 `exc!r`）/ 源不是 parquet 模式（带 `QUANT_DATA_SOURCE` 实值）；
+  新增 `financial_unavailable_reason() -> str | None`（可用时为 `None`，不被「正常」占用）。
+- 新增 `load_financial_frames_or_warn(codes, cal, close, *, purpose)`：降级照旧降级，
+  但 stderr 必须有一行说清「哪个 purpose + 少了哪 6 个因子 + 为什么 + 这不是因子名写错」；
+  两个读点（因子矩阵 / 名单链路）全改走它。
+- 新增 `missing_factor_message(name)`：财务因子命中时给「财务因子 X 不可用：财务表加载不到
+  （原因）……这不是因子名写错」，非财务名仍是「未知因子: X」；`factors.py`、`result.py`、
+  `factor_matrix.py` 三处缺席分支统一走它。
+- `factor_matrix.py` 新增 `RISK_STYLE_FINANCIAL_KEYS` / `RISK_STYLE_PRICE_KEYS` +
+  `_warn_missing_risk_styles(factors)`，在 `risk_neutral and industry_map` 块**首行**调用：
+  缺 pb/roe/rev_yoy 时 stderr 打「本次只按 4 个风格中性化，value/quality/growth 三项没有生效」。
+
+**修后一手读数**（`.temp\au_fina_live.py`，真跑 `factor='ep'`、2024-07~08）：
+stderr 出现「回测因子矩阵（factor=ep） 需要财务因子，但财务表不可用（fina_indicator.parquet /
+income.parquet 不在 <dir>）⇒ 本次结果不含 ep,gross_margin,np_yoy,pb,rev_yoy,roe 这 6 个财务因子；
+这不是因子名写错」，随后 `ValueError` 点名「财务因子 ep 不可用：财务表加载不到」；对照臂
+非财务名仍报「未知因子: close」。**降级路径未变**：`financial_factor_frames` 缺表仍返回 `{}`，
+旧调用方判真假照旧。
+
+**未动清单**：`financial_factor_frames` 的返回类型与「缺表返回空 dict」语义；6 个财务因子的
+计算公式与 `_map_code_to_ts` 的代码映射；`risk_neutral` 的中性化数学（只加告警，**没有**在缺
+财务表时改成「跳过风险中性化」——那会把 4 风格中性化一起拿掉，反而改了读数）；
+`use_financial` 默认值；存量面板/分数产物（本次不重跑任何回测净值）。
+
+回归 `tests/test_engine_financial_degrade_visible.py`（**22 项**：原因三态 + 表在但读不动 +
+非 parquet 源 / 告警带 purpose 与 6 个因子名 / 加载抛错保留 `repr` / 不请求财务因子时不进加载 /
+stdout 不被污染 / `missing_factor_message` 分流 / `risk_neutral` 4-7 告警与有风格时静默 /
+四条源码结构锁），配 `test_engine.py`、`test_engine_factor_frames_lazy.py`、
+`test_engine_factor_adjfactor.py`、`test_engine_industry_map.py` ⇒ **52 项全绿**。
+
+**纪律 427**：**加载失败被吞成 `None` / `{}` 时，必须把「少了哪几个量」说到 stderr**——
+这是 §1.34 四个层的共同病根；判据是「把数据源删掉再跑一遍，输出里能不能读出少了哪 6 个因子」。
+缺数据不得报成「名字写错」，否则错误信息会把人送去改对的地方。
+**纪律 428**：**同一文件内的降级可见性必须同标准**——`industry_neutral` 已经告警，
+`risk_neutral` 不许静默；一个文件里出现两种降级风格，说明作者知道要告警、只是漏了一处。
+
 ---
 
 ## 2. 待修（按严重度）
