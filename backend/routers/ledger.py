@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import pandas as pd
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from backend.validation import StrictRequestModel
 
 from backend import services
-from core.ledger import (add_deposit, add_transaction, compute_equity,
-                         current_positions, load_deposits, load_transactions)
+from core.ledger import (LedgerWriteError, add_deposit, add_transaction,
+                         compute_equity, current_positions, load_deposits,
+                         load_transactions)
 from core.jsonutil import json_safe
 
 
@@ -66,8 +67,13 @@ def transactions():
 
 @router.post("/transactions")
 def add_tx(req: TransactionRequest):
-    add_transaction(req.date, req.code, req.name, req.action,
-                    req.shares, req.price, req.fee, req.note)
+    """记一笔成交。**写失败必须返回错误**：修前无论 `add_transaction` 抛不抛都回
+    `{"status":"ok"}`（缺陷 IZ / §1.36），前端于是把「没记上」当成功。"""
+    try:
+        add_transaction(req.date, req.code, req.name, req.action,
+                        req.shares, req.price, req.fee, req.note)
+    except LedgerWriteError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "ok"}
 
 
@@ -78,7 +84,10 @@ def deposits():
 
 @router.post("/deposits")
 def add_dep(req: DepositRequest):
-    add_deposit(req.date, req.amount, req.note)
+    try:
+        add_deposit(req.date, req.amount, req.note)
+    except LedgerWriteError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "ok"}
 
 

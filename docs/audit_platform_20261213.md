@@ -1087,6 +1087,98 @@ CSV 路仍保留时刻——读数侧 `_day_key` 已兜住，写侧归一留待�
 一遍成本基，差一个累计费用）；**日粒度事件必须在入口或出口归一到日**，键空间不归一的
 `groupby` / `join` 会**静默丢掉整笔**，表现是「这笔交易没发生」而不是报错。
 
+### 1.36 `core/ledger.py` 写侧：三条静默分叉（缺陷 IZ，2026-12-13 已修）
+
+§1.35 修的是**读数侧**（IA），写侧当时明确列进「未动清单」。把写侧摊开之后是三个各自
+独立、**全都不报错**的分叉：
+
+**① 写失败「回退 CSV」是个假回退。** `add_transaction` / `add_deposit` 的 DB 分支一旦
+抛错，就 `except` 掉改写成一行 CSV；而 `load_transactions` 的路径是「DB 里有行就
+`return`」，CSV 只在 DB 完全不可用时才被读 ⇒ **那一笔永久不可见**，且 `add_transaction`
+不抛异常，`POST /transactions` 照旧回 `{"status":"ok"}`（`backend/routers/ledger.py:67-71`
+修前对结果零验证）。修前实测（`.temp\au_ledger_write2.py`）：
+
+```
+②-b 参数合法、DB 侧 database is locked ⇒ 回退 CSV，而 CSV 永远不会被再读
+  [ledger] PG 写入失败，回退 CSV: database is locked
+  add_transaction 未抛异常（调用方无从知道这笔去了哪）
+  读侧总行数 = 1  code = ['600000']
+  CSV 实际内容 = ... | 2024-07-02,000001,平安,buy,100.0,11.0,5.0,PG 故障期间的下单
+  → 读侧看得见 000001 吗： False
+  DB 行数 = 1  CSV 行数 = 1
+```
+
+**② 迁移半途失败 = 剩余行永久进不了库。** `migrate_legacy_csv` 的两个
+`count(*) == 0` 守卫只看「表空不空」：第一行插进去之后守卫就再也不成立，进程内
+`_migrated` 标志虽然失败不置位，**守卫先把它拦住**。`core/sqldb.py::_connect` 是
+`isolation_level=None`（autocommit）⇒ 没有事务保护，插到一半的行留在库里、
+`db/schema_sqlite.sql` 的两张 ledger 表**没有 UNIQUE** ⇒ 补迁时还会插重。修前实测：
+
+```
+①-b 迁移中途中断后，剩余 2 行是否还有机会进库
+  [ledger] CSV->PG 迁移失败: disk I/O error
+  重启后再迁移：DB 行数 = 1  读侧行数 = 1  code = ['600000']
+  CSV 里还有几行 = 3
+  → 600001 / 600002 还在 CSV 里，但读侧永不返回它们（tx_n != 0 守卫）
+```
+
+**③ 同一份账本两种日期形状。** 修前 DB 路写 `pd.Timestamp(date).date()`（截到日）、
+CSV 路写 `pd.Timestamp(date)`（保留 `15:00:00`）⇒ 落盘键形状两套；读数侧 `_day_key` 能
+兜住，但「DB 驱动 CSS 导出的账本」与「CSV 手工编辑的账本」形状不同，任何按字符串比
+`date` 的下游都会分叉。
+
+**②附（同一病灶）**：`float(fee)` 遇到历史 CSV 里的 `'-'` 时，DB 分支先炸 → 打一行
+「回退 CSV」→ CSV 分支**以同样的方式**炸掉 ⇒ 前端 500，而日志说它回退了。
+
+**处置**（`core/ledger.py` 391 → 约 495 行，`backend/routers/ledger.py` 同步）：
+新增 `_TX_COLS` / `_DEP_COLS` / `_DATE_FMT` / `class LedgerWriteError(RuntimeError)`；
+`_coerce_date()` 归一成 `YYYY-MM-DD`（**解析失败翻成 `LedgerWriteError`**——这条是写
+单测时才发现的：裸 `pandas.DateParseError` 会穿过接口层的 `except` 变成 500）、
+`_coerce_num(value, field)` 严格（非法即抛，不再静默当 0）、`_insert_missing()` 逐行
+`SELECT 1 … WHERE c IS ?` 去重后插入并回传真插入数、`_warn_pending_csv()` 在
+「`_migrated` 为假且 CSV 行数 > DB 行数」时打印「CSV 里还有 N 笔…未进库」。
+`migrate_legacy_csv` **重写**：去掉两个 `count(*) == 0` 守卫，先全量构造行（迁移侧用
+宽松 `_num`，兼容历史 CSV 的 `'-'`；写入入口仍然严格），再单事务
+`cur.execute("BEGIN")` → `_insert_missing` ×2 → `"COMMIT"`，异常 `ROLLBACK` 后打
+「下次读账本重试」，成功才置 `_migrated = True`。`add_transaction` / `add_deposit`
+**重写**：先归一（非法即抛），DB 分支失败 `raise LedgerWriteError(...) from exc`
+（**不再落 CSV**），只有 `pg.configured()` 为假时才走 CSV 且用同一份归一后元组。
+接口层两个 POST 捕获 `LedgerWriteError` → `HTTPException(400, detail=...)`。
+
+**修后实测**（`.temp\au_ledger_write_after.py`，同口径复跑）：
+
+```
+②-b 抛异常 = LedgerWriteError
+     detail = 账本写入失败，本笔未记账: database is locked
+     CSV 文件不存在（未被创建）；DB 行数 = 1  CSV 行数 = 0 → 两个存储一致： True
+①-b 失败当场：DB 行数 = 0（事务整体回滚）读侧行数 = 3（回落 CSV，一行不丢）
+     重启后再迁移：DB 行数 = 3  读侧行数 = 3  code = ['600000','600001','600002']
+     再重启一次（幂等）：DB 行数 = 3  读侧行数 = 3
+③ DB 路 date = 2024-07-03   CSV 路 date = 2024-07-04
+```
+
+⇒ 修前「DB 1 行 / CSV 3 行 / 读侧 1 行、重启也救不回」变成「**失败当场整体回滚 + 读侧
+回落 CSV 一行不丢 + 下次读账本补齐**」；写失败从「静默去别处」变成「抛错且接口 400」。
+
+**回归** `tests/test_ledger_write_path.py`（**13 项**：DB 写失败抛错且双存储都不写 /
+入金同款 / 坏 fee 在任何存储落地前失败 / 坏 amount 与坏日期 / 迁移半途失败后重启补齐
+3 行 / 重复迁移幂等 / 已直写行不被迁移插重 / 旧 CSV 的 `'-'` 迁移侧宽容 / 未补齐行打印
+可见告警（断言「未进库」「2 笔」）/ 两侧日期归一各一条 / 接口层不许吞错的结构锁）。
+`-k 'ledger or 记账 or account'` **83 项全绿**（1 skip，修前 70）。
+
+**未动清单**：`db/schema_sqlite.sql`（仍无 UNIQUE——去重改在写侧做，给存量库加约束需要
+迁移脚本）、`core/sqldb.py`（仍 autocommit；事务只在 `migrate_legacy_csv` 里显式开）、
+存量 `transactions.csv` / `deposits.csv` 与 PG 里那 3 行入金（**不需要迁移**，读侧口径
+不变）、CSV 追加路径沿用旧 `pd.concat`（`FutureWarning` 属既有，不影响读数）。
+
+**纪律 431**：**「回退到另一个存储」只有在读侧也回退时才成立**——写路有 A/B、读路却
+「有 A 就不看 B」，等于把失败静默搬运到永久不可见的地方；判据是「把 A 写坏，这笔账
+还读得到吗」，读不到就不许叫回退，只能叫失败。**纪律 432**：**修复必须包住异常的类型
+边界**——写侧新增的异常类型要覆盖**同一个入口的每一条失败路径**（这里日期解析仍抛
+裸 `pandas.DateParseError`，接口层的 `except LedgerWriteError` 接不住，前端拿到 500、
+调用方仍不知道这笔没记上）；判据是「把每一类坏输入逐个喂进入口，落到的异常类型
+是否只有一种」。
+
 ---
 
 ## 2. 待修（按严重度）

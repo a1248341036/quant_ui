@@ -19,6 +19,21 @@ DEPOSITS_FILE = ACCOUNT_DIR / "deposits.csv"
 
 _migrated = False
 
+_TX_COLS = ["date", "code", "name", "action", "shares", "price", "fee", "note"]
+_DEP_COLS = ["date", "amount", "note"]
+_DATE_FMT = "%Y-%m-%d"
+
+
+class LedgerWriteError(RuntimeError):
+    """账本写侧失败：**已确定这一笔没有落进读侧会读的那个存储**（缺陷 IZ / §1.36）。
+
+    修前 `add_transaction` / `add_deposit` 在 DB 写入失败时「回退 CSV」，而
+    `load_transactions` 的路径是「DB 有行就用 DB」——CSV 只有 DB 完全不可用时才被读
+    ⇒ 那一笔订单永远不出现在接口里，`POST /transactions` 却照旧返回 `{"status":"ok"}`。
+    实测（DB 侧 `database is locked`、参数全合法）：读侧总行数 1、CSV 里确实有
+    `000001`、读侧看不见它。
+    """
+
 
 def _atomic_write_csv(target: Path, df: pd.DataFrame) -> None:
     """原子写入 CSV（newline='' 避免Windows双换行）。"""
@@ -46,47 +61,136 @@ def _load_deposits_csv() -> pd.DataFrame:
     return df.sort_values("date").reset_index(drop=True)
 
 
+def _coerce_date(date) -> str:
+    """写侧日期归一：**只留日**，DB 与 CSV 两路同一个形状（缺陷 IZ）。
+
+    修前 DB 路 `pd.Timestamp(date).date()` 截到日、CSV 路直接写 `pd.Timestamp(date)`
+    ⇒ 同一份账本两种键形状（实测 DB `2024-07-03` vs CSV `2024-07-04 15:00:00`），
+    读数侧靠 `_day_key` 兜住，但落盘形状一直没统一。
+    """
+    try:
+        ts = pd.Timestamp(date)
+    except (TypeError, ValueError) as exc:
+        # 解析失败必须翻成写侧异常：否则接口层 `except LedgerWriteError` 接不住，
+        # 前端拿到 500 而不是 400，调用方也不知道这笔没记上。
+        raise LedgerWriteError(f"日期无法解析: {date!r}") from exc
+    if pd.isna(ts):
+        raise LedgerWriteError(f"日期无法解析: {date!r}")
+    return ts.normalize().strftime(_DATE_FMT)
+
+
+def _coerce_num(value, field: str) -> float:
+    """写侧数值**严格**转换：非数字立刻失败，不许静默当 0。
+
+    修前 `float(fee)` 在 DB 分支和 CSV 分支各做一次：`'-'` 先把 DB 分支炸掉（打一行
+    「回退 CSV」），再在 CSV 分支**以同样的方式**炸掉 ⇒ 前端拿到 500，而日志说它回退了。
+    """
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        raise LedgerWriteError(f"字段 {field} 不是数字: {value!r}") from None
+    if not np.isfinite(out):
+        raise LedgerWriteError(f"字段 {field} 不是有限数: {value!r}")
+    return out
+
+
+def _clean_note(note) -> str:
+    if note is None:
+        return ""
+    try:
+        if pd.isna(note):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(note)
+
+
+def _insert_missing(cur, table: str, cols: list[str], rows: list[tuple]) -> int:
+    """逐行去重插入（迁移幂等）。返回真正插入的行数。
+
+    修前是「表里 `count(*) == 0` 才迁移」：半途失败（磁盘/锁）后表已非空 ⇒ 剩余行
+    **永远**不再迁，而 `load_transactions` 只要 DB 非空就不读 CSV ⇒ 那些流水永久消失
+    （实测 3 笔只剩 1 笔，重启也救不回来）。去重键取全部业务列，重复跑不产生重复行。
+    """
+    where = " AND ".join(f"{c} IS ?" for c in cols)
+    head = ",".join(cols)
+    marks = ",".join("?" for _ in cols)
+    n = 0
+    for row in rows:
+        cur.execute(f"SELECT 1 FROM {table} WHERE {where} LIMIT 1", row)
+        if cur.fetchone() is not None:
+            continue
+        cur.execute(f"INSERT INTO {table} ({head}) VALUES ({marks})", row)
+        n += 1
+    return n
+
+
+def _warn_pending_csv(target: Path, n_db: int, tag: str) -> None:
+    """DB 非空时 CSV 就没人读 ⇒ 迁移没补齐必须留一行可见告警（缺陷 IZ）。"""
+    if _migrated or not target.exists():
+        return
+    try:
+        n_csv = len(target.read_text(encoding="utf-8").strip().splitlines()) - 1
+    except OSError:
+        return
+    if n_csv > n_db:
+        print(f"[ledger] CSV 里还有 {n_csv - n_db} 笔{tag}未进库，"
+              f"接口当前只返回库里的 {n_db} 笔", flush=True)
+
+
 def migrate_legacy_csv() -> None:
-    """一次性把旧 CSV 账本迁入 PG（PG 表为空且 CSV 有数据时执行）。"""
+    """把旧 CSV 账本**幂等**迁入 DB（逐行去重，失败可续）。
+
+    修前签名是「PG 表为空且 CSV 有数据时执行」，靠 `count(*) == 0` 守卫；现在改成
+    「每一行都确认在不在」，因此中断后重跑能补齐、重复跑不会重复插入。
+    """
     global _migrated
     if _migrated or not pg.configured():
         return
+    tx_rows: list[tuple] = []
+    dep_rows: list[tuple] = []
     try:
-        with pg.get_conn() as conn, conn.cursor() as cur:
-            cur.execute("SELECT count(*) FROM ledger_transactions")
-            tx_n = int(cur.fetchone()[0])
-            cur.execute("SELECT count(*) FROM ledger_deposits")
-            dep_n = int(cur.fetchone()[0])
-            if tx_n == 0 and TRANSACTIONS_FILE.exists():
-                df = _load_transactions_csv()
-                if len(df):
-                    for _, r in df.iterrows():
-                        note = r.get("note", "")
-                        if isinstance(note, float) and np.isnan(note):
-                            note = ""
-                        cur.execute(
-                            "INSERT INTO ledger_transactions"
-                            "(date, code, name, action, shares, price, fee, note)"
-                            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-                            (r["date"].date(), str(r["code"]).zfill(6), r.get("name", ""),
-                             r["action"], float(r["shares"]), float(r["price"]),
-                             float(r.get("fee", 0) or 0), note),
-                        )
-            if dep_n == 0 and DEPOSITS_FILE.exists():
-                df = _load_deposits_csv()
-                if len(df):
-                    for _, r in df.iterrows():
-                        note = r.get("note", "")
-                        if isinstance(note, float) and np.isnan(note):
-                            note = ""
-                        cur.execute(
-                            "INSERT INTO ledger_deposits (date, amount, note)"
-                            " VALUES (%s,%s,%s)",
-                            (r["date"].date(), float(r["amount"]), note),
-                        )
+        if TRANSACTIONS_FILE.exists():
+            df = _load_transactions_csv()
+            tx_rows = [
+                (r["date"].strftime(_DATE_FMT), str(r["code"]).zfill(6),
+                 _clean_note(r.get("name")), str(r["action"]),
+                 _num(r["shares"]), _num(r["price"]), _num(r.get("fee")),
+                 _clean_note(r.get("note")))
+                for _, r in df.iterrows()
+            ]
+        if DEPOSITS_FILE.exists():
+            df = _load_deposits_csv()
+            dep_rows = [
+                (r["date"].strftime(_DATE_FMT), _num(r["amount"]), _clean_note(r.get("note")))
+                for _, r in df.iterrows()
+            ]
+    except Exception as exc:  # CSV 本身读不动：不动库，下次读账本再试
+        print(f"[ledger] CSV 读取失败，本次不迁移: {exc}", flush=True)
+        return
+    if not tx_rows and not dep_rows:
         _migrated = True
-    except Exception as exc:  # 迁移失败不阻断后续
-        print(f"[ledger] CSV->PG 迁移失败: {exc}", flush=True)
+        return
+    n_tx = n_dep = 0
+    try:
+        with pg.get_conn() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute("BEGIN")
+                n_tx = _insert_missing(cur, "ledger_transactions", _TX_COLS, tx_rows)
+                n_dep = _insert_missing(cur, "ledger_deposits", _DEP_COLS, dep_rows)
+                cur.execute("COMMIT")
+            except BaseException:
+                try:
+                    cur.execute("ROLLBACK")
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+        _migrated = True
+        if n_tx or n_dep:
+            print(f"[ledger] CSV->DB 迁移补齐：流水 {n_tx} 笔 / 入金 {n_dep} 笔", flush=True)
+    except Exception as exc:  # 迁移失败不阻断后续，但下次读账本会重试（幂等）
+        print(f"[ledger] CSV->DB 迁移失败（下次读账本重试）: {exc}", flush=True)
 
 
 def load_transactions() -> pd.DataFrame:
@@ -99,34 +203,36 @@ def load_transactions() -> pd.DataFrame:
             if not df.empty:
                 df["date"] = pd.to_datetime(df["date"])
                 df["code"] = df["code"].astype(str).str.zfill(6)
+                _warn_pending_csv(TRANSACTIONS_FILE, len(df), "流水")
                 return df.reset_index(drop=True)
         except Exception as exc:
-            print(f"[ledger] PG 读取失败，回退 CSV: {exc}", flush=True)
+            print(f"[ledger] DB 读取失败，回退 CSV: {exc}", flush=True)
     return _load_transactions_csv()
 
 
 def add_transaction(date, code, name, action, shares, price, fee=0.0, note="") -> None:
+    """记一笔成交。**写不进读侧会读的那个存储就抛 `LedgerWriteError`**，不换存储。
+
+    修前：DB 分支炸掉后落到 CSV，而 `load_transactions` 只在 DB 不可用时才读 CSV
+    ⇒ 这笔订单接口里永远看不到，`POST /transactions`照样返回 `{"status":"ok"}`（缺陷 IZ）。
+    """
     migrate_legacy_csv()
+    row = (_coerce_date(date), str(code).zfill(6), _clean_note(name), str(action),
+           _coerce_num(shares, "shares"), _coerce_num(price, "price"),
+           _coerce_num(fee, "fee"), _clean_note(note))
     if pg.configured():
         try:
-            with pg.get_conn() as conn, conn.cursor() as cur:
-                cur.execute(
+            with pg.get_conn() as conn:
+                conn.cursor().execute(
                     "INSERT INTO ledger_transactions"
                     "(date, code, name, action, shares, price, fee, note)"
-                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-                    (pd.Timestamp(date).date(), str(code).zfill(6), name, action,
-                     float(shares), float(price), float(fee), note),
-                )
-            return
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", row)
         except Exception as exc:
-            print(f"[ledger] PG 写入失败，回退 CSV: {exc}", flush=True)
+            raise LedgerWriteError(f"账本写入失败，本笔未记账: {exc}") from exc
+        return
     df = _load_transactions_csv()
-    row = pd.DataFrame([{
-        "date": pd.Timestamp(date), "code": str(code).zfill(6), "name": name,
-        "action": action, "shares": float(shares), "price": float(price),
-        "fee": float(fee), "note": note,
-    }])
-    _atomic_write_csv(TRANSACTIONS_FILE, pd.concat([df, row], ignore_index=True))
+    fresh = pd.DataFrame([dict(zip(_TX_COLS, row))])
+    _atomic_write_csv(TRANSACTIONS_FILE, pd.concat([df, fresh], ignore_index=True))
 
 
 def load_deposits() -> pd.DataFrame:
@@ -137,30 +243,29 @@ def load_deposits() -> pd.DataFrame:
                 "SELECT date, amount, note FROM ledger_deposits ORDER BY date, id")
             if not df.empty:
                 df["date"] = pd.to_datetime(df["date"])
+                _warn_pending_csv(DEPOSITS_FILE, len(df), "入金")
                 return df.reset_index(drop=True)
         except Exception as exc:
-            print(f"[ledger] PG 读取失败，回退 CSV: {exc}", flush=True)
+            print(f"[ledger] DB 读取失败，回退 CSV: {exc}", flush=True)
     return _load_deposits_csv()
 
 
 def add_deposit(date, amount, note="") -> None:
+    """记一笔入金。同 `add_transaction`：写失败必须让调用方知道（缺陷 IZ）。"""
     migrate_legacy_csv()
+    row = (_coerce_date(date), _coerce_num(amount, "amount"), _clean_note(note))
     if pg.configured():
         try:
-            with pg.get_conn() as conn, conn.cursor() as cur:
-                cur.execute(
+            with pg.get_conn() as conn:
+                conn.cursor().execute(
                     "INSERT INTO ledger_deposits (date, amount, note)"
-                    " VALUES (%s,%s,%s)",
-                    (pd.Timestamp(date).date(), float(amount), note),
-                )
-            return
+                    " VALUES (%s,%s,%s)", row)
         except Exception as exc:
-            print(f"[ledger] PG 写入失败，回退 CSV: {exc}", flush=True)
+            raise LedgerWriteError(f"入金写入失败，本笔未记账: {exc}") from exc
+        return
     df = _load_deposits_csv()
-    row = pd.DataFrame([{
-        "date": pd.Timestamp(date), "amount": float(amount), "note": note,
-    }])
-    _atomic_write_csv(DEPOSITS_FILE, pd.concat([df, row], ignore_index=True))
+    fresh = pd.DataFrame([dict(zip(_DEP_COLS, row))])
+    _atomic_write_csv(DEPOSITS_FILE, pd.concat([df, fresh], ignore_index=True))
 
 
 _EPS_SHARES = 1e-6
