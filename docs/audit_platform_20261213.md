@@ -457,6 +457,67 @@ A/B（同进程、新旧交替、每臂 3 次）：
 **再往下走只有结构性一条路**（`prepare` 结果跨 arm 缓存），那是「改架构」不是「改实现」，
 归 §4。
 
+### 1.24 `perf(engine)`: `_pivot_columns` 列集只由 `close` 裁决，删掉六次全表 `reindex`（提交 `4c2f8a3c`）
+
+§1.23 收尾时 `_pivot_columns` 是最大的一块（tottime 19ms / cum 27ms）。它的形状是
+**「每列各自 `dropna(axis=1, how="all")`，再由调用方逐列 `reindex(columns=close.columns)` 对齐」**：
+
+```python
+mats = {col: _pivot(col) for col in PIVOT_COLUMNS}     # 每列自己的列集
+close = mats["close"]
+for name in ("open_", "turnover", "am20", "turn20", "high", "low"):
+    mats[name] = mats[name].reindex(columns=close.columns)   # 六次全表 take
+```
+
+两句都在描述同一件事——**最终列集由 `close` 决定**——只是分在两步做。所以改法不是
+「把 reindex 写快点」，而是**把裁决权收进 `_pivot_columns` 一次做完**：新增关键字参数
+`column_source="close"`，只有锚列算 `~np.isnan(mat).all(0)`，其余列直接散射到同一套列位上
+（`remap[col]` 取 −1 的代码自然落空），各自的 `isnan` + `dropna` + `DataFrame` 复制全部消失。
+单列调用（`_widen` 的 adjfactor/volume 回落）没有可共享的锚列，保持原语义（本列自己 dropna）。
+
+**等价性论证**（不靠实测，靠两条路径的净效果）：
+- 「本列有值但 `close` 全 NaN」的代码：旧路径先被本列保留，随后被 `reindex` **丢掉**
+  ⇒ 净效果 = 现在散射不到（`remap = -1`）；
+- 「`close` 有值但本列全 NaN」的代码：旧路径先被 `dropna` 丢掉，随后被 `reindex`
+  补成整列 NaN ⇒ 净效果 = 现在散射后整列 NaN。
+
+即**两条路径丢的是同一批列、补的是同一批 NaN**，改的只是「谁裁决、在第几步裁决」。
+
+**逐位验证**（`.temp/fp_frames.py`，直接调 `_prepare_backtest`）：同一份 `BacktestConfig`
+（2024-07-01~2024-10-31、95 天窗、4,970 列）下取 8 个宽帧（`close`/`open_`/`turnover`/
+`am20`/`turn20`/`high`/`low`/`volume_w`）与 11 个中间矩阵（`valid_close`/`valid_open`/
+`close_mat`/`close_fill_mat`/`open_mat`/`turn_mat`/`am20_mat`/`o2o`/`c2c`/`corp_ratio_mat`/
+`adjfactor`），逐项记 `shape` / 值 `sha256` / 列名 `sha256` / NaN 数 / `sum` / `codes_used`：
+新旧两份 JSON **`diff keys: []`**（8 帧 `cols_sha` 全 `bd41b90605c9dea9`、shape 全
+`[98, 4970]`）。
+
+**A/B 读数**（同进程、新旧交替、每臂 2 次、取 best）：
+
+| 项 | 旧（`d9ee6efb`） | 新（`4c2f8a3c`） | 变化 |
+|---|---|---|---|
+| `run_backtest` wall | 0.1959 / 0.1971 s | **0.1757 / 0.1773 s** | **−17~21ms，1.11~1.12×** |
+| `nav_last` | 1.2154544029267573 | 同 | 逐位相同 |
+| `nav_sum` 差 | — | 0.0 | — |
+| `metrics` diff | — | `{}` | — |
+| `weight_history` / `n_trades` | 810 键 / 82 | 同 | 逐字节相同 |
+
+⚠️ 绝对壁钟又漂了一轮：同一天更早的配对里 HEAD 是 0.271，本轮旧臂只有 0.196（机器负载）。
+**加速比只在本配对窗口内成立**，不要与 §1.23 的 1.67× 相除。
+
+**单测口径变更（必须记）**：`test_engine_prepare_pivot_equiv.py::test_all_nan_column_is_dropped_per_column`
+旧断言是「`am20` 整列全 NaN 的代码要被丢掉」——那条断言描述的正是**现在已经不存在的
+「逐列各自 dropna」**，按新契约它是错的（列集由 `close` 决定，该代码必须占位为 NaN，否则
+下游按列号取数会错位）。已改名 `test_all_nan_column_is_dropped_per_anchor` 并改为断言
+「该代码在每帧都占位、值为 NaN，且与 legacy 逐列语义 + `reindex(columns=close.columns)`
+逐位相同」。新增 `tests/test_engine_pivot_column_linkage.py`（6 项）专门钉住新契约：
+锚列裁决列集 / 非锚列全 NaN 占位 / 与 legacy + reindex 逐位相同 / 重复键 `keep="last"` /
+单列回落语义 / 全保留走直通散射。相关组 33 项全绿。
+
+顺带记录两条**与本次改动无关**的既有红：`test_panel_fundamental_determinism` 与
+`test_stock_daily_wide_units::test_end_to_end_engine_amount_is_yuan` 在 worktree 里因缺
+`CNEquity/configs/*.toml` 失败（环境）；`test_engine_gate_delivery_entry` 的两项在
+**旧代码上同样红**（已用 stash 复验），属 §1 之外的既有问题，不在本轮范围。
+
 ---
 
 ## 2. 待修（按严重度）
@@ -548,6 +609,9 @@ A/B（同进程、新旧交替、每臂 3 次）：
    cum 只有 **85ms**、`build_targets` 81 天合计 **37ms**（≈6.4ms 净自耗），真正可砍的大头在
    收尾段的 `_finalize_result`（`weight_history` 的 O(T×K) Python 循环，一笔 −93ms）。
    此后壁钟已无单块 >35ms，六个提交累计 **1.67×（−40%）**，明细见 §1.23。
+   **§1.24 收掉最后一块单列 >25ms 的**：`_pivot_columns` 的列集裁决权从「每列各自 dropna
+   + 调用方六次 `reindex`」收成「锚列一次裁决」，`run_backtest` 配对读数 **−17~21ms（1.11×）**，
+   七笔全部 nav/`metrics`/`weight_history` 逐位相同。
    **§1.14 的 profile 把「大头在哪」彻底钉住**：3.03s 里 **1.61s（54%）** 是
    `factors.py::build_factor_frames` 在被丢弃的技术因子帧上做宽表 rolling，`simulate` 的逐日循环
    与阶段 1 准备都不在前两位 ⇒ 此前「大头在 simulate」的定性作废（该结论只在技术因子单因子
