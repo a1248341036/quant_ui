@@ -92,7 +92,8 @@ def equity():
         # 缺价（停牌/退市/面板切片不含该票）时 compute_equity 的 market_value 是
         # NaN ⇒ 修前 response 直接 500；数值一律走 json_safe，summary 走 _to_float。
         "items": json_safe(
-            eq[["date", "cash", "market_value", "equity", "pnl", "pnl_pct"]]
+            eq[["date", "cash", "market_value", "equity", "net_deposit",
+                "pnl", "pnl_pct", "n_unpriced"]]
             .to_dict(orient="records")),
         "summary": {
             "latest_equity": services._to_float(eq["equity"].iloc[-1]),
@@ -100,6 +101,11 @@ def equity():
             "market_value": services._to_float(eq["market_value"].iloc[-1]),
             "pnl": services._to_float(eq["pnl"].iloc[-1]),
             "pnl_pct": services._to_float(eq["pnl_pct"].iloc[-1]),
+            # pnl = equity - net_deposit（累计净流入）。修前 pnl 是
+            # "equity - 首个估值日权益"，中途入金会被整笔读成盈利，
+            # 把 net_deposit 一并下发，前端才能自证这条等式（缺陷 IA / §1.35）。
+            "net_deposit": services._to_float(eq["net_deposit"].iloc[-1]),
+            "n_unpriced": services._to_float(eq["n_unpriced"].iloc[-1]),
         },
     }
 

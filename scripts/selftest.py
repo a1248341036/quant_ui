@@ -560,9 +560,17 @@ EVENT_STRATEGIES = {"QuickCross": QuickCross}
     check("记账首日市值=800×当日收盘", abs(eq.iloc[0]["market_value"] - 800 * px_0202) < 1e-6,
           f"market_value={eq.iloc[0]['market_value']} close={px_0202}")
     check("记账盈利>0", eq["pnl"].iloc[-1] > 0)
+    # pnl 口径已改（§1.35 / 缺陷 IA）：pnl = equity − 累计净流入，
+    # 不再用「首个估值日权益」当基准，否则中途入金会被读成盈利。
+    check("记账盈亏=equity-净流入",
+          abs(eq["pnl"].iloc[-1] - (eq["equity"].iloc[-1] - eq["net_deposit"].iloc[-1])) < 1e-9)
     pos = current_positions(panel, tx)
     check("持仓 500 股", abs(pos.iloc[0]["shares"] - 500) < 1e-6, str(pos.iloc[0]["shares"]))
-    check("持仓成本 3050", abs(pos.iloc[0]["cost"] - 3050.0) < 1e-6, str(pos.iloc[0]["cost"]))
+    # 旧值 3050.0（不含费：500×6.10）→ 新值 3052.5（含费成本）。
+    # 买入 800×6.10+4 = 4884；卖出 300/800 = 0.375 按比例摊销 −1831.5
+    # ⇒ 4884 − 1831.5 = 3052.5。cost 与 equity 侧盈亏同源（§1.35）。
+    check("持仓成本 3052.5（含费）", abs(pos.iloc[0]["cost"] - 3052.5) < 1e-6,
+          str(pos.iloc[0]["cost"]))
 
     print("== API ==")
     # API 段要求后端已经在 BASE 上跑着。没起后端时原来会直接抛 URLError 打断
