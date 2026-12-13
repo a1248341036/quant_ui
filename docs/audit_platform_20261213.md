@@ -213,6 +213,43 @@ or parity or optimize or weight"` **459 项全绿**；`selftest.py` 的四处调
 交易日整日缺失后 `reindex(cal)` 补 NaN 行、请求列不在面板→不产键、全不匹配→`{}`、
 重复 `(date,code)` 保留最后一条、两条源码结构锁）。
 
+### 1.14 `perf(engine)`: `factor="pred"` 懒构建技术因子帧（提交 `214d43fa`）
+
+`core/engine/factor_matrix.py::_build_factor_matrix` 原来**无条件**执行
+`builder(close, am20, turn20)`——把 20 余个技术因子帧（`mom20`/`vol20`/`ma_cross*`/
+`pb`/`roe`… 每个都是全宽表 rolling/max/std）整盘算一遍；而 `factor="pred"` 的读数
+**只取 `factors["pred"]` 一格**，且这一格由 `_inject_pred_factor` 从外部分数注入，
+与前面算的帧毫无关系 ⇒ 那批帧算完就地丢弃。
+
+**实测（profile，不是估算）**：4 个月 × 4,983 列面板 + 外部 `scores.parquet`
+（`stacking/20261206_172139`）的 `run_backtest` 全程 **3.03s / 529 万次调用**，
+其中 `rolling._apply_columnwise` cum **1.681s**、`rolling.mean` cum 1.328s、
+`rolling.max` 0.138s、`rolling.std` 0.163s —— 调用方经 `print_callers` 定位到
+**唯一一处**：`core/engine/factors.py:154 build_factor_frames`（`prepare.py` 里的
+rolling 只有本口默认关掉的 `chandelier_period`）。即 **54% 的回测时间花在随后被
+丢掉的帧上**。
+
+**改法**（只省不做、判定链一字未动）：新增局部开关 `lazy_pred_only`，命中时
+`factors = {}` 再注入 pred。触发条件**穷举**四条「真的会读其它帧」的支路——
+① `factor_weights`（`build_composite_factor` 按名字取多个帧）、② `use_screener`
+（`screener_factor_names` 默认取全部帧）、③ `risk_neutral`（`build_exposures`
+读 `mom20/vol20/pb/roe/rev_yoy`）、④ 自定义 `factor_builder`（行为未知）。
+缺键一律走调用处既有的 `.get(...)` 回落；返回 dict 加 `factor_frames_built`
+（`False` = 本次读数只用 pred 一格）供归因。
+
+**A/B（同一面板、同一分数、只差这一处）**：nav **逐位相同（最大偏差 0.000e+00）**、
+`metrics` **11/11 键逐项相同**；`run_backtest` **1.841s → 0.847s（2.17×）**，
+省 **0.994s**。回归 `tests/test_engine_factor_frames_lazy.py`（6 项：净值/指标等价、
+pred 支路一次都不构建〔monkeypatch 成"一调就炸"〕、两条多帧支路仍构建、自定义
+builder 不被绕过、源码结构锁）。相关 test 组只剩 4 条**修前既有**的缺失型失败
+（`test_engine_gate_delivery_entry`×2、`test_stock_daily_wide_units`×1、
+`test_caliber_family` 缺 `quant_data/panel/tech_universe_sw.csv`）。
+
+**诚实边界**：这只对「`factor="pred"` + 外部分数」这条主链路有效（ML 门禁/回测页
+都是它）；单因子技术因子回测（`factor="mom20"` 等）一分不省——那条链路的因子帧
+本来就是产品。复盘脚本：`.temp/prof_engine.py`（profile + callers）、
+`.temp/time_lazy.py`（计时）、`.temp/ab_lazy.py`（等价性）。
+
 ---
 
 ## 2. 待修（按严重度）
@@ -293,8 +330,16 @@ or parity or optimize or weight"` **459 项全绿**；`selftest.py` 的四处调
    改法：`groupby("code")["close"].last()` 建一次 map。
 6. ~~`core/engine/prepare.py` 8 列各做一次 `pivot()`~~ — **本轮已修（§1.13）**：`_pivot_columns`
    一次 `DataFrame.unstack` 替掉 8 次 `Series.unstack`，真实面板实测 **0.265s → 0.093s（2.85×）**、
-   逐位相同。**顺带订正这条的旧判断**：pivot 整段在真实面板上只占 **0.27s**，不是「回测主要耗时」，
-   回测时间的大头在 `simulate` 的逐日循环，不在阶段 1 准备。
+   逐位相同。**顺带订正这条的旧判断**：pivot 整段在真实面板上只占 **0.27s**，不是「回测主要耗时」。
+   **§1.14 的 profile 把「大头在哪」彻底钉住**：3.03s 里 **1.61s（54%）** 是
+   `factors.py::build_factor_frames` 在被丢弃的技术因子帧上做宽表 rolling，`simulate` 的逐日循环
+   与阶段 1 准备都不在前两位 ⇒ 此前「大头在 simulate」的定性作废（该结论只在技术因子单因子
+   回测里成立，因为那时因子帧是产品不是废料）。
+11. ~~`factor_matrix` 无条件构建全部技术因子帧~~ — **本轮已修（§1.14）**：`factor="pred"` +
+   外部分数时懒构建，`run_backtest` **1.841s → 0.847s（2.17×）**，nav 逐位相同。
+   这个方向的剩余空间在 `simulate` 逐日循环（§4 第 1/5 项）与 rolling 本身的算法（宽表
+   `rolling.mean` 走 `_apply_columnwise` 逐列 Python 循环，可换一次性 `numpy` 滑窗累加，
+   仅对仍需要因子帧的技术因子单因子链路有意义）。
 7. **`dsl/eval.py` 辅频按全宽 232 列 groupby + 每列一次 `merge_asof`** —1w 首建 ~127s。
 8. **`stacking/model.py::ridge_fill` 在折内循环对 8M×56 全矩阵 `isfinite`+`where`** — 折间不变，
    提到循环外；`cumulative_subset_curve` 每 k×kind 全程重训（K=56×2 = 112 次）。
