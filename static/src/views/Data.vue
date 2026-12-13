@@ -44,7 +44,10 @@
       <div class="form-actions"><button class="primary" @click="startUpdate" :disabled="updating"><span v-if="updating" class="spinner"></span>{{updating ? '更新中…' : '开始更新'}}</button></div>
       <div class="progress" v-if="updating"><div class="bar" :style="{width: (updateProgress*100)+'%'}"></div></div>
       <p class="muted" v-if="updating">{{updateText}}</p>
-      <p class="ok" v-if="updateDone">更新完成：{{updateResult?.n_codes}} 只 · {{updateResult?.n_rows}} 行</p>
+      <p class="ok" v-if="updateDone">
+        更新完成：<template v-if="updateResult?.panel_measured">{{updateResult?.n_codes}} 只 · {{updateResult?.n_rows}} 行</template>
+        <template v-else>股票面板由重建子进程写入（行数见上方「数据状态」）</template>
+      </p>
       <p class="err" v-if="updateError">{{updateError}}</p>
       <p class="muted">本次更新含：行情源 + PostgreSQL 日线同步 + 基金衍生面板重建</p>
     </div>

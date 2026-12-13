@@ -24,7 +24,7 @@ from core.data import (data_status, load_etf, load_etf_panel, load_fund,
                        load_fund_nav, load_fund_panel, load_index, load_panel,
                        load_tech, load_universe)
 from core.run_log import finish_run, start_run
-from core.updater import refresh_all
+from core.updater import failed_steps, refresh_all
 from core.store import (ALL_A_UNIVERSE, DATA_DIR, ETF_FILE, ETF_PANEL_FILE,
                         ETF_UNIVERSE, FUND_FILE, FUND_NAV_FILE, FUND_PANEL_FILE,
                         FUND_UNIVERSE, INDEX_FILE, MAINBOARD_UNIVERSE,
@@ -415,12 +415,33 @@ def run_update_background(mode: str, end: str) -> None:
                 mode=mode, end=end, max_workers=UPDATE_MAX_WORKERS,
                 progress=guarded_progress,
             )
-            
+
             invalidate_data()
+            # 缺陷 JG（docs §1.39）：修前这里无条件写 success / error=None，
+            # 而 `refresh_all` 结构上不可能因为子进程失败而抛异常 ⇒ 「Tushare 日线没同步、
+            # 股票 panel 没重建、基金面板挂了」全部表现为「更新完成」。
+            # 现在按 `result["ok"]` 三态判：False 写 failed（前端看到 error 就不印「更新完成」），
+            # None 记 success 但把「哪些步骤没测到」写进 error 供人看。
+            ok = result.get("ok") if isinstance(result, dict) else None
+            steps = result.get("steps") if isinstance(result, dict) else None
+            rows_written = result.get("rows_written") if isinstance(result, dict) else None
+            if ok is False:
+                detail = "；".join(failed_steps(steps or {})) or "未知步骤失败"
+                message = f"更新未完成（失败步骤：{detail}）"
+                UPDATE_STATE.update({"running": False, "progress": 1.0,
+                                     "result": result, "error": message})
+                finish_run(run_id, status="failed",
+                           rows_written=rows_written, error_message=message)
+                return
+            unmeasured = [name for name, step in (steps or {}).items()
+                          if not isinstance(step, dict) or step.get("ok") is None]
+            note = None
+            if ok is not False and unmeasured:
+                note = f"以下步骤未测量（未执行或读数缺失）：{'、'.join(unmeasured)}"
             UPDATE_STATE.update({"running": False, "progress": 1.0,
-                                 "result": result, "error": None})
+                                 "result": result, "error": note})
             finish_run(run_id, status="success",
-                       rows_written=result.get("rows_written", 0) if isinstance(result, dict) else 0)
+                       rows_written=rows_written, error_message=note)
         except Exception as exc:
             UPDATE_STATE.update({"running": False, "error": str(exc)})
             finish_run(run_id, status="failed", error_message=str(exc))

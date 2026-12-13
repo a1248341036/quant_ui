@@ -1381,6 +1381,86 @@ first_date 严格 ISO = True   last_date 严格 ISO = True
 
 ---
 
+### 1.39 一键更新「完成」吞掉全部子步骤失败：读数三处同时错，前端印「0 只 · 0 行」（缺陷 JG）
+
+**修前**：点一次「一键更新」，页面上永远只有一句「更新完成：**0 只 · 0 行**」，而
+`data/stock/meta.json` 里明明写着 `n_rows=4016554`。三个病叠在同一条链上：
+
+1. **幽灵键**。`core/fetcher/update.update_data` 的返回键是
+   `{n_codes, n_rows, etf, fund}`，而唯一消费者 `backend/services/common.py:423` 读的是
+   `result.get("rows_written", 0)` —— **这个键从来不存在** ⇒ 每一次一键更新的运行记录
+   都写「0 行」，与真实行数无关。
+2. **默认路径的读数恒 0**。`refresh_all` 默认 `include_stocks=True, rebuild_panel=True`，
+   而它自己会把这句改成 `include_stocks=False`（股票面板交给
+   `rebuild_stock_panel_from_pg.py` 子进程写）⇒ `panel` 空 ⇒ `n_codes=0, n_rows=0`
+   ⇒ 前端那句「0 只 · 0 行」是**结构性的**，只要走默认路径就必然出现。
+3. **子步骤失败被吞**。`sync_market_data` / `rebuild_stock_panel` / `rebuild_fund_panel`
+   修前都是 `-> None`：子进程 `returncode != 0` 只 `print` 到 stderr，异常也只 `print`
+   ⇒ `refresh_all` 照常返回 ⇒ `common.py` 写 `status="success", error=None`；
+   `scripts/refresh_data.py` 印 `ok: ...` 并发 QQ「数据刷新完成 ✅」；前端看到
+   `error` 为 None 就印「更新完成」。**面板没重建、日线没同步、基金面板挂了，全部表现为成功。**
+
+**实测**（`.temp/au_updater_swallow.py`，`subprocess.run` 全部 mock 成退出码 1，
+零网络零面板重建）：
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| `update_data` 返回键 | `{n_codes, n_rows, etf, fund}` | 增 `rows_written` / `panel_measured` |
+| `sync_market_data()` 遇退出码 1 | 返回 `None`、不抛 | `{"ok": False, "returncode": 1, "error": "…退出码 1", "stderr_tail": "…boom"}` |
+| `rebuild_stock_panel()` 同上 | 返回 `None`、不抛 | 同形状 |
+| `rebuild_fund_panel()` 空净值 | 返回 `None` | `{"ok": True, "skipped": "fund_nav_empty", "n_rows": 0, "n_codes": None}` |
+| `refresh_all()` 返回键 | 无 `ok`、无 `steps` | `steps={market_data, stock_panel, fund_panel}` + `ok`（三态） |
+| backend 那三行 | `rows_written=0 / status=success / error=None` | `ok=False` ⇒ `status=failed` + `error="更新未完成（失败步骤：…）"` |
+| 前端 | `更新完成：0 只 · 0 行` | `panel_measured=False` ⇒ 不印行数，改指「数据状态」 |
+| 默认路径传给 `update_data` 的 `include_stocks` | `False`（⇒ `n_rows=0`） | `False`（但读数改成 `None`，不再冒充 0） |
+| `refresh_all(sync_tushare=False)` 的 `ok` | （无此字段） | **`None`**，不是 `True` |
+
+**修法**（六处，判据一行没动）：
+
+1. `core/fetcher/update.py`：`etf_stats` / `fund_stats` 加 `ok` + `error`（失败时
+   `n_rows`/`n_codes` 一律 `None`，不再用 0 冒充「真的空表」）；返回块里
+   `include_stocks` 为 False 时 `n_codes`/`n_rows` 回 **`None`**，补
+   `"rows_written": n_rows`（填幽灵键）与 `"panel_measured": include_stocks`。
+2. `core/updater.py` 重写：`_run_script()` 把**退出码当读数**（永不抛，
+   `STDERR_TAIL_CHARS=800` 保尾部）、三步各自回结构化 dict、
+   `aggregate_ok()` 三态（任一 False⇒False；全 True⇒True；有未测量⇒None）、
+   `failed_steps()` 出「步骤名: 原因 + stderr 尾」。
+3. `backend/services/common.py`：`ok is False` ⇒ `UPDATE_STATE.error` 带失败步骤、
+   `finish_run(status="failed", rows_written=rows_written, …)` 后 `return`；
+   `ok is None` ⇒ 把「未测量步骤」写进 `error` 字段（前端因此不会印「更新完成」）。
+   路由 `backend/routers/data.py` **不用改**：`POST /update` 与 `GET /update/status`
+   直接转发 `UPDATE_STATE`，置 `error` 即走失败分支。
+4. `core/run_log.py`：`finish_run` / `set_rows` 的 `rows_read`/`rows_written` 放宽成
+   `int | None`（manifest 的这两列是 `INTEGER DEFAULT 0`，可空）⇒「没测到」与
+   「真的写了 0 行」在盘上可区分。
+5. `scripts/refresh_data.py`：`ok is False` 时 `raise RuntimeError(failed_steps…)`
+   走既有 `except` ⇒ 印 `error:` → QQ 失败文案 → `job()` 记 failed → 非零退出。
+6. `static/src/views/Data.vue`：行数只在 `panel_measured` 为真时显示，否则改为
+   「股票面板由重建子进程写入（行数见上方『数据状态』）」。
+
+**回归** `tests/test_update_result_caliber.py`（**30 项**）：子步骤三态各带
+`CompletedProcess(returncode=1, stderr="…boom")`、`_tail` 保尾部（不许只剩
+`Traceback (most recent call last):`）、`aggregate_ok` **10 格真值表**（含
+`{"a":{"ok":True},"b":None} → None`、`{} → None`）、`failed_steps` 只列失败、
+`refresh_all` 默认路径必须把 `include_stocks` 压成 False、`sync_tushare=False` 时
+`ok=None`（没做的步骤不许算及格）、`update_data(include_stocks=False)` 三处读数全
+`None` 且 `rows_written` 键在场、ETF 失败不许带崩基金池、`finish_run` 把 `None`
+透传到 manifest 且真 0 仍写 0，另有 **3 条消费侧源码结构锁**（backend 不许出现
+`"rows_written", 0`、`refresh_data.py` 必须有 `result.get("ok") is False`、
+`Data.vue` 必须读 `panel_measured`）。同组 `test_run_log_error_message.py` /
+`test_finalize_run.py` / `test_archive_all_runs.py` **合计 66 项全绿**。
+
+**纪律 437**：**不知道的数字不许写 0**——凡 `result.get("key", 0)` 这类兜底，
+先证明这个键真的有人写；缺测与真零是两个事实，前者必须回 `None`（三态），
+判据是「把生产端那一行删掉，这个读数的值会不会变」。
+
+**纪律 438**：**产物由子进程写出时，行数必须由子进程报回，父进程不许猜**——
+父进程手里没有那张表，它算出来的「0 行」既不是读数也不是错误，只是它看不见；
+子进程退出码非 0 必须变成调用方能读到的字段（`ok`/`returncode`/`stderr_tail`），
+`print` 到 stderr 不算报告。
+
+---
+
 ## 2. 待修（按严重度）
 
 > §1.3 / §1.4 已收掉原清单里的三条高危与两条中高（事件模块路径、`train_id`、

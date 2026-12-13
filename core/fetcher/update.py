@@ -105,11 +105,16 @@ def update_data(
         if len(etf_panel):
             ETF_PANEL_FILE.parent.mkdir(parents=True, exist_ok=True)
             etf_panel.to_parquet(ETF_PANEL_FILE, index=False)
-        etf_stats = {"n_codes": int(etf_panel["code"].nunique()) if len(etf_panel) else 0,
-                     "n_rows": int(len(etf_panel))}
+        etf_stats = {"ok": True,
+                     "n_codes": int(etf_panel["code"].nunique()) if len(etf_panel) else 0,
+                     "n_rows": int(len(etf_panel)),
+                     "error": None}
     except Exception as exc:
         print(f"[fetcher] ETF 更新失败（不影响股票面板）: {exc}", file=sys.stderr)
-        etf_stats = {"n_codes": 0, "n_rows": 0}
+        # 失败不是「0 行」：`ok=False` + `None` 让下游能把「没测到」与「真的是空表」
+        # 分开（修前两者都是 {"n_codes": 0, "n_rows": 0}）。
+        etf_stats = {"ok": False, "n_codes": None, "n_rows": None,
+                     "error": f"{type(exc).__name__}: {exc}"}
 
     # ---- 场外基金池 ----
     # 净值本体已迁移到 CNE 流水线（step_fund_nav：EM 快照 → staging → compact
@@ -119,10 +124,12 @@ def update_data(
     try:
         fund = fetch_fund_universe()
         save_csv(fund, FUND_FILE)
-        fund_stats = {"n_codes": int(len(fund)), "n_rows": 0}
+        # 这一步只写基金池清单，不写面板行 ⇒ `n_rows=0` 是真实读数（有 ok=True 作伴）。
+        fund_stats = {"ok": True, "n_codes": int(len(fund)), "n_rows": 0, "error": None}
     except Exception as exc:
         print(f"[fetcher] 场外基金池更新失败（不影响股票面板）: {exc}", file=sys.stderr)
-        fund_stats = {"n_codes": 0, "n_rows": 0}
+        fund_stats = {"ok": False, "n_codes": None, "n_rows": 0,
+                      "error": f"{type(exc).__name__}: {exc}"}
     if progress:
         progress(6, 6, "完成")
 
@@ -134,6 +141,21 @@ def update_data(
                    "end": str(panel["date"].max().date()),
                    "n_codes": int(panel["code"].nunique()),
                    "n_rows": int(len(panel))})
-    return {"n_codes": int(panel["code"].nunique()) if len(panel) else 0,
-            "n_rows": int(len(panel)),
+    # `include_stocks=False`（一键刷新的默认路径：股票面板交给
+    # rebuild_stock_panel_from_pg.py 子进程写）时 **本函数不知道面板行数**。
+    # 修前这里无条件返回 `panel` 的行数，而 `panel` 只在 include_stocks 分支里
+    # 才会被填 ⇒ 默认路径恒返回 `0 只 / 0 行`，前端照着印「更新完成：0 只 · 0 行」。
+    # 现在如实返回 `None` + `panel_measured=False`（三态，见 docs §1.39）。
+    if include_stocks:
+        n_codes = int(panel["code"].nunique()) if len(panel) else 0
+        n_rows: int | None = int(len(panel))
+    else:
+        n_codes = None
+        n_rows = None
+    return {"n_codes": n_codes,
+            "n_rows": n_rows,
+            # 修前 backend 读 `result["rows_written"]`，而这个键**从来不存在**
+            # ⇒ manifest.db 里每一次「一键更新」都写 0 行（真实行数在 n_rows/meta）。
+            "rows_written": n_rows,
+            "panel_measured": include_stocks,
             "etf": etf_stats, "fund": fund_stats}

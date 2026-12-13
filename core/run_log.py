@@ -179,11 +179,16 @@ def start_run(job_name: str, metadata: dict[str, Any] | None = None) -> str | No
 def finish_run(
     run_id: str | None,
     status: str,
-    rows_read: int = 0,
-    rows_written: int = 0,
+    rows_read: int | None = 0,
+    rows_written: int | None = 0,
     error_message: str | None = None,
 ) -> None:
     """结束一个 run；run_id 为 None 时直接跳过。
+
+    ``rows_read`` / ``rows_written`` 接受 ``None`` 表「**没测到**」（缺陷 JG / §1.39）：
+    manifest.db 的这两列是 `INTEGER DEFAULT 0`（可空），写 ``None`` 与写 ``0`` 在
+    盘上可区分，而修前调用方拿一个不存在的键 `.get("rows_written", 0)` 兜出 0
+    ⇒ 「一次都没测」与「真的写了 0 行」同形。
 
     ``error_message`` 在这里统一裁剪（缺陷 JB / §1.38）：所有写入口
     （``RunContext`` 与 ``services.common`` 的直接调用）都必须经过这一层，
@@ -222,7 +227,7 @@ class RunContext:
     def run_id(self) -> str | None:
         return self._run_id
 
-    def set_rows(self, rows_read: int = 0, rows_written: int = 0) -> None:
+    def set_rows(self, rows_read: int | None = 0, rows_written: int | None = 0) -> None:
         """设置本次 run 的读取/写入行数。
 
         **覆盖语义，不是累加**：多次调用只有最后一次生效。目前 5 个调用点

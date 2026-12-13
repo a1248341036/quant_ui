@@ -23,7 +23,7 @@ from core.store import (  # noqa: E402
     FUND_PANEL_FILE,
     PANEL_FILE,
 )
-from core.updater import refresh_all
+from core.updater import failed_steps, refresh_all
 
 
 def _max_date_parquet(path: Path) -> str:
@@ -116,6 +116,13 @@ def main() -> int:
                                  sync_tushare=not args.no_sync_pg,
                                  rebuild_panel=not args.no_rebuild_panel,
                                  )
+            # 缺陷 JG（docs §1.39）：`refresh_all` 不再因为子进程失败而静默返回，
+            # 失败步骤收在 `result["ok"]` / `result["steps"]` 里。这里必须**抛**，
+            # 让 `job(...)` 记 failed、走 except 的「数据刷新失败 ❌」QQ 通知、
+            # 并以非零码退出——修前这条路径发的是「数据刷新完成 ✅」。
+            if result.get("ok") is False:
+                detail = "；".join(failed_steps(result.get("steps") or {})) or "未知步骤失败"
+                raise RuntimeError(detail)
             print(f"ok: {result}", flush=True)
             send_qq_text(_refresh_summary(started))
             return 0
