@@ -1,0 +1,56 @@
+{
+ "tiers": {
+  "archaeology": {
+   "files": 268,
+   "raw": 57813,
+   "sloc": 44270
+  },
+  "product": {
+   "files": 465,
+   "raw": 137191,
+   "sloc": 99854
+  },
+  "tests": {
+   "files": 501,
+   "raw": 91385,
+   "sloc": 61084
+  },
+  "vendored": {
+   "files": 427,
+   "raw": 104467,
+   "sloc": 78328
+  }
+ },
+ "product_subsystems": {
+  "alphaagent/factor": 39988,
+  "static/src": 13217,
+  "alphaagent/dsl": 9941,
+  "core": 7070,
+  "alphaagent/data": 6612,
+  "backend": 5494,
+  "backend/routers": 4648,
+  "core/event_engine": 3426,
+  "core/engine": 2326,
+  "core/paper": 1641,
+  "core/data": 989,
+  "alphaagent/mcp_server": 934,
+  "alphaagent/core": 801,
+  "backend/services": 796,
+  "core/fetcher": 673,
+  "core/rotation": 633,
+  "alphaagent/compute": 421,
+  "backend/process_manager": 144,
+  "core/qweave": 99,
+  "alphaagent": 1,
+  "core/analytics": 0,
+  "core/factors": 0,
+  "core/persistence": 0,
+  "core/strategy": 0
+ },
+ "totals": {
+  "files": 1661,
+  "raw": 390856,
+  "sloc": 283536
+ },
+ "product_sloc": 99854
+}
