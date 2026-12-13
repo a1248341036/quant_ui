@@ -1179,6 +1179,127 @@ CSV 路写 `pd.Timestamp(date)`（保留 `15:00:00`）⇒ 落盘键形状两套�
 调用方仍不知道这笔没记上）；判据是「把每一类坏输入逐个喂进入口，落到的异常类型
 是否只有一种」。
 
+### 1.37 缺陷 JA：`/api/data/panel-info` 的日期形状随数据源漂移，前端「对比」必崩
+
+**现象（用户视角）**：仪表盘「账户和策略对比」在**回看终点留空**时点「对比」，必弹
+「对比失败: Invalid time value」；同时两个 `<input type="date">` 的 `min`/`max` 全部失效
+（能选到 2009 年以前、也能选到未来），而页面头部却正常显示「数据截至：2026-12-11 00:00:00」。
+
+**① 形状漂移（源码实证）。** `backend/routers/data.py::panel_info` 有四个出口，
+日期分别由三套不同的表达式生成：
+
+| 出口 | 修前表达式 | 落盘形状 |
+|---|---|---|
+| CNE 分支 | `str(df["first_date"])`，`df` 是 DuckDB 的 `Timestamp` | `2009-01-05 00:00:00` |
+| PG 分支 | `str(df["first_date"])`，`df` 是 `datetime.date` | `2009-01-05` |
+| parquet 回退 | `str(cols["date"].min().date())` | `2015-01-05` |
+| 全空返回 | 字面量 | `None` |
+
+实测（`.temp\au_panelinfo_dates.py`，CNE 可用）：
+
+```
+CNE 原值类型: {'n_rows': 'int64', 'n_codes': 'int64', 'first_date': 'Timestamp', 'last_date': 'Timestamp'}
+CNE 落盘形状: {'n_rows': '15271843', 'n_codes': '6119',
+              'first_date': '2009-01-05 00:00:00', 'last_date': '2026-12-11 00:00:00'}
+CNE 查询耗时: 0.101s
+```
+
+于是同一接口在三条路径上给出两种日期形状，靠「当前哪条源可用」决定，调用方无从预期。
+
+**② 前端在带时刻的串上硬崩。** `static/src/views/Dashboard.vue` 的对比段把
+`panelInfo.last_date` 当纯日期用：
+
+```
+:302  new Date(end + 'T00:00:00Z')   // end = '2026-12-11 00:00:00'
+:304  d.toISOString()                // → RangeError
+```
+
+node 实测（`.temp\au_dateonly_smoke.js`）：
+
+```
+修前: new Date('2026-12-11 00:00:00' + 'T00:00:00Z') → Invalid Date
+修前抛错: RangeError Invalid time value
+```
+
+`runCompare` 的 `catch` 把它翻成 `cmpError = '对比失败: ' + e.message` ⇒ 用户看到的是
+「对比失败: Invalid time value」，而真正的原因是**接口给了带时刻的日期**。
+同一批串还喂给了 `:86/:87` 的 `min`/`max`——按 HTML 规范 `input[type=date]` 只接受
+`YYYY-MM-DD`，非法值被浏览器**静默忽略**，所以约束失效这件事在界面上完全没有提示。
+
+**③ `n_codes` 是一个键、三个母体。** 三条分支对同一个键取了不同分母：
+CNE 走 `count(DISTINCT ts_code) FROM stock_daily`（**全历史**，含已退市）、
+PG 分支走 `count(*) FROM stock_basic`（**主表**，既有注释说明是为了躲开 1160 万行的
+`count(DISTINCT)` 约 27s）、parquet 回退走面板帧 `nunique`。实测差 **540 只**：
+
+```
+n_codes = 6119 | 末日截面 = 5579 | 差 = 540
+```
+
+而下发时**不带任何出处**，前端「名数」与回测实际可交易截面（末日 5579）不是同一个数。
+
+**④ 空读数被缓存 5 分钟。** `_panel_info_cache` 是 300 秒 TTL，修前**任何**返回值都写缓存
+——包括三路全失败时的 `n_rows=0`。瞬时故障（CNE 抖动 / PG 连不上 / 文件锁）会被固化成
+5 分钟的「空库」，而这 5 分钟里前端显示的是「没有数据」而不是「没读到」。
+
+**处置**（`backend/routers/data.py` 182 → 306 行）：
+
+1. 新增 `_iso_date(value) -> str | None`：`str`（含 `YYYYMMDD`、带 `T`、带空格、
+   `'NaT'`/`'nan'`/`'None'` token）、`date`、`datetime`、`Timestamp`（NaT 用自我不等守卫）
+   一律归一成 `YYYY-MM-DD`；认不出回 `None`，**不猜当天、不原串透传**。
+2. 新增 `_panel_info_payload(*, n_rows, n_codes, n_codes_latest, first_date, last_date,
+   source, n_codes_basis)` —— **四个出口的唯一构造点**，固定 7 键。
+3. `n_codes` 加两个伴随字段：`n_codes_latest`（末日截面名数，CNE 分支用子查询
+   `count(DISTINCT ts_code) WHERE trade_date = (SELECT max(trade_date) …)`，实测 **0.059s**；
+   parquet 分支按最后一日的 `nunique`）与 `n_codes_basis`
+   （`stock_daily_all` / `stock_basic` / `panel_frame`）。PG 分支**不改 SQL**，
+   `n_codes_latest=None` 如实标「缺测」——那 27s 正是它当初换母体的原因，不能装作量到了。
+4. 新增 `source`（`cne` / `pg` / `parquet` / `unavailable`）与
+   `alphaagent_last_date_source`（`panel_parquet` / `missing_file` / `query_failed` 三态）。
+5. 缓存只在 `payload["n_rows"] > 0` 时写（`_publish`），空读数下次必重探。
+6. 前端 `Dashboard.vue` 加 `dateOnly(v)`（`slice(0,10)` + `^\d{4}-\d{2}-\d{2}$` 校验，
+   不合法回 `''`），`:86/:87` 的 `min`/`max`、`:195` 的渲染终点、`:299` 的 `end`
+   统一走它；`end` 归一后再 `new Date(...)`，解析失败时 `cmpError` 说「数据截至日期不可用」。
+
+**修后实测**（同口径复跑）：
+
+```
+n_rows: 15271843, n_codes: 6119, n_codes_latest: 5579, n_codes_basis: 'stock_daily_all'
+source: 'cne', first_date: '2009-01-05', last_date: '2026-12-11'
+alphaagent_last_date: None（第三态）  alphaagent_last_date_source: 'missing_file'
+first_date 严格 ISO = True   last_date 严格 ISO = True
+```
+
+前端守卫（`.temp\au_dateonly_smoke.js`）：
+
+```
+"2026-12-11 00:00:00" -> "2026-12-11" | start = 2026-06-11
+"2026-12-11T00:00:00Z" -> "2026-12-11" | start = 2026-06-11
+"" / null / undefined / "garbage" -> "" | start = 2026-06-11（走兜底）
+```
+
+**回归** `tests/test_panel_info_dates.py`（**28 项**）：`_iso_date` 真值表 19 条
+（`Timestamp`/`datetime`/`date`/`YYYYMMDD`/带时区 ISO/空格/`NaT`/`nan`/`''`/`'not-a-date'`）、
+「输出必须能被 `input[type=date]` 接受」的结构锁、payload 7 键与第三态、三条分支日期口径
+一致（CNE / PG / parquet 逐条断言）、全空 `source='unavailable'` 且**不写缓存**（连调两次
+看到源被查两次）、正读数命中缓存、`alphaagent_last_date_source` 三态。
+同组 `tests\test_backend_input_guards.py` / `test_backend_services.py` /
+`test_compare_router_knobs.py` / `test_backtest_router_engine_fields.py` **合计 61 项全绿**。
+
+**未动清单**：`static/dist`（按 `AGENTS.md` 纪律 1 只改源码、不在此 worktree 构建）；
+`views\Composite.vue:119`、`views\Data.vue:27/149/164`、`views\Sentiment.vue:6`、
+`App.vue:10/121` 五处**纯展示**（接口已归一，无需各自再兜）；PG 分支的分母
+（`stock_basic`）保留原样——要真对齐得再扫一次 1160 万行，成本远超本次收益，
+改为如实下发 `n_codes_basis` 让调用方自己判断。
+
+**纪律 433**：**接口契约的形状要在出口收口，不要让每个消费者各自兼容数据源的方言**
+——同一个键在四个出口上由三套表达式生成，代价不是「多写几行 `str()`」，而是每个消费方
+都要自己猜「这次带不带时刻」；判据是「把每个出口的同一字段并排打印，肉眼分不分得出来」。
+
+**纪律 434**：**同一个键在不同数据源里换了母体，就必须连出处一起下发**
+——`n_codes` 在三条路径上是三个分母（全历史 6119 / 主表 / 面板帧），差 540 只，
+而「名数」这个读数直接决定用户对「选股面有多宽」的理解；判据是「这个数字换一次源会不会
+变，变了调用方知不知道」。
+
 ---
 
 ## 2. 待修（按严重度）

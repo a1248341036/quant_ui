@@ -83,8 +83,8 @@
           <label class="field wide"><span>策略（可多选）</span><strategy-select v-model="cmp.strategies" :strategies="store.strategies" multiple :max="6" placeholder="点选策略"></strategy-select></label>
           <label class="field"><span>TopN</span><select v-model.number="cmp.top_n"><option v-for="n in [3, 5, 8, 10]" :value="n">{{ n }}</option></select></label>
           <label class="field"><span>初始资金</span><input type="number" v-model.number="cmp.capital" step="1000"></label>
-          <label class="field"><span>回看起点</span><input type="date" v-model="cmp.start_date" :min="store.panelInfo.first_date || ''" :max="cmp.end_date || store.panelInfo.last_date || ''"></label>
-          <label class="field"><span>回看终点</span><input type="date" v-model="cmp.end_date" :min="store.panelInfo.first_date || ''" :max="store.panelInfo.last_date || today()"></label>
+          <label class="field"><span>回看起点</span><input type="date" v-model="cmp.start_date" :min="dateOnly(store.panelInfo.first_date)" :max="cmp.end_date || dateOnly(store.panelInfo.last_date)"></label>
+          <label class="field"><span>回看终点</span><input type="date" v-model="cmp.end_date" :min="dateOnly(store.panelInfo.first_date)" :max="dateOnly(store.panelInfo.last_date) || today()"></label>
           <label class="field"><span>基准</span>
             <select v-model="cmp.bench">
               <option>等权股票池</option>
@@ -192,7 +192,7 @@ export default {
     },
     'cmp.bench'() {
       if (this.cmpResult && this.cmpResult.items && this.cmpResult.items.length) {
-        this.renderCompare(this.cmp.start_date || this.cmp.end_date, this.cmp.end_date || store.panelInfo.last_date)
+        this.renderCompare(this.cmp.start_date || this.cmp.end_date, this.cmp.end_date || this.dateOnly(store.panelInfo.last_date))
       }
     },
   },
@@ -204,6 +204,14 @@ export default {
     this.loadPaperAccounts()
   },
   methods: {
+    // 缺陷 JA（§1.37）：后端 panel-info 的日期可能带时刻（`2026-12-11 00:00:00`），
+    // 直接喂给 `new Date(x + 'T00:00:00Z')` 会得到 Invalid Date，`.toISOString()`
+    // 抛 `RangeError: Invalid time value`（对比页「回看终点留空」时必炸）。任何来自
+    // 后端的日期在上屏与运算前都先归一到 `YYYY-MM-DD`，认不出就回空串走兜底。
+    dateOnly(v) {
+      const s = String(v == null ? '' : v).slice(0, 10)
+      return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : ''
+    },
     fmt,
     pct,
     sign,
@@ -296,7 +304,7 @@ export default {
       this.cmpRunning = true
       this.cmpError = ''
       try {
-        let end = this.cmp.end_date || store.panelInfo.last_date || today()
+        let end = this.cmp.end_date || this.dateOnly(store.panelInfo.last_date) || today()
         let start = this.cmp.start_date
         if (!start) {
           const d = new Date(end + 'T00:00:00Z')
