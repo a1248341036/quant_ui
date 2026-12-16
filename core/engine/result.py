@@ -300,6 +300,11 @@ def _finalize_result(cfg, prep: dict, fctx: dict, sim: dict) -> dict:
         # 缺陷 JY（§70.174）：名数缺口画像（请求名数 / 凑不满的天数 / 最差名数）。
         # `None` = 本引擎版本没产出；`applied=False` = 该支路不统计。
         "name_shortfall": sim.get("name_shortfall"),
+        # 缺陷 QA（2026-12-16）：分数停更守卫画像。`None` = 本引擎版本没产出；
+        # `applied=False` = 这段读数没遇到停更（不是「守卫生效且无异常」）。
+        # 与 `trades[*]["stale_signal_hold"]` 互为分母与明细：画像给天数与最大缺口，
+        # 逐行标记给「哪几天」。
+        "stale_signal": sim.get("stale_signal"),
     }
 
 
