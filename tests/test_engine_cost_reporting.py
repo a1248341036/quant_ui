@@ -210,7 +210,10 @@ def test_cost_has_single_source():
            ).read_text(encoding="utf-8")
     # 现金支路：唯一的取数入口是 `_fee_since`，它只读 `trades_detail` 的切片。
     assert src.count("def _fee_since(") == 1
-    assert src.count('"fee": _fee_since(_td_start)') == 2  # 免调记录 + 调仓记录
+    # 三个分支各记一次：①免调（band 内）、②分数停更守卫（缺陷 QA，2026-12-16）、
+    # ③真调仓。计数从 2 变 3 是**分支变多**，不是来源变多——三处取的都是同一个
+    # `_fee_since(_td_start)`，单源纪律未破。
+    assert src.count('"fee": _fee_since(_td_start)') == 3
     # 权重支路：成本只算一次，`raw` 的扣减与上报的 `fee` 用同一个变量（纪律 116）。
     assert src.count("_cost_trade = (") == 1
     assert src.count("raw = raw - _cost_trade") == 1
