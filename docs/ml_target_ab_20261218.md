@@ -53,9 +53,55 @@ baseline=`20261218_142611`，candidate=`20261218_150857`；面板使用当前可
 
 四窗合计差值为正 **0/4**；整体不是多头收益增强，且候选换手/成本更低，超额却多数略逊，符合「排序改善集中在负尾、D10 多头端无增益」的判断。
 
+## 验收第三条：默认路径与改动前基线的逐位一致性（2026-12-19 补测）
+
+spec 要求「`raw + regression` 臂与改动前基线逐位一致」，此前只有一句定性表述，现补实测证据。
+
+**做法**：把基线提交 `2bea954f` 的 `dataset.py` / `model.py` 用 `git show` 导出到
+`artifacts/_tmp/_base_dataset.py` / `_base_model_2bea954f.py`，用 `importlib` 以独立模块名加载
+（`alphaagent.factor.stacking._base_ds` / `._base_model`），与当前 worktree 版本在**同一份真实面板、
+同一组折、同一批随机种子**上对比。脚本 `artifacts/_tmp/parity_default_path_20261219.py`（只读，
+`keep_columns` 已限定，命中 v12 缓存）。
+
+| 对比项 | 基线（`2bea954f`） | 当前分支 | 逐位一致 |
+|---|---|---|---|
+| `forward_return_label(panel, 5)` dtype/取值 | float32 | float32 | **是**（`assert_array_equal(equal_nan=True)`） |
+| `build_stacking_dataset` 有 `target_transform` 参数 | 无 | 有，默认 `"raw"` | —（新增可选参数，默认回旧口径） |
+| `StackingDataset` 新字段 | — | `train_target` / `target_transform` | 默认 `train_target is None` |
+| `fit_predict_walkforward(kind="lgbm", n_seeds=3)` OOS 预测 | — | — | **是**（逐折 report 字典完全相同） |
+| `fit_predict_walkforward(kind="ridge", n_seeds=3)` OOS 预测 | — | — | **是**（逐折 report 字典完全相同） |
+| 「显式 raw」vs「默认不传」两条路径 | — | — | **是**（`label` 逐位相同、`train_target` 皆为 `None`） |
+| 非 raw 目标（`cs_rank_gauss`）是否污染评估标签 | — | — | **否**（`label` 仍与默认逐位相同，只有 `train_target` 变） |
+
+面板规模：`2023-01-01~2023-06-30` / 34 列 / **582,913 行**；折：前 90 个交易日训练、跳过 5 日后
+第 95 日起做 OOS；特征 `pe_ttm`/`turnover_rate`/`volume_ratio`。
+
+**机制**（为什么必然逐位一致，而不只是这次一致）：
+
+1. `build_stacking_dataset(..., target_transform="raw")` 走 `train_target = None`
+   （`dataset.py:1136-1138`），不调用 `transform_train_target`；
+2. `fit_predict_walkforward` 里 `y_fit = label if train_target is None else train_target`
+   （`model.py:831`），回退到**原 dtype 的 label 数组本身**（不是 copy、不 cast）；
+3. LightGBM 超参搬进 `_LGBM_TREE_PARAMS` 字典后键值逐项与旧代码相同，`objective` 仅在
+   `huber`/`lambdarank` 时才追加；`regression` 分支生成的 `LGBMRegressor` 参数集与基线相同。
+4. 单测 `tests/test_stacking_target_transform.py::test_raw_is_bitwise_identical_to_original_label`
+   与 `::test_walkforward_huber_lambdarank_and_regression_raw_parity` 把这两条锁进回归。
+
+⇒ **验收第三条成立**：默认路径（`raw` + `regression`）与 `2bea954f` 逐位一致，五臂里 t0 的读数因此
+可以和改动前基线同表比较。注意面板列数从 232 → 245（Task 3B 加了 13 列），t0 与基线的可比性
+建立在「t0 与其余四臂同面板」上；Task 3B 之后若要重跑 t0，须注明面板版本。
+
+**诚实边界**：本证据是**函数级**逐位比对（真实面板 582,913 行 × 1 折 × 3 种子，lgbm 与 ridge 两条腿），
+不是把 18 分钟全量训练在两份代码上各跑一遍再比 `report.json`。后者多出来的只是「同一段代码跑两次
+是否同结果」，而起点两端的面板缓存版本本来就不同（基线提交期只有 v11/v12，当前是 v13），
+会把「代码是否等价」与「面板是否同版本」两件事混在一起。函数级比对的判据更强：
+两条腿的 OOS 预测数组 `assert_array_equal` 通过、逐折指标字典完全相等，说明数值路径没有任何分叉。
+
 ## 结论与复现
 
-- 代码默认未改：`DEFAULT_TARGET_TRANSFORM`/`build_stacking_dataset` 仍为 `raw`，LightGBM 默认仍 `regression`，原有默认逐位兼容回归全绿。
+- 代码默认未改：`build_stacking_dataset` / `build_model` 的 `target_transform` 默认仍为 `"raw"`、
+  `make_model` 的 `lgbm_objective` 默认仍为 `"regression"`（新增的是可选参数，无 `DEFAULT_TARGET_TRANSFORM`
+  这类模块常量），默认路径与 `2bea954f` 逐位一致（证据见上一节），原有默认逐位兼容回归全绿。
 - `cs_rank_gauss` 是本次五个受控臂里 OOS RankIC/ICIR/单调性最高者，但它与另两个目标变换一样牺牲了多头端 D10 日均超额，且四窗引擎净值未跑赢 raw，故仅作为显式参数供后续研究，不进入默认。
 - `cs_rank + lambdarank`（t4）实测方向反转为强负：OOS RankIC −0.076874、ICIR −0.5594，D1~D10 单调性 −1.0000，引擎超额年化 −58.30%（t4 的 lgbm 腿在 3 组 × 2 折逐折 IC 全为负，而同臂 ridge 腿用同一 cs_rank 目标逐折为正），属于必须保留并继续追因的失败臂证据，绝不可切默认；其显式参数仍可用但研究上不推荐。
 - 复现落盘：各臂 `artifacts/alphaagent/stacking/<run_id>/report.json`+`scores.parquet`；本报告原始整理 JSON 在 worktree `artifacts/ab_logs/target_ab_metrics.json`、`target_ab_4window_t2.json`；分析脚本 `artifacts/_tmp/ml_target_ab_analysis_20261218.py`、`target_ab_4window_20261218.py`、`gen_target_ab_report_20261218.py`。
