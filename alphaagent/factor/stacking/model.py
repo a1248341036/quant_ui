@@ -24,6 +24,92 @@ ModelKind = Literal["ridge", "lgbm"]
 
 _MODEL_KINDS = ("ridge", "lgbm")
 
+LGBM_OBJECTIVES = ("regression", "huber", "lambdarank")
+"""LightGBM 目标函数白名单（2026-12-18）：regression=旧口径 MSE；huber=稳健回归；
+lambdarank=逐日分组离散相关度排序。仅影响 model.fit，OOS 评估一律用原始 label。"""
+
+# 与旧口径逐字一致的 LGBM 超参（huber 只额外加 objective/alpha，便于单变量 A/B）
+_LGBM_TREE_PARAMS = dict(
+    n_estimators=200,
+    num_leaves=15,
+    max_depth=4,
+    learning_rate=0.05,
+    min_child_samples=200,
+    subsample=0.8,
+    subsample_freq=1,
+    colsample_bytree=0.8,
+    reg_lambda=5.0,
+)
+
+
+def _make_lgbm_ranker(seed: int = 0):
+    """LambdaRank 排序器：其余超参与回归腿对齐，仅目标函数与截断档位不同。"""
+    from lightgbm import LGBMRanker
+
+    return LGBMRanker(
+        objective="lambdarank",
+        lambdarank_truncation_level=30,
+        **_LGBM_TREE_PARAMS,
+        random_state=int(seed),
+        n_jobs=-1,
+        verbose=-1,
+    )
+
+
+def _discretize_rank_relevance(
+    y: np.ndarray, dates: np.ndarray, n_bins: int = 10
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """把连续目标按「每日截面分位」离散成 0..n_bins-1 相关度（0=最差，n_bins-1=最好）。
+
+    返回 ``(order, rel_int, groups)``：order 按日期排序、且只含样本数 >=20 的日子；
+    rel_int 与 order 等长；groups 为各保留日的连续样本数，供 LightGBMRanker.fit(group=...)。
+    少于 20 只票的异常日跳过（不参与训练）。
+    """
+    y_arr = np.asarray(y, dtype=np.float64)
+    if y_arr.ndim != 1:
+        raise ValueError("y 必须是一维数组")
+    if y_arr.shape[0] != len(dates):
+        raise ValueError(f"y 长度({y_arr.shape[0]})与 dates 长度({len(dates)})不一致")
+    n_bins = int(n_bins)
+    if n_bins < 2:
+        raise ValueError(f"n_bins 必须 >=2，收到 {n_bins}")
+    dates_arr = pd.to_datetime(pd.Series(np.asarray(dates))).to_numpy()
+    order_all = np.argsort(dates_arr, kind="mergesort")
+    from scipy.stats import rankdata
+
+    kept_idx: list[np.ndarray] = []
+    kept_rel: list[np.ndarray] = []
+    groups: list[int] = []
+    n = len(order_all)
+    start = 0
+    while start < n:
+        end = start + 1
+        while end < n and dates_arr[order_all[end]] == dates_arr[order_all[start]]:
+            end += 1
+        idx = order_all[start:end]
+        yb = y_arr[idx]
+        finite = np.isfinite(yb)
+        n_ok = int(finite.sum())
+        if n_ok >= 20:
+            ranks = rankdata(yb[finite], method="average")
+            rel = np.floor((ranks - 0.5) / n_ok * n_bins).astype(np.int32)
+            np.clip(rel, 0, n_bins - 1, out=rel)
+            kept_idx.append(idx[finite])
+            kept_rel.append(rel)
+            groups.append(n_ok)
+        start = end
+    if not kept_idx:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+        )
+    return (
+        np.concatenate(kept_idx).astype(np.int64),
+        np.concatenate(kept_rel).astype(np.int32),
+        np.asarray(groups, dtype=np.int32),
+    )
+
 EMBARGO_DAYS_DEFAULT = 0
 """训练段尾部 embargo 的缺省值（交易日）。
 
@@ -76,35 +162,41 @@ class _LgbmBag:
     单成员近似够用，predict 不经过它）。
     """
 
-    def __init__(self, n_seeds: int = 5):
+    def __init__(self, n_seeds: int = 5, objective: str = "regression"):
         if n_seeds < 2:
             raise ValueError(f"_LgbmBag 需要 n_seeds >= 2，收到 {n_seeds}")
+        if objective not in LGBM_OBJECTIVES:
+            raise ValueError(f"unknown lgbm_objective: {objective}（可选 {LGBM_OBJECTIVES}）")
         self.n_seeds = int(n_seeds)
+        self.objective = objective
         self.models_: list = []
 
     def _make(self, seed: int):
+        if self.objective == "lambdarank":
+            return _make_lgbm_ranker(seed)
         from lightgbm import LGBMRegressor
 
+        extra = {"objective": "huber", "alpha": 1.5} if self.objective == "huber" else {}
         return LGBMRegressor(
-            n_estimators=200,
-            num_leaves=15,
-            max_depth=4,
-            learning_rate=0.05,
-            min_child_samples=200,
-            subsample=0.8,
-            subsample_freq=1,
-            colsample_bytree=0.8,
-            reg_lambda=5.0,
+            **_LGBM_TREE_PARAMS,
+            **extra,
             random_state=int(seed),
             n_jobs=-1,
             verbose=-1,
         )
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self, X, y, sample_weight=None, group=None):
+        if self.objective == "lambdarank" and group is None:
+            raise ValueError("lgbm_objective='lambdarank' 需要显式传入 group")
         self.models_ = []
         for seed in range(self.n_seeds):
             m = self._make(seed)
-            if sample_weight is None:
+            if self.objective == "lambdarank":
+                if sample_weight is None:
+                    m.fit(X, y, group=group)
+                else:
+                    m.fit(X, y, sample_weight=sample_weight, group=group)
+            elif sample_weight is None:
                 m.fit(X, y)
             else:
                 m.fit(X, y, sample_weight=sample_weight)
@@ -124,7 +216,7 @@ class _LgbmBag:
         return self.models_[0].booster_
 
 
-def make_model(kind: ModelKind, n_seeds: int = 1):
+def make_model(kind: ModelKind, n_seeds: int = 1, lgbm_objective: str = "regression"):
     """构建模型实例。特征已截面 zscore，Ridge 用强正则。
 
     ``n_seeds``（仅 lgbm）：>1 时返回多 seed bagging（预测均值降方差）；
@@ -135,20 +227,18 @@ def make_model(kind: ModelKind, n_seeds: int = 1):
 
         return Ridge(alpha=10.0)
     if kind == "lgbm":
+        if lgbm_objective not in LGBM_OBJECTIVES:
+            raise ValueError(f"unknown lgbm_objective: {lgbm_objective}（可选 {LGBM_OBJECTIVES}）")
         if int(n_seeds) > 1:
-            return _LgbmBag(int(n_seeds))
+            return _LgbmBag(int(n_seeds), objective=lgbm_objective)
+        if lgbm_objective == "lambdarank":
+            return _make_lgbm_ranker(0)
         from lightgbm import LGBMRegressor
 
+        extra = {"objective": "huber", "alpha": 1.5} if lgbm_objective == "huber" else {}
         return LGBMRegressor(
-            n_estimators=200,
-            num_leaves=15,
-            max_depth=4,
-            learning_rate=0.05,
-            min_child_samples=200,
-            subsample=0.8,
-            subsample_freq=1,
-            colsample_bytree=0.8,
-            reg_lambda=5.0,
+            **_LGBM_TREE_PARAMS,
+            **extra,
             n_jobs=-1,
             verbose=-1,
         )
@@ -655,12 +745,17 @@ def sample_weight_summary(
     return out
 
 
-def _fit_model(model, X, y, sample_weight=None) -> None:
-    """统一拟合入口：``sample_weight is None`` 时**不传**该参数（保证与历史 run 逐位可比）。"""
-    if sample_weight is None:
-        model.fit(X, y)
-    else:
-        model.fit(X, y, sample_weight=sample_weight)
+def _fit_model(model, X, y, sample_weight=None, group=None) -> None:
+    """统一拟合入口：``sample_weight is None`` 时**不传**该参数（保证与历史 run 逐位可比）。
+
+    ``group`` 仅在 LambdaRank 排序器上非空，用于声明每个交易日的连续样本数。
+    """
+    kwargs = {}
+    if sample_weight is not None:
+        kwargs["sample_weight"] = sample_weight
+    if group is not None:
+        kwargs["group"] = group
+    model.fit(X, y, **kwargs)
 
 
 def fit_predict_walkforward(
@@ -676,6 +771,8 @@ def fit_predict_walkforward(
     train_day_mask: np.ndarray | None = None,
     n_seeds: int = 1,
     sample_weight: np.ndarray | None = None,
+    train_target: np.ndarray | None = None,
+    lgbm_objective: str = "regression",
 ) -> tuple[np.ndarray, list[dict], list[dict] | None, list[dict] | None]:
     """逐折训练 + OOS 预测；返回 (拼接 OOS 预测 [n_rows]（折外 NaN）, 逐折指标, 特征权重, 置换贡献)。
 
@@ -721,7 +818,17 @@ def fit_predict_walkforward(
     相同。权重只进训练，OOS 评估/IC/门禁一律不动。逐折报告里落
     ``weight_n_eff``（Kish 等效样本量 ``(Σw)²/Σw²``），提醒行数 ≠ 独立观测数。
     """
+    if lgbm_objective not in LGBM_OBJECTIVES:
+        raise ValueError(f"unknown lgbm_objective: {lgbm_objective}（可选 {LGBM_OBJECTIVES}）")
     n_rows = feature_matrix.shape[0]
+    if train_target is not None:
+        train_target = np.asarray(train_target)
+        if train_target.shape[0] != n_rows:
+            raise ValueError(
+                f"train_target 长度({train_target.shape[0]})与行数({n_rows})不一致"
+            )
+    # 训练目标与评估标签隔离：y_fit 只喂 model.fit；label 永远留给 OOS 指标/置换贡献。
+    y_fit = label if train_target is None else train_target
     oos_pred = np.full(n_rows, np.nan, dtype=np.float32)
     date_np = pd.to_datetime(pd.Series(dates)).to_numpy()
     weight_np = None
@@ -740,7 +847,7 @@ def fit_predict_walkforward(
         train_mask = np.isin(date_np, fold.train_dates.to_numpy())
         if train_day_mask is not None:
             train_mask = train_mask & train_day_mask
-        valid = train_mask & np.isfinite(label)
+        valid = train_mask & np.isfinite(y_fit) & np.isfinite(label)
         ridge_rows = None
         if kind == "ridge":
             # 缺失填 0（截面中位）+ 覆盖率门限，见 ridge_fill 的 docstring。
@@ -761,13 +868,33 @@ def fit_predict_walkforward(
                 "skipped": True,
             })
             continue
-        model = make_model(kind, n_seeds=n_seeds)
+        model = make_model(kind, n_seeds=n_seeds, lgbm_objective=lgbm_objective)
         w_fold = None
         if weight_np is not None:
             sw = weight_np[valid]
             if float(sw.max() - sw.min()) > WEIGHT_FLAT_EPS:
                 w_fold = sw
-        _fit_model(model, X_use[valid], label[valid], w_fold)
+        group_fold = None
+        if kind == "lgbm" and lgbm_objective == "lambdarank":
+            order, rel_int, group_fold = _discretize_rank_relevance(
+                np.asarray(y_fit[valid], dtype=np.float64), date_np[valid]
+            )
+            if len(order) < 100 or len(group_fold) == 0:
+                report.append({
+                    "oos_start": str(fold.oos_dates.min().date()),
+                    "oos_end": str(fold.oos_dates.max().date()),
+                    "n_train": int(len(order)),
+                    "skipped": True,
+                })
+                continue
+            X_fit = X_use[valid][order]
+            y_obs = rel_int
+            if w_fold is not None:
+                w_fold = w_fold[order]
+        else:
+            X_fit = X_use[valid]
+            y_obs = y_fit[valid]
+        _fit_model(model, X_fit, y_obs, w_fold, group=group_fold)
         if collect_diagnostics and feature_names and feature_matrix.shape[1]:
             try:
                 if kind == "ridge":

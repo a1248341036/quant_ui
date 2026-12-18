@@ -77,6 +77,7 @@ def build_group_datasets(
     decay_months: int = 12,
     min_finite_ratio: float = 0.05,
     progress: Callable[[str], None] | None = None,
+    target_transform: str = "raw",
 ) -> dict[str, StackingDataset]:
     """每组独立 build_stacking_dataset（组内冗余过滤，组内 label = 组周期）。
 
@@ -100,6 +101,7 @@ def build_group_datasets(
             decay_months=decay_months,
             min_finite_ratio=min_finite_ratio,
             progress=progress,
+            target_transform=target_transform,
         )
     return out
 
@@ -177,6 +179,7 @@ def train_frequency_model(
     collect_diagnostics: bool = True,
     first_oos=None,
     group_members: Sequence[FactorEntry] | None = None,
+    lgbm_objective: str = "regression",
 ) -> FrequencyGroupResult:
     """组内 walk-forward 训练（Ridge/LGBM，复用 fit_predict_walkforward）。
 
@@ -207,6 +210,8 @@ def train_frequency_model(
             dataset.feature_matrix, dataset.label, dates, folds, kind=kind,
             feature_names=dataset.feature_names, label_horizon=dataset.label_days,
             collect_diagnostics=collect_diagnostics,
+            train_target=dataset.train_target,
+            lgbm_objective=lgbm_objective,
         )
         model_scores[kind] = pred
         fold_metrics[kind] = rep

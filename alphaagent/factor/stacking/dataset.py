@@ -94,6 +94,10 @@ class StackingDataset:
     sample_step_days: int = 0  # 调仓节拍对齐采样：每 N 交易日取一个截面日做训练样本（0=日频全量）
     sampled_day_mask: np.ndarray | None = None  # 全量行长的 bool 采样掩膜（sample_step_days>1 时为每 step 日一截面；None=全量日频）
     dropped: list[dict] = field(default_factory=list)  # 被剔除因子及原因
+    # 训练目标（由 label 经逐日截面变换得到，仅喂给 model.fit）；label 永远是原始真实前向收益，
+    # 供 OOS Spearman IC / 十档收益 / 回测使用。None 表示旧口径直接使用 label。
+    train_target: np.ndarray | None = None
+    target_transform: str = "raw"
 
 
 def collect_factor_entries(
@@ -348,6 +352,126 @@ def forward_return_label(panel: pd.DataFrame, hold_days: int) -> np.ndarray:
     exit_ = close.groupby(level="instrument", sort=False).shift(-(hold_days + 1))
     label = (exit_ / entry - 1.0).to_numpy(dtype=np.float32)
     return label
+
+
+TARGET_TRANSFORMS = (
+    "raw",
+    "cs_excess_winsor",
+    "ind_excess_winsor",
+    "cs_rank",
+    "cs_rank_gauss",
+)
+"""训练目标变换白名单（2026-12-18）。raw=旧口径原始裸收益；其余均为逐日截面独立变换，
+只改变喂给 model.fit 的目标，不改变 StackingDataset.label（评估仍用原始真实收益）。"""
+
+
+def _transform_day_codes(panel: pd.DataFrame, n_rows: int) -> np.ndarray:
+    """把 panel 的 datetime 编成逐日整数码（与 panel 行序一一对应）。"""
+    if "datetime" in panel.columns:
+        raw_dates = panel["datetime"]
+    else:
+        try:
+            raw_dates = panel.index.get_level_values("datetime")
+        except KeyError as exc:
+            raise ValueError("panel 缺少 datetime（列或索引层）") from exc
+    if len(raw_dates) != n_rows:
+        raise ValueError(f"panel 行数({len(raw_dates)})与 raw_label 长度({n_rows})不一致")
+    dates = pd.to_datetime(pd.Series(np.asarray(raw_dates)))
+    codes, _ = pd.factorize(dates, sort=False)
+    return np.asarray(codes, dtype=np.int64)
+
+
+def _winsor_zscore_days(
+    values: np.ndarray, valid: np.ndarray, codes: np.ndarray, q_lo: float, q_hi: float
+) -> np.ndarray:
+    """逐日：对有效值做 [q_lo, q_hi] 缩尾，再减当日均值除当日标准差（std<=1e-12 置 NaN）。"""
+    vals = pd.Series(np.where(valid, values, np.nan))
+    day = pd.Series(codes)
+    grouped = vals.groupby(day, sort=False)
+    lo = day.map(grouped.quantile(q_lo)).to_numpy(dtype=np.float64)
+    hi = day.map(grouped.quantile(q_hi)).to_numpy(dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        clipped = np.clip(vals.to_numpy(dtype=np.float64), lo, hi)
+    clipped = np.where(valid, clipped, np.nan)
+    cs = pd.Series(clipped)
+    g = cs.groupby(day, sort=False)
+    mean = day.map(g.mean()).to_numpy(dtype=np.float64)
+    std = day.map(g.std(ddof=0)).to_numpy(dtype=np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        z = (clipped - mean) / std
+    return np.where(valid & np.isfinite(std) & (std > 1e-12), z, np.nan)
+
+
+def _industry_residuals(
+    arr: np.ndarray, valid: np.ndarray, codes: np.ndarray, panel: pd.DataFrame
+) -> np.ndarray:
+    """逐日行业内去均值；行业缺失或组内有效数 < 5 时回退全市场当日均值。"""
+    vals = pd.Series(np.where(valid, arr, np.nan))
+    day = pd.Series(codes)
+    day_mean = vals.groupby(day, sort=False).transform("mean").to_numpy(dtype=np.float64)
+    if "industry_sw_l1" not in panel.columns:
+        base = day_mean
+    else:
+        raw_ind = panel["industry_sw_l1"].reset_index(drop=True)
+        missing = raw_ind.isna().to_numpy() | (
+            raw_ind.astype(str).str.strip().to_numpy() == ""
+        )
+        ind = raw_ind.astype(object).where(~missing, "__MISSING__").astype(str)
+        grouped = vals.groupby([day, ind], sort=False)
+        cnt = grouped.transform("count").to_numpy(dtype=np.float64)
+        grp_mean = grouped.transform("mean").to_numpy(dtype=np.float64)
+        use_grp = valid & (~missing) & (cnt >= 5)
+        base = np.where(use_grp, grp_mean, day_mean)
+    return np.where(valid, arr - base, np.nan)
+
+
+def transform_train_target(
+    raw_label: np.ndarray,
+    panel: pd.DataFrame,
+    mode: str = "raw",
+    winsor_q: tuple[float, float] = (0.01, 0.99),
+) -> np.ndarray:
+    """按 ``mode`` 逐日截面变换训练目标；只用于 model.fit，不改变评估标签。
+
+    非 raw 模式下所有统计量严格按 datetime 分组独立计算（不跨日、不看未来），
+    raw_label 中的非有限值输出保持 NaN。
+    """
+    if mode not in TARGET_TRANSFORMS:
+        raise ValueError(f"unknown target_transform: {mode}（可选 {TARGET_TRANSFORMS}）")
+    if mode == "raw":
+        return np.asarray(raw_label, dtype=np.float32)
+    arr = np.asarray(raw_label, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError("raw_label 必须是一维数组")
+    codes = _transform_day_codes(panel, len(arr))
+    valid = np.isfinite(arr) & (codes >= 0)
+    if mode in ("cs_excess_winsor", "ind_excess_winsor"):
+        q_lo, q_hi = float(winsor_q[0]), float(winsor_q[1])
+        if not (0.0 <= q_lo < q_hi <= 1.0):
+            raise ValueError(f"winsor_q 必须满足 0 <= lower < upper <= 1，收到 {winsor_q}")
+    if mode == "cs_excess_winsor":
+        out = _winsor_zscore_days(arr, valid, codes, q_lo, q_hi)
+    elif mode == "ind_excess_winsor":
+        resid = _industry_residuals(arr, valid, codes, panel)
+        out = _winsor_zscore_days(resid, valid, codes, q_lo, q_hi)
+    else:
+        vals = pd.Series(np.where(valid, arr, np.nan))
+        grouped = vals.groupby(pd.Series(codes), sort=False)
+        if mode == "cs_rank":
+            pct = grouped.rank(method="average", pct=True).to_numpy(dtype=np.float64)
+            out = np.where(valid, pct - 0.5, np.nan)
+        else:  # cs_rank_gauss
+            from scipy.stats import norm
+
+            rank = grouped.rank(method="average").to_numpy(dtype=np.float64)
+            n = grouped.transform("count").to_numpy(dtype=np.float64)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                u = (rank - 0.5) / n
+            u = np.clip(u, 1e-4, 1.0 - 1e-4)
+            out = np.where(valid & (n >= 2), norm.ppf(u), np.nan)
+    out = np.asarray(out, dtype=np.float32)
+    out[~np.isfinite(out)] = np.nan
+    return out
 
 
 def _sampled_day_mask(panel: pd.DataFrame, step: int) -> np.ndarray:
@@ -922,6 +1046,7 @@ def build_dataset_from_values(
     max_corr: float = 0.6,
     sample_step_days: int = 0,
     ics_for_quality: dict[str, float] | None = None,
+    target_transform: str = "raw",
 ) -> StackingDataset:
     """从已物化的因子值数组组装数据集（含冗余过滤；供脚本与测试共用）。
 
@@ -942,6 +1067,8 @@ def build_dataset_from_values(
     这件事偷看了样本外——样本外高相关的两个因子会被剔掉一个，从而虚高
     样本内外的可比性。`mining_end` 之后的行一个都不参与相关计算。
     """
+    if target_transform not in TARGET_TRANSFORMS:
+        raise ValueError(f"unknown target_transform: {target_transform}（可选 {TARGET_TRANSFORMS}）")
     quality = ics_for_quality or {}
 
     # 特征选择的时间边界（一次性算好，循环里只做数组切片）：
@@ -1003,6 +1130,13 @@ def build_dataset_from_values(
     # 这里对特征与 label 同时置 NaN：训练样本与 OOS IC 都回到非 ST 口径。
     # mask 必须放在 ffill 之后，否则被 ffill 填回。
     feature_matrix, label = _apply_st_mask(feature_matrix, label, panel)
+    # 顺序红线：ST 掩码必须先作用到 label，再做目标变换——否则 ST 行的极端收益会污染
+    # 非 ST 截面的均值/分位/秩。label 本身保持原始真实收益，只有 train_target 被变换。
+    # raw 保持 train_target=None（消费侧回退 label 原 dtype），默认路径与历史逐位可比。
+    train_target = (
+        None if target_transform == "raw"
+        else transform_train_target(label, panel, mode=target_transform)
+    )
     return StackingDataset(
         panel=panel,
         feature_matrix=feature_matrix,
@@ -1014,6 +1148,8 @@ def build_dataset_from_values(
         sample_step_days=sample_step_days,
         sampled_day_mask=sampled_day_mask,
         dropped=dropped,
+        train_target=train_target,
+        target_transform=target_transform,
     )
 
 
@@ -1158,6 +1294,7 @@ def build_stacking_dataset(
     decay_months: int = 12,
     min_finite_ratio: float = 0.05,
     progress: Callable[[str], None] | None = None,
+    target_transform: str = "raw",
 ) -> StackingDataset:
     """完整流水线：物化 → 冗余过滤（以 mining 窗口 IC 为质量分）→ 组装。
 
@@ -1168,6 +1305,8 @@ def build_stacking_dataset(
     sample_step_days=label_days，让训练样本粒度与调仓节拍一致（慢频因子
     不必在每个交易日重复、截面信息不稀释），同时压缩训练规模 label_days 倍。
     """
+    if target_transform not in TARGET_TRANSFORMS:
+        raise ValueError(f"unknown target_transform: {target_transform}（可选 {TARGET_TRANSFORMS}）")
     materialized, dropped_eval = materialize_entries(
         panel, entries, cache=cache, min_finite_ratio=min_finite_ratio, progress=progress
     )
@@ -1190,6 +1329,7 @@ def build_stacking_dataset(
         max_corr=max_corr,
         sample_step_days=sample_step_days,
         ics_for_quality=quality,
+        target_transform=target_transform,
     )
     dataset.dropped = dropped + dataset.dropped
     return dataset

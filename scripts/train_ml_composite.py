@@ -66,7 +66,12 @@ from alphaagent.factor.stacking.serve import (  # noqa: E402
 from alphaagent.factor.stacking import resolution as _resolution  # noqa: E402
 from alphaagent.factor.stacking import significance as _significance  # noqa: E402
 from alphaagent.factor.mining.research_spec import default_research_spec  # noqa: E402
-from alphaagent.factor.stacking.dataset import _to_utc_naive, forward_return_label  # noqa: E402
+from alphaagent.factor.stacking.dataset import (  # noqa: E402
+    TARGET_TRANSFORMS,
+    _to_utc_naive,
+    forward_return_label,
+)
+from alphaagent.factor.stacking.model import LGBM_OBJECTIVES  # noqa: E402
 from core import boards as boards_mod  # noqa: E402
 from core import trading_config  # noqa: E402
 
@@ -105,6 +110,10 @@ def _parse_args() -> argparse.Namespace:
                          "的因子加入训练特征。这些因子不走盲测交付链，入库标准就是对 "
                          "lgbm OOS IC 的边际贡献")
     ap.add_argument("--label-days", type=int, default=5, help="前向收益持有天数（对齐调仓频率）")
+    ap.add_argument("--target-transform", default="raw", choices=list(TARGET_TRANSFORMS),
+                    help="训练目标逐日截面变换（默认 raw=旧口径原始裸收益，OOS 评估始终用原始 label）")
+    ap.add_argument("--lgbm-objective", default="regression", choices=list(LGBM_OBJECTIVES),
+                    help="LightGBM 目标函数（默认 regression=MSE 旧口径；huber/lambdarank 需显式开启）")
     ap.add_argument("--exclude-groups", default="",
                     help="仅 --split-models 生效：剔除的频段组，逗号分隔（如 20d）。"
                          "用于收缩 IC/IR 显著拖累的组（实验依据见 "
@@ -914,6 +923,7 @@ def main() -> None:
             cache=cache,
             decay_months=args.decay_months,
             progress=lambda msg: print(" ", msg, flush=True),
+            target_transform=args.target_transform,
         )
         for key, ds in group_datasets.items():
             print(f"  组 {key}: 入模 {len(ds.feature_names)} 个；剔除 {len(ds.dropped)} 个")
@@ -944,6 +954,7 @@ def main() -> None:
             cache=cache,
             decay_months=args.decay_months,
             progress=lambda msg: print(" ", msg, flush=True),
+            target_transform=args.target_transform,
         )
         print(f"有效特征 {len(dataset.feature_names)} 个；剔除 {len(dataset.dropped)} 个")
         for d in dataset.dropped:
@@ -1322,6 +1333,7 @@ def main() -> None:
                 ds, date_series, folds, kinds=kinds,
                 first_oos=first_oos,
                 group_members=split_state["groups"][key],
+                lgbm_objective=args.lgbm_objective,
             )
             group_results.append(gr)
             print(f"频段组 {key}（label={gr.label_days}d，入模 {len(ds.feature_names)} 个）：")
@@ -1382,6 +1394,8 @@ def main() -> None:
                 feature_names=dataset.feature_names, label_horizon=args.label_days,
                 train_day_mask=dataset.sampled_day_mask, n_seeds=args.n_seeds,
                 sample_weight=sample_weight_for_train,
+                train_target=dataset.train_target,
+                lgbm_objective=args.lgbm_objective,
             )
             model_outputs[kind] = pred
             fold_reports[kind] = report
@@ -1885,6 +1899,8 @@ def main() -> None:
                     feature_names=dataset.feature_names, label_horizon=args.label_days,
                     train_day_mask=dataset.sampled_day_mask, n_seeds=args.n_seeds,
                     sample_weight=sample_weight_for_train,
+                    train_target=dataset.train_target,
+                    lgbm_objective=args.lgbm_objective,
                 )
                 p_outs[kind] = p
             usable = [p_outs[k] for k in kinds if np.isfinite(p_outs[k]).any()]
@@ -1963,6 +1979,8 @@ def main() -> None:
             "panel_start": str(panel_start.date()),
             "panel_end": str(end.date()),
             "label_days": args.label_days,
+            "target_transform": args.target_transform,
+            "lgbm_objective": args.lgbm_objective,
             "score_smooth": int(score_smooth_used),
             "include_factors": list(args.include_factors) if args.include_factors else None,
             "folds": len(folds),
@@ -2023,6 +2041,8 @@ def main() -> None:
             "panel_start": str(panel_start.date()),
             "panel_end": str(end.date()),
             "label_days": args.label_days,
+            "target_transform": args.target_transform,
+            "lgbm_objective": args.lgbm_objective,
             "sample_step_days": args.sample_step_days,
             "score_smooth": int(score_smooth_used),
             "include_factors": list(args.include_factors) if args.include_factors else None,
@@ -2083,6 +2103,8 @@ def main() -> None:
                 size_neutral=args.size_neutral,
                 source_run=run_id,
                 n_seeds=args.n_seeds,
+                lgbm_objective=args.lgbm_objective,
+                target_transform=args.target_transform,
                 meta={
                     "eval_mode": args.eval_mode,
                     "n_seeds": args.n_seeds,
@@ -2124,6 +2146,8 @@ def main() -> None:
                 size_neutral=args.size_neutral,
                 source_run=run_id,
                 n_seeds=args.n_seeds,
+                lgbm_objective=args.lgbm_objective,
+                target_transform=args.target_transform,
                 meta={
                     "eval_mode": args.eval_mode,
                     "arch": "unified",

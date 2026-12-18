@@ -38,7 +38,7 @@ from .dataset import (
     transform_factor_values,
 )
 from .groups import daily_zscore
-from .model import make_model, ridge_fill
+from .model import _discretize_rank_relevance, make_model, ridge_fill
 
 SERVED_MODEL_NAME = "served_model.joblib"
 MODEL_CARD_NAME = "model_card.json"
@@ -252,18 +252,37 @@ def _fit_one(
     kind: str,
     mask: np.ndarray,
     n_seeds: int = 1,
+    train_target: np.ndarray | None = None,
+    lgbm_objective: str = "regression",
 ) -> Any | None:
     """单 kind 在全量有效行上拟合；有效行不足 100 返回 None（与训练侧同阈值）。"""
     valid = mask.copy()
     X = dataset.feature_matrix
+    # 训练目标：显式 train_target → dataset.train_target → 原始 label（旧口径）。
+    y_fit = train_target if train_target is not None else dataset.train_target
+    if y_fit is None:
+        y_fit = dataset.label
+    y_fit = np.asarray(y_fit)
+    if y_fit.shape[0] != len(dataset.label):
+        raise ValueError(f"train_target 长度({y_fit.shape[0]})与行数({len(dataset.label)})不一致")
+    valid &= np.isfinite(y_fit) & np.isfinite(dataset.label)
     if kind == "ridge":
         # 与 model.walk_forward_predict 同源：缺失填 0（截面中位）+ 覆盖率门限
         ridge_rows, X = ridge_fill(X)
         valid &= ridge_rows
     if int(valid.sum()) < 100:
         return None
-    model = make_model(kind, n_seeds=n_seeds)  # type: ignore[arg-type]
-    model.fit(X[valid], dataset.label[valid])
+    model = make_model(kind, n_seeds=n_seeds, lgbm_objective=lgbm_objective)  # type: ignore[arg-type]
+    if kind == "lgbm" and lgbm_objective == "lambdarank":
+        dates = pd.DatetimeIndex(dataset.panel.index.get_level_values("datetime")).to_numpy()
+        order, rel_int, groups = _discretize_rank_relevance(
+            np.asarray(y_fit[valid], dtype=np.float64), dates[valid]
+        )
+        if len(order) < 100 or len(groups) == 0:
+            return None
+        model.fit(X[valid][order], rel_int, group=groups)
+    else:
+        model.fit(X[valid], y_fit[valid])
     return model
 
 
@@ -274,6 +293,8 @@ def fit_group_model(
     train_day_mask: np.ndarray | None = None,
     train_end: str | pd.Timestamp | None = None,
     n_seeds: int = 1,
+    train_target: np.ndarray | None = None,
+    lgbm_objective: str = "regression",
 ) -> GroupModel | None:
     """用组数据集的全量有效行拟合上线模型（不受 walk-forward 折限制）。
 
@@ -293,7 +314,10 @@ def fit_group_model(
 
     models: dict[str, Any] = {}
     for kind in kinds:
-        model = _fit_one(dataset, kind, mask, n_seeds=n_seeds)
+        model = _fit_one(
+            dataset, kind, mask, n_seeds=n_seeds,
+            train_target=train_target, lgbm_objective=lgbm_objective,
+        )
         if model is not None:
             models[kind] = model
     if not models:
@@ -325,13 +349,19 @@ def fit_served_model(
     n_seeds: int = 1,
     progress: Callable[[str], None] | None = None,
     meta: dict | None = None,
+    train_target: np.ndarray | None = None,
+    lgbm_objective: str = "regression",
+    target_transform: str | None = None,
 ) -> ServedModel:
     """各组全量重拟合 → ServedModel（融合权重缺省等权）。"""
     groups: dict[str, GroupModel] = {}
     for key, dataset in group_datasets.items():
         if progress:
             progress(f"固化频段组 {key}（{dataset.feature_matrix.shape[1]} 个入模特征）")
-        gm = fit_group_model(dataset, kinds, train_end=train_end, n_seeds=n_seeds)
+        gm = fit_group_model(
+            dataset, kinds, train_end=train_end, n_seeds=n_seeds,
+            train_target=train_target, lgbm_objective=lgbm_objective,
+        )
         if gm is not None:
             groups[key] = gm
     if not groups:
@@ -345,6 +375,14 @@ def fit_served_model(
         weights = {k: v / total for k, v in weights.items()}
 
     ends = [g.train_end for g in groups.values() if g.train_end]
+    resolved_transform = target_transform
+    if resolved_transform is None:
+        resolved_transform = next(
+            (ds.target_transform for ds in group_datasets.values()), "raw"
+        )
+    served_meta = dict(meta or {})
+    served_meta["target_transform"] = resolved_transform
+    served_meta["lgbm_objective"] = lgbm_objective
     return ServedModel(
         groups=groups,
         kinds=[k for k in kinds if any(k in g.models for g in groups.values())],
@@ -354,7 +392,7 @@ def fit_served_model(
         size_neutral=bool(size_neutral),
         trained_until=max(ends) if ends else "",
         source_run=source_run,
-        meta=dict(meta or {}),
+        meta=served_meta,
     )
 
 
