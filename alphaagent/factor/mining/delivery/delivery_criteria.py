@@ -22,6 +22,11 @@ from typing import Any
 
 from core import trading_config
 
+IC_METRIC_CHOICES = ("pearson", "rank", "winsor_label")
+"""统计门禁 IC/ICIR 主口径白名单（2026-12-18）：
+pearson=原始 label 逐日 Pearson（历史默认）；rank=逐日 Spearman Rank IC + 去重叠 rank_icir；
+winsor_label=逐日 label 1%/99% 缩尾后的 Pearson IC。调换口径=改门槛刻度，须同步重标定阈值。"""
+
 
 @dataclass(frozen=True)
 class CandidateCriteria:
@@ -38,6 +43,15 @@ class CandidateCriteria:
 
     min_abs_ic: float = 0.020  # 【唯一真源】
     min_icir: float = 0.28  # 【唯一真源】
+    # 统计门禁采用的 IC/ICIR 主口径（仅候选阶段；默认 pearson 保持历史行为不变）：
+    #   "pearson"      = 原始 label 逐日 Pearson IC（易受标签厚尾妖股扰动）
+    #   "rank"         = 逐日 Spearman Rank IC + 去重叠 rank_icir（对齐排序目标，抗标签厚尾）
+    #   "winsor_label" = 逐日对 label 做 1%/99% 截断后的 Pearson IC
+    # 调换口径 = 改门槛刻度，必须同步重标定 min_abs_ic / min_icir / min_val_abs_ic。
+    ic_metric: str = "pearson"
+    # 稀疏事件面豁免（仅候选阶段，默认 None=不启用）：当 min_coverage<=0.25 且本项非空时，
+    # 用「日均有效股票数 >= 本值」替代全市场覆盖率门槛（如事件档 50 只）；调大更严、调小更松。
+    min_active_stocks_per_day: int | None = None
     min_coverage: float = 0.85  # 【唯一真源】
     max_abs_corr: float = 0.5  # 【唯一真源】
     min_cs_autocorr: float = 0.18  # 【唯一真源】
@@ -121,6 +135,8 @@ class ProductionCriteria:
     """
 
     min_train_abs_ic: float = 0.025  # 【唯一真源】
+    # 正式库阶段统计门禁主口径（含义/取值同 CandidateCriteria.ic_metric；默认 pearson 保旧行为）。
+    ic_metric: str = "pearson"
     # 2026-12-05 体检（docs §28.3）：这条在最终池上**零贡献**。单变量看它是
     # "方向反"（过 132 个 OOS +7.59% vs 不过 19 个 +13.62%，差 6.03pp），但那 19 个
     # 低 ICIR 因子（|train_ic| 中位 0.0228，几乎全是 illiquidity 类）本来就被
@@ -512,6 +528,8 @@ class BlindTestCriteria:
     """
 
     enabled: bool = True
+    # 盲测阶段统计门禁主口径（含义/取值同 CandidateCriteria.ic_metric；默认 pearson 保旧行为）。
+    ic_metric: str = "pearson"
     min_ic_retention: float = 0.50
     min_test_abs_ic: float = 0.015
     require_sign_consistency: bool = True

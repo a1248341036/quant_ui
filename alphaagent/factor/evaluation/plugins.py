@@ -170,17 +170,27 @@ def cross_sectional_core(context: EvaluationContext, params: dict[str, Any]) -> 
     _ = params
     daily_ic = context.daily_ic()
     daily_rank_ic = context.daily_rank_ic()
+    holding_days = getattr(context, "label_holding_days", 1)
     summary = cs_ic_summary(
         daily_ic, daily_rank_ic,
-        holding_days=getattr(context, "label_holding_days", 1),
+        holding_days=holding_days,
+    )
+    winsor_summary = cs_ic_summary(
+        context.daily_winsor_label_ic(), holding_days=holding_days,
     )
     values = context.factor.to_numpy(dtype=np.float64, copy=False)
     skew, kurt = factor_skew_kurtosis(values)
     n_instruments = int(context.panel.index.get_level_values("instrument").nunique())
+    daily_valid = context.factor.groupby(level="datetime").count()
+    avg_daily_valid_stocks = float(daily_valid.mean()) if len(daily_valid) else float("nan")
     return {
         "ic": summary["ic"],
         "icir": summary["icir"],
         "rank_ic": summary["rank_ic"],
+        "rank_icir": summary["rank_icir"],
+        "rank_ic_t_nw": summary["rank_ic_t_nw"],
+        "winsor_label_ic": winsor_summary["ic"],
+        "winsor_label_icir": winsor_summary["icir"],
         "n_days": summary["n_days"],
         # B-02（2026-10-26）三口径并列：icir=去重叠主口径；icir_overlap=名义
         # 重叠日频（诊断）；ic_t_nw/ic_n_eff=Newey-West 有效检验与有效样本数；
@@ -191,6 +201,7 @@ def cross_sectional_core(context: EvaluationContext, params: dict[str, Any]) -> 
         "icir_caliber": summary["icir_caliber"],
         "n_instruments": n_instruments,
         "factor_coverage": coverage(values),
+        "avg_daily_valid_stocks": avg_daily_valid_stocks,
         "factor_skewness": skew,
         "factor_kurtosis": kurt,
         "cs_pearson_autocorr": cross_sectional_lag1_pearson_autocorr(context.factor, min_pairs=min(30, max(n_instruments - 1, 2))),

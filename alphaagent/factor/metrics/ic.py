@@ -104,6 +104,67 @@ def cross_sectional_rank_ic(
     return pd.Series(rows, index=pd.Index(idx, name=time_level), dtype=float)
 
 
+def cross_sectional_winsor_label_ic(
+    factor: pd.Series,
+    label: pd.Series,
+    *,
+    lower_q: float = 0.01,
+    upper_q: float = 0.99,
+    time_level: str = "datetime",
+    min_pairs: int = 10,
+    _day_slices=None,
+) -> pd.Series:
+    """逐日对 label 做 [lower_q, upper_q] 分位缩尾后再算截面 Pearson IC。
+
+    只缩尾标签侧（因子原样），用于解决单只妖股/极端收益拉翻原始 Pearson IC 的问题；
+    每日独立统计，不跨日、不看未来。返回逐日 IC 序列（索引同 time_level）。
+    """
+    if not isinstance(factor.index, pd.MultiIndex):
+        raise ValueError("cross_sectional_winsor_label_ic 需要 MultiIndex 面板 (datetime, instrument)")
+    if time_level not in factor.index.names:
+        raise ValueError(f"索引缺少 level={time_level!r}")
+    lo_q, hi_q = float(lower_q), float(upper_q)
+    if not (0.0 <= lo_q < hi_q <= 1.0):
+        raise ValueError(f"缩尾分位须满足 0 <= lower_q < upper_q <= 1，收到 ({lower_q}, {upper_q})")
+    l_arr = np.array(label_f64(label), dtype=np.float64, copy=True)
+    if len(l_arr) != len(factor):
+        raise ValueError(f"label 长度({len(l_arr)}) != factor 长度({len(factor)})")
+    f_arr = factor.to_numpy(dtype=np.float64, copy=False)
+    slices = _day_slices(factor.index, time_level) if _day_slices is not None else None
+    if slices is not None:
+        bounds, day_vals = slices
+        for st, en in zip(bounds[:-1].tolist(), bounds[1:].tolist()):
+            block = l_arr[int(st):int(en)]
+            finite = np.isfinite(block)
+            if int(finite.sum()) >= 2:
+                lo, hi = np.quantile(block[finite], [lo_q, hi_q])
+                block[finite] = np.clip(block[finite], lo, hi)
+        if _mf.HAS_NUMBA:
+            rows = _mf.pearson_ic_days(f_arr, l_arr, bounds, min_pairs)
+        else:
+            rows = [
+                pearson_ic(f_arr[st:en], l_arr[st:en], min_pairs=min_pairs)
+                for st, en in zip(bounds[:-1].tolist(), bounds[1:].tolist())
+            ]
+        return pd.Series(rows, index=pd.Index(day_vals, name=time_level), dtype=float)
+    else:
+        pos = pd.Series(np.arange(len(l_arr)), index=factor.index).groupby(
+            level=time_level, sort=False
+        ).indices
+        rows = []
+        idx_keys = []
+        for ts, positions in pos.items():
+            block = l_arr[positions]  # 花式索引返回副本，必须写回
+            finite = np.isfinite(block)
+            if int(finite.sum()) >= 2:
+                lo, hi = np.quantile(block[finite], [lo_q, hi_q])
+                block[finite] = np.clip(block[finite], lo, hi)
+                l_arr[positions] = block
+            rows.append(pearson_ic(f_arr[positions], l_arr[positions], min_pairs=min_pairs))
+            idx_keys.append(ts)
+        return pd.Series(rows, index=pd.Index(idx_keys, name=time_level), dtype=float)
+
+
 def cross_sectional_lag1_pearson_autocorr_series(
     factor: pd.Series,
     *,
@@ -176,6 +237,7 @@ def cs_ic_summary(
     freq 刻意解耦，详见 core/research_modes.py 顶部"label 口径 vs 调仓频率"。
     """
     hold = max(1, int(holding_days))
+    rank_full = daily_rank_ic
     ic_full = daily_ic
     if hold > 1 and len(daily_ic) > hold:
         daily_ic = daily_ic.iloc[::hold]
@@ -194,6 +256,9 @@ def cs_ic_summary(
             "ic_t_nw": float("nan"),
             "ic_n_eff": float("nan"),
             "icir_caliber": caliber,
+            "rank_icir": float("nan"),
+            "rank_ic_std": float("nan"),
+            "rank_ic_t_nw": float("nan"),
         }
 
     ic_mean = float(ic_vals.mean())
@@ -232,9 +297,23 @@ def cs_ic_summary(
                 ic_n_eff = float((se_nominal / se_nw) ** 2)
 
     rank_ic_mean = float("nan")
+    rank_ic_std = float("nan")
+    rank_icir = float("nan")
     if daily_rank_ic is not None:
         rv = daily_rank_ic[np.isfinite(daily_rank_ic.to_numpy(dtype=float, copy=False))]
         rank_ic_mean = float(rv.mean()) if len(rv) else float("nan")
+        if len(rv) >= 2:
+            rank_ic_std = float(rv.std(ddof=1))
+            if np.isfinite(rank_ic_std) and rank_ic_std > 1e-12:
+                rank_icir = rank_ic_mean / rank_ic_std
+    rank_ic_t_nw = float("nan")
+    if rank_full is not None:
+        full_rv = rank_full[np.isfinite(rank_full.to_numpy(dtype=float, copy=False))]
+        if len(full_rv) > 2:
+            nw_r = newey_west_mean_tstat(full_rv, lags=max(1, hold - 1))
+            t_r = float(nw_r.get("t_nw", float("nan")))
+            if np.isfinite(t_r):
+                rank_ic_t_nw = t_r
 
     return {
         "ic": ic_mean,
@@ -245,6 +324,9 @@ def cs_ic_summary(
         "ic_t_nw": ic_t_nw,
         "ic_n_eff": ic_n_eff,
         "icir_caliber": caliber,
+        "rank_icir": rank_icir,
+        "rank_ic_std": rank_ic_std,
+        "rank_ic_t_nw": rank_ic_t_nw,
     }
 
 
@@ -270,6 +352,10 @@ def evaluate_cs_on_panel(
     daily_ic = cross_sectional_ic(factor_series, label_series, min_pairs=min_pairs, _day_slices=_day_slices)
     daily_rank_ic = cross_sectional_rank_ic(factor_series, label_series, min_pairs=min_pairs, _day_slices=_day_slices)
     cs = cs_ic_summary(daily_ic, daily_rank_ic, holding_days=holding_days)
+    daily_winsor_ic = cross_sectional_winsor_label_ic(
+        factor_series, label_series, min_pairs=min_pairs, _day_slices=_day_slices
+    )
+    cs_winsor = cs_ic_summary(daily_winsor_ic, holding_days=holding_days)
     cs_autocorr_min_pairs = min(30, max(int(panel.index.get_level_values("instrument").nunique()) - 1, min_pairs))
     mls_min_stocks = min(30, max(min_pairs * 6, 10))
     fac = factor_series.to_numpy(dtype=float, copy=False)
@@ -281,6 +367,10 @@ def evaluate_cs_on_panel(
         "ic": cs["ic"],
         "icir": cs["icir"],
         "rank_ic": cs["rank_ic"],
+        "rank_icir": cs["rank_icir"],
+        "rank_ic_t_nw": cs["rank_ic_t_nw"],
+        "winsor_label_ic": cs_winsor["ic"],
+        "winsor_label_icir": cs_winsor["icir"],
         "n_days": cs["n_days"],
         "icir_overlap": cs["icir_overlap"],
         "ic_t_nw": cs["ic_t_nw"],

@@ -134,6 +134,7 @@ from .decile import (  # noqa: E402
 from .ic import (  # noqa: E402
     cross_sectional_ic as _csi_raw,
     cross_sectional_rank_ic as _csri_raw,
+    cross_sectional_winsor_label_ic as _cswli_raw,
     cross_sectional_lag1_pearson_autocorr_series as _cslpas_raw,
     cross_sectional_lag1_pearson_autocorr as _cslpa_raw,
     cs_ic_summary,
@@ -177,6 +178,15 @@ def cross_sectional_ic(factor, label, *, time_level="datetime", min_pairs=10):
 def cross_sectional_rank_ic(factor, label, *, time_level="datetime", min_pairs=10):
     return _csri_raw(factor, label, time_level=time_level, min_pairs=min_pairs,
                      _day_slices=_DSLICE())
+
+
+def cross_sectional_winsor_label_ic(
+    factor, label, *, lower_q=0.01, upper_q=0.99, time_level="datetime", min_pairs=10
+):
+    return _cswli_raw(
+        factor, label, lower_q=lower_q, upper_q=upper_q, time_level=time_level,
+        min_pairs=min_pairs, _day_slices=_DSLICE(),
+    )
 
 
 def cross_sectional_lag1_pearson_autocorr_series(factor, *, time_level="datetime",
@@ -283,6 +293,7 @@ __all__ = [
     # ic
     "cross_sectional_ic",
     "cross_sectional_rank_ic",
+    "cross_sectional_winsor_label_ic",
     "cross_sectional_lag1_pearson_autocorr_series",
     "cross_sectional_lag1_pearson_autocorr",
     "cs_ic_summary",

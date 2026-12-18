@@ -68,6 +68,20 @@ def _abs_finite(v: Any) -> float | None:
     return None if f is None else abs(f)
 
 
+def _to_float(v: Any) -> float | None:
+    """统计门禁读值：委托三态 `_finite_float`（bool/NaN/inf/不可解析均不是读数）。"""
+    return _finite_float(v)
+
+
+def _select_ic_icir(metrics: dict[str, Any], ic_metric: str) -> tuple[float | None, float | None]:
+    """按主口径选 (IC, ICIR)；返回带符号读数，门禁侧再取绝对值。"""
+    if ic_metric == "rank":
+        return _to_float(metrics.get("rank_ic")), _to_float(metrics.get("rank_icir"))
+    if ic_metric == "winsor_label":
+        return _to_float(metrics.get("winsor_label_ic")), _to_float(metrics.get("winsor_label_icir"))
+    return _to_float(metrics.get("ic")), _to_float(metrics.get("icir"))
+
+
 def _abs_ic(v: Any) -> float | None:
     return _abs_finite(v)
 
@@ -301,16 +315,25 @@ class StageOneStats:
     def run(self, evidence: dict[str, Any]) -> StageResult:
         metrics = evidence.get("metrics") or {}
         reasons: list[str] = []
+        ic_metric = getattr(self.c, "ic_metric", "pearson") or "pearson"
 
-        ic = _abs_ic(metrics.get("ic"))
+        ic_raw, icir_raw = _select_ic_icir(metrics, ic_metric)
+        ic = None if ic_raw is None else abs(ic_raw)
         if ic is None or ic < self.c.min_abs_ic:
             reasons.append("ic")
-        icir = metrics.get("icir")
-        icir_v = _abs_finite(icir)
+        icir_v = None if icir_raw is None else abs(icir_raw)
         if icir_v is None or icir_v < self.c.min_icir:
             reasons.append("icir")
         cov_v, cov_key = coverage_of(metrics)
-        if cov_v is None or cov_v <= self.c.min_coverage:
+        # 稀疏事件面豁免（2026-12-18）：仅当 min_coverage<=0.25 且显式配置了
+        # min_active_stocks_per_day 时，用日均有效股票数下限替代全市场覆盖率门槛。
+        active_min = getattr(self.c, "min_active_stocks_per_day", None)
+        use_active = float(self.c.min_coverage) <= 0.25 and active_min is not None
+        active_v = _finite_float(metrics.get("avg_daily_valid_stocks"))
+        if use_active:
+            if active_v is None or active_v < float(active_min):
+                reasons.append("coverage")
+        elif cov_v is None or cov_v <= self.c.min_coverage:
             reasons.append("coverage")
 
         # 判定用的三个数 + 门槛 + 覆盖率取自哪个键（缺陷 OS，docs §70.283）：
@@ -324,6 +347,14 @@ class StageOneStats:
             "min_abs_ic": float(self.c.min_abs_ic),
             "min_icir": float(self.c.min_icir),
             "min_coverage": float(self.c.min_coverage),
+            "ic_metric": ic_metric,
+            "ic_used": ic_raw,
+            "icir_used": icir_raw,
+            "pearson_ic": _finite_float(metrics.get("ic")),
+            "rank_ic": _finite_float(metrics.get("rank_ic")),
+            "coverage_rule": "min_active_stocks_per_day" if use_active else "min_coverage",
+            "avg_daily_valid_stocks": active_v,
+            "min_active_stocks_per_day": int(active_min) if active_min is not None else None,
         }
 
         if not reasons:
@@ -356,18 +387,31 @@ class StageOneStats:
         （见 docs §70.19 七）。因子方向由 `sign(raw_ic)` 决定，残差反号意味着这笔增量
         在交易方向上是负的 ⇒ 不是增量 alpha，是噪声。允许反号等于把噪声当产能。
         """
-        raw = _abs_ic(metrics.get("ic"))
-        resid = _abs_ic(metrics.get("resid_ic"))
+        ic_metric = getattr(self.c, "ic_metric", "pearson") or "pearson"
+        if ic_metric == "rank":
+            raw_signed = _to_float(metrics.get("rank_ic"))
+            resid_signed = _to_float(metrics.get("resid_rank_ic"))
+            increment_metric = "rank"
+            if resid_signed is None:
+                # rank 口径未单算残差秩相关：回退 Pearson 残差并显式标注，不冒充同口径
+                resid_signed = _to_float(metrics.get("resid_ic"))
+                increment_metric = "pearson_fallback"
+        elif ic_metric == "winsor_label":
+            raw_signed = _to_float(metrics.get("winsor_label_ic"))
+            resid_signed = _to_float(metrics.get("resid_ic"))
+            increment_metric = "pearson_fallback"
+        else:
+            raw_signed = _to_float(metrics.get("ic"))
+            resid_signed = _to_float(metrics.get("resid_ic"))
+            increment_metric = "pearson"
+        raw = None if raw_signed is None else abs(raw_signed)
+        resid = None if resid_signed is None else abs(resid_signed)
         try:
             inc_v = abs(float(metrics.get("increment")))
         except (TypeError, ValueError):
             inc_v = None
-        try:
-            raw_signed = float(metrics.get("ic"))
-            resid_signed = float(metrics.get("resid_ic"))
-        except (TypeError, ValueError):
-            raw_signed = resid_signed = None
-        extra = {"raw_ic": raw, "resid_ic": resid, "increment": inc_v}
+        extra = {"raw_ic": raw, "resid_ic": resid, "increment": inc_v,
+                 "increment_metric": increment_metric}
         if raw is None or resid is None or inc_v is None:
             return False, ["missing_metrics"], extra
         if (raw_signed is not None and resid_signed is not None
@@ -493,31 +537,41 @@ class StageOneValRetention:
 
     name = "stage_one_val_retention"
 
-    def __init__(self, min_val_ic_retention: float, min_val_abs_ic: float = 0.0) -> None:
+    def __init__(
+        self,
+        min_val_ic_retention: float,
+        min_val_abs_ic: float = 0.0,
+        ic_metric: str = "pearson",
+    ) -> None:
         self.min_ratio = float(min_val_ic_retention)
         self.min_abs_ic = float(min_val_abs_ic)
+        self.ic_metric = str(ic_metric or "pearson")
 
     def run(self, evidence: dict[str, Any]) -> StageResult:
         train_metrics = evidence.get("train_metrics") or {}
         val_metrics = evidence.get("val_metrics") or {}
+        metric = self.ic_metric
 
         # 有效样本天数（去重叠口径）：`0` ⇒ 空窗跳过；`None` ⇒ 读不出，按 IC 判。
         # 修前这里用 `or` 串了一个截面量纲的兄弟键（标的数），让空窗分支不可达（§70.280）。
         n_days_val = day_count_of(val_metrics)
-        extra: dict[str, Any] = {"val_n_days": n_days_val}
+        extra: dict[str, Any] = {
+            "val_n_days": n_days_val,
+            "ic_metric": metric,
+            "ic_used": None,
+            "pearson_ic": _finite_float(val_metrics.get("ic")),
+            "rank_ic": _finite_float(val_metrics.get("rank_ic")),
+        }
         if n_days_val == 0:
             extra["skipped"] = "val_window_empty"
             return StageResult(passed=True, fail_reasons=[], extra=extra)
-        t_ic = train_metrics.get("ic")
-        v_ic = val_metrics.get("ic")
+        t_ic, _ = _select_ic_icir(train_metrics, metric)
+        v_ic, _ = _select_ic_icir(val_metrics, metric)
         if t_ic is None or v_ic is None:
             return StageResult(passed=False, fail_reasons=["val_ic_missing"], extra=extra)
-        try:
-            t, v = float(t_ic), float(v_ic)
-        except (TypeError, ValueError):
-            return StageResult(passed=False, fail_reasons=["val_ic_missing"], extra=extra)
-        if not np.isfinite(t) or not np.isfinite(v):
-            return StageResult(passed=False, fail_reasons=["val_ic_missing"], extra=extra)
+        t, v = float(t_ic), float(v_ic)
+        extra["ic_used"] = v
+        extra["train_ic_used"] = t
         if t * v < 0:
             return StageResult(passed=False, fail_reasons=["val_sign_flip"], extra=extra)
         if abs(v) < self.min_abs_ic:
@@ -647,23 +701,25 @@ class StageTwoStats:
         # 返回值里，于是「train_ic 没到」这句结论在 payload、日志、registry 三处都
         # 只剩一个名字：既不能复算，也分不清是哪一版门槛判的（纪律 384）。
         gate: dict[str, Any] = {}
+        metric = getattr(self.p, "ic_metric", "pearson") or "pearson"
 
         def note(name: str, value: Any, threshold: Any, op: str, **detail: Any) -> None:
             gate[name] = _criterion_record(value, threshold, op, **detail)
 
-        ic = _abs_ic(train_metrics.get("ic"))
+        train_ic_raw, train_icir_raw = _select_ic_icir(train_metrics, metric)
+        ic = None if train_ic_raw is None else abs(train_ic_raw)
         thr_ic = float(self.p.min_train_abs_ic)
         if ic is None or ic < thr_ic:
             reasons.append("train_ic")
         note("train_ic", ic, thr_ic, "abs_ge")
-        icir = train_metrics.get("icir")
-        icir_v = _abs_finite(icir)
+        icir_v = None if train_icir_raw is None else abs(train_icir_raw)
         thr_icir = float(self.p.min_train_icir)
         if icir_v is None or icir_v < thr_icir:
             reasons.append("train_icir")
         note("train_icir", icir_v, thr_icir, "abs_ge")
 
-        v_ic = _abs_ic(val_metrics.get("ic"))
+        val_ic_raw, _ = _select_ic_icir(val_metrics, metric)
+        v_ic = None if val_ic_raw is None else abs(val_ic_raw)
         thr_vic = float(self.p.min_val_abs_ic)
         if v_ic is None or v_ic < thr_vic:
             reasons.append("val_ic")
@@ -671,7 +727,9 @@ class StageTwoStats:
 
         # 正式库精筛用 production.min_val_ic_retention（0.60），
         # 与候选池的 candidate 阈值（0.50）不同，须显式注入。
-        retention_res = StageOneValRetention(self.p.min_val_ic_retention).run({
+        retention_res = StageOneValRetention(
+            self.p.min_val_ic_retention, ic_metric=metric
+        ).run({
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,
         })
@@ -799,6 +857,11 @@ class StageTwoStats:
             }
         for key, val in retention_extra.items():
             extra.setdefault(key, val)
+        extra["ic_metric"] = metric
+        extra["ic_used"] = train_ic_raw
+        extra["val_ic_used"] = val_ic_raw
+        extra["pearson_ic"] = _finite_float(train_metrics.get("ic"))
+        extra["rank_ic"] = _finite_float(train_metrics.get("rank_ic"))
         extra["gate_numbers"] = gate
         return StageResult(passed=len(reasons) == 0, fail_reasons=reasons, extra=extra)
 
@@ -843,13 +906,18 @@ class BlindTestStage:
         # 三态读值：`_finite_float` 先挡 bool/NaN/inf（纪律 345）；
         # `day_count_of` 复用 §70.280 的唯一实现，只认 `n_days`、绝不跨量纲回落到
         # `n_instruments`（纪律 377）。
-        t = _finite_float(train_metrics.get("ic"))
-        s = _finite_float(test_metrics.get("ic"))
+        metric = getattr(self.b, "ic_metric", "pearson") or "pearson"
+        t, _ = _select_ic_icir(train_metrics, metric)
+        s, _ = _select_ic_icir(test_metrics, metric)
         n_days = day_count_of(test_metrics)
         retention = val_retention_ratio(t, s)
         extra: dict[str, Any] = {
             "train_ic": t,
             "test_ic": s,
+            "ic_metric": metric,
+            "ic_used": s,
+            "pearson_ic": _finite_float(test_metrics.get("ic")),
+            "rank_ic": _finite_float(test_metrics.get("rank_ic")),
             "test_n_days": n_days,
             "test_ic_retention": retention,
             "min_ic_retention": float(self.b.min_ic_retention),
@@ -1032,6 +1100,7 @@ class DeliveryChecker:
         return StageOneValRetention(
             self.criteria.candidate.min_val_ic_retention,
             self.criteria.candidate.min_val_abs_ic,
+            getattr(self.criteria.candidate, "ic_metric", "pearson"),
         ).run({
             "train_metrics": metrics_train,
             "val_metrics": val_metrics,

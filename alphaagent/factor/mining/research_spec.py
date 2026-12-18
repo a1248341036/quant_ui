@@ -199,6 +199,20 @@ DEFAULT_RESEARCH_SPEC: dict[str, Any] = {
         # 数值单一真源在 alphaagent.factor.evaluation.defaults（profile 编译规则同源）。
         **DEFAULT_EVALUATION_POLICY,
         "require_sign_consistency": True,
+        # 正交自锁墙拆除（2026-12-18，仅影响 mining 提交前的 _orthogonality_check）：
+        # orthogonality_scope：候选池正交参照集范围。
+        #   "all_registry"（旧行为）= 全部候选条目都参与相关墙；
+        #   "active_only"（新默认）= 剔除 dropped_from_ml=True / review_status in {revise,rejected}
+        #     / replaced_by 非空的失效或已归档候选，避免废因子占坑堵门；
+        #   "production_only" = 只与正式库 production_main 比较，不扫候选池。
+        # allow_ortho_replacement：是否允许候选池层用显著更强的新因子替换被撞老因子
+        #   （默认 False 保旧行为；严禁替换 production_main 正式库成员）。
+        # ortho_replacement_min_val_ratio：替换所需 |val_ic| 倍数（边界 [1.0, 3.0]）。
+        #   调大更严格（只有强得多的新因子才能替换）；调小更易触发替换。
+        # 适用范围：所有研究模式的候选提交路径。
+        "orthogonality_scope": "active_only",
+        "allow_ortho_replacement": False,
+        "ortho_replacement_min_val_ratio": 1.15,
     },
     "evaluation_profiles": _default_evaluation_profile_spec(),
     "review_policy": {
@@ -718,6 +732,18 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
         evaluation.get("prediction_sign_min_abs_ic", 0.003),
         "evaluation_policy.prediction_sign_min_abs_ic", 0, 1,
     )
+    # 正交自锁墙三件套（2026-12-18）：参照集范围枚举 + 替换开关/倍数边界校验
+    scope = evaluation.get("orthogonality_scope", "active_only")
+    if scope not in ("all_registry", "active_only", "production_only"):
+        raise ValueError("research_spec.evaluation_policy.orthogonality_scope_invalid")
+    evaluation["orthogonality_scope"] = scope
+    evaluation["allow_ortho_replacement"] = _require_bool(
+        evaluation.get("allow_ortho_replacement"), "evaluation_policy.allow_ortho_replacement"
+    )
+    evaluation["ortho_replacement_min_val_ratio"] = float(_bounded_number(
+        evaluation.get("ortho_replacement_min_val_ratio", 1.15),
+        "evaluation_policy.ortho_replacement_min_val_ratio", 1.0, 3.0,
+    ))
 
     review = _require_dict(spec.get("review_policy"), "review_policy")
     review["enabled"] = _require_bool(review.get("enabled"), "review_policy.enabled")
@@ -829,6 +855,14 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
     spec["operator_policy"] = op_policy
 
     delivery = _require_dict(spec.get("delivery_policy"), "delivery_policy")
+    from alphaagent.factor.mining.delivery.delivery_criteria import IC_METRIC_CHOICES
+
+    def _check_ic_metric(section: dict[str, Any], path: str) -> None:
+        metric = section.get("ic_metric", "pearson")
+        if metric not in IC_METRIC_CHOICES:
+            raise ValueError(f"research_spec.{path}.ic_metric_invalid")
+        section["ic_metric"] = metric
+
     # 盲测终审门槛（2026-08-29 新增）
     blind = delivery.get("blind_test")
     if not isinstance(blind, dict):
@@ -838,6 +872,7 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
     blind["min_ic_retention"] = _bounded_number(blind.get("min_ic_retention"), "delivery_policy.blind_test.min_ic_retention", 0, 2)
     # 盲测段 IC 绝对下限（2026-09-11 预筛池口径新增）
     blind["min_test_abs_ic"] = _bounded_number(blind.get("min_test_abs_ic"), "delivery_policy.blind_test.min_test_abs_ic", 0, 1)
+    _check_ic_metric(blind, "delivery_policy.blind_test")
     if blind.get("require_sign_consistency") is not None:
         blind["require_sign_consistency"] = _require_bool(
             blind.get("require_sign_consistency"), "delivery_policy.blind_test.require_sign_consistency"
@@ -875,12 +910,21 @@ def normalize_research_spec(value: dict[str, Any] | None) -> dict[str, Any]:
     candidate["min_val_ic_retention"] = _bounded_number(candidate.get("min_val_ic_retention"), "delivery_policy.candidate.min_val_ic_retention", 0, 1)
     # val 端 IC 绝对下限（2026-09-11 预筛池口径新增：保留比只卡相对衰减）
     candidate["min_val_abs_ic"] = _bounded_number(candidate.get("min_val_abs_ic"), "delivery_policy.candidate.min_val_abs_ic", 0, 1)
+    _check_ic_metric(candidate, "delivery_policy.candidate")
+    # 稀疏事件面豁免（2026-12-18）：None=不启用；非空必须是 [10,2000] 的整数（日均有效股票数）。
+    raw_min_active = candidate.get("min_active_stocks_per_day")
+    candidate["min_active_stocks_per_day"] = (
+        None if raw_min_active is None else _int_bounded_number(
+            raw_min_active, "delivery_policy.candidate.min_active_stocks_per_day", 10, 2000
+        )
+    )
     # 单因子换手门总开关（2026-10-26 ML 终局）：False=全链路不拦截换手（默认），
     # True=恢复单因子可交易性硬门。默认值真源在 CandidateCriteria。
     candidate["enforce_turnover_gate"] = _require_bool(
         candidate.get("enforce_turnover_gate"), "delivery_policy.candidate.enforce_turnover_gate"
     )
     production = _require_dict(delivery.get("production"), "delivery_policy.production")
+    _check_ic_metric(production, "delivery_policy.production")
     # 双窗口统计门槛（2026-08 重构：混合窗口稀释 val 衰减，已弃用单口径 min_abs_ic/min_icir）
     for key in ("min_train_abs_ic", "min_val_abs_ic", "max_winsorized_abs_ic_decay", "max_abs_corr"):
         production[key] = _bounded_number(production.get(key), f"delivery_policy.production.{key}", 0, 1)

@@ -448,7 +448,18 @@ RESEARCH_MODES: dict[str, ResearchModeSpec] = {
             "限售解禁/业绩预告与快报/披露节奏/分红）挖掘 A 股日频因子，"
             "monthly 调仓路径，先训练集评估，再验证集检验；只有通过验证和去重门槛的因子才提交。"
         ),
-        **copy.deepcopy(_MONTHLY_20D_OVERRIDES),
+        evaluation_overrides=copy.deepcopy(_MONTHLY_20D_OVERRIDES["evaluation_overrides"]),
+        # 稀疏事件面豁免（2026-12-18）：事件/资金面覆盖率天然只有 30%~75%，旧 min_coverage=0.85
+        # 会把整档一刀切死。本档改为覆盖率下限 0.10 + 日均有效股票数 >=50 只（统一配置
+        # delivery_policy.candidate.min_active_stocks_per_day）；其余月度门槛同 _MONTHLY_20D_OVERRIDES。
+        candidate_overrides={
+            **copy.deepcopy(_MONTHLY_20D_OVERRIDES["candidate_overrides"]),
+            "min_coverage": 0.10,
+            "min_active_stocks_per_day": 50,
+        },
+        production_overrides=copy.deepcopy(_MONTHLY_20D_OVERRIDES["production_overrides"]),
+        engine_gate_overrides=copy.deepcopy(_MONTHLY_20D_OVERRIDES["engine_gate_overrides"]),
+        blind_test_overrides=copy.deepcopy(_MONTHLY_20D_OVERRIDES["blind_test_overrides"]),
         # 冷门赛道（残差化 + val_resid_ic 主键判定）在本档打开：新数据面因子与既有
         # 价量族载荷天然重叠部分需被剥离，才能证明独立信息。其它档位保持默认关闭。
         cold_track_overrides={"enabled": True},
