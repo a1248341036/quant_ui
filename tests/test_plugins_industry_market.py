@@ -60,6 +60,25 @@ def test_market_context_columns_primary_key_cross_section_and_no_future_leak():
     )
 
 
+def test_coverage_check_ignores_holiday_rows_in_skeleton():
+    """休市日不能进覆盖率分母（2026-12-19 修复的回归）。
+
+    ``industry_members`` 骨架含春节/国庆整段休市日（2020-01-24~01-31 等），外部行业指数与
+    breadth 在这些日子本来就没有行。修前拿全部骨架日做分母，0.696 < 0.90 直接抛
+    ``ValueError`` ⇒ 整批 13 个新列被丢弃（panel_v13 前 14 个分片实测缺列）。
+    """
+    start, end = "2020-01-23", "2020-02-19"       # 窗口内含 6 个春节休市日
+    ind = industry_index.load("industry_index", start=start, end=end)
+    mkt = market_context.load("market_breadth", start=start, end=end)
+    src_days = pd.to_datetime(market_context._load_tables()["daily"].index)
+    ind_spanned = pd.to_datetime(ind["trade_date"]).dt.normalize().isin(src_days)
+    mkt_spanned = pd.to_datetime(mkt["trade_date"]).dt.normalize().isin(src_days)
+    # 分母口径：只在外部源有行的交易日上考核
+    assert 0 < int(ind_spanned.sum()) < len(ind), "该窗口应同时含源交易日与休市日"
+    assert ind.loc[ind_spanned, "ind_l1_ret_eq"].notna().mean() >= 0.90
+    assert mkt.loc[mkt_spanned, "mkt_advance_ratio"].notna().mean() >= 0.90
+
+
 def test_plugins_discovered_and_facets_registered():
     reg = PluginRegistry()
     assert reg.discover() >= 2

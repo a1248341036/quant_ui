@@ -145,10 +145,18 @@ def load(
         ok = pos >= 0
         arr[ok] = vals[pos[ok]].astype(np.float32)
         out[col] = arr
-    covered = (dates >= tables["min_date"]) & (dates <= tables["max_date"])
+    # 覆盖率分母只取**外部源有行的交易日**：industry_members 骨架含休市日（春节/国庆整段），
+    # 源在这些日子本来就没有行情行；若把它们算进分母，长假附近的窗口会被误判成
+    # 「覆盖不足」而整列丢弃（2026-12-19 实测 2020 上半年 9 个分片因此缺列）。
+    src_days = daily.index
+    covered = dates.isin(src_days)
     if covered.any():
         rate = float(np.isfinite(out.loc[covered, "mkt_advance_ratio"]).mean())
         if rate < 0.90:
-            raise ValueError(f"market_context: 覆盖日 mkt_advance_ratio 非空率 {rate:.2%} < 90%")
+            raise ValueError(f"market_context: 源交易日 mkt_advance_ratio 非空率 {rate:.2%} < 90%")
+        logger.info(
+            "market_context 覆盖考核：源交易日骨架行 %d 条，非空率 %.2f%%（另有 %d 条休市日/源外骨架行不计入分母）",
+            int(covered.sum()), rate * 100.0, int((~covered).sum()),
+        )
     logger.info("market_context adapter: %d rows × %d cols (start=%s end=%s)", *out.shape, start, end)
     return out

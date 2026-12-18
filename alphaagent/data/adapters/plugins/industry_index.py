@@ -92,6 +92,8 @@ def _load_tables() -> dict[str, Any]:
     _TABLES = {
         "l1_eq": l1_eq, "l1_amt": l1_amt, "l1_share": l1_share, "l1_breadth": l1_breadth,
         "l3_eq": l3_eq, "l3_amt": l3_amt,
+        # 外部行业指数的真实交易日历（industry_members 骨架含休市日，考核对齐率时不能拿它当分母）
+        "src_days": l1_eq.index,
         "min_date": l1_eq.index.min(), "max_date": l1_eq.index.max(),
         "n_files": len(files), "n_rows": int(len(df)),
     }
@@ -154,15 +156,27 @@ def load(
     out["ind_l3_ret_eq"] = _lookup(tables["l3_eq"], dates, l3c)
     out["ind_l3_ret_amt"] = _lookup(tables["l3_amt"], dates, l3c)
 
-    # 编码对齐断言：只在外部表覆盖到的日期上考核（更早日期本来就没有指数数据）
-    covered = (dates >= tables["min_date"]) & (dates <= tables["max_date"]) & l1c.notna()
+    # 编码对齐断言：分母必须与外部源的日历对齐，不能拿全部骨架行做分母。
+    # industry_members 骨架含**休市日**（春节/国庆整段，实测 2020-01-24~01-31、
+    # 2024-02-09~02-16 等），外部行业指数只在真实交易日有行；拿全部骨架行当分母，
+    # 会把「休市日没有行情」算成「编码对齐失败」，整列被丢弃（2026-12-19 实测：
+    # 2020 上半年 9 个分片因此缺列，最终 panel 新列非空率从 0.998 掉到 0.916）。
+    src_days = tables["src_days"]
+    covered = dates.isin(src_days) & l1c.notna()
     if covered.any():
         rate = float(np.isfinite(out.loc[covered, "ind_l1_ret_eq"]).mean())
         if rate < 0.90:
             raise ValueError(
-                f"industry_index 编码对齐失败：外部覆盖日 ind_l1_ret_eq 非空率 {rate:.2%} < 90%"
+                f"industry_index 编码对齐失败：外部源交易日 ind_l1_ret_eq 非空率 {rate:.2%} < 90%"
                 f"（start={start} end={end}；请检查 industry_code 与 industry_sw_l1 对齐）"
             )
+        l3_rate = float(np.isfinite(out.loc[covered, "ind_l3_ret_eq"]).mean())
+        logger.info(
+            "industry_index 覆盖考核：源交易日骨架行 %d 条，L1 非空率 %.2f%%，L3 非空率 %.2f%%"
+            "（骨架另有 %d 条休市日/源外日期行不计入分母）",
+            int(covered.sum()), rate * 100.0, l3_rate * 100.0,
+            int((~dates.isin(src_days)).sum()),
+        )
     elif len(out):
         logger.warning(
             "industry_index: 窗口 %s~%s 完全早于外部行业指数覆盖起点 %s，输出列全 NaN",
