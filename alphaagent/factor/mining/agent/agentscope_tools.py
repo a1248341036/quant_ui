@@ -316,6 +316,76 @@ def _ortho_max_corr(tools: Any = None) -> float:
         return _ORTHO_MAX_CORR
 
 
+def _ortho_policy(tools: Any = None) -> dict[str, Any]:
+    """正交门策略（2026-12-18）：优先 run 网关，其次 tools 携带的 evaluation_policy，
+    最后回落统一配置中心 DEFAULT_RESEARCH_SPEC.evaluation_policy。"""
+    gate = getattr(tools, "report_reproduce_gate", None) or {}
+    carried = getattr(tools, "orthogonality_policy", None) or {}
+    try:
+        from alphaagent.factor.mining.research_spec import DEFAULT_RESEARCH_SPEC
+
+        defaults = (DEFAULT_RESEARCH_SPEC.get("evaluation_policy") or {})
+    except Exception:  # noqa: BLE001
+        defaults = {}
+
+    def pick(key: str, default: Any) -> Any:
+        for src in (gate, carried, defaults):
+            if isinstance(src, dict) and src.get(key) is not None:
+                return src[key]
+        return default
+
+    scope = str(pick("orthogonality_scope", "active_only"))
+    if scope not in ("all_registry", "active_only", "production_only"):
+        scope = "active_only"
+    ratio_raw = pick("ortho_replacement_min_val_ratio", 1.15)
+    try:
+        ratio = float(ratio_raw)
+    except (TypeError, ValueError):
+        ratio = 1.15
+    return {
+        "orthogonality_scope": scope,
+        "allow_ortho_replacement": bool(pick("allow_ortho_replacement", False)),
+        "ortho_replacement_min_val_ratio": ratio,
+    }
+
+
+def _ortho_entry_metrics(entry: Any) -> dict[str, Any]:
+    """从候选 registry 条目提取旧因子指标（兼容顶层 / metrics / *_metrics 嵌套）。"""
+    out: dict[str, Any] = {
+        "train_ic": None, "val_ic": None, "rank_ic": None,
+        "val_rank_ic": None, "train_rank_ic": None,
+        "winsor_label_ic": None, "train_winsor_label_ic": None, "val_winsor_label_ic": None,
+    }
+    if not isinstance(entry, dict):
+        return out
+    metrics = entry.get("metrics") if isinstance(entry.get("metrics"), dict) else {}
+    train = entry.get("train_metrics") if isinstance(entry.get("train_metrics"), dict) else {}
+    val = entry.get("val_metrics") if isinstance(entry.get("val_metrics"), dict) else {}
+    ingest = entry.get("ingest_metrics") if isinstance(entry.get("ingest_metrics"), dict) else {}
+
+    def first(*vals: Any) -> Any:
+        for v in vals:
+            if v is not None:
+                return v
+        return None
+
+    out["train_ic"] = first(metrics.get("train_ic"), entry.get("train_ic"), train.get("ic"))
+    out["val_ic"] = first(metrics.get("val_ic"), entry.get("val_ic"), val.get("ic"))
+    out["rank_ic"] = first(metrics.get("rank_ic"), entry.get("rank_ic"))
+    out["val_rank_ic"] = first(metrics.get("val_rank_ic"), entry.get("val_rank_ic"), val.get("rank_ic"))
+    out["train_rank_ic"] = first(metrics.get("train_rank_ic"), entry.get("train_rank_ic"), train.get("rank_ic"))
+    out["winsor_label_ic"] = first(metrics.get("winsor_label_ic"), entry.get("winsor_label_ic"))
+    out["train_winsor_label_ic"] = first(
+        metrics.get("train_winsor_label_ic"), entry.get("train_winsor_label_ic"),
+        ingest.get("train_winsor_label_ic"),
+    )
+    out["val_winsor_label_ic"] = first(
+        metrics.get("val_winsor_label_ic"), entry.get("val_winsor_label_ic"),
+        ingest.get("val_winsor_label_ic"),
+    )
+    return out
+
+
 def _sample_orthogonality_panel(panel: pd.DataFrame) -> pd.DataFrame:
     """Sample contiguous date blocks so TS operators retain real lookback context."""
     dates = panel.index.get_level_values("datetime").unique().sort_values()
@@ -369,12 +439,16 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
         "passed": True,
         "skipped_reason": None,
         "threshold": _ortho_max_corr(tools),
+        "orthogonality_scope": _ortho_policy(tools)["orthogonality_scope"],
         # 三态（缺陷 OR，docs §70.282）：修前初值 `0.0` 且「严格大于才更新」⇒
         # 「一个可比对象都没有」与「测过、最大相关就是 0」同形，`passed` 也照 0 判。
         "max_abs_corr": None,
         "compared_factors": 0,
         "measured_pairs": 0,
         "blocked_factor_id": None,
+        "blocked_source": None,
+        "blocked_entry_metrics": None,
+        "skipped_inactive_factors": 0,
         "similar_factors": [],
         "unmeasured_reason": None,
     }
@@ -397,26 +471,31 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
         # 统一大库（2026-09-03）：production_main 与 candidate_main 全模式共享。
         # 未初始化的库 = 没有可比较对象，跳过该库；不能让单个库缺失把整个
         # 正交检查 fail-closed。
-        roots: list = []
-        for root in (
-            factor_categories.production_dir("technical"),
-            factor_categories.candidate_dir("technical"),
-            FACTORZOO_DIR,
+        policy = _ortho_policy(tools)
+        scope = policy["orthogonality_scope"]
+        root_specs: list[tuple[Any, str]] = []
+        for root, source in (
+            (factor_categories.production_dir("technical"), "production"),
+            (factor_categories.candidate_dir("technical"), "candidate_registry"),
+            (FACTORZOO_DIR, "candidate_registry"),
         ):
-            if root not in roots:
-                roots.append(root)
-        zoos = []
-        for root in roots:
+            if any(root == seen_root for seen_root, _ in root_specs):
+                continue
+            root_specs.append((root, source))
+        zoos: list[tuple[Any, str]] = []
+        for root, source in root_specs:
+            if scope == "production_only" and source != "production":
+                continue
             try:
                 zoo = FactorZoo.open(root)
             except FileNotFoundError:
                 continue
             except OSError:
                 continue
-            zoos.append(zoo)
+            zoos.append((zoo, source))
         registry_path = factor_categories.candidate_registry_path("technical")
         registry = json.loads(registry_path.read_text(encoding="utf-8")) if registry_path.is_file() else {}
-        if sum(zoo.n_factors for zoo in zoos) == 0 and not registry:
+        if sum(zoo.n_factors for zoo, _source in zoos) == 0 and not registry:
             result["skipped_reason"] = "empty_factor_libraries"
             return result
 
@@ -435,7 +514,7 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
             ).reindex(sampled_keys),
             dtype=np.float64,
         )
-        for zoo in zoos:
+        for zoo, zoo_source in zoos:
             rows = zoo.index.rows
             selected_dates = set(sampled_panel.index.get_level_values("datetime"))
             subset = rows[rows["datetime"].isin(selected_dates)]
@@ -468,35 +547,46 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
                     continue
                 corr = abs(float(spearman_ic(old_values[valid], new_values[valid], min_pairs=30)))
                 if np.isfinite(corr):
-                    corr_pairs.append((factor_id, corr))
+                    entry_old = registry.get(factor_id) if isinstance(registry.get(factor_id), dict) else {}
+                    corr_pairs.append((factor_id, corr, zoo_source, _ortho_entry_metrics(entry_old)))
 
         # Registry-only candidates have no dense values, so compare their DSL on
         # the same sampled panel.
-        for factor_id, entry in sorted(registry.items()):
-            if factor_id in compared or not isinstance(entry, dict):
-                continue
-            expr = str(entry.get("expr") or "").strip()
-            if not expr:
-                continue
-            compared.add(factor_id)
-            try:
-                old_raw = eval_factor(expr, sampled_panel)
-                # registry 分支同样：align 返回 ndarray，包 Series 后对齐
-                old_values = np.asarray(
-                    pd.Series(
-                        np.asarray(align_series_to_panel(old_raw, sampled_panel), dtype=np.float64),
-                        index=sampled_panel.index,
-                    ).reindex(sampled_keys),
-                    dtype=np.float64,
-                )
-            except Exception:
-                continue
-            valid = np.isfinite(old_values) & np.isfinite(new_values)
-            if int(valid.sum()) < 30:
-                continue
-            corr = abs(float(spearman_ic(old_values[valid], new_values[valid], min_pairs=30)))
-            if np.isfinite(corr):
-                corr_pairs.append((factor_id, corr))
+        if scope != "production_only":
+            for factor_id, entry in sorted(registry.items()):
+                if factor_id in compared or not isinstance(entry, dict):
+                    continue
+                if scope == "active_only":
+                    inactive = (
+                        bool(entry.get("dropped_from_ml")) is True
+                        or str(entry.get("review_status") or "").lower() in {"revise", "rejected"}
+                        or bool(entry.get("replaced_by"))
+                    )
+                    if inactive:
+                        result["skipped_inactive_factors"] += 1
+                        continue
+                expr = str(entry.get("expr") or "").strip()
+                if not expr:
+                    continue
+                compared.add(factor_id)
+                try:
+                    old_raw = eval_factor(expr, sampled_panel)
+                    # registry 分支同样：align 返回 ndarray，包 Series 后对齐
+                    old_values = np.asarray(
+                        pd.Series(
+                            np.asarray(align_series_to_panel(old_raw, sampled_panel), dtype=np.float64),
+                            index=sampled_panel.index,
+                        ).reindex(sampled_keys),
+                        dtype=np.float64,
+                    )
+                except Exception:
+                    continue
+                valid = np.isfinite(old_values) & np.isfinite(new_values)
+                if int(valid.sum()) < 30:
+                    continue
+                corr = abs(float(spearman_ic(old_values[valid], new_values[valid], min_pairs=30)))
+                if np.isfinite(corr):
+                    corr_pairs.append((factor_id, corr, "candidate_registry", _ortho_entry_metrics(entry)))
 
         result["compared_factors"] = len(compared)
         # 分子与分母必须来自同一集合（纪律 379）：`compared_factors` 是**尝试**数
@@ -504,12 +594,14 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
         result["measured_pairs"] = len(corr_pairs)
         corr_pairs.sort(key=lambda p: -p[1])
         result["similar_factors"] = [
-            {"factor_id": fid, "corr": round(c, 4)} for fid, c in corr_pairs[:3]
+            {"factor_id": fid, "corr": round(c, 4)} for fid, c, _src, _meta in corr_pairs[:3]
         ]
         if corr_pairs:
-            best_id, best_corr = corr_pairs[0]
+            best_id, best_corr, best_source, best_meta = corr_pairs[0]
             result["max_abs_corr"] = best_corr
             result["blocked_factor_id"] = best_id
+            result["blocked_source"] = best_source
+            result["blocked_entry_metrics"] = best_meta
         else:
             result["max_abs_corr"] = None
             result["unmeasured_reason"] = (

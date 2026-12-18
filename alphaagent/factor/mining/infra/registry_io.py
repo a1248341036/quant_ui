@@ -388,6 +388,7 @@ def set_candidate_promotion(
     promotion_status: str,
     fail_reasons: list[str] | None = None,
     metrics_patch: dict[str, Any] | None = None,
+    extra_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Update lifecycle state when no reviewer is attached to the submit call.
 
@@ -425,6 +426,8 @@ def set_candidate_promotion(
             _cur = {}
         _cur.update(metrics_patch)
         entry["metrics"] = _cur
+    if extra_fields:
+        entry.update(extra_fields)
     if promotion_status == "promoted":
         entry["promoted_at"] = datetime.now(timezone.utc).isoformat()
     save_mining_registry(registry_path, registry)
@@ -434,6 +437,22 @@ def set_candidate_promotion(
         status="candidate",
         promotion_status=promotion_status,
     )
+    return entry
+
+
+def patch_candidate_entry(
+    registry_path: Path,
+    *,
+    factor_id: str,
+    fields: dict[str, Any],
+) -> dict[str, Any] | None:
+    """只补充条目字段（不改 promotion_status 等生命周期状态）；条目不存在返回 None。"""
+    registry = load_mining_registry(registry_path)
+    entry = registry.get(factor_id)
+    if not isinstance(entry, dict):
+        return None
+    entry.update(fields)
+    save_mining_registry(Path(registry_path), registry)
     return entry
 
 

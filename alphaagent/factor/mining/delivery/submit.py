@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,6 +16,17 @@ import numpy as np
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_float(v: Any) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) else None
+
 
 from alphaagent.factor.types import IngestPolicy
 from alphaagent.factor.ingest import (
@@ -40,6 +52,7 @@ from alphaagent.factor.mining.registry_io import (
     normalize_review_status,
     set_candidate_review,
     set_candidate_promotion,
+    patch_candidate_entry,
     upsert_mining_registry,
     write_candidate_registry,
 )
@@ -580,6 +593,7 @@ class FactorSubmitService:
         research_mode: str = "technical",
         max_cs_corr: float = 0.8,  # DEPRECATED：仅兼容旧调用签名，不参与任何判定
         delivery_policy: dict[str, Any] | None = None,
+        evaluation_policy: dict[str, Any] | None = None,
         similar_top_k: int = 3,
         overwrite: bool = False,
         auto_realign_panel: bool = True,
@@ -603,6 +617,7 @@ class FactorSubmitService:
         )
         self.repo_root = Path(repo_root).resolve()
         self.delivery_policy = delivery_policy or {}
+        self.evaluation_policy = dict(evaluation_policy or {})
         # 两阶段门槛单一来源：由 research_spec 注入的 delivery_policy 构造，
         # 缺失键回落 canonical 默认（与 DEFAULT_RESEARCH_SPEC 一致）。
         # 下游判定与 prompt 渲染统一读 self.criteria，不再散落硬编码默认值。
@@ -675,6 +690,175 @@ class FactorSubmitService:
     @property
     def candidate_expr_dir(self) -> Path:
         return factor_categories.candidate_expr_dir(self.research_mode)
+
+    def _ortho_replacement_settings(self) -> tuple[bool, float]:
+        """候选池优胜替换开关与倍数：evaluation_policy 显式值 → 模式默认 → 关。"""
+        defaults: dict[str, Any] = {}
+        try:
+            from alphaagent.factor.mining.research_spec import default_research_spec
+
+            defaults = (default_research_spec(self.research_mode).get("evaluation_policy") or {})
+        except Exception:  # noqa: BLE001 — 默认值读取失败按关闭处理，保旧行为
+            defaults = {}
+        pol = {**defaults, **(self.evaluation_policy or {})}
+        allow = pol.get("allow_ortho_replacement") is True
+        try:
+            ratio = float(pol.get("ortho_replacement_min_val_ratio", 1.15))
+        except (TypeError, ValueError):
+            ratio = 1.15
+        return allow, ratio
+
+    @staticmethod
+    def _selected_metric_signed(metrics: dict[str, Any] | None, ic_metric: str) -> float | None:
+        if not isinstance(metrics, dict):
+            return None
+        key = {"rank": "rank_ic", "winsor_label": "winsor_label_ic"}.get(ic_metric, "ic")
+        v = metrics.get(key)
+        if isinstance(v, bool) or v is None:
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if np.isfinite(f) else None
+
+    def _is_candidate_only_corr_band(
+        self, stage_two_reasons: list[str], similarity_report: dict[str, Any] | None
+    ) -> bool:
+        """stage_two 仅因 max_cs_corr 失败且相关落在 [正式线, 候选线) ⇒ 候选池可用层。"""
+        if list(stage_two_reasons or []) != ["max_cs_corr"]:
+            return False
+        ro = corr_readout(similarity_report)
+        if not ro.get("measured"):
+            return False
+        low = float(self.criteria.production.max_abs_corr)
+        high = float(self.criteria.candidate.max_abs_corr)
+        return low <= float(ro["value"]) < high
+
+    def _try_candidate_replacement(
+        self,
+        orthogonality: dict[str, Any],
+        *,
+        metrics_train: dict[str, Any],
+        val_metrics: dict[str, Any],
+        factor_id: str,
+        factor_name: str,
+        label_col: str,
+        blind_passed: bool,
+        blind_sign_consistent: bool,
+    ) -> dict[str, Any] | None:
+        """正交自锁墙的优胜替换（2026-12-18）：只在候选池层、同口径、严格更强时执行。
+
+        保护正式库：blocked_source != candidate_registry 一律不替换；promoted 条目、
+        跨 label 频段、盲测未过/方向不一致、指标缺失或任一门槛不满足均返回 None。
+        命中时给旧候选打 dropped_from_ml/replaced_by/replaced_at 并返回前后对比记录。
+        """
+        allow, ratio = self._ortho_replacement_settings()
+        if not allow or bool(orthogonality.get("passed")):
+            return None
+        if str(orthogonality.get("blocked_source") or "") != "candidate_registry":
+            return None
+        old_id = str(orthogonality.get("blocked_factor_id") or "")
+        if not old_id or old_id == factor_id:
+            return None
+        if not blind_passed or not blind_sign_consistent:
+            return None
+        registry = load_mining_registry(self.candidate_registry_path)
+        old_entry = registry.get(old_id)
+        if not isinstance(old_entry, dict):
+            return None
+        old_status = str(old_entry.get("promotion_status") or "")
+        if old_status == "promoted":
+            return None
+        old_m = old_entry.get("metrics") if isinstance(old_entry.get("metrics"), dict) else {}
+        _ingest_cfg = old_entry.get("ingest_config") if isinstance(old_entry.get("ingest_config"), dict) else {}
+        old_label = (
+            old_entry.get("label_col") or old_entry.get("eval_label")
+            or old_m.get("label_col") or _ingest_cfg.get("label_col")
+        )
+        if not old_label or str(old_label) != str(label_col or ""):
+            return None
+        ic_metric = getattr(self.criteria.candidate, "ic_metric", "pearson") or "pearson"
+        new_train_signed = self._selected_metric_signed(metrics_train, ic_metric)
+        new_val_signed = self._selected_metric_signed(val_metrics, ic_metric)
+        if new_train_signed is None or new_val_signed is None:
+            return None
+        new_train_abs, new_val_abs = abs(new_train_signed), abs(new_val_signed)
+        blocked = orthogonality.get("blocked_entry_metrics")
+        if not isinstance(blocked, dict):
+            blocked = {}
+
+        def pick(sources: tuple[dict[str, Any], ...], keys: tuple[str, ...]) -> float | None:
+            for src in sources:
+                if not isinstance(src, dict):
+                    continue
+                for key in keys:
+                    v = src.get(key)
+                    if v is None or isinstance(v, bool):
+                        continue
+                    try:
+                        f = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if np.isfinite(f):
+                        return f
+            return None
+
+        if ic_metric == "rank":
+            old_train = pick((blocked, old_m), ("train_rank_ic", "rank_ic"))
+            old_val = pick((blocked, old_m), ("val_rank_ic",))
+        elif ic_metric == "winsor_label":
+            old_train = pick((blocked, old_m), ("train_winsor_label_ic", "winsor_label_ic"))
+            old_val = pick((blocked, old_m), ("val_winsor_label_ic",))
+        else:
+            old_train = pick((blocked, old_m), ("train_ic",))
+            old_val = pick((blocked, old_m), ("val_ic",))
+        if old_train is None or old_val is None:
+            return None
+        old_train_abs, old_val_abs = abs(old_train), abs(old_val)
+        if new_train_abs <= 0 or new_val_abs <= 0:
+            return None
+        if new_val_abs < old_val_abs * ratio:
+            return None
+        if new_train_abs < old_train_abs * 1.0:
+            return None
+        replaced_at = datetime.now(timezone.utc).isoformat()
+        patch_candidate_entry(
+            self.candidate_registry_path,
+            factor_id=old_id,
+            fields={
+                "dropped_from_ml": True,
+                "replaced_by": factor_id,
+                "replaced_at": replaced_at,
+            },
+        )
+        return {
+            "executed": True,
+            "replaced_factor_id": old_id,
+            "replaced_by": factor_id,
+            "replacing_factor_name": factor_name,
+            "replaced_at": replaced_at,
+            "ic_metric": ic_metric,
+            "label_col": str(label_col),
+            "old_promotion_status": old_status or None,
+            "thresholds": {
+                "ortho_replacement_min_val_ratio": ratio,
+                "min_train_ratio": 1.0,
+            },
+            "before": {
+                "train_abs": old_train_abs, "val_abs": old_val_abs,
+                "train_signed": old_train, "val_signed": old_val,
+                "metrics": dict(blocked or old_m),
+            },
+            "after": {
+                "train_abs": new_train_abs, "val_abs": new_val_abs,
+                "train_signed": new_train_signed, "val_signed": new_val_signed,
+                "pearson_ic": _safe_float(metrics_train.get("ic")),
+                "rank_ic": _safe_float(metrics_train.get("rank_ic")),
+                "val_pearson_ic": _safe_float(val_metrics.get("ic")),
+                "val_rank_ic": _safe_float(val_metrics.get("rank_ic")),
+            },
+        }
 
     def submit(
         self,
@@ -1394,6 +1578,34 @@ class FactorSubmitService:
             )
         payload["offline_orthogonality"] = orthogonality
         if not bool(orthogonality.get("passed")):
+            _replacement_record = self._try_candidate_replacement(
+                orthogonality,
+                metrics_train=metrics_train,
+                val_metrics=val_metrics,
+                factor_id=factor_id,
+                factor_name=name,
+                label_col=str(getattr(ctx, "label_col", "") or ""),
+                blind_passed=bool(blind_result.passed),
+                blind_sign_consistent=test_report.get("sign_consistent") is not False,
+            )
+            if _replacement_record is not None:
+                orthogonality["original_passed"] = False
+                orthogonality["replacement_executed"] = _replacement_record
+                orthogonality["passed"] = True
+                payload["offline_orthogonality"] = orthogonality
+                log_step(
+                    "submit.ortho_replacement",
+                    name,
+                    replaced_factor_id=_replacement_record["replaced_factor_id"],
+                    ic_metric=_replacement_record["ic_metric"],
+                    old_val_abs=_replacement_record["before"]["val_abs"],
+                    new_val_abs=_replacement_record["after"]["val_abs"],
+                    old_train_abs=_replacement_record["before"]["train_abs"],
+                    new_train_abs=_replacement_record["after"]["train_abs"],
+                    replaced_at=_replacement_record["replaced_at"],
+                    ms=_stage_ms(),
+                )
+        if not bool(orthogonality.get("passed")):
             reason = str(orthogonality.get("error") or orthogonality.get("skipped_reason") or "correlation_threshold")
             payload["promotion_status"] = "offline_orthogonality_blocked"
             payload["skipped_reason"] = f"offline_orthogonality_failed:{reason}"
@@ -1649,6 +1861,27 @@ class FactorSubmitService:
                 # 复算结论，也要能分辨「当时那一版门槛」——存量 12 条 reason 里
                 # 已有 2 条拿今天的门槛复算是对不上的（§70.284 一）。
                 _st2_patch = {**(_st2_patch or {}), "stage_two_gate": stage_two_gate}
+            # 缺陷 DX 收口（2026-12-18）：0.40<=max_cs_corr<0.50 是候选池可用、正式库不达标的
+            # 明确层级（stage_one 候选线 0.50 已过、stage_two 正式线 0.40 未过）。不再记成
+            # 笼统的 stage_two_failed，而是 candidate_only_corr_band + ml_eligible=True。
+            _band_hit = self._is_candidate_only_corr_band(stage_two_reasons, similarity_report)
+            if _band_hit:
+                set_candidate_promotion(
+                    self.candidate_registry_path,
+                    factor_id=factor_id,
+                    promotion_status="candidate_only_corr_band",
+                    fail_reasons=stage_two_reasons,
+                    metrics_patch=_st2_patch,
+                    extra_fields={"ml_eligible": True},
+                )
+                payload["promotion_status"] = "candidate_only_corr_band"
+                payload["ml_eligible"] = True
+                payload["skipped_reason"] = (
+                    f"candidate_only_corr_band:{','.join(stage_two_reasons)}"
+                )
+                payload["error_type"] = "CandidateOnlyCorrBandError"
+                payload["error"] = payload["skipped_reason"]
+                return payload
             set_candidate_promotion(
                 self.candidate_registry_path,
                 factor_id=factor_id,

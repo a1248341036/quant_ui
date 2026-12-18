@@ -613,8 +613,9 @@ async def run_factor_mining_agentscope(
         repo_root=root,
         research_mode=research_mode,
         max_cs_corr=config.max_cs_corr,
-        delivery_policy=(config.research_spec or {}).get("delivery_policy"),
-        similar_top_k=config.similar_top_k,
+    delivery_policy=(config.research_spec or {}).get("delivery_policy"),
+    evaluation_policy=(config.research_spec or {}).get("evaluation_policy"),
+    similar_top_k=config.similar_top_k,
         overwrite=config.ingest_overwrite,
     )
 
@@ -708,6 +709,11 @@ async def run_factor_mining_agentscope(
         run_id=log_dir.name,
         cold_track_policy=(config.research_spec or {}).get("cold_track") or None,
         crowd_skeletons=_crowd_snap,
+    )
+    # 正交门策略（2026-12-18）：非研报模式没有 second gate，统一由 tools 携带，
+    # _orthogonality_check 读取 active_only / allow_ortho_replacement / 倍数。
+    factor_tools.orthogonality_policy = dict(
+        (config.research_spec or {}).get("evaluation_policy") or {}
     )
     # OpenViking 冷路径长期记忆：run 启动检索跨 session 策略教训，注入 system prompt。
     # ov_store 实例保留到 run 结束复用（写回摘要 + 更新死路族）；失败静默，降级纯 SQLite。
@@ -1378,6 +1384,15 @@ async def run_factor_mining_agentscope(
                     # 2026-10-02 P5 收口：正交门阈值随网关传递（工具对象上没有 spec）
                     "orthogonality_max_corr": (
                         (spec.get("evaluation_policy") or {}).get("orthogonality_max_corr", 0.7)
+                    ),
+                    "orthogonality_scope": (
+                        (spec.get("evaluation_policy") or {}).get("orthogonality_scope", "active_only")
+                    ),
+                    "allow_ortho_replacement": bool(
+                        (spec.get("evaluation_policy") or {}).get("allow_ortho_replacement", False)
+                    ),
+                    "ortho_replacement_min_val_ratio": float(
+                        (spec.get("evaluation_policy") or {}).get("ortho_replacement_min_val_ratio", 1.15)
                     ),
                 }
                 factor_tools.report_reproduce_gate = _gate_state

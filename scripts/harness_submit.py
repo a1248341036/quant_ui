@@ -60,7 +60,7 @@ _KEEP = ("ok", "stored", "candidate_stored", "candidate_storage", "skipped_reaso
          "engine_backtest")
 
 
-def _make_orthogonality_hook(svc: StockEvalService, sid: str, expr: str):
+def _make_orthogonality_hook(svc: StockEvalService, sid: str, expr: str, ortho_policy: dict | None = None):
     """构造与 agentscope_run 同款离线正交 hook（复用 _orthogonality_check）。
 
     _orthogonality_check 只读 tools.service / tools.session_id / tools.report_reproduce_gate
@@ -70,6 +70,7 @@ def _make_orthogonality_hook(svc: StockEvalService, sid: str, expr: str):
         service = svc
         session_id = sid
         report_reproduce_gate = None
+        orthogonality_policy = dict(ortho_policy or {})
 
     return lambda: _orthogonality_check(_OrthoToolsStub(), expr)
 
@@ -105,8 +106,9 @@ def main() -> int:
           f"rows={resp.panel_rows} load={time.perf_counter() - t0:.0f}s", flush=True)
     submitter = FactorSubmitService(
         svc, repo_root=ROOT, research_mode=args.mode, max_cs_corr=args.max_cs_corr,
-        delivery_policy=spec.get("delivery_policy") or {}, similar_top_k=args.similar_top_k,
-        overwrite=False,
+    delivery_policy=spec.get("delivery_policy") or {}, similar_top_k=args.similar_top_k,
+    evaluation_policy=spec.get("evaluation_policy") or {},
+    overwrite=False,
     )
     results = []
     try:
@@ -117,7 +119,9 @@ def main() -> int:
                 res = submitter.submit(
                     sid, multi_line_expr=c["expr"], factor_name=c["name"],
                     comment=c.get("comment", ""), evaluation_evidence=c.get("evidence"),
-                    orthogonality_hook=_make_orthogonality_hook(svc, sid, c["expr"]),
+        orthogonality_hook=_make_orthogonality_hook(
+            svc, sid, c["expr"], ortho_policy=dict(spec.get("evaluation_policy") or {})
+        ),
                     rebalance_freq=freq,
                     # 增量轨（2026-10-20）：挖掘阶段（harness_mine --increment）算好的
                     # 「对现有组合的增量」随因子清单传进来，供 stage_one 的增量分支判定。

@@ -786,6 +786,7 @@ def submit_factor(
     submitter = FactorSubmitService(
         svc, repo_root=ctx.root, research_mode=mode, max_cs_corr=0.8,
         delivery_policy=(effective_research_spec(mode).get("delivery_policy") or {}),
+        evaluation_policy=(effective_research_spec(mode).get("evaluation_policy") or {}),
         similar_top_k=3, overwrite=False,
     )
     res = submitter.submit(sid, multi_line_expr=expr, factor_name=name, comment=str(comment),
