@@ -39,3 +39,23 @@
 - 存量 registry 是已经过筛选的幸存者，Pearson 通过率高只说明池子已被筛过，不代表全市场自然通过率；按当前通过率锚定会偏松，按 35% 锚定更接近重新定档的保守刻度。
 - 分组倍率中位显示月频（20d）的 |rank_ic| 明显高于 |ic|，说明原始 Pearson 对月频厚尾标签存在系统性压低；是否对 fundamental / technical_monthly / technical_event_monthly 启用 rank 需结合重放后的组合层 A/B 由人工定调。
 - 默认保持 ic_metric=pearson（旧行为逐位不变）；本表仅作启用前的分布依据。
+
+## 新增键不改变旧读数的实测（2026-12-19）
+
+`cross_sectional_core` 现在多算三把尺子（`rank_icir` / `winsor_label_ic` / `winsor_label_icir`）
+与一个分母（`avg_daily_valid_stocks`）。这两处都是**纯增量**：先用 `git diff 2bea954f..HEAD -- alphaagent/factor/metrics/ic.py`
+确认 `ic.py` 只有新增行、零删除行（`cs_ic_summary` 本体未改），再在随机面板上实测新旧读数。
+
+| 键 | 旧路径（直接 `cs_ic_summary(cross_sectional_ic(...), cross_sectional_rank_ic(...))`） | 新 `cross_sectional_core` 输出 | 逐位相同 |
+|---|---|---|---|
+| `ic` | 0.051547191990375385 | 同一值 | **是** |
+| `icir` | 0.32007226627052787 | 同一值 | **是** |
+| `rank_ic` | 0.040231394621638515 | 同一值 | **是** |
+
+测试面板：60 个交易日 × 40 只 = 2,400 行随机高斯因子与带噪标签（`default_rng(11)`，`min_pairs=5`）。
+新键同一次调用即产出：`rank_icir=0.23689262276856538`、`winsor_label_ic=0.0504357971271856`、
+`winsor_label_icir=0.3126700329197987`、`avg_daily_valid_stocks=40.0`、`n_days=60`。
+
+旧键值不变的原因是算它们的三行仍是原样（`context.daily_ic()` / `context.daily_rank_ic()` +
+同一 `cs_ic_summary(..., holding_days=...)` 调用），新逻辑只往返回 dict 里多加键。
+`tests/test_ablation_contract_passthrough.py` / `test_compute_eval.py` 等 56 个相关测试文件回归全绿。
