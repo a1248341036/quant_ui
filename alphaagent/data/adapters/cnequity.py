@@ -122,7 +122,10 @@ _CNE_STATE_FILE = (
 #      join_asof(allow_exact_matches=False)，§70.249 / 缺陷 NJ）。旧缓存里
 #      公告当日的 funda_* 值是前视读数（实测影响 467,380 个 (票,日) 行），
 #      代码改了但签名不变会一直命中旧值 ⇒ 必须 bump。
-_CACHE_SCHEMA_VERSION = 12
+# v13: 新增 industry_index(7列: ind_l1_ret_eq/ret_amt/lead_spread/amt_share/breadth +
+#      ind_l3_ret_eq/ret_amt) + market_context(6列: mkt_advance_ratio/limit_up_ratio/
+#      limit_down_ratio + idx_hs300_ret/csi1000_ret/size_spread)
+_CACHE_SCHEMA_VERSION = 13
 # 缓存文件数上限（全量面板 parquet+arrow ≈ 6GB，聚焦面板 ≈ 0.3-2.6GB）。
 # 小磁盘服务器可用 ALPHA_PANEL_CACHE_MAX_FILES 调小（代价：切换数据面组合时重建）。
 _CACHE_MAX_FILES = max(2, int(os.environ.get("ALPHA_PANEL_CACHE_MAX_FILES", "8") or 8))

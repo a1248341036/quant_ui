@@ -328,7 +328,7 @@ class PluginRegistry:
         try:
             sig = inspect.signature(loader)
             accepts_extra = all(
-                p.name in sig.parameters
+                p in sig.parameters
                 for p in ("cne_root", "cne_config")
                 if p in kwargs
             )

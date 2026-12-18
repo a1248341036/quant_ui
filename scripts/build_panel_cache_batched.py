@@ -188,6 +188,8 @@ def main() -> int:
     ap.add_argument("--end", default="2026-11-30")
     ap.add_argument("--batch-days", type=int, default=90)
     ap.add_argument("--warmup-days", type=int, default=400)
+    ap.add_argument("--include-fundamentals", action="store_true", default=True,
+                    help="包含基本面插件（当前分批构建始终启用；保留显式开关以兼容标准命令）")
     ap.add_argument("--parts-dir", default=None,
                     help="临时分片目录；给出且分片已存在时跳过该批（断点续跑）")
     ap.add_argument("--merge-only", action="store_true",
