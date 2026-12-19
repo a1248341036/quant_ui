@@ -52,7 +52,8 @@ def wma_smooth_scores(values: np.ndarray, panel: pd.DataFrame, window: int) -> n
     """组合分数尾随线性 WMA（按股票、按交易日），治换手/持仓重叠。
 
     挖掘侧单因子靠表达式内 WMA 平滑过换手门（ovdiv：WMA20 日换手 1.07→0.50），
-    组合分数此前是全链路唯一未平滑的分数。卷积实现（快）：最近一日权重最大；
+    组合分数此前是全链路唯一未平滑的分数。二维向量化滞后加权实现（避免逐列
+    Python 循环与 reset_index/melt/set_index 多次整表拷贝）：最近一日权重最大；
     窗口内非有限值不参与加权（den 归一）；原始 NaN 行保持 NaN。
     """
     win = int(window)
@@ -60,29 +61,28 @@ def wma_smooth_scores(values: np.ndarray, panel: pd.DataFrame, window: int) -> n
         return np.asarray(values, dtype=np.float32)
     ser = pd.Series(np.asarray(values, dtype=np.float64), index=panel.index)
     wide = ser.unstack("instrument")
-    # 截尾核（降序）：当前日权重最大、往前线性衰减；convolve(a, w)[t] = Σ_j a[t-j]·w[j]
+    arr = wide.to_numpy(dtype=np.float64, copy=False)
+    finite = np.isfinite(arr)
+    v0 = np.where(finite, arr, 0.0)
+    mf = finite.astype(np.float64)
+    # 截尾核（降序）：当前日权重最大、往前线性衰减；Σ_k wd[k] * v[t-k]
     wd = np.arange(win, 0, -1, dtype=np.float64)
     wd /= wd.sum()
-    out: dict[object, np.ndarray] = {}
-    for col in wide.columns:
-        v = wide[col].to_numpy(dtype=np.float64)
-        m = np.isfinite(v)
-        if not m.any():
-            out[col] = v
-            continue
-        v0 = np.where(m, v, 0.0)
-        num = np.convolve(v0, wd, mode="full")[: len(v)]
-        den = np.convolve(m.astype(np.float64), wd, mode="full")[: len(v)]
-        sm = np.where(den > 1e-12, num / np.maximum(den, 1e-12), np.nan)
-        sm[~m] = np.nan
-        out[col] = sm
-    sm_wide = pd.DataFrame(out, index=wide.index, columns=wide.columns)
-    long = (
-        sm_wide.rename_axis("datetime")
-        .reset_index()
-        .melt(id_vars="datetime", var_name="instrument", value_name="score")
-        .set_index(["datetime", "instrument"])["score"]
-    )
+    n_days = arr.shape[0]
+    num = np.zeros_like(v0)
+    den = np.zeros_like(mf)
+    for k in range(min(win, n_days)):
+        w = wd[k]
+        if k == 0:
+            num += w * v0
+            den += w * mf
+        else:
+            num[k:] += w * v0[:-k]
+            den[k:] += w * mf[:-k]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sm = np.where(finite & (den > 1e-12), num / np.maximum(den, 1e-12), np.nan)
+    sm_wide = pd.DataFrame(sm, index=wide.index, columns=wide.columns)
+    long = sm_wide.stack(future_stack=True)
     return long.reindex(panel.index).to_numpy(dtype=np.float32)
 
 

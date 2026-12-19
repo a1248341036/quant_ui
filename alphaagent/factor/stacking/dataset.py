@@ -496,7 +496,11 @@ def _ffill_along_time(values: np.ndarray, panel: pd.DataFrame) -> np.ndarray:
     保持同一值、缺口日取'截面日前最近值'的语义由本函数实现；前导缺失不回填
     （无前视）。支持 1D 或 2D（列数=因子数）输入，输出 float32、与输入同序。
     """
-    arr = np.asarray(values, dtype=np.float64)
+    # ffill 只搬运既有值、不做浮点运算：保留 float32 可直接把该步峰值内存减半
+    # （8M×76 矩阵：4.8GB → 2.4GB）；非 float32 输入仍走 float64 保精度。
+    in_arr = np.asarray(values)
+    work_dtype = np.float32 if in_arr.dtype == np.float32 else np.float64
+    arr = np.asarray(in_arr, dtype=work_dtype)
     inst = panel.index.get_level_values("instrument")
     if arr.ndim == 1:
         ff = pd.Series(arr).groupby(inst, sort=False).ffill().to_numpy(dtype=np.float32)
