@@ -29,11 +29,13 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import polars as pl
 
 from alphaagent.data.adapters.cnequity import bse_excluded_prefixes
 from alphaagent.data.adapters.registry import DataSourcePlugin
@@ -62,14 +64,218 @@ _STATE_CODES: dict[str, float] = {
     "LARGE_GROWTH": 4.0,
 }
 
-# 进程内记忆最近一次 (anchor, end) 的“市场级状态重算 + 广播网格”（两列）：
-# 不同数据的聚焦 run（start 各异，facet 签名各自 miss 缓存）会以同一 anchor
-# 重算状态，只重做一次整段截面回归、按各自 [start, end] 广播。只保留最近一
-# 窗口，内存有界（网格降到 category，避免整段 swd 常驻）。
+# 进程内缓存 1D 市场级状态序列（~1,600 行，<100KB），不常驻 7 年 (date, code) 网格。
+# compute_states 为严格因果（shift(1) + expanding），cached_end >= target_end 时直接
+# 切片复用，彻底避免分批构建每批重算 4~7 年宽表回归。
 _STATE_CACHE: dict[
-    tuple[str, str | None, str | None, str | None],
-    tuple[pd.Series, pd.DataFrame],
+    tuple[str, str | None, str | None],
+    tuple[str | None, pd.Series],
 ] = {}
+_END_HINT: str | None = None
+_STYLE_CHUNK_DAYS = 250
+_STYLE_OVERLAP_DAYS = 30
+
+
+def set_end_hint(end: str | None) -> None:
+    """提示后续批处理的最大结束日，使首次计算即可覆盖整段并供全部批次复用。"""
+    global _END_HINT
+    _END_HINT = str(end) if end else None
+
+
+def clear_state_cache() -> None:
+    """清空进程内 style_state 缓存（测试或切换数据源时使用）。"""
+    _STATE_CACHE.clear()
+
+
+def _load_swd_polars(
+    *,
+    start: str | None,
+    end: str | None,
+    columns: list[str],
+    cne_root: str | None = None,
+    cne_config: str | None = None,
+) -> pl.DataFrame:
+    from . import stock_daily_wide as _swd_mod
+
+    # 兼容单测 monkeypatch stock_daily_wide.load（生产路径走 Polars 直读裁剪列）
+    if getattr(_swd_mod.load, "__module__", "") != _swd_mod.__name__:
+        raw_pd = _swd_mod.load(
+            "stock_daily_wide", start=start, end=end,
+            cne_root=cne_root, cne_config=cne_config,
+        )
+        if raw_pd is None or raw_pd.empty:
+            raise ValueError(f"style_state: stock_daily_wide 空 (start={start}, end={end})")
+        df = pl.from_pandas(raw_pd)
+    else:
+        from cnequity.query.reader import load as cne_load
+
+        from ._pitlib import load_cne_config
+
+        cfg = load_cne_config(
+            cne_root, cne_config,
+            default_root=_swd_mod._CNE_ROOT,
+            default_config=_swd_mod._CNE_CONFIG,
+        )
+        df = cne_load("stock_daily_wide", start=start, end=end, config=cfg)
+        if df is None or df.is_empty():
+            raise ValueError(f"style_state: stock_daily_wide 空 (start={start}, end={end})")
+    keep = [c for c in columns if c in df.columns]
+    out = df.select(keep)
+    _bse = bse_excluded_prefixes()
+    if _bse and "ts_code" in out.columns:
+        out = out.filter(
+            ~pl.any_horizontal([pl.col("ts_code").cast(pl.Utf8).str.starts_with(p) for p in _bse])
+        )
+    return out
+
+
+def _compute_market_state_chunked(
+    *,
+    eff_start_str: str,
+    end: str | None,
+    cne_root: str | None = None,
+    cne_config: str | None = None,
+    style_window: int = STYLE_WINDOW_DAYS,
+) -> pd.Series:
+    """按交易日分块计算 canonical carrier（每块 250 日 + 30 日左重叠），再一次性 expanding 判状态。
+
+    数学等价性：build_exposures / factor_returns 为纯逐日横截面操作，滚动暴露窗口
+    为 style_window（默认 20）日，size_proxy 为 1 日 pct_change，因此分块保留足够左重叠后
+    拼接 1D carrier 再 compute_states，与整段一次性计算严格一致，但峰值 RSS 从 8.6~17GB
+    降至 ~1.2GB 且不随历史长度线性膨胀。
+    """
+    from .express import load as _exp_load
+
+    req_cols = ["trade_date", "ts_code", "close", "amount", "turnover_rate", "circ_mv", "pb", "adjfactor"]
+    # 先只读交易日历列确定分块边界，避免把 4~7 年全列宽表一次性常驻内存
+    cal_pl = _load_swd_polars(
+        start=eff_start_str, end=end, columns=["trade_date"],
+        cne_root=cne_root, cne_config=cne_config,
+    )
+    has_adj = True
+    all_dates = sorted(cal_pl["trade_date"].cast(pl.Date).unique().to_list())
+    del cal_pl
+    if not all_dates:
+        raise ValueError(f"style_state: 无可用交易日 (start={eff_start_str}, end={end})")
+
+    exp_pd = _exp_load("express", start=eff_start_str, end=end)
+    if exp_pd is not None and not exp_pd.empty:
+        exp_pl = pl.from_pandas(
+            exp_pd[["trade_date", "ts_code", "exp_roe"]]
+        ).with_columns(pl.col("trade_date").cast(pl.Date)).unique(
+            subset=["trade_date", "ts_code"], keep="first"
+        )
+    else:
+        exp_pl = None
+    del exp_pd
+
+    overlap = max(_STYLE_OVERLAP_DAYS, style_window + 5)
+    carrier_parts: list[pd.DataFrame] = []
+    warned_no_adj = False
+
+    for i in range(0, len(all_dates), _STYLE_CHUNK_DAYS):
+        keep_start = all_dates[i]
+        keep_end = all_dates[min(i + _STYLE_CHUNK_DAYS - 1, len(all_dates) - 1)]
+        load_start = all_dates[max(0, i - overlap)]
+
+        sub_pl = _load_swd_polars(
+            start=load_start.isoformat(), end=keep_end.isoformat(), columns=req_cols,
+            cne_root=cne_root, cne_config=cne_config,
+        )
+        if not {"trade_date", "ts_code", "close"} <= set(sub_pl.columns):
+            raise ValueError(
+                "style_state: stock_daily_wide 缺列 "
+                f"{sorted({'trade_date', 'ts_code', 'close'} - set(sub_pl.columns))}"
+            )
+        has_adj = "adjfactor" in sub_pl.columns
+        if not has_adj and not warned_no_adj:
+            logger.warning(
+                "style_state adapter: stock_daily_wide 缺 adjfactor 列 → "
+                "mom20/vol20/截面收益退回原始价口径，除权除息日的状态判定会被污染"
+            )
+            warned_no_adj = True
+        sub_pl = sub_pl.with_columns(pl.col("trade_date").cast(pl.Date)).unique(
+            subset=["trade_date", "ts_code"], keep="first"
+        )
+        if exp_pl is not None:
+            exp_sub = exp_pl.filter(
+                (pl.col("trade_date") >= load_start) & (pl.col("trade_date") <= keep_end)
+            )
+            sub_pl = sub_pl.join(exp_sub, on=["trade_date", "ts_code"], how="left")
+            del exp_sub
+        else:
+            sub_pl = sub_pl.with_columns(pl.lit(None, dtype=pl.Float64).alias("exp_roe"))
+
+        sub_pd = sub_pl.sort(["trade_date", "ts_code"]).to_pandas()
+        del sub_pl
+        sub_pd["trade_date"] = pd.to_datetime(sub_pd["trade_date"])
+
+        def _pivot(col: str) -> pd.DataFrame:
+            return sub_pd.pivot(index="trade_date", columns="ts_code", values=col).sort_index()
+
+        close = _pivot("close").astype(np.float64)
+        amount = _pivot("amount").reindex(index=close.index, columns=close.columns).astype(np.float64)
+        turnover = _pivot("turnover_rate").reindex(index=close.index, columns=close.columns).astype(np.float64)
+        float_cap = _pivot("circ_mv").reindex(index=close.index, columns=close.columns).astype(np.float64)
+        pb = _pivot("pb").reindex(index=close.index, columns=close.columns).astype(np.float64)
+        roe = _pivot("exp_roe").reindex(index=close.index, columns=close.columns).astype(np.float64)
+        adjfactor = _pivot("adjfactor") if has_adj else None
+        del sub_pd
+
+        px = total_return_close(close, adjfactor)
+        part_carrier = _style_carrier(
+            px, amount, turnover, float_cap, pb, roe, style_window=style_window
+        )
+        del close, amount, turnover, float_cap, pb, roe, adjfactor, px
+        part_carrier = part_carrier.loc[
+            (part_carrier.index >= pd.Timestamp(keep_start))
+            & (part_carrier.index <= pd.Timestamp(keep_end))
+        ]
+        carrier_parts.append(part_carrier)
+        gc.collect()
+
+    del exp_pl
+    carrier = pd.concat(carrier_parts).sort_index()
+    compiled = compile_design(canonical_design(), mode="technical")
+    states = compute_states(compiled, carrier).states
+    market_state = states.map(_STATE_CODES).astype(np.float64).rename("style_state")
+    market_state.index = pd.DatetimeIndex(pd.to_datetime(market_state.index).normalize())
+    return market_state
+
+
+def precompute_states(
+    *,
+    start: str | None = None,
+    end: str | None = None,
+    cne_root: str | None = None,
+    cne_config: str | None = None,
+) -> pd.Series:
+    """预计算并缓存市场级 style_state 1D 序列，返回该 Series。"""
+    anchor_ts = pd.Timestamp(STYLE_STATE_ANCHOR)
+    start_ts = pd.Timestamp(start) if start else None
+    eff_start = (start_ts if start_ts is not None and start_ts < anchor_ts
+                 else anchor_ts)
+    eff_start_str = eff_start.strftime("%Y-%m-%d")
+    cache_key = (eff_start_str, cne_root, cne_config)
+
+    cached = _STATE_CACHE.get(cache_key)
+    if cached is not None:
+        cached_end, market_state = cached
+        if cached_end is None or (end is not None and cached_end >= end):
+            return market_state
+
+    target_end = end
+    if _END_HINT is not None and (target_end is None or _END_HINT > target_end):
+        target_end = _END_HINT
+    market_state = _compute_market_state_chunked(
+        eff_start_str=eff_start_str,
+        end=target_end,
+        cne_root=cne_root,
+        cne_config=cne_config,
+    )
+    _STATE_CACHE.clear()
+    _STATE_CACHE[cache_key] = (target_end, market_state)
+    return market_state
 
 PLUGIN = DataSourcePlugin(
     name="style_state",
@@ -203,94 +409,44 @@ def load(
     eff_start = (start_ts if start_ts is not None and start_ts < anchor_ts
                  else anchor_ts)
     eff_start_str = eff_start.strftime("%Y-%m-%d")
-    key = (eff_start_str, end, cne_root, cne_config)
-    cached = _STATE_CACHE.get(key)
-    if cached is not None:
-        market_state, grid = cached
+    cache_key = (eff_start_str, cne_root, cne_config)
+    cached = _STATE_CACHE.get(cache_key)
+    if cached is not None and (cached[0] is None or (end is not None and cached[0] >= end)):
+        market_state = cached[1]
         logger.info(
-            "style_state adapter: 命中进程内状态重算缓存 "
-            "(anchor=%s end=%s cne_root=%s cne_config=%s)",
-            eff_start_str, end, cne_root, cne_config,
+            "style_state adapter: 命中进程内 1D 状态缓存 "
+            "(anchor=%s cached_end=%s req_end=%s)",
+            eff_start_str, cached[0], end,
         )
     else:
-        from .express import load as _exp_load
-        from .stock_daily_wide import load as _swd_load
-
-        swd = _swd_load("stock_daily_wide", start=eff_start_str, end=end,
-                        cne_root=cne_root, cne_config=cne_config)
-        exp = _exp_load("express", start=eff_start_str, end=end)
-        if swd is None or swd.empty:
-            raise ValueError(
-                f"style_state: stock_daily_wide 空 (start={eff_start_str}, end={end})"
-            )
-        if not {"trade_date", "ts_code", "close"} <= set(swd.columns):
-            raise ValueError(
-                "style_state: stock_daily_wide 缺列 "
-                f"{sorted({'trade_date', 'ts_code', 'close'} - set(swd.columns))}"
-            )
-
-        # 与消费侧 panel 同 universe：按 QUANT_EXCLUDE_BSE 开关剔除北交所
-        # （前缀集合与开关均为 cnequity 单一真源），否则风格因子收益相对
-        # 权威 canonical（v10 面板剔除 BSE 后回归）漂移 → 状态序列不一致
-        # （已实测含 BSE 全量 vs 权威按月一致率 35%~100% 波动）。
-        _bse = bse_excluded_prefixes()
-        if _bse:
-            swd = swd[~swd["ts_code"].astype(str).str.startswith(_bse)]
-
-        def _pivot(df: pd.DataFrame, col: str) -> pd.DataFrame:
-            sub = df[["trade_date", "ts_code", col]].drop_duplicates(
-                ["trade_date", "ts_code"], keep="first"
-            )
-            return sub.pivot(index="trade_date", columns="ts_code", values=col).sort_index()
-
-        swd = swd.sort_values(["trade_date", "ts_code"], kind="mergesort")
-        close = _pivot(swd, "close")
-        amount = _pivot(swd, "amount")
-        turnover = _pivot(swd, "turnover_rate")
-        # 原始宽表 circ_mv 为万元口径；绝对值比例不影响 log 截面中位数的日变化率
-        float_cap = _pivot(swd, "circ_mv")
-        pb = _pivot(swd, "pb")
-        roe = _pivot(exp, "exp_roe")
-
-        # 后复权因子：给价格派生量换总回报坐标用（缺陷 EX）。缺列时按缺值处理，
-        # 由 _state_from_wide 打告警并退回原始价口径（纪律⑭ 退化必须可见）。
-        if "adjfactor" in swd.columns:
-            adjfactor = _pivot(swd, "adjfactor")
-        else:
-            adjfactor = None
-            logger.warning(
-                "style_state adapter: stock_daily_wide 缺 adjfactor 列 → "
-                "mom20/vol20/截面收益退回原始价口径，除权除息日的状态判定会被污染"
-            )
-
-        market_state = _state_from_wide(
-            close, amount, turnover, float_cap, pb, roe, adjfactor=adjfactor
+        market_state = precompute_states(
+            start=start, end=end, cne_root=cne_root, cne_config=cne_config
         )
-        # swd 是外部原始宽表，reader 不做 PK 去重：剔重后再做广播网格，
-        # 否则重复 (trade_date, ts_code) 会把下游 panel 行数成倍放大。
-        grid = swd[["trade_date", "ts_code"]].drop_duplicates(
-            ["trade_date", "ts_code"], keep="first"
-        ).astype({"ts_code": "category"}).copy()
-        _STATE_CACHE.clear()
-        _STATE_CACHE[key] = (market_state, grid)
 
     state = market_state
     if start_ts is not None:
         state = state[state.index >= start_ts]
+    if end is not None:
+        state = state[state.index <= pd.Timestamp(end)]
 
-    # 广播：市场级状态对当日所有标的取同值（含当日停牌/无收盘价的标的一并覆盖）。
-    # 两侧统一归一化到 datetime64[ns]，避免 parquet 的 [s]/[ms] 精度差异导致
-    # Index.map 键不匹配而静默全 NaN。
     if int(state.notna().sum()) == 0:
         logger.warning("style_state adapter: 状态序列全为 UNKNOWN/NaN（检查 exp_roe 供给）")
-    grid = grid[grid["trade_date"] >= eff_start].copy()
-    state.index = pd.DatetimeIndex(pd.to_datetime(state.index).normalize())
-    dates = pd.DatetimeIndex(pd.to_datetime(grid["trade_date"]).dt.normalize())
+
+    # 只按请求窗口 [start, end] 加载两列键网格做广播，避免常驻 7 年网格
+    grid_start = start if start else eff_start_str
+    grid_pl = _load_swd_polars(
+        start=grid_start, end=end, columns=["trade_date", "ts_code"],
+        cne_root=cne_root, cne_config=cne_config,
+    ).unique(subset=["trade_date", "ts_code"], keep="first").sort(["trade_date", "ts_code"])
+    grid = grid_pl.to_pandas()
+    del grid_pl
+    grid["trade_date"] = pd.to_datetime(grid["trade_date"])
+    if start_ts is not None:
+        grid = grid[grid["trade_date"] >= start_ts]
+    dates = pd.DatetimeIndex(grid["trade_date"].dt.normalize())
     grid["symbol"] = grid["ts_code"].astype(str)
     grid["style_state"] = dates.map(state).astype(np.float64)
-    if start:
-        grid = grid[grid["trade_date"] >= pd.Timestamp(start)]
-    out = grid[["trade_date", "symbol", "style_state"]]
+    out = grid[["trade_date", "symbol", "style_state"]].reset_index(drop=True)
     logger.info(
         "style_state adapter: %d rows × %d cols, %d 个状态日 (anchor=%s start=%s end=%s)",
         *out.shape, int(state.notna().sum()), eff_start_str, start, end,

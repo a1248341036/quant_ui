@@ -50,14 +50,27 @@ PLUGIN = DataSourcePlugin(
 )
 
 
+def _resolve_dividend_parquet() -> Path:
+    if _DIVIDEND_PG.is_file():
+        return _DIVIDEND_PG
+    from alphaagent.core.paths import data_roots
+
+    for root in data_roots():
+        cand = Path(root) / "data" / "pg_parquet" / "dividend.parquet"
+        if cand.is_file():
+            return cand
+    return _DIVIDEND_PG
+
+
 def _implementation_events() -> pl.DataFrame:
     """已实施分红（每股现金 + 实施公告日 + 除息日），按 (symbol, 公告日) 去重。"""
-    if not _DIVIDEND_PG.is_file():
+    pg_path = _resolve_dividend_parquet()
+    if not pg_path.is_file():
         raise FileNotFoundError(
-            f"dividend: 缺少 {_DIVIDEND_PG}（curated/dividend 仅有近期 tip，"
+            f"dividend: 缺少 {pg_path}（curated/dividend 仅有近期 tip，"
             "历史分红请用 pg_parquet 全历史文件）"
         )
-    raw = pl.read_parquet(_DIVIDEND_PG).select(
+    raw = pl.read_parquet(pg_path).select(
         ["ts_code", "end_date", "div_proc", "cash_div", "imp_ann_date", "ex_date"]
     )
     if raw.is_empty():

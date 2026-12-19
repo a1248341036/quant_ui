@@ -159,14 +159,15 @@ def _calc_label_nd_close_to_close(adj_close: pd.Series, hold_days: int) -> pd.Se
     return (exit_ - entry) / denom
 
 
-def _derive_base_columns(df: pd.DataFrame) -> pd.DataFrame:
+def _derive_base_columns(df: pd.DataFrame, *, inplace: bool = False) -> pd.DataFrame:
     """从原始行情宽表衍生 adj_*、vwap 等（不含 ret / label）。
 
     资产类型兼容：
     - ETF 等无复权因子的数据源缺 ``adjfactor``，兜底补 1.0（qfq 前复权价）。
     - 缺 ``float_cap`` / ``tot_cap`` 时补 NaN（评估 profile 会跳过市值类指标）。
     """
-    df = df.copy()
+    if not inplace:
+        df = df.copy()
     df = df.rename_axis(index={"code": "instrument"})
 
     if "adjfactor" not in df.columns:
@@ -189,9 +190,10 @@ def _derive_base_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _add_derived_columns(df: pd.DataFrame) -> pd.DataFrame:
+def _add_derived_columns(df: pd.DataFrame, *, inplace: bool = False) -> pd.DataFrame:
     """在完整时间序列上计算 ret / label。"""
-    df = df.copy()
+    if not inplace:
+        df = df.copy()
     df["ret"] = df.groupby(level="instrument", sort=False)["adj_close"].pct_change(fill_method=None)
 
     g_close = df.groupby(level="instrument", sort=False)["adj_close"]
@@ -307,9 +309,10 @@ def build_panel_from_hq(
     end: str | None = None,
     universe_mask: bool = True,
     dtype: str = "float32",
+    inplace: bool = False,
 ) -> pd.DataFrame:
     """从 (datetime, code) 行情宽表构建 panel。"""
-    df = hq.copy()
+    df = hq if inplace else hq.copy()
     if start is not None or end is not None:
         dt = pd.to_datetime(df.index.get_level_values(0))
         mask = pd.Series(True, index=df.index)
@@ -325,8 +328,8 @@ def build_panel_from_hq(
     if df.empty:
         return df
 
-    df = _derive_base_columns(df)
-    df = _add_derived_columns(df)
+    df = _derive_base_columns(df, inplace=inplace)
+    df = _add_derived_columns(df, inplace=inplace)
     return _finalize_panel(df, dtype=dtype)
 
 

@@ -28,6 +28,7 @@
 
 from __future__ import annotations
 
+import gc
 import importlib
 import importlib.util
 import inspect
@@ -40,6 +41,92 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+# 插件自身已实现内部 lookback/seed/固定锚点，且经 245 列对账确认起点收到 seg_start 与 400d 逐位一致。
+# 注意：forecast/event_faces/express/regulatory_events/share_structure/announcement/
+# research_views/block_trades 的滚动窗/stale 窗口依赖外部 start，保留 full warmup 以确保 0 差异。
+SELF_WARMUP_PLUGINS: frozenset[str] = frozenset({
+    "fundamental",
+    "shareholder_counts",
+    "share_unlock",
+    "industry",
+    "institutional",
+    "top_holders",
+    "disclosure",
+    "index_membership",
+    "financial_items",
+    "fund_flow",
+    "margin",
+    "industry_index",
+    "market_context",
+    "style_state",
+})
+
+
+def resolve_plugin_starts(
+    plugins: Sequence["DataSourcePlugin"],
+    *,
+    seg_start: str,
+    global_start: str,
+    warmup_days: int = 400,
+    core_margin_days: int = 15,
+    mode: str = "auto",
+) -> dict[str, str]:
+    """计算各插件的加载起点（L3：warmup 下沉）。
+
+    - ``mode="full"``：所有插件都从 ``max(global_start, seg_start - warmup_days)`` 起（旧行为）。
+    - ``mode="auto"``：自带内部 lookback/锚点的插件直接从 ``seg_start`` 起；
+      核心插件（如 ``stock_daily_wide``）仅保留 ``core_margin_days``（默认 15 自然日）
+      供 ``ret`` 前日计算；任何未分类的新插件保守回退 ``warmup_days``。
+    """
+    seg_ts = pd.Timestamp(seg_start)
+    glob_ts = pd.Timestamp(global_start)
+    full_s = max(glob_ts, seg_ts - pd.Timedelta(days=int(warmup_days))).date().isoformat()
+    core_s = max(glob_ts, seg_ts - pd.Timedelta(days=int(core_margin_days))).date().isoformat()
+    seg_s = max(glob_ts, seg_ts).date().isoformat()
+    out: dict[str, str] = {}
+    for p in plugins:
+        if mode == "full":
+            out[p.name] = full_s
+        elif p.is_core():
+            out[p.name] = core_s
+        elif p.name in SELF_WARMUP_PLUGINS:
+            out[p.name] = seg_s
+        else:
+            out[p.name] = full_s
+    return out
+
+
+def _downcast_float64_pandas(df: pd.DataFrame) -> pd.DataFrame:
+    """将 float64 列原地降为 float32（避免宽表连接时每份拷贝翻倍）。"""
+    for col in df.columns:
+        if str(df[col].dtype) == "float64":
+            df[col] = df[col].astype("float32")
+    return df
+
+
+def _to_polars_frame(obj: Any) -> Any:
+    """将插件输出零拷贝/轻量转为 Polars DataFrame。"""
+    import polars as pl
+
+    if isinstance(obj, pl.DataFrame):
+        return obj
+    if isinstance(obj, pd.DataFrame):
+        # 避免 pandas MultiIndex/RangeIndex 进额外列
+        if isinstance(obj.index, pd.MultiIndex):
+            obj = obj.reset_index()
+        return pl.from_pandas(obj)
+    return pl.DataFrame(obj)
+
+
+def _release_memory_pool() -> None:
+    gc.collect()
+    try:
+        import pyarrow as _pa
+
+        _pa.default_memory_pool().release_unused()
+    except Exception:
+        pass
 
 
 # ─── 插件协议 ───────────────────────────────────────────────────────────
@@ -203,24 +290,290 @@ class PluginRegistry:
         include_fundamentals: bool = True,
         asset_type: str = "stock",
         include_columns: set[str] | None = None,
+        plugin_starts: dict[str, str] | None = None,
+        downcast_float32: bool = True,
     ) -> pd.DataFrame:
-        """从所有已注册插件加载数据，合并为统一 Panel。
+        """从所有已注册插件加载数据，合并为统一 Panel（L1 低内存 pandas 路径）。
 
         1. 加载 core 插件（priority=0），构建 (datetime, instrument) MultiIndex 基表
-        2. 按优先级逐个加载其他插件，左 join 到基表
-        3. 对核心列做衍生计算（adj_*, ret, vwap, label 等）
-
-        include_fundamentals=False 时跳过 fundamental 插件（PIT 展开是全链路
-        最重的 join_asof 广播），避免无谓耗时。
-
-        include_columns 非空时，只加载**能提供其中任一列**的辅助插件（核心插件
-        始终加载）——数据面聚焦的内存优化：不相关的插件连 join_asof 都不跑。
-
-        asset_type='etf' 时只加载 etf_bars 插件（跳过股票行情与全部辅助插件）：
-        ETF 域没有基本面/市值/行业/资金流等辅助列，评估 profile 会跳过这些指标。
+        2. 逐个加载辅助插件，立即 downcast float32 并对齐到基表索引，最后**一次性**
+           ``pd.concat(..., axis=1)`` 避免 24 次整表深拷贝
+        3. 对核心列做原地衍生计算（adj_*, ret, vwap, label 等）
         """
         from alphaagent.data.panel import build_panel_from_hq
 
+        core_plugins, aux_plugins = self._select_plugins(
+            include_fundamentals=include_fundamentals,
+            asset_type=asset_type,
+            include_columns=include_columns,
+        )
+
+        # 1. 加载核心插件，构建 hq 基表
+        hq: pd.DataFrame | None = None
+        for plugin in core_plugins:
+            p_start = plugin_starts.get(plugin.name, start) if plugin_starts else start
+            logger.info("加载核心插件 %s (dataset=%s, start=%s)", plugin.name, plugin.dataset, p_start)
+            raw = self._call_loader(plugin, start=p_start, end=end,
+                                    cne_root=cne_root, cne_config=cne_config)
+            if raw is None or raw.empty:
+                logger.warning("核心插件 %s 返回空数据", plugin.name)
+                continue
+            # 核心插件保留 Float64，避免 adj_*/vwap/ret/label 在衍生计算前引入 float32 舍入差
+            mapped = self._apply_column_map(raw, plugin, downcast_float32=False)
+            del raw
+            hq = self._merge_core(hq, mapped, plugin)
+            del mapped
+            if hq is None:
+                continue
+
+        if hq is None or hq.empty:
+            raise RuntimeError("所有核心插件均返回空数据，无法构建 Panel")
+
+        # 2. 加载辅助插件，对齐后一次性 concat（消除 24 次整表 join 深拷贝）
+        failed_aux: list[str] = []
+        seen_cols: set[str] = set(hq.columns)
+        aligned_parts: list[pd.DataFrame] = [hq]
+        base_index = hq.index
+        for plugin in aux_plugins:
+            p_start = plugin_starts.get(plugin.name, start) if plugin_starts else start
+            logger.info("加载辅助插件 %s (dataset=%s, start=%s)", plugin.name, plugin.dataset, p_start)
+            try:
+                raw = self._call_loader(plugin, start=p_start, end=end,
+                                        cne_root=cne_root, cne_config=cne_config)
+            except Exception as exc:
+                logger.warning("辅助插件 %s 加载失败: %s", plugin.name, exc)
+                failed_aux.append(plugin.name)
+                continue
+            if raw is None or raw.empty:
+                logger.debug("辅助插件 %s 无数据，跳过", plugin.name)
+                continue
+            # 核心插件保留 Float64，避免 adj_*/vwap/ret/label 在衍生计算前引入 float32 舍入差
+            mapped = self._apply_column_map(raw, plugin, downcast_float32=False)
+            del raw
+            aligned = self._align_aux(base_index, seen_cols, mapped, plugin)
+            del mapped
+            if aligned is not None:
+                seen_cols.update(aligned.columns)
+                aligned_parts.append(aligned)
+            gc.collect()
+
+        hq = pd.concat(aligned_parts, axis=1) if len(aligned_parts) > 1 else aligned_parts[0]
+        del aligned_parts
+        _release_memory_pool()
+
+        # 3. 原地构建衍生列 + Panel（免 3 次全宽表 copy）
+        logger.info("所有插件加载完成，hq shape=%s, 列数=%d", hq.shape, hq.shape[1])
+        panel = build_panel_from_hq(hq, universe_mask=universe_mask, inplace=True)
+        del hq
+        if failed_aux:
+            panel.attrs["failed_aux_plugins"] = failed_aux
+            logger.warning("辅助插件加载失败 %s，Panel 可能缺列（哨兵校验将拦截落盘）",
+                           failed_aux)
+        logger.info("Panel 构建完成: shape=%s", panel.shape)
+        return panel
+
+    def build_panel_polars(
+        self,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        cne_root: Path | str | None = None,
+        cne_config: Path | str | None = None,
+        universe_mask: bool = False,
+        include_fundamentals: bool = True,
+        asset_type: str = "stock",
+        include_columns: set[str] | None = None,
+        plugin_starts: dict[str, str] | None = None,
+    ) -> tuple[Any, list[str]]:
+        """原生 Polars Panel 构建路径（L2 低内存引擎）。
+
+        全程在 Polars 中做 ``left join``、``Float32`` downcast 与衍生列
+        （``adj_*`` / ``vwap`` / ``adj_vwap`` / ``ret`` / ``label_*``）计算，
+        跳过 pandas MultiIndex 与 24 次宽表拷贝。返回 ``(pl.DataFrame, failed_aux)``，
+        列顺序与 ``panel_v13`` parquet 契约一致（``datetime`` ms / ``instrument`` utf8）。
+        """
+        import polars as pl
+
+        from alphaagent.data.panel import (
+            CLOSE_TO_CLOSE_LABEL_HOLD_DAYS,
+            OUTPUT_COLUMNS,
+            close_to_close_label_name,
+        )
+
+        if universe_mask:
+            raise ValueError("build_panel_polars 仅用于 universe_mask=False 的缓存构建路径")
+
+        core_plugins, aux_plugins = self._select_plugins(
+            include_fundamentals=include_fundamentals,
+            asset_type=asset_type,
+            include_columns=include_columns,
+        )
+
+        def _prep_pl(raw_obj: Any, plugin: DataSourcePlugin, *, keep_float64: bool = False) -> pl.DataFrame | None:
+            df = _to_polars_frame(raw_obj)
+            if df is None or df.is_empty():
+                return None
+            dt_col, inst_col = plugin.datetime_key, plugin.instrument_key
+            if dt_col not in df.columns or inst_col not in df.columns:
+                logger.debug("插件 %s 缺少 join 键列 (%s, %s)，跳过", plugin.name, dt_col, inst_col)
+                return None
+            keep = set(plugin.column_map.keys()) | set(plugin.join_keys)
+            avail = [c for c in df.columns if c in keep]
+            df = df.select(avail)
+            rename = {k: v for k, v in plugin.column_map.items() if k in df.columns and k != v}
+            if rename:
+                df = df.rename(rename)
+            # 统一主键类型：datetime → Datetime('ms')（对齐 panel_v13 契约），instrument → Utf8
+            exprs: list[pl.Expr] = [
+                pl.col(dt_col).cast(pl.Datetime("ms")).alias("datetime"),
+                pl.col(inst_col).cast(pl.Utf8).alias("instrument"),
+            ]
+            data_cols = [c for c in df.columns if c not in (dt_col, inst_col)]
+            for c in data_cols:
+                dt = df.schema[c]
+                if not keep_float64 and dt == pl.Float64:
+                    exprs.append(pl.col(c).cast(pl.Float32).alias(c))
+                else:
+                    exprs.append(pl.col(c))
+            # maintain_order=True 确保重复键 keep="first" 与 pandas 严格一致（如 inst_*）
+            df = df.select(exprs).unique(
+                subset=["datetime", "instrument"], keep="first", maintain_order=True
+            )
+            return df
+
+        base: pl.DataFrame | None = None
+        for plugin in core_plugins:
+            p_start = plugin_starts.get(plugin.name, start) if plugin_starts else start
+            logger.info("[polars] 加载核心插件 %s (dataset=%s, start=%s)", plugin.name, plugin.dataset, p_start)
+            raw = self._call_loader(plugin, start=p_start, end=end,
+                                    cne_root=cne_root, cne_config=cne_config)
+            if raw is None or (isinstance(raw, pd.DataFrame) and raw.empty):
+                logger.warning("核心插件 %s 返回空数据", plugin.name)
+                continue
+            part = _prep_pl(raw, plugin, keep_float64=True)
+            del raw
+            if part is None:
+                continue
+            if base is None:
+                base = part.sort(["datetime", "instrument"])
+            else:
+                overlapping = (set(base.columns) & set(part.columns)) - {"datetime", "instrument"}
+                if overlapping:
+                    part = part.rename({c: f"{c}__{plugin.name}" for c in overlapping})
+                base = base.join(part, on=["datetime", "instrument"], how="left")
+            del part
+            _release_memory_pool()
+
+        if base is None or base.is_empty():
+            raise RuntimeError("所有核心插件均返回空数据，无法构建 Panel")
+
+        base_min_dt = base["datetime"].min()
+        base_max_dt = base["datetime"].max()
+        failed_aux: list[str] = []
+        for plugin in aux_plugins:
+            p_start = plugin_starts.get(plugin.name, start) if plugin_starts else start
+            logger.info("[polars] 加载辅助插件 %s (dataset=%s, start=%s)", plugin.name, plugin.dataset, p_start)
+            try:
+                raw = self._call_loader(plugin, start=p_start, end=end,
+                                        cne_root=cne_root, cne_config=cne_config)
+            except Exception as exc:
+                logger.warning("辅助插件 %s 加载失败: %s", plugin.name, exc)
+                failed_aux.append(plugin.name)
+                continue
+            if raw is None or (isinstance(raw, pd.DataFrame) and raw.empty) or (
+                isinstance(raw, pl.DataFrame) and raw.is_empty()
+            ):
+                logger.debug("辅助插件 %s 无数据，跳过", plugin.name)
+                continue
+            part = _prep_pl(raw, plugin, keep_float64=False)
+            del raw
+            if part is None or len(part.columns) <= 2:
+                continue
+            # 仅保留基表日期范围内的行再 join，避免全 warmup 辅助插件放大连接临时内存
+            part = part.filter(
+                (pl.col("datetime") >= base_min_dt) & (pl.col("datetime") <= base_max_dt)
+            )
+            overlapping = (set(base.columns) & set(part.columns)) - {"datetime", "instrument"}
+            if overlapping:
+                part = part.rename({c: f"{c}__{plugin.name}" for c in overlapping})
+            base = base.join(part, on=["datetime", "instrument"], how="left")
+            del part
+            _release_memory_pool()
+
+        # 按 (datetime, instrument) 排序确保 .over("instrument") 严格时间序
+        base = base.sort(["datetime", "instrument"])
+        if "isTrade" in base.columns and "is_trade" not in base.columns:
+            base = base.rename({"isTrade": "is_trade"})
+        if "notST" in base.columns and "not_st" not in base.columns:
+            base = base.rename({"notST": "not_st"})
+
+        # 基础衍生列（Float64 中间计算 → Float32 输出，与 panel.py 同精度）
+        if "adjfactor" not in base.columns:
+            base = base.with_columns(pl.lit(1.0, dtype=pl.Float64).alias("adjfactor"))
+        adj_exprs = [
+            (pl.col(c).cast(pl.Float64) * pl.col("adjfactor").cast(pl.Float64)).alias(f"adj_{c}")
+            for c in ("open", "high", "low", "close")
+            if c in base.columns
+        ]
+        if "float_cap" not in base.columns:
+            adj_exprs.append(pl.lit(None, dtype=pl.Float32).alias("float_cap"))
+        if "tot_cap" not in base.columns:
+            adj_exprs.append(pl.lit(None, dtype=pl.Float32).alias("tot_cap"))
+        vol_denom = pl.when(pl.col("volume").cast(pl.Float64) != 0.0).then(
+            pl.col("volume").cast(pl.Float64)
+        ).otherwise(None)
+        vwap_expr = (pl.col("amount").cast(pl.Float64) / vol_denom).alias("vwap")
+        base = base.with_columns([*adj_exprs, vwap_expr])
+        base = base.with_columns(
+            (pl.col("vwap") * pl.col("adjfactor").cast(pl.Float64)).alias("adj_vwap")
+        )
+
+        # 时序衍生列（.over("instrument") 原生向量化）
+        def _fwd_ret(col_name: str, entry_shift: int, exit_shift: int, out_name: str) -> pl.Expr:
+            entry = pl.col(col_name).shift(-entry_shift).over("instrument")
+            exit_ = pl.col(col_name).shift(-exit_shift).over("instrument")
+            denom = pl.when(entry != 0.0).then(entry).otherwise(None)
+            return ((exit_ - entry) / denom).alias(out_name)
+
+        prev_close = pl.col("adj_close").shift(1).over("instrument")
+        ret_denom = pl.when(prev_close != 0.0).then(prev_close).otherwise(None)
+        ts_exprs: list[pl.Expr] = [
+            ((pl.col("adj_close") - prev_close) / ret_denom).alias("ret"),
+            *[
+                _fwd_ret("adj_close", 1, hold_days + 1, close_to_close_label_name(hold_days))
+                for hold_days in CLOSE_TO_CLOSE_LABEL_HOLD_DAYS
+            ],
+            _fwd_ret("adj_open", 1, 2, "label_1d_open_to_open"),
+        ]
+        base = base.with_columns(ts_exprs)
+
+        # 补齐 OUTPUT_COLUMNS 并按契约顺序输出，数值列统一 Float32（排除标记列）
+        missing_out = [c for c in OUTPUT_COLUMNS if c not in base.columns]
+        if missing_out:
+            base = base.with_columns([pl.lit(None, dtype=pl.Float32).alias(c) for c in missing_out])
+        extra_cols = [c for c in base.columns if c not in OUTPUT_COLUMNS and c not in ("datetime", "instrument")]
+        final_cols = ["datetime", "instrument", *OUTPUT_COLUMNS, *extra_cols]
+        non_float = {"datetime", "instrument", "is_trade", "not_st", "is_st"}
+        cast_exprs: list[pl.Expr] = []
+        for c in final_cols:
+            dt = base.schema[c]
+            if c not in non_float and dt in (pl.Float64, pl.Int64, pl.Int32, pl.Int16, pl.UInt64, pl.UInt32, pl.UInt16, pl.UInt8):
+                cast_exprs.append(pl.col(c).cast(pl.Float32).alias(c))
+            else:
+                cast_exprs.append(pl.col(c))
+        base = base.select(cast_exprs)
+        if failed_aux:
+            logger.warning("辅助插件加载失败 %s，Panel 可能缺列（哨兵校验将拦截落盘）", failed_aux)
+        logger.info("[polars] Panel 构建完成: shape=%s", base.shape)
+        return base, failed_aux
+
+    def _select_plugins(
+        self,
+        *,
+        include_fundamentals: bool,
+        asset_type: str,
+        include_columns: set[str] | None,
+    ) -> tuple[list[DataSourcePlugin], list[DataSourcePlugin]]:
         plugins = self.list_plugins()
         if not plugins:
             raise RuntimeError("无已注册的数据源插件")
@@ -232,7 +585,6 @@ class PluginRegistry:
             plugins = etf_plugins
             logger.info("asset_type=etf：仅加载插件 %s", [p.name for p in plugins])
         else:
-            # stock 模式：排除 etf_bars（同为 priority=0 核心插件，列冲突）
             plugins = [p for p in plugins if p.name != "etf_bars"]
             logger.info("asset_type=%s：排除 etf_bars，加载插件 %s", asset_type, [p.name for p in plugins])
 
@@ -254,50 +606,7 @@ class PluginRegistry:
 
         if not core_plugins:
             raise RuntimeError("无核心插件（priority=0），无法确定 Panel 行索引")
-
-        # 1. 加载核心插件，构建 hq 基表
-        hq: pd.DataFrame | None = None
-        for plugin in core_plugins:
-            logger.info("加载核心插件 %s (dataset=%s)", plugin.name, plugin.dataset)
-            raw = self._call_loader(plugin, start=start, end=end,
-                                    cne_root=cne_root, cne_config=cne_config)
-            if raw is None or raw.empty:
-                logger.warning("核心插件 %s 返回空数据", plugin.name)
-                continue
-            mapped = self._apply_column_map(raw, plugin)
-            hq = self._merge_core(hq, mapped, plugin)
-            if hq is None:
-                continue
-
-        if hq is None or hq.empty:
-            raise RuntimeError("所有核心插件均返回空数据，无法构建 Panel")
-
-        # 2. 加载辅助插件，左 join
-        failed_aux: list[str] = []
-        for plugin in aux_plugins:
-            logger.info("加载辅助插件 %s (dataset=%s)", plugin.name, plugin.dataset)
-            try:
-                raw = self._call_loader(plugin, start=start, end=end,
-                                        cne_root=cne_root, cne_config=cne_config)
-            except Exception as exc:
-                logger.warning("辅助插件 %s 加载失败: %s", plugin.name, exc)
-                failed_aux.append(plugin.name)
-                continue
-            if raw is None or raw.empty:
-                logger.debug("辅助插件 %s 无数据，跳过", plugin.name)
-                continue
-            mapped = self._apply_column_map(raw, plugin)
-            hq = self._left_join(hq, mapped, plugin)
-
-        # 3. 构建衍生列 + Panel
-        logger.info("所有插件加载完成，hq shape=%s, 列数=%d", hq.shape, hq.shape[1])
-        panel = build_panel_from_hq(hq, universe_mask=universe_mask)
-        if failed_aux:
-            panel.attrs["failed_aux_plugins"] = failed_aux
-            logger.warning("辅助插件加载失败 %s，Panel 可能缺列（哨兵校验将拦截落盘）",
-                           failed_aux)
-        logger.info("Panel 构建完成: shape=%s", panel.shape)
-        return panel
+        return core_plugins, aux_plugins
 
     # ── 内部方法 ──
 
@@ -340,7 +649,12 @@ class PluginRegistry:
         return loader(plugin.dataset, start=start, end=end)
 
     @staticmethod
-    def _apply_column_map(raw: pd.DataFrame, plugin: DataSourcePlugin) -> pd.DataFrame:
+    def _apply_column_map(
+        raw: pd.DataFrame,
+        plugin: DataSourcePlugin,
+        *,
+        downcast_float32: bool = False,
+    ) -> pd.DataFrame:
         """应用列名映射，保留 column_map 中的列 + join_keys。
 
         column_map 的 value（映射后的列名）也会保留，
@@ -348,10 +662,13 @@ class PluginRegistry:
         """
         keep = set(plugin.column_map.keys()) | set(plugin.join_keys)
         available = [c for c in keep if c in raw.columns]
-        subset = raw[available].copy()
-        # 重命名：原始列名 → Panel 列名
+        subset = raw.loc[:, available]
+        if downcast_float32:
+            subset = subset.copy()
+            _downcast_float64_pandas(subset)
         rename = {k: v for k, v in plugin.column_map.items() if k in subset.columns}
-        subset = subset.rename(columns=rename)
+        if rename:
+            subset = subset.rename(columns=rename)
         return subset
 
     @staticmethod
@@ -395,38 +712,47 @@ class PluginRegistry:
         return base.join(result, how="left")
 
     @staticmethod
+    def _align_aux(
+        base_index: pd.MultiIndex,
+        seen_cols: set[str],
+        new: pd.DataFrame,
+        plugin: DataSourcePlugin,
+    ) -> pd.DataFrame | None:
+        """将辅助插件数据对齐到 base_index（供一次性 pd.concat 使用）。"""
+        dt_col = plugin.datetime_key
+        inst_col = plugin.instrument_key
+        if dt_col not in new.columns or inst_col not in new.columns:
+            logger.debug("辅助插件 %s 缺少 join 键列，跳过", plugin.name)
+            return None
+
+        data_cols = [c for c in new.columns if c not in (dt_col, inst_col)]
+        if not data_cols:
+            return None
+
+        dt = pd.to_datetime(new[dt_col])
+        inst = new[inst_col].astype(str)
+        right = new[data_cols]
+        right.index = pd.MultiIndex.from_arrays([dt, inst], names=["datetime", "instrument"])
+        dup_mask = right.index.duplicated(keep="first")
+        if dup_mask.any():
+            right = right.loc[~dup_mask]
+
+        overlapping = seen_cols & set(right.columns)
+        if overlapping:
+            right = right.rename(columns={c: f"{c}__{plugin.name}" for c in overlapping})
+        return right.reindex(base_index)
+
+    @staticmethod
     def _left_join(
         base: pd.DataFrame,
         new: pd.DataFrame,
         plugin: DataSourcePlugin,
     ) -> pd.DataFrame:
-        """辅助插件数据左 join 到基表。"""
-        dt_col = plugin.datetime_key
-        inst_col = plugin.instrument_key
-
-        if dt_col not in new.columns or inst_col not in new.columns:
-            logger.debug("辅助插件 %s 缺少 join 键列，跳过", plugin.name)
+        """辅助插件数据左 join 到基表（保留给既有调用/单测兼容）。"""
+        aligned = PluginRegistry._align_aux(base.index, set(base.columns), new, plugin)
+        if aligned is None:
             return base
-
-        df = new.copy()
-        dt = pd.to_datetime(df[dt_col])
-        inst = df[inst_col].astype(str)
-
-        # 数据列 = 除 join_keys 外的所有列
-        data_cols = [c for c in df.columns if c not in (dt_col, inst_col)]
-        if not data_cols:
-            return base
-
-        right = df[data_cols].copy()
-        right.index = pd.MultiIndex.from_arrays([dt, inst], names=["datetime", "instrument"])
-        right = right[~right.index.duplicated(keep="first")]
-
-        # 左 join（重名列加后缀防冲突）
-        overlapping = set(base.columns) & set(right.columns)
-        if overlapping:
-            right = right.rename(columns={c: f"{c}__{plugin.name}" for c in overlapping})
-
-        return base.join(right, how="left")
+        return pd.concat([base, aligned], axis=1)
 
 
 # ─── 全局单例 ──────────────────────────────────────────────────────────

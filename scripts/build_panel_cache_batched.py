@@ -53,6 +53,70 @@ def _board_filter(panel: pd.DataFrame) -> pd.DataFrame:
     return panel
 
 
+def _board_filter_polars(df: "Any") -> "Any":
+    """Polars 原生板块过滤，与 _board_filter 口径一致。"""
+    import polars as pl
+
+    if df.is_empty():
+        return df
+    excluded: list[str] = []
+    if cne._exclude_bse_enabled():
+        excluded += list(cne.BSE_PREFIXES)
+    if cne._exclude_kechuang_enabled():
+        excluded += ["688", "689"]
+    if cne._exclude_chinext_enabled():
+        excluded += ["300", "301"]
+    if excluded:
+        cond = pl.any_horizontal([pl.col("instrument").cast(pl.Utf8).str.starts_with(p) for p in excluded])
+        df = df.filter(~cond)
+    return df
+
+
+def _enrich_trade_flags_polars(df: "Any") -> "Any":
+    """Polars 原生补充 is_trade / is_st / not_st（复用 st_mask 单一真源）。"""
+    import polars as pl
+
+    if "volume" in df.columns:
+        is_trade_null = ("is_trade" not in df.columns) or (int(df["is_trade"].is_not_null().sum()) == 0)
+        if is_trade_null:
+            df = df.with_columns(
+                (pl.col("volume").fill_null(0.0) > 0.0).cast(pl.Int8).alias("is_trade")
+            )
+
+    st_arr = None
+    try:
+        from alphaagent.factor.metrics.st_mask import st_row_mask
+
+        # 仅构造 0 列 MultiIndex 索引框架（< 2MB/批）复用单一真源，避免把整张宽表转 pandas
+        idx = pd.MultiIndex.from_arrays(
+            [pd.to_datetime(df["datetime"].to_numpy()), df["instrument"].to_numpy()],
+            names=["datetime", "instrument"],
+        )
+        stub = pd.DataFrame(index=idx)
+        mask = st_row_mask(stub)
+        if mask is not None:
+            st_arr = mask.astype("int8")
+        del stub, idx
+    except Exception as exc:  # noqa: BLE001 — 与 cne._enrich_trade_flags 同 fail-open 策略
+        print("ST 标记计算失败（回落 panel is_st）: %s: %s" % (type(exc).__name__, exc), flush=True)
+
+    if st_arr is not None:
+        df = df.with_columns([
+            pl.Series("is_st", st_arr, dtype=pl.Int8),
+            pl.Series("not_st", (1 - st_arr).astype("int8"), dtype=pl.Int8),
+        ])
+    else:
+        not_st_null = ("not_st" not in df.columns) or (int(df["not_st"].is_not_null().sum()) == 0)
+        if not_st_null:
+            if "is_st" in df.columns:
+                df = df.with_columns(
+                    (1 - pl.col("is_st").fill_null(0).cast(pl.Int8)).cast(pl.Int8).alias("not_st")
+                )
+            else:
+                df = df.with_columns(pl.lit(1, dtype=pl.Int8).alias("not_st"))
+    return df
+
+
 def _segments(start: pd.Timestamp, end: pd.Timestamp, days: int):
     cur = start
     while cur <= end:
@@ -150,6 +214,7 @@ class _MemMonitor:
         self.proc = proc
         self.interval = interval
         self.peak_rss = 0.0
+        self.global_peak_rss = 0.0
         self.min_avail = 1e9
         self._stop = False
         self._t = None
@@ -159,7 +224,9 @@ class _MemMonitor:
 
         while not self._stop:
             try:
-                self.peak_rss = max(self.peak_rss, self.proc.memory_info().rss / 1e9)
+                cur_rss = self.proc.memory_info().rss / 1e9
+                self.peak_rss = max(self.peak_rss, cur_rss)
+                self.global_peak_rss = max(self.global_peak_rss, cur_rss)
                 self.min_avail = min(self.min_avail, psutil.virtual_memory().available / 1e9)
             except Exception:
                 pass
@@ -200,6 +267,15 @@ def main() -> int:
                     help="每批开始前要求的最小系统可用内存(GB)；不足则等待（默认 8）")
     ap.add_argument("--max-wait-min", type=float, default=180.0,
                     help="单批最多等待多久(分钟)，超时则照常执行（默认 180）")
+    ap.add_argument("--engine", choices=("polars", "pandas"), default="polars",
+                    help="构建引擎：polars（L2 低内存，默认）/ pandas（L1 兼容回退）")
+    ap.add_argument("--plugin-warmup-mode", choices=("auto", "full"), default="auto",
+                    help="L3 回溯下沉：auto（按插件需要，默认）/ full（全部插件拉长 warmup_days）")
+    ap.add_argument("--core-margin-days", type=int, default=15,
+                    help="L3 auto 模式下核心行情插件向前多取的自然日数（供 ret 前日计算，默认 15）")
+    ap.add_argument("--cne-root", default=None, help="可选覆盖 CNEquity 根目录")
+    ap.add_argument("--cne-config", default=None, help="可选覆盖 CNEquity 配置文件路径")
+    ap.add_argument("--out-path", default=None, help="可选指定最终产物路径（避免覆盖生产缓存）")
     args = ap.parse_args()
 
     start, end = pd.Timestamp(args.start), pd.Timestamp(args.end)
@@ -211,12 +287,22 @@ def main() -> int:
             print("进程优先级已降为 BelowNormal", flush=True)
         except Exception as exc:  # noqa: BLE001
             print("设置优先级失败（忽略）: %s" % exc, flush=True)
-    print("区间 %s ~ %s，共 %d 批，每批 %d 天，回溯 %d 天"
-          % (start.date(), end.date(), len(segs), args.batch_days, args.warmup_days), flush=True)
+    print("区间 %s ~ %s，共 %d 批，每批 %d 天，回溯 %d 天（engine=%s, warmup_mode=%s, core_margin=%dd）"
+          % (start.date(), end.date(), len(segs), args.batch_days, args.warmup_days,
+             args.engine, args.plugin_warmup_mode, args.core_margin_days), flush=True)
+
+    from alphaagent.data.adapters.registry import resolve_plugin_starts
 
     registry = cne.get_registry()
     sig = cne._facet_signature(None)
-    path = cne._cache_path(args.start, True, sig)
+    path = Path(args.out_path) if args.out_path else cne._cache_path(args.start, True, sig)
+    # 预设置 style_state 的最大结束日，使首次触发时一次分块算完并供所有批次复用（<100KB 常驻）
+    try:
+        from alphaagent.data.adapters.plugins import style_state as _ss_mod
+
+        _ss_mod.set_end_hint(end.date().isoformat())
+    except Exception:  # noqa: BLE001
+        pass
     mon = _MemMonitor(proc)
     mon.start()
     tmpdir = Path(args.parts_dir) if args.parts_dir else Path(
@@ -262,8 +348,17 @@ def main() -> int:
                 print("[%d/%d] %s~%s 重建分片：%s"
                       % (i, len(segs), seg_s.date(), seg_e.date(), why), flush=True)
             build_s = max(start, seg_s - pd.Timedelta(days=args.warmup_days))
-            # 内存闸：每批要吃掉 8~14GB，若系统可用内存不足就等，而不是把机器压到 0。
-            # 并行挖掘/回测经常同时占几个 GB，这条闸是"分批跑"能真正不卡死的关键。
+            active_plugins = [p for p in registry.list_plugins() if p.name != "etf_bars"]
+            plugin_starts = resolve_plugin_starts(
+                active_plugins,
+                seg_start=seg_s.date().isoformat(),
+                global_start=start.date().isoformat(),
+                warmup_days=args.warmup_days,
+                core_margin_days=args.core_margin_days,
+                mode=args.plugin_warmup_mode,
+            )
+            eff_build_s = min(plugin_starts.values()) if plugin_starts else build_s.date().isoformat()
+            # 内存闸：每批要吃掉 2~4GB（新引擎）或 8~14GB（旧引擎），若系统可用内存不足就等。
             waited = 0.0
             while True:
                 avail = psutil.virtual_memory().available / 1e9
@@ -276,39 +371,62 @@ def main() -> int:
                 time.sleep(30)
                 waited += 30
             t0 = time.time()
-            df = registry.build_panel(
-                start=build_s.date().isoformat(), end=seg_e.date().isoformat(),
-                universe_mask=False, include_fundamentals=True, asset_type="stock",
-                include_columns=None,
-            )
-            cne._enrich_trade_flags(df)
-            df = _board_filter(df)
-            dts = df.index.get_level_values("datetime")
-            df = df[(dts >= seg_s) & (dts <= seg_e)]
-            # 不做列对齐：各批保留自己的列集合，合并阶段用 diagonal_relaxed 取并集、
-            # 缺列自动补 null。此前按"第一批的列"裁剪后续批次，导致早期年份缺数据的
-            # 插件（ac_*/rc_*/idx_*/ind_* 等 21 列）被永久丢掉——6 年缓存只有 211 列
-            # 而生产缓存 232 列，据此算出的分数与生产口径秩相关仅 0.39，回测结论失真。
-            if columns is None:
-                columns = list(df.columns)
             # 写新分片前先删旧 sidecar：若这次写盘中断，留下的就是「半截 parquet +
             # 无 sidecar」，下次会走实际日期范围核对并重建，而不是复用半截文件。
             _part_meta_path(out).unlink(missing_ok=True)
-            cne._write_panel_parquet_chunked(df, str(out), 200_000)
+            if args.engine == "polars":
+                import polars as _pl
+
+                pl_df, _failed = registry.build_panel_polars(
+                    start=eff_build_s, end=seg_e.date().isoformat(),
+                    cne_root=args.cne_root, cne_config=args.cne_config,
+                    universe_mask=False, include_fundamentals=True, asset_type="stock",
+                    include_columns=None, plugin_starts=plugin_starts,
+                )
+                pl_df = _enrich_trade_flags_polars(pl_df)
+                pl_df = _board_filter_polars(pl_df)
+                pl_df = pl_df.filter(
+                    (_pl.col("datetime") >= _pl.lit(seg_s.to_pydatetime()).cast(_pl.Datetime("ms")))
+                    & (_pl.col("datetime") <= _pl.lit(seg_e.to_pydatetime()).cast(_pl.Datetime("ms")))
+                )
+                n_rows = int(pl_df.height)
+                n_cols = len([c for c in pl_df.columns if c not in cne._CACHE_INDEX_COLS])
+                if columns is None:
+                    columns = [c for c in pl_df.columns if c not in cne._CACHE_INDEX_COLS]
+                pl_df.write_parquet(str(out), compression="snappy")
+                del pl_df
+            else:
+                df = registry.build_panel(
+                    start=eff_build_s, end=seg_e.date().isoformat(),
+                    cne_root=args.cne_root, cne_config=args.cne_config,
+                    universe_mask=False, include_fundamentals=True, asset_type="stock",
+                    include_columns=None, plugin_starts=plugin_starts,
+                )
+                cne._enrich_trade_flags(df)
+                df = _board_filter(df)
+                dts = df.index.get_level_values("datetime")
+                df = df[(dts >= seg_s) & (dts <= seg_e)]
+                n_rows = int(len(df))
+                n_cols = len(list(df.columns))
+                if columns is None:
+                    columns = list(df.columns)
+                cne._write_panel_parquet_chunked(df, str(out), 200_000)
+                del df
             _write_json_atomic(_part_meta_path(out), {
                 "start": seg_s.date().isoformat(),
                 "end": seg_e.date().isoformat(),
                 "warmup_days": int(args.warmup_days),
-                "build_start": build_s.date().isoformat(),
-                "rows": int(len(df)),
-                "columns": len(list(df.columns)),
+                "build_start": eff_build_s,
+                "engine": args.engine,
+                "warmup_mode": args.plugin_warmup_mode,
+                "rows": n_rows,
+                "columns": n_cols,
             })
             parts.append(out)
             peak = mon.take()
-            print("[%d/%d] %s~%s 构建自 %s: %d 行, %.1fs, 峰值RSS %.2fGB"
-                  % (i, len(segs), seg_s.date(), seg_e.date(), build_s.date(),
-                     len(df), time.time() - t0, peak), flush=True)
-            del df
+            print("[%d/%d] %s~%s 构建自 %s: %d 行, %d 列, %.1fs, 峰值RSS %.2fGB"
+                  % (i, len(segs), seg_s.date(), seg_e.date(), eff_build_s,
+                     n_rows, n_cols, time.time() - t0, peak), flush=True)
             gc.collect()
             # Arrow/jemalloc 会把释放的内存留在自己的池里（RSS 高水位不回落），
             # 逐批累积后表现为"峰值远超预期"。每批结束强制归还给系统。
@@ -326,7 +444,8 @@ def main() -> int:
         # Unsupported cast from string to null。
         import polars as pl
 
-        fd, tmp_final = tempfile.mkstemp(dir=str(cne._CACHE_ROOT), prefix=".panel.", suffix=".parquet.tmp")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_final = tempfile.mkstemp(dir=str(path.parent), prefix=".panel.", suffix=".parquet.tmp")
         os.close(fd)
         lf = pl.concat([pl.scan_parquet(str(p)) for p in parts], how="diagonal_relaxed")
         lf.sink_parquet(tmp_final, compression="snappy")
@@ -348,7 +467,7 @@ def main() -> int:
         _write_json_atomic(meta_path, meta)
         print("完成: %s  行=%d 列=%d 用时=%.1fs  进程峰值RSS %.2fGB  系统最低可用 %.2fGB"
               % (path.name, rows, len(columns or []), time.time() - t_all,
-                 mon.peak_rss, mon.min_avail), flush=True)
+                 mon.global_peak_rss, mon.min_avail), flush=True)
         return 0
     finally:
         mon.stop()
