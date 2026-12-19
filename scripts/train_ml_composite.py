@@ -599,7 +599,7 @@ def main() -> None:
             sys.exit(1)
         rows = rep.get("rows") or []
         if not isinstance(rows, list) or any(not isinstance(r, dict) or "name" not in r for r in rows):
-            print(f"--screening-report {rep_path} 结构非法：rows 应为 [{name, passed}, ...]")
+            print(f"--screening-report {rep_path} 结构非法：rows 应为 [{{name, passed}}, ...]")
             sys.exit(1)
         passed_names = {str(r["name"]) for r in rows if r.get("passed")}
         before = len(entries)

@@ -13,7 +13,7 @@ import sys
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from agentscope.agent import Agent, ContextConfig, ReActConfig
 from agentscope.credential import OpenAICredential
@@ -571,7 +571,7 @@ async def run_factor_mining_agentscope(
             if is_cne_source(ctx.panel_path):
                 _keep_columns = columns_for_facets(_focus_for_columns)
     except Exception as exc:  # noqa: BLE001 — 裁列是优化，失败必须退回全量而不是中断 run
-        logger.warning("按需取列失败，退回全量加载: %s", exc)
+        logging.warning("按需取列失败，退回全量加载: %s", exc)
         _keep_columns = ()
     session_resp = service.create_session(
         SessionCreateRequest(

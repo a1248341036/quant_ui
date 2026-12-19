@@ -1144,7 +1144,7 @@ def alpha_factors(library: str = "production"):
         return {"library": library, "factors": items,
                 "n_factors": len(items)}
     except Exception as exc:
-        logger.warning("列出 AlphaAgent 因子失败: %s", exc)
+        error_logger.warning("列出 AlphaAgent 因子失败: %s", exc)
         return {"library": library, "factors": [], "n_factors": 0,
                 "error": str(exc)}
 

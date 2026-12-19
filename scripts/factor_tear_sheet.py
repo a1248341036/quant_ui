@@ -90,12 +90,19 @@ def _panel_columns(path: Path) -> list[str]:
 
 
 def _build_frame(
-    scores_path: Path, panel_path: Path, *, label_days: int, start: str | None, end: str | None
+    scores_path: Path,
+    panel_path: Path,
+    *,
+    label_days: int,
+    start: str | None,
+    end: str | None,
+    date_col: str = "date",
+    code_col: str = "code",
 ) -> tuple[pd.DataFrame, dict]:
     """读分数 + 只读面板列，算出前向收益并拼成长表。"""
     sc = pd.read_parquet(scores_path)
-    s_date = _pick(sc.columns, _SCORE_DATE_COLS)
-    s_code = _pick(sc.columns, _SCORE_CODE_COLS)
+    s_date = date_col if date_col in sc.columns else _pick(sc.columns, _SCORE_DATE_COLS)
+    s_code = code_col if code_col in sc.columns else _pick(sc.columns, _SCORE_CODE_COLS)
     s_val = _pick(sc.columns, _SCORE_VALUE_COLS)
     if s_date is None or s_code is None or s_val is None:
         raise SystemExit(
@@ -282,7 +289,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         df, info = _build_frame(
-            scores_path, panel_path, label_days=int(args.label_days), start=args.start, end=args.end
+            scores_path,
+            panel_path,
+            label_days=int(args.label_days),
+            start=args.start,
+            end=args.end,
+            date_col=str(args.date_col),
+            code_col=str(args.code_col),
         )
     except SystemExit as e:  # 结构性缺列 ⇒ 退出 2（不回退、不猜）
         out.write(f"[错误] {e}\n")

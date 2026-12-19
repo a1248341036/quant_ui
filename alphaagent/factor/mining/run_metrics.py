@@ -1008,7 +1008,7 @@ def generate_scorecard(
                 # 本 run 的**提交期**裁决分布（`submit.review` 轨迹，与上者不同母体：
                 # registry 是全库累计，这里是这一个 run 走到底的那几次提交）
                 for _k in ("review_approve", "review_revise", "review_reject", "review_none"):
-                    ext["integrity"][f"submit_{_k}_n"] = int((stage or {}).get(_k) or 0)
+                    ext["integrity"][f"submit_{_k}_n"] = int((_stage_block or {}).get(_k) or 0)
     except Exception:
         pass
 

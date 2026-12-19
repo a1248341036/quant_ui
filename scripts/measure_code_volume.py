@@ -144,18 +144,18 @@ def main() -> int:
     ap.add_argument("--json", help="把结果写到该路径")
     ap.add_argument("--check", help="与该基线 JSON 比较；sloc 超出容差返回 1")
     ap.add_argument("--tolerance", type=float, default=0.0, help="允许的 sloc 增长比例，默认 0")
-    a = ap.parse_args()
+    args = ap.parse_args()
     m = measure()
     print_table(m)
-    if a.json:
-        Path(a.json).write_text(json.dumps(m, indent=1, ensure_ascii=False), "utf-8")
-        print(f"\nwrote {a.json}")
-    if a.check:
-        base = json.loads(Path(a.check).read_text("utf-8"))
+    if args.json:
+        Path(args.json).write_text(json.dumps(m, indent=1, ensure_ascii=False), "utf-8")
+        print(f"\nwrote {args.json}")
+    if args.check:
+        base = json.loads(Path(args.check).read_text("utf-8"))
         b, cur = base["totals"]["sloc"], m["totals"]["sloc"]
         delta = (cur - b) / b if b else 0.0
-        print(f"\nbaseline sloc={b} current={cur} delta={delta:+.2%} (tolerance {a.tolerance:.2%})")
-        if delta > a.tolerance:
+        print(f"\nbaseline sloc={b} current={cur} delta={delta:+.2%} (tolerance {args.tolerance:.2%})")
+        if delta > args.tolerance:
             print("FAIL: 代码量超出基线容差")
             return 1
     return 0

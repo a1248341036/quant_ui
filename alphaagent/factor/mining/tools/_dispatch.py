@@ -1557,7 +1557,8 @@ class _DispatchMixin:
 
         k = int(arguments.get("k") or 8)
         k = max(1, min(k, 30))
-        max_corr = float(arguments.get("max_corr") or 0.6)
+        raw_max_corr = arguments.get("max_corr")
+        max_corr = 0.6 if raw_max_corr is None or raw_max_corr == "" else float(raw_max_corr)
         no_candidate = bool(arguments.get("no_candidate", False))
         include = arguments.get("include_factors")
 
@@ -1592,8 +1593,8 @@ class _DispatchMixin:
             end = pd.Timestamp(DEFAULT_VAL_END)
             panel = load_panel_from_cne(start=panel_start, end=end, include_fundamentals=True)
 
-            from alphaagent.factor.cache import get_default_cache
-            cache = get_default_cache()
+        from alphaagent.factor.cache import get_default_cache
+        cache = get_default_cache()
         dataset = build_stacking_dataset(
             panel,
             entries,

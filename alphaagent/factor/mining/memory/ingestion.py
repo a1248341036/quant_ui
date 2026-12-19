@@ -515,7 +515,7 @@ class IngestionMixin:
         child_struct: dict[str, Any],
         child_metrics: dict[str, float],
     ) -> str | None:
-        from .expressions import _identify_edit_type
+        from .expressions import _identify_edit_type, _parse_expression_structure, classify_family
         with self._open() as conn:
             parent_row = conn.execute(
                 "SELECT expression, structure_fingerprint, operator_list_json, window_params_json, metrics_json FROM memory_entries WHERE id = ?",
@@ -524,7 +524,7 @@ class IngestionMixin:
             if not parent_row:
                 return None
             parent_expression = parent_row["expression"]
-            parent_struct = _parse_expression_structure_full(parent_expression)
+            parent_struct = _parse_expression_structure(parent_expression)
             parent_metrics = json.loads(parent_row["metrics_json"] or "{}")
         edit = _identify_edit_type(parent_struct, child_struct)
         if edit is None:
