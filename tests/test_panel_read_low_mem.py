@@ -183,3 +183,61 @@ def test_load_panel_from_cne_prefers_build_panel_polars(
     assert isinstance(out.index, pd.MultiIndex)
     assert list(out.index.names) == ["datetime", "instrument"]
     assert out.attrs.get("failed_aux_plugins") == ["dummy_aux"]
+
+
+def test_find_cached_panel_reuses_funda_superset_for_false_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """盘上仅有 funda=True 缓存时，请求 include_fundamentals=False 必须复用并剔除 funda_*。"""
+    _write_multi_rg_cache(tmp_path, name="panel_v13_onlytrue_all")
+    cne._ACTUAL_RANGE_MEMO.clear()
+    monkeypatch.setattr(cne, "_CACHE_ROOT", tmp_path)
+    monkeypatch.setattr(cne, "_expected_sentinel_columns", lambda **k: frozenset())
+
+    # 1) 不带 keep_columns：命中并自动剔除 funda_roe
+    df_all = cne._find_cached_panel("2023-02-01", "2023-02-20", False, None, None)
+    assert df_all is not None and not df_all.empty
+    assert not any(c.startswith("funda_") for c in df_all.columns)
+    assert {"close", "amount", "volume"} <= set(df_all.columns)
+
+    # 2) 带 keep_columns（session.py:132 B-01 降级形态）：命中且仅含请求列
+    df_sub = cne._find_cached_panel("2023-02-01", "2023-02-20", False, None, ("close", "amount"))
+    assert df_sub is not None and not df_sub.empty
+    assert set(df_sub.columns) == {"close", "amount"}
+
+
+def test_find_cached_panel_prefers_exact_funda_false_over_superset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同时存在 funda=False 与 funda=True 缓存时，优先命中精确的 funda=False。"""
+    # 故意让 true 排在字典序前面，验证第一轮确实只认精确匹配
+    _write_multi_rg_cache(tmp_path, name="panel_v13_aaa_true_all")
+    p_false = tmp_path / "panel_v13_zzz_false_all.parquet"
+    dates = pd.date_range("2023-01-02", periods=60, freq="B")
+    rows_d = np.repeat(dates.to_numpy().astype("datetime64[ms]"), 1)
+    tbl = pa.table({
+        "datetime": pa.array(rows_d, type=pa.timestamp("ms")),
+        "instrument": pa.array(["000001.SZ"] * len(rows_d), type=pa.string()),
+        "close": pa.array(np.full(len(rows_d), 42.0), type=pa.float32()),
+    })
+    pq.write_table(tbl, str(p_false))
+    cne._meta_path(p_false).write_text(json.dumps({
+        "schema": cne._CACHE_SCHEMA_VERSION,
+        "signature": "all",
+        "focus_facets": None,
+        "include_fundamentals": False,
+        "board_filter": cne._board_filter_flag(),
+        "start": dates[0].date().isoformat(),
+        "end": dates[-1].date().isoformat(),
+        "columns": 1,
+        "rows": len(rows_d),
+    }), encoding="utf-8")
+
+    cne._ACTUAL_RANGE_MEMO.clear()
+    monkeypatch.setattr(cne, "_CACHE_ROOT", tmp_path)
+    monkeypatch.setattr(cne, "_expected_sentinel_columns", lambda **k: frozenset())
+
+    df = cne._find_cached_panel("2023-02-01", "2023-02-20", False, None, ("close",))
+    assert df is not None and not df.empty
+    assert float(df["close"].iloc[0]) == pytest.approx(42.0)
+

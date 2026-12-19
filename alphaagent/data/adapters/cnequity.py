@@ -524,13 +524,23 @@ def _find_cached_panel(
         expected_sentinels = _expected_sentinel_columns(
             include_fundamentals=include_fundamentals, focus=focus or None
         )
-        for path in sorted(_CACHE_ROOT.glob(f"panel_v{_CACHE_SCHEMA_VERSION}_*.parquet")):
+        # 两轮匹配：先精确匹配 include_fundamentals；若请求 False 且盘上没有 false 版缓存，
+        # 允许复用 true 版超集缓存并剔除 funda_* 列（防止 session.py:132 B-01 降级后反过来
+        # 失配并触发 15GB+ 全量重建，2026-12-19 实测 PID 33288 复现 16,288 MiB）。
+        passes = (False,) if include_fundamentals else (False, True)
+        all_candidates = sorted(_CACHE_ROOT.glob(f"panel_v{_CACHE_SCHEMA_VERSION}_*.parquet"))
+        for allow_funda_superset in passes:
+          for path in all_candidates:
             meta = _read_cache_meta(path)
             if meta is None:
                 continue
             if str(meta.get("signature") or "") != want_sig:
                 continue
-            if bool(meta.get("include_fundamentals")) != bool(include_fundamentals):
+            meta_funda = bool(meta.get("include_fundamentals"))
+            if allow_funda_superset:
+                if not meta_funda:
+                    continue
+            elif meta_funda != bool(include_fundamentals):
                 continue
             # 板块过滤开关状态必须一致，否则命中错误口径的面板
             if str(meta.get("board_filter") or "") != _board_filter_flag():
@@ -604,8 +614,19 @@ def _find_cached_panel(
                             path.name, sorted(missing_sentinels),
                         )
                         continue
-                elif not include_fundamentals and has_funda:
-                    continue  # 基本面开关不匹配，跳过
+                elif not include_fundamentals and has_funda and not allow_funda_superset:
+                    continue  # 精确匹配轮：基本面开关不匹配，跳过
+                # 超集复用时显式剔除 funda_* 列，保证返回语义与 include_fundamentals=False 一致
+                eff_keep_cols = keep_columns
+                if allow_funda_superset and has_funda:
+                    if keep_columns is None:
+                        eff_keep_cols = tuple(n for n in names if not str(n).startswith("funda_"))
+                    else:
+                        eff_keep_cols = tuple(c for c in keep_columns if not str(c).startswith("funda_"))
+                    logger.info(
+                        "CNE panel 复用 funda=True 超集缓存 %s 服务 include_fundamentals=False 请求（已排除 funda_* 列）",
+                        path.name,
+                    )
                 # ③ 请求列一致性：keep_columns 中有列不在缓存列集 → 视为未命中。
                 # 背景（2026-10-23）：新接入的低频事件数据面插件（block_trades /
                 # regulatory_events / share_structure）合入 main 后，旧缓存（生成于
@@ -633,7 +654,7 @@ def _find_cached_panel(
                 #   fault 整份 3.9GB 矩阵，实测 4188 MiB / 2.44s = +22×），改为直走列存 parquet
                 #   + datetime row-group `filters` 谓词下推（实测 49 MiB / 0.03s）。
                 pre_cov: tuple[pd.Timestamp, pd.Timestamp] | None = None
-                if keep_columns is not None or req_start is not None or req_end is not None:
+                if eff_keep_cols is not None or req_start is not None or req_end is not None:
                     pre_cov = _cache_actual_range(path)
                     if pre_cov is not None:
                         _pmin, _pmax = pre_cov
@@ -646,7 +667,7 @@ def _find_cached_panel(
                                 continue
 
                 df = None
-                if keep_columns is None:
+                if eff_keep_cols is None:
                     df = read_panel_matrix(path, columns=None)
                     if df is not None:
                         # 全量加载路径必须以 **parquet 权威列集** 校验矩阵列集：
@@ -668,13 +689,13 @@ def _find_cached_panel(
                                 )
                                 df = None
                 use_pq_filters = (req_start is not None or req_end is not None)
-                if df is None and arrow_path.is_file() and not (keep_columns is not None and use_pq_filters):
-                    df = read_panel_arrow_mmap(arrow_path, columns=keep_columns)
+                if df is None and arrow_path.is_file() and not (eff_keep_cols is not None and use_pq_filters):
+                    df = read_panel_arrow_mmap(arrow_path, columns=eff_keep_cols)
                 if df is None:
                     pq_cols = None
-                    if keep_columns is not None:
+                    if eff_keep_cols is not None:
                         pq_cols = [
-                            str(c) for c in keep_columns
+                            str(c) for c in eff_keep_cols
                             if str(c) in name_set
                         ] or None
                         if pq_cols is not None:
@@ -903,13 +924,23 @@ def _find_extendable_cache(
         req_start = pd.Timestamp(start) if start else None
         req_end = pd.Timestamp(end) if end else None
         tol = pd.Timedelta(days=_CACHE_MAX_STALE_DAYS)
-        for path in sorted(_CACHE_ROOT.glob(f"panel_v{_CACHE_SCHEMA_VERSION}_*.parquet")):
+        # 两轮匹配：先精确匹配 include_fundamentals；若请求 False 且盘上没有 false 版缓存，
+        # 允许复用 true 版超集缓存并剔除 funda_* 列（防止 session.py:132 B-01 降级后反过来
+        # 失配并触发 15GB+ 全量重建，2026-12-19 实测 PID 33288 复现 16,288 MiB）。
+        passes = (False,) if include_fundamentals else (False, True)
+        all_candidates = sorted(_CACHE_ROOT.glob(f"panel_v{_CACHE_SCHEMA_VERSION}_*.parquet"))
+        for allow_funda_superset in passes:
+          for path in all_candidates:
             meta = _read_cache_meta(path)
             if meta is None:
                 continue
             if str(meta.get("signature") or "") != want_sig:
                 continue
-            if bool(meta.get("include_fundamentals")) != bool(include_fundamentals):
+            meta_funda = bool(meta.get("include_fundamentals"))
+            if allow_funda_superset:
+                if not meta_funda:
+                    continue
+            elif meta_funda != bool(include_fundamentals):
                 continue
             if str(meta.get("board_filter") or "") != _board_filter_flag():
                 continue
