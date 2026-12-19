@@ -149,7 +149,7 @@ def _frame(dates: pd.DatetimeIndex) -> pd.DataFrame:
 def _scores(dates: pd.DatetimeIndex) -> pd.DataFrame:
     a = np.ones(len(dates))
     b = np.zeros(len(dates))
-    b[8:18] = 1.0                      # 中途换 B ⇒ 产生卖出
+    b[8:18] = 2.0                      # 中途严格领先 A 换 B ⇒ 产生卖出
     return pd.DataFrame({"600000.SH": a, "600001.SH": b}, index=dates)
 
 

@@ -87,7 +87,7 @@ def _scores(dates: pd.DatetimeIndex) -> pd.DataFrame:
     """A 领先 → 中途换 B（减半日**之前**卖出）→ 再换回 A（减半日**之后**卖出）。"""
     a = np.ones(len(dates))
     b = np.zeros(len(dates))
-    b[8:18] = 1.0          # B 在 8..17 领先 ⇒ 第 9 天卖 A
+    b[8:18] = 2.0          # B 在 8..17 严格领先 A ⇒ 第 9 天卖 A，第 19 天卖 B
     b[:8] = 0.0
     b[18:] = 0.0
     return pd.DataFrame({"600000.SH": a, "600001.SH": b}, index=dates)
