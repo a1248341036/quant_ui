@@ -626,31 +626,49 @@ def _find_cached_panel(
                         )
                         continue
                 # ② 命中后按 keep_columns 物化（None = 全列，行为与旧版逐字节一致）
-                # matrix 优先：行主序 float32 连续矩阵 → pandas 单 block，数值列与
-                # mmap 页共享、私有内存 ≈ 0（2026-11-14 实测：7.78M×230 面板
-                # private 7.79GB → ~0.7GB，加载峰值 14.50GB → ~2GB）。
-                # arrow 的"零拷贝共享"名不副实：逐列 to_numpy 每列仍拷 29.7MB。
-                df = read_panel_matrix(path, columns=keep_columns)
-                if df is not None and keep_columns is None:
-                    # 全量加载路径必须以 **parquet 权威列集** 校验矩阵列集：
-                    # matrix 的列名来自它自己的 json，若写入中断/失败会留下
-                    # "新 parquet + 旧列集 matrix" 的混合状态；此时哨兵检查（只看
-                    # 少数固定列）无法发现"少列"，会静默返回残缺面板。
-                    pq_cols = _parquet_column_names(path)
-                    if pq_cols:
-                        stale = (
-                            {str(c) for c in pq_cols}
-                            - set(df.columns)
-                            - set(_CACHE_INDEX_COLS)
-                        )
-                        if stale:
-                            logger.warning(
-                                "CNE panel matrix 列集落后于 parquet（缺 %s，前 8 个），"
-                                "回退 arrow/parquet: %s",
-                                sorted(stale)[:8], path.name,
+                # 路径分流（2026-12-19 实测）：
+                # - 全列（keep_columns is None）：优先 row-major `.matrix.npy` mmap（连续行切片
+                #   零拷贝，实测 184 MiB / 0.42s）；
+                # - 列子集（keep_columns 非空）：**跳过** row-major `.matrix.npy`（横切列必然跨页
+                #   fault 整份 3.9GB 矩阵，实测 4188 MiB / 2.44s = +22×），改为直走列存 parquet
+                #   + datetime row-group `filters` 谓词下推（实测 49 MiB / 0.03s）。
+                pre_cov: tuple[pd.Timestamp, pd.Timestamp] | None = None
+                if keep_columns is not None or req_start is not None or req_end is not None:
+                    pre_cov = _cache_actual_range(path)
+                    if pre_cov is not None:
+                        _pmin, _pmax = pre_cov
+                        if req_start is not None and req_start < _pmin:
+                            if not (req_start.to_period("M") == pd.Timestamp(_pmin).to_period("M")):
+                                continue
+                        if req_end is not None and req_end > _pmax:
+                            stale_days = (pd.Timestamp(req_end) - pd.Timestamp(_pmax)).days
+                            if stale_days > _CACHE_MAX_STALE_DAYS:
+                                continue
+
+                df = None
+                if keep_columns is None:
+                    df = read_panel_matrix(path, columns=None)
+                    if df is not None:
+                        # 全量加载路径必须以 **parquet 权威列集** 校验矩阵列集：
+                        # matrix 的列名来自它自己的 json，若写入中断/失败会留下
+                        # "新 parquet + 旧列集 matrix" 的混合状态；此时哨兵检查（只看
+                        # 少数固定列）无法发现"少列"，会静默返回残缺面板。
+                        pq_cols = _parquet_column_names(path)
+                        if pq_cols:
+                            stale = (
+                                {str(c) for c in pq_cols}
+                                - set(df.columns)
+                                - set(_CACHE_INDEX_COLS)
                             )
-                            df = None
-                if df is None and arrow_path.is_file():
+                            if stale:
+                                logger.warning(
+                                    "CNE panel matrix 列集落后于 parquet（缺 %s，前 8 个），"
+                                    "回退 arrow/parquet: %s",
+                                    sorted(stale)[:8], path.name,
+                                )
+                                df = None
+                use_pq_filters = (req_start is not None or req_end is not None)
+                if df is None and arrow_path.is_file() and not (keep_columns is not None and use_pq_filters):
                     df = read_panel_arrow_mmap(arrow_path, columns=keep_columns)
                 if df is None:
                     pq_cols = None
@@ -659,7 +677,16 @@ def _find_cached_panel(
                             str(c) for c in keep_columns
                             if str(c) in name_set
                         ] or None
-                    df = pd.read_parquet(path, columns=pq_cols)
+                        if pq_cols is not None:
+                            for idx_c in _CACHE_INDEX_COLS:
+                                if idx_c in name_set and idx_c not in pq_cols:
+                                    pq_cols = [idx_c, *pq_cols]
+                    df = _read_parquet_filtered(
+                        path,
+                        columns=pq_cols,
+                        req_start=req_start if pre_cov is not None else None,
+                        req_end=req_end if pre_cov is not None else None,
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("CNE panel 缓存读取失败，跳过 %s: %s", path.name, exc)
                 continue
@@ -668,7 +695,7 @@ def _find_cached_panel(
                     df = df.set_index(_CACHE_INDEX_COLS)
                 else:
                     continue
-            idx_min, idx_max = _panel_coverage(df)
+            idx_min, idx_max = pre_cov if pre_cov is not None else _panel_coverage(df)
             if idx_min is None or idx_max is None:
                 continue
             # 起点兼容判断：缓存覆盖从「首个交易日」（如 2018-01-02）开始，
@@ -743,8 +770,62 @@ def _panel_coverage(panel: pd.DataFrame) -> tuple[Any, Any]:
     return dts.min(), dts.max()
 
 
+def _read_parquet_filtered(
+    path: Path,
+    *,
+    columns: list[str] | None = None,
+    req_start: pd.Timestamp | None = None,
+    req_end: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """带 datetime row-group 谓词下推的 parquet 读取（避免解压整份 8.2M 行缓存）。"""
+    if req_start is None and req_end is None:
+        return pd.read_parquet(path, columns=columns)
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        pf = pq.ParquetFile(path)
+        dt_type = pf.schema_arrow.field("datetime").type
+
+        def _bound(ts: pd.Timestamp) -> Any:
+            if pa.types.is_date(dt_type):
+                return ts.date()
+            return ts.to_pydatetime()
+
+        filters: list[tuple[str, str, Any]] = []
+        if req_start is not None:
+            filters.append(("datetime", ">=", _bound(req_start)))
+        if req_end is not None:
+            filters.append(("datetime", "<=", _bound(req_end)))
+        return pd.read_parquet(path, columns=columns, filters=filters)
+    except Exception as exc:  # noqa: BLE001 — 下推失败回退普通读 + 下游内存裁剪
+        logger.debug("CNE panel parquet filters 下推失败，回退常规读取 %s: %s", path.name, exc)
+        return pd.read_parquet(path, columns=columns)
+
+
 def _cache_date_range(path: Path) -> tuple[pd.Timestamp, pd.Timestamp] | None:
-    """只读 datetime 列取缓存覆盖区间（不物化全列，成本几十 MB 量级）。"""
+    """取缓存覆盖区间：优先读 parquet row-group stats（~0.5ms / 0MB），缺统计则退回读 datetime 列。"""
+    try:
+        import pyarrow.parquet as pq
+
+        pf = pq.ParquetFile(path)
+        names = list(pf.schema_arrow.names)
+        if "datetime" in names and pf.num_row_groups > 0:
+            col_idx = names.index("datetime")
+            mins: list[pd.Timestamp] = []
+            maxs: list[pd.Timestamp] = []
+            complete = True
+            for rg_i in range(pf.num_row_groups):
+                stats = pf.metadata.row_group(rg_i).column(col_idx).statistics
+                if stats is None or not stats.has_min_max or stats.min is None or stats.max is None:
+                    complete = False
+                    break
+                mins.append(pd.Timestamp(stats.min))
+                maxs.append(pd.Timestamp(stats.max))
+            if complete and mins:
+                return min(mins), max(maxs)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         s = pd.read_parquet(path, columns=["datetime"])["datetime"]
     except Exception:  # noqa: BLE001
@@ -1389,14 +1470,34 @@ def load_panel_from_cne(
             "CNE adapter: 缓存未命中 → 全量构建（keep_columns 在重建路径不生效，"
             "构建完成后写全列缓存；如需控峰值内存请先确保缓存已存在）"
         )
-    panel = registry.build_panel(
-        start=start,
-        end=end,
-        universe_mask=universe_mask,
-        include_fundamentals=include_fundamentals,
-        asset_type=asset_type,
-        include_columns=wanted_aux,
-    )
+    if (
+        not universe_mask
+        and asset_type == "stock"
+        and callable(getattr(registry, "build_panel_polars", None))
+    ):
+        pl_panel, failed_aux = registry.build_panel_polars(
+            start=start,
+            end=end,
+            universe_mask=False,
+            include_fundamentals=include_fundamentals,
+            asset_type=asset_type,
+            include_columns=wanted_aux,
+        )
+        panel = pl_panel.to_pandas()
+        del pl_panel
+        if set(_CACHE_INDEX_COLS).issubset(panel.columns):
+            panel = panel.set_index(_CACHE_INDEX_COLS)
+        if failed_aux:
+            panel.attrs["failed_aux_plugins"] = failed_aux
+    else:
+        panel = registry.build_panel(
+            start=start,
+            end=end,
+            universe_mask=universe_mask,
+            include_fundamentals=include_fundamentals,
+            asset_type=asset_type,
+            include_columns=wanted_aux,
+        )
 
     # 补充 core 插件特有的衍生标记列（is_trade, not_st）
     _enrich_trade_flags(panel)
