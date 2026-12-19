@@ -924,23 +924,15 @@ def _find_extendable_cache(
         req_start = pd.Timestamp(start) if start else None
         req_end = pd.Timestamp(end) if end else None
         tol = pd.Timedelta(days=_CACHE_MAX_STALE_DAYS)
-        # 两轮匹配：先精确匹配 include_fundamentals；若请求 False 且盘上没有 false 版缓存，
-        # 允许复用 true 版超集缓存并剔除 funda_* 列（防止 session.py:132 B-01 降级后反过来
-        # 失配并触发 15GB+ 全量重建，2026-12-19 实测 PID 33288 复现 16,288 MiB）。
-        passes = (False,) if include_fundamentals else (False, True)
-        all_candidates = sorted(_CACHE_ROOT.glob(f"panel_v{_CACHE_SCHEMA_VERSION}_*.parquet"))
-        for allow_funda_superset in passes:
-          for path in all_candidates:
+        # 增量补尾/补头必须精确匹配 include_fundamentals，严禁拿 funda=False 片段去续写
+        # funda=True 缓存（超集复用仅限只读命中 _find_cached_panel）。
+        for path in sorted(_CACHE_ROOT.glob(f"panel_v{_CACHE_SCHEMA_VERSION}_*.parquet")):
             meta = _read_cache_meta(path)
             if meta is None:
                 continue
             if str(meta.get("signature") or "") != want_sig:
                 continue
-            meta_funda = bool(meta.get("include_fundamentals"))
-            if allow_funda_superset:
-                if not meta_funda:
-                    continue
-            elif meta_funda != bool(include_fundamentals):
+            if bool(meta.get("include_fundamentals")) != bool(include_fundamentals):
                 continue
             if str(meta.get("board_filter") or "") != _board_filter_flag():
                 continue

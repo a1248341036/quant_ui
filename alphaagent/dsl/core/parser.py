@@ -622,7 +622,7 @@ def parse_multi_line_expression(multi_line_expr, verbose=False):
     reserved_names.update(['RANK', 'CS_ZSCORE', 'CS_DEMEAN', 'CS_WINSORIZE', 'CS_BUCKET', 'CS_NEUTRALIZE',
                           'SLOPE', 'ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE', 
                           'AND', 'OR', 'MAX', 'MIN', 'MEAN', 'STD', 'ABS', 'SIGN', 'CAST',
-                          'DELTA', 'DELAY', 'EMA', 'SMA', 'TS_MAX', 'TS_MIN', 'TS_MEAN',
+                          'DELTA', 'TS_DELTA', 'DELAY', 'EMA', 'SMA', 'TS_MAX', 'TS_MIN', 'TS_MEAN',
                           'np', 'pd', 'df'])
     
     for var_name in intermediate_vars:

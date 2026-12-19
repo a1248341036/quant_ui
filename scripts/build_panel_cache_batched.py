@@ -117,6 +117,85 @@ def _enrich_trade_flags_polars(df: "Any") -> "Any":
     return df
 
 
+def _recompute_labels_global_polars(src_path: Path, dst_path: Path) -> None:
+    """合并后按全局有序 (datetime, instrument) 重算 ret 与全部前瞻 label_*。
+
+    背景（2026-12-19 P0 缺陷）：分批构建按 --batch-days 20 切分且无右端 buffer，
+    批内 shift(-k) 在每个分片右端被截断，导致生产 panel_v13_a01b92b4ca0d58f3_all
+    实测 label_20d 非空率 0.0%、label_10d 18.0%、label_5d 53.2%、label_1d 82.7%。
+    做法：仅读 4 列（datetime, instrument, adj_close, adj_open）全局重算 6 列（~300MB），
+    再逐 row-group 回写至 dst_path（峰值 < 1.5GB，零重跑插件）。
+    """
+    import polars as pl
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from alphaagent.data.panel import CLOSE_TO_CLOSE_LABEL_HOLD_DAYS, close_to_close_label_name
+
+    label_cols = [
+        "ret",
+        "label_1d_open_to_open",
+        *(close_to_close_label_name(d) for d in CLOSE_TO_CLOSE_LABEL_HOLD_DAYS),
+    ]
+    key_df = (
+        pl.read_parquet(str(src_path), columns=["datetime", "instrument", "adj_close", "adj_open"])
+        .sort(["datetime", "instrument"])
+    )
+
+    def _fwd(col: str, entry_shift: int, exit_shift: int, out_name: str) -> pl.Expr:
+        entry = pl.col(col).cast(pl.Float64).shift(-entry_shift).over("instrument")
+        exit_ = pl.col(col).cast(pl.Float64).shift(-exit_shift).over("instrument")
+        denom = pl.when(entry != 0.0).then(entry).otherwise(None)
+        return ((exit_ - entry) / denom).cast(pl.Float32).alias(out_name)
+
+    prev_c = pl.col("adj_close").cast(pl.Float64).shift(1).over("instrument")
+    ret_denom = pl.when(prev_c != 0.0).then(prev_c).otherwise(None)
+    recomp = key_df.select([
+        pl.col("datetime"),
+        pl.col("instrument"),
+        (((pl.col("adj_close").cast(pl.Float64) - prev_c) / ret_denom).cast(pl.Float32)).alias("ret"),
+        _fwd("adj_open", 1, 2, "label_1d_open_to_open"),
+        *[
+            _fwd("adj_close", 1, d + 1, close_to_close_label_name(d))
+            for d in CLOSE_TO_CLOSE_LABEL_HOLD_DAYS
+        ],
+    ])
+    del key_df
+
+    pf = pq.ParquetFile(str(src_path))
+    orig_names = list(pf.schema_arrow.names)
+    # 必须以整份 ParquetFile 的权威 schema 作为目标 schema（不能拿 rg_0 推断，
+    # 否则早期全空的 ind_*/ac_* 列会被推断为 Null 并在后续 row-group 被 cast 丢空）。
+    target_schema = pf.schema_arrow
+    for col_name in label_cols:
+        idx_f = target_schema.get_field_index(col_name)
+        if idx_f >= 0:
+            target_schema = target_schema.set(idx_f, pa.field(col_name, pa.float32()))
+        else:
+            target_schema = target_schema.append(pa.field(col_name, pa.float32()))
+    writer = pq.ParquetWriter(str(dst_path), target_schema, compression="snappy")
+    try:
+        for rg_i in range(pf.num_row_groups):
+            tbl = pf.read_row_group(rg_i)
+            pl_rg = pl.from_arrow(tbl)
+            del tbl
+            drop_cols = [c for c in label_cols if c in pl_rg.columns]
+            if drop_cols:
+                pl_rg = pl_rg.drop(drop_cols)
+            pl_rg = pl_rg.join(recomp, on=["datetime", "instrument"], how="left")
+            out_cols = list(target_schema.names)
+            out_tbl = pl_rg.select(out_cols).to_arrow()
+            del pl_rg
+            if out_tbl.schema != target_schema:
+                out_tbl = cne._align_table_to_schema(out_tbl, target_schema)
+            writer.write_table(out_tbl)
+            del out_tbl
+    finally:
+        writer.close()
+        del recomp
+        gc.collect()
+
+
 def _segments(start: pd.Timestamp, end: pd.Timestamp, days: int):
     cur = start
     while cur <= end:
@@ -449,6 +528,15 @@ def main() -> int:
         os.close(fd)
         lf = pl.concat([pl.scan_parquet(str(p)) for p in parts], how="diagonal_relaxed")
         lf.sink_parquet(tmp_final, compression="snappy")
+        # 全局重算 ret / 前瞻 label_*（根治分批右端截断导致 label_20d 全空）
+        fd2, tmp_relabelled = tempfile.mkstemp(dir=str(path.parent), prefix=".panel.", suffix=".relabel.tmp")
+        os.close(fd2)
+        try:
+            _recompute_labels_global_polars(Path(tmp_final), Path(tmp_relabelled))
+            os.replace(tmp_relabelled, tmp_final)
+        except Exception:
+            Path(tmp_relabelled).unlink(missing_ok=True)
+            raise
         rows = int(pl.scan_parquet(tmp_final).select(pl.len()).collect().item())
         columns = list(pl.scan_parquet(tmp_final).collect_schema().names())
         # 顺序很重要：先删旧 meta（缺失 ⇒ loader 视为未命中，安全侧），再原子替换

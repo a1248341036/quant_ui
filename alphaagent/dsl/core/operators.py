@@ -227,6 +227,10 @@ def DELTA(df: pd.DataFrame, p: int = 1) -> pd.DataFrame:
     return _gb_instrument(df).transform(lambda x: _delta_accelerated(_series_from_group(x)))
 
 
+# 兼容 ast.py / docstring 常用别名（2026-12-19：避免 -TS_DELTA(...) 静默返回 ic=None）
+TS_DELTA = DELTA
+
+
 def DELAY(df: pd.DataFrame, p: Window) -> pd.DataFrame:
     """滞后 shift；p 为 int 根数或非负，或为与 df 对齐的单列 DataFrame 表示逐行动态滞后。"""
     if _is_dynamic_window(p):
