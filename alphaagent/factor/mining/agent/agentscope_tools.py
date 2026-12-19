@@ -349,6 +349,17 @@ def _ortho_policy(tools: Any = None) -> dict[str, Any]:
     }
 
 
+def _is_inactive_candidate(entry: Any) -> bool:
+    """判定候选 registry 条目是否已失活（不参与 active_only 正交参照集）。"""
+    if not isinstance(entry, dict):
+        return False
+    return (
+        bool(entry.get("dropped_from_ml")) is True
+        or str(entry.get("review_status") or "").lower() in {"revise", "rejected"}
+        or bool(entry.get("replaced_by"))
+    )
+
+
 def _ortho_entry_metrics(entry: Any) -> dict[str, Any]:
     """从候选 registry 条目提取旧因子指标（兼容顶层 / metrics / *_metrics 嵌套）。"""
     out: dict[str, Any] = {
@@ -504,6 +515,7 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
             raise TypeError(f"factor_output_must_be_series:{type(raw)!r}")
         # align_series_to_panel 返回 ndarray（panel index 序），须包成 Series 才能 reindex
         compared: set[str] = set()
+        skipped_inactive: set[str] = set()
         corr_pairs: list[tuple[str, float]] = []
         sampled_keys = sampled_panel.index
         # align_series_to_panel 返回 ndarray（panel index 序），包成 Series 对齐抽样键
@@ -524,7 +536,12 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
             row_ids = subset["row_id"].to_numpy(dtype=np.int64)
 
             for factor_id in zoo.catalog.list_factor_ids()[:20]:
-                if factor_id in compared:
+                if factor_id in compared or factor_id in skipped_inactive:
+                    continue
+                entry_old = registry.get(factor_id) if isinstance(registry.get(factor_id), dict) else {}
+                if scope == "active_only" and zoo_source == "candidate_registry" and _is_inactive_candidate(entry_old):
+                    skipped_inactive.add(factor_id)
+                    result["skipped_inactive_factors"] += 1
                     continue
                 compared.add(factor_id)
                 try:
@@ -547,24 +564,18 @@ def _orthogonality_check(tools: FactorEvalTools, multi_line_expr: str) -> dict[s
                     continue
                 corr = abs(float(spearman_ic(old_values[valid], new_values[valid], min_pairs=30)))
                 if np.isfinite(corr):
-                    entry_old = registry.get(factor_id) if isinstance(registry.get(factor_id), dict) else {}
                     corr_pairs.append((factor_id, corr, zoo_source, _ortho_entry_metrics(entry_old)))
 
         # Registry-only candidates have no dense values, so compare their DSL on
         # the same sampled panel.
         if scope != "production_only":
             for factor_id, entry in sorted(registry.items()):
-                if factor_id in compared or not isinstance(entry, dict):
+                if factor_id in compared or factor_id in skipped_inactive or not isinstance(entry, dict):
                     continue
-                if scope == "active_only":
-                    inactive = (
-                        bool(entry.get("dropped_from_ml")) is True
-                        or str(entry.get("review_status") or "").lower() in {"revise", "rejected"}
-                        or bool(entry.get("replaced_by"))
-                    )
-                    if inactive:
-                        result["skipped_inactive_factors"] += 1
-                        continue
+                if scope == "active_only" and _is_inactive_candidate(entry):
+                    skipped_inactive.add(factor_id)
+                    result["skipped_inactive_factors"] += 1
+                    continue
                 expr = str(entry.get("expr") or "").strip()
                 if not expr:
                     continue

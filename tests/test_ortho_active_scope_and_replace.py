@@ -266,3 +266,189 @@ def test_corr_band_only_when_sole_reason_and_value_in_half_open_interval(tmp_pat
     assert saved["promotion_status"] == "candidate_only_corr_band"
     assert saved["ml_eligible"] is True
     assert saved["promotion_fail_reasons"] == ["max_cs_corr"]
+
+
+@pytest.mark.parametrize("inactive_patch", [
+    {"dropped_from_ml": True, "review_status": "approve"},
+    {"replaced_by": "newer_factor", "review_status": "approve"},
+    {"review_status": "revise"},
+])
+def test_active_only_skips_inactive_factor_in_candidate_disk_zoo(tmp_path, monkeypatch, inactive_patch):
+    panel = _make_panel()
+    cand = tmp_path / "cand_zoo"
+    reg = tmp_path / "candidate.json"
+    close_rank = panel["close"].groupby(level="datetime").rank(pct=True).to_numpy(dtype=np.float64)
+    _zoo_with_factor(cand, panel, "cand_disk_old", close_rank)
+    _write_registry(reg, {
+        "cand_disk_old": {
+            "expr": "RANK($close)",
+            "metrics": {"train_ic": 0.021, "val_ic": 0.016},
+            **inactive_patch,
+        },
+    })
+    _patch_factor_dirs(monkeypatch, tmp_path, cand, reg)
+
+    tools_active = _make_tools(panel, {"orthogonality_max_corr": 0.5, "orthogonality_scope": "active_only"})
+    res = _orthogonality_check(tools_active, "RANK($close)")
+    assert res["passed"] is True
+    assert res["skipped_inactive_factors"] == 1
+    assert res["compared_factors"] == 0
+    assert res["blocked_factor_id"] is None
+
+    # 对照：all_registry 不跳过磁盘 zoo 里的失活候选
+    tools_all = _make_tools(panel, {"orthogonality_max_corr": 0.5, "orthogonality_scope": "all_registry"})
+    res_all = _orthogonality_check(tools_all, "RANK($close)")
+    assert res_all["passed"] is False
+    assert res_all["blocked_factor_id"] == "cand_disk_old"
+    assert res_all["blocked_source"] == "candidate_registry"
+    assert res_all["skipped_inactive_factors"] == 0
+    assert res_all["compared_factors"] == 1
+
+
+@pytest.mark.parametrize("review_verdict", ["reject", "approve"])
+def test_submit_defers_replacement_commit_until_after_review_and_store(tmp_path, monkeypatch, review_verdict):
+    from alphaagent.factor.mining.delivery import submit as submit_module
+    import core.factor_categories as fc
+
+    reg = tmp_path / "candidate_registry.json"
+    _write_registry(reg, {"old_factor": _old_entry()})
+    monkeypatch.setattr(fc, "candidate_registry_path", lambda mode: reg, raising=False)
+
+    idx = pd.MultiIndex.from_product(
+        [pd.bdate_range("2024-01-01", periods=4), ["A"]],
+        names=["datetime", "instrument"],
+    )
+    panel = pd.DataFrame(
+        {
+            "close": [1.0, 2.0, 3.0, 4.0],
+            "label_5d_close_to_close": [0.01, 0.02, -0.01, 0.03],
+            "open": [1.0, 2.0, 3.0, 4.0],
+            "high": [1.1, 2.1, 3.1, 4.1],
+            "low": [0.9, 1.9, 2.9, 3.9],
+            "amount": [1e7, 1e7, 1e7, 1e7],
+            "turnover_rate": [1.0, 1.0, 1.0, 1.0],
+            "volume": [1e5, 1e5, 1e5, 1e5],
+        },
+        index=idx,
+    )
+
+    class FakeZoo:
+        manifest = SimpleNamespace(n_rows=4, index_hash="hash", max_factors=2048)
+        n_factors = 1
+        index = SimpleNamespace(rows=pd.DataFrame(index=idx[:1]), sample_row_ids=np.array([0]))
+        paths = []
+        catalog = {}
+
+    fake_service = SimpleNamespace(
+        sessions=SimpleNamespace(get=lambda sid: SimpleNamespace(
+            ctx=SimpleNamespace(
+                train_start="2020-01-01", train_end="2022-12-31",
+                val_start="2023-01-01", val_end="2024-12-31",
+                test_start="2025-01-01", test_end="2026-08-28",
+                resolved_test_end=lambda: "2026-08-28",
+                panel_path="cne://", label_col="label_5d_close_to_close",
+            ),
+            panel=panel,
+        ))
+    )
+
+    train_m = {
+        "ic": 0.045, "icir": 0.65, "rank_ic": 0.050, "rank_icir": 0.70,
+        "coverage": 0.99, "cs_pearson_autocorr": 0.6, "winsorized_abs_ic_decay": 0.01,
+    }
+    val_m = {"ic": 0.032, "icir": 0.55, "rank_ic": 0.035, "rank_icir": 0.60, "coverage": 0.99, "n_days": 10}
+    test_m = {"ic": 0.030, "icir": 0.50, "rank_ic": 0.033, "coverage": 0.99, "n_days": 10}
+
+    def _fake_metrics(_vals, _pnl, policy=None, **_kw):
+        start = str(getattr(policy, "ingest_start", "") or getattr(policy, "train_start", "") or "")
+        if start.startswith("2023"):
+            return dict(val_m)
+        if start.startswith("2025"):
+            return dict(test_m)
+        return dict(train_m)
+
+    monkeypatch.setattr(submit_module, "FactorZoo", SimpleNamespace(
+        open=lambda root: FakeZoo(), open_cached=lambda root, **kw: FakeZoo()))
+    monkeypatch.setattr(submit_module, "SimilarityMatrix", lambda *a, **k: SimpleNamespace(
+        cross_sectional_neighbor_report=lambda *aa, **kk: None))
+    monkeypatch.setattr(
+        submit_module, "materialize_factor",
+        lambda expr, pnl, cache=None: SimpleNamespace(values=np.linspace(0.0, 1.0, len(pnl))),
+    )
+    monkeypatch.setattr(submit_module, "compute_ingest_metrics", _fake_metrics)
+    monkeypatch.setattr(submit_module, "_candidate_registry_similarity", lambda *a, **k: None)
+    monkeypatch.setattr(submit_module, "annualized_long_group_excess_return", lambda *a, **k: 0.05)
+    monkeypatch.setattr(
+        "alphaagent.factor.metrics.quantile_portfolio_metrics",
+        lambda *a, **k: {"long_annual": 0.05, "group_means": []},
+    )
+    events: list[str] = []
+
+    def _write_cand(*_a, **kw):
+        events.append("write_candidate")
+        # 断言写入新候选前，旧候选尚未被标记替换
+        before = json.loads(reg.read_text(encoding="utf-8"))["old_factor"]
+        assert "dropped_from_ml" not in before and "replaced_by" not in before
+        return (str(reg), str(tmp_path / "new.dsl"))
+
+    monkeypatch.setattr(submit_module, "write_candidate_registry", _write_cand)
+    monkeypatch.setattr(submit_module, "set_candidate_review", lambda *a, **k: None)
+    monkeypatch.setattr(submit_module, "set_candidate_promotion", lambda *a, **k: None)
+    monkeypatch.setattr(submit_module, "align_values_to_rows", lambda *a, **k: np.ones(4))
+
+    svc = FactorSubmitService(
+        service=fake_service,
+        repo_root=tmp_path,
+        research_mode="technical",
+        delivery_policy={
+            "candidate": {"ic_metric": "pearson"},
+            "production": {"engine_gate": {"enabled": False, "allowed_freqs": ["daily"], "freq": "daily"}},
+            "blind_test": {"enabled": True, "min_ic_retention": 0.5, "min_test_abs_ic": 0.01, "require_sign_consistency": True},
+        },
+        evaluation_policy={
+            "allow_ortho_replacement": True,
+            "ortho_replacement_min_val_ratio": 1.15,
+            "orthogonality_scope": "active_only",
+        },
+    )
+
+    def _review_hook(_info):
+        events.append("review")
+        # review 执行时，旧候选仍必须完好无损
+        mid = json.loads(reg.read_text(encoding="utf-8"))["old_factor"]
+        assert "dropped_from_ml" not in mid and "replaced_by" not in mid
+        return {"verdict": review_verdict, "source": "unit_test"}
+
+    # 避免 stage_two 之后走进真实 ingest
+    monkeypatch.setattr(
+        submit_module, "ingest_factor",
+        lambda *a, **k: SimpleNamespace(stored=False, skipped_reason="unit_stop", metrics=train_m, similarity={"max_abs_corr": 0.1}),
+    )
+
+    payload = svc.submit(
+        "s1",
+        multi_line_expr="RANK($close)",
+        factor_name="new_factor",
+        comment="unit test replacement atomicity",
+        orthogonality_hook=lambda: _blocked(),
+        review_hook=_review_hook,
+    )
+    saved_old = json.loads(reg.read_text(encoding="utf-8"))["old_factor"]
+    if review_verdict == "reject":
+        assert payload["promotion_status"] == "review_rejected"
+        assert events == ["review"]
+        assert payload["offline_orthogonality"]["passed"] is False
+        assert payload["offline_orthogonality"]["replacement_pending"] is False
+        assert payload["offline_orthogonality"]["replacement_executed"] is None
+        assert payload["offline_orthogonality"]["replacement_aborted_reason"] == "review_rejected"
+        assert "dropped_from_ml" not in saved_old
+        assert "replaced_by" not in saved_old
+        assert "replaced_at" not in saved_old
+    else:
+        assert events == ["review", "write_candidate"]
+        assert payload["candidate_stored"] is True
+        assert payload["offline_orthogonality"]["replacement_pending"] is False
+        assert payload["offline_orthogonality"]["replacement_executed"]["executed"] is True
+        assert saved_old["dropped_from_ml"] is True
+        assert saved_old["replaced_by"] == "new_factor"
+        datetime.fromisoformat(saved_old["replaced_at"])

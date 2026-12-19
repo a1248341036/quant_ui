@@ -735,6 +735,20 @@ class FactorSubmitService:
         high = float(self.criteria.candidate.max_abs_corr)
         return low <= float(ro["value"]) < high
 
+    def _commit_candidate_replacement(self, plan: dict[str, Any]) -> dict[str, Any]:
+        """落盘提交候选池优胜替换计划（仅在新候选已写入候选池后调用）。"""
+        replaced_at = datetime.now(timezone.utc).isoformat()
+        patch_candidate_entry(
+            self.candidate_registry_path,
+            factor_id=str(plan["replaced_factor_id"]),
+            fields={
+                "dropped_from_ml": True,
+                "replaced_by": str(plan["replaced_by"]),
+                "replaced_at": replaced_at,
+            },
+        )
+        return {**plan, "executed": True, "replaced_at": replaced_at}
+
     def _try_candidate_replacement(
         self,
         orthogonality: dict[str, Any],
@@ -746,12 +760,14 @@ class FactorSubmitService:
         label_col: str,
         blind_passed: bool,
         blind_sign_consistent: bool,
+        commit: bool = True,
     ) -> dict[str, Any] | None:
         """正交自锁墙的优胜替换（2026-12-18）：只在候选池层、同口径、严格更强时执行。
 
         保护正式库：blocked_source != candidate_registry 一律不替换；promoted 条目、
         跨 label 频段、盲测未过/方向不一致、指标缺失或任一门槛不满足均返回 None。
-        命中时给旧候选打 dropped_from_ml/replaced_by/replaced_at 并返回前后对比记录。
+        ``commit=False`` 时只做纯判定并返回待提交计划（不写盘）；``commit=True``
+        （直接调用兼容默认）同时落盘给旧候选打 dropped_from_ml/replaced_by/replaced_at。
         """
         allow, ratio = self._ortho_replacement_settings()
         if not allow or bool(orthogonality.get("passed")):
@@ -822,22 +838,11 @@ class FactorSubmitService:
             return None
         if new_train_abs < old_train_abs * 1.0:
             return None
-        replaced_at = datetime.now(timezone.utc).isoformat()
-        patch_candidate_entry(
-            self.candidate_registry_path,
-            factor_id=old_id,
-            fields={
-                "dropped_from_ml": True,
-                "replaced_by": factor_id,
-                "replaced_at": replaced_at,
-            },
-        )
-        return {
-            "executed": True,
+        plan = {
+            "executed": False,
             "replaced_factor_id": old_id,
             "replaced_by": factor_id,
             "replacing_factor_name": factor_name,
-            "replaced_at": replaced_at,
             "ic_metric": ic_metric,
             "label_col": str(label_col),
             "old_promotion_status": old_status or None,
@@ -859,6 +864,9 @@ class FactorSubmitService:
                 "val_rank_ic": _safe_float(val_metrics.get("rank_ic")),
             },
         }
+        if commit:
+            return self._commit_candidate_replacement(plan)
+        return plan
 
     def submit(
         self,
@@ -1577,8 +1585,9 @@ class FactorSubmitService:
                 ms=_stage_ms(),
             )
         payload["offline_orthogonality"] = orthogonality
+        _replacement_plan: dict[str, Any] | None = None
         if not bool(orthogonality.get("passed")):
-            _replacement_record = self._try_candidate_replacement(
+            _replacement_plan = self._try_candidate_replacement(
                 orthogonality,
                 metrics_train=metrics_train,
                 val_metrics=val_metrics,
@@ -1587,24 +1596,15 @@ class FactorSubmitService:
                 label_col=str(getattr(ctx, "label_col", "") or ""),
                 blind_passed=bool(blind_result.passed),
                 blind_sign_consistent=test_report.get("sign_consistent") is not False,
+                # 两阶段提交：此处只做纯判定生成计划，不提前改写旧候选；
+                # 待 review 未拒绝且新候选真正落盘后再 commit。
+                commit=False,
             )
-            if _replacement_record is not None:
+            if _replacement_plan is not None:
                 orthogonality["original_passed"] = False
-                orthogonality["replacement_executed"] = _replacement_record
+                orthogonality["replacement_pending"] = True
                 orthogonality["passed"] = True
                 payload["offline_orthogonality"] = orthogonality
-                log_step(
-                    "submit.ortho_replacement",
-                    name,
-                    replaced_factor_id=_replacement_record["replaced_factor_id"],
-                    ic_metric=_replacement_record["ic_metric"],
-                    old_val_abs=_replacement_record["before"]["val_abs"],
-                    new_val_abs=_replacement_record["after"]["val_abs"],
-                    old_train_abs=_replacement_record["before"]["train_abs"],
-                    new_train_abs=_replacement_record["after"]["train_abs"],
-                    replaced_at=_replacement_record["replaced_at"],
-                    ms=_stage_ms(),
-                )
         if not bool(orthogonality.get("passed")):
             reason = str(orthogonality.get("error") or orthogonality.get("skipped_reason") or "correlation_threshold")
             payload["promotion_status"] = "offline_orthogonality_blocked"
@@ -1660,6 +1660,12 @@ class FactorSubmitService:
         if review_verdict == "reject":
             # 仅 reject 硬拦（抄袭/经典变换等垃圾候选不进任何库）；
             # revise 只是"暂缓转正式"，候选池仍按统计门槛照常收纳。
+            if _replacement_plan is not None:
+                orthogonality["replacement_pending"] = False
+                orthogonality["replacement_executed"] = None
+                orthogonality["replacement_aborted_reason"] = "review_rejected"
+                orthogonality["passed"] = False
+                payload["offline_orthogonality"] = orthogonality
             payload["delivery_check"]["stage_two"] = {
                 "passed": False,
                 "fail_reasons": ["factor_review"],
@@ -1815,6 +1821,23 @@ class FactorSubmitService:
             candidate_dsl_path=candidate_dsl,
         )
         log_step("submit.candidate_stored", name, path=str(candidate_reg), ms=_stage_ms())
+        if _replacement_plan is not None:
+            _replacement_record = self._commit_candidate_replacement(_replacement_plan)
+            orthogonality["replacement_pending"] = False
+            orthogonality["replacement_executed"] = _replacement_record
+            payload["offline_orthogonality"] = orthogonality
+            log_step(
+                "submit.ortho_replacement",
+                name,
+                replaced_factor_id=_replacement_record["replaced_factor_id"],
+                ic_metric=_replacement_record["ic_metric"],
+                old_val_abs=_replacement_record["before"]["val_abs"],
+                new_val_abs=_replacement_record["after"]["val_abs"],
+                old_train_abs=_replacement_record["before"]["train_abs"],
+                new_train_abs=_replacement_record["after"]["train_abs"],
+                replaced_at=_replacement_record["replaced_at"],
+                ms=_stage_ms(),
+            )
         # 缺陷 LZ（§70.211）：回执里的终局状态必须与 registry 同字面量。
         # 修前这里什么都不写，`payload["promotion_status"]` 只在正交性拦截那一条出口上有值
         # ⇒ 实测 602 条回执里 50 条有值、而 50 条**全是没入库的**，真正写了 registry 状态的
