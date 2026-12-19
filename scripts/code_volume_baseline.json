@@ -1,19 +1,19 @@
 {
  "tiers": {
   "archaeology": {
-   "files": 268,
-   "raw": 57813,
-   "sloc": 44270
+   "files": 261,
+   "raw": 56548,
+   "sloc": 43286
   },
   "product": {
-   "files": 465,
-   "raw": 137191,
-   "sloc": 99854
+   "files": 467,
+   "raw": 138526,
+   "sloc": 100961
   },
   "tests": {
-   "files": 501,
-   "raw": 91385,
-   "sloc": 61084
+   "files": 506,
+   "raw": 92719,
+   "sloc": 62165
   },
   "vendored": {
    "files": 427,
@@ -22,18 +22,18 @@
   }
  },
  "product_subsystems": {
-  "alphaagent/factor": 39988,
+  "alphaagent/factor": 40817,
   "static/src": 13217,
   "alphaagent/dsl": 9941,
-  "core": 7070,
-  "alphaagent/data": 6612,
+  "core": 7078,
+  "alphaagent/data": 6879,
   "backend": 5494,
   "backend/routers": 4648,
   "core/event_engine": 3426,
-  "core/engine": 2326,
+  "core/engine": 2328,
   "core/paper": 1641,
   "core/data": 989,
-  "alphaagent/mcp_server": 934,
+  "alphaagent/mcp_server": 935,
   "alphaagent/core": 801,
   "backend/services": 796,
   "core/fetcher": 673,
@@ -49,8 +49,8 @@
  },
  "totals": {
   "files": 1661,
-  "raw": 390856,
-  "sloc": 283536
+  "raw": 392260,
+  "sloc": 284740
  },
- "product_sloc": 99854
+ "product_sloc": 100961
 }
