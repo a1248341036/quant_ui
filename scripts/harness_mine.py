@@ -293,6 +293,42 @@ def _attach_increment(rows: list[dict], factors: list[dict], args) -> None:
         print("[mine] 增量轨：本批没有满足 raw 门或增量门的因子", flush=True)
 
 
+def _report_registry_skeleton_overlap(factors: list[dict], registry_path: Path) -> None:
+    """开跑前报告「与候选池同骨架」的因子 —— 只提示，不拦（信息性）。
+
+    2026-12-20 加：昨晚 304 个因子里同一个骨架跨 8 批共 41 个变体，而
+    ``harness_precheck_family.py`` 早就能报这个、只是 harness_mine 从没调它。
+    这里只做「候选池里有没有人已经占了这个骨架」的计数——真正拦人的是
+    ``--max-per-skeleton`` 配额与 ``ortho`` 门；多一个数字是为了让「又在老族里转」
+    在开跑前就看得见。
+    """
+    try:
+        from alphaagent.factor.mining.memory.expressions import expression_features
+        raw = json.loads(registry_path.read_text(encoding="utf-8"))
+        entries = raw if isinstance(raw, dict) else {}
+        reg_fps: dict[str, str] = {}
+        for fname, entry in entries.items():
+            eexpr = (entry or {}).get("expr") or (entry or {}).get("expression") or ""
+            if not eexpr:
+                continue
+            fp = str((expression_features(eexpr) or {}).get("fingerprint") or "")
+            if fp:
+                reg_fps.setdefault(fp, str(fname))
+        hits: list[tuple[str, str]] = []
+        for f in factors:
+            fp = _skeleton_fingerprint(str(f.get("expr") or ""))
+            if fp and fp in reg_fps:
+                hits.append((str(f.get("name") or ""), reg_fps[fp]))
+        print(f"[mine] 候选池骨架重合: {len(hits)}/{len(factors)} 个因子与候选池"
+              f"（{len(entries)} 条）同骨架（信息性，不拦）", flush=True)
+        for nm, owner in hits[:10]:
+            print(f"    ~ {nm:34s} 同骨架已存在: {owner}", flush=True)
+        if len(hits) > 10:
+            print(f"    … 另有 {len(hits) - 10} 个", flush=True)
+    except Exception as exc:  # noqa: BLE001 — 信息性报告，失败不阻断
+        print(f"[mine] ⚠ 候选池骨架重合检查失败（不影响评估）：{exc}", flush=True)
+
+
 def _eval_error(res: Any) -> str | None:
     """从 eval_train/eval_val 返回 dict 中提取被 response.py 吞掉的错误文本。"""
     if not isinstance(res, dict):
@@ -301,6 +337,34 @@ def _eval_error(res: Any) -> str | None:
         msg = str(res.get("error") or "eval_failed").replace("\n", " ").strip()
         return msg[:300]
     return None
+
+
+def _null_ic_reason(row: dict) -> str | None:
+    """``ic is None`` 的成因分类 —— 让「哑 None」变成可读的一行字。
+
+    2026-12-20 修（实测 304 个因子的语料）：`ic is None` 共 25 个，
+    **全部** ``n_days in (0, None)``，而这 25 个覆盖了那几个批次的全部空值；
+    反过来「``n_days`` 为空但 ``ic`` 有值」的因子**一个都没有**（0 个反例）。
+    原先只查 ``coverage``，于是 ``pb_a_ds_delay_days``（cov 0.9137）与
+    ``pb_a_idx_in_index``（cov 0.0395）这类「值算得出来、但没有可用评估日」的
+    因子会带着 ``ic=None`` 静默落进 ``ic<门槛``，读者分不清是「弱」还是「没算」。
+
+    分类顺序：先排除「有值但没日子」，再按覆盖率说清是常数还是全空。
+    """
+    if row.get("ic") is not None:
+        return None
+    nd = row.get("n_days")
+    cov = row.get("coverage")
+    if nd in (None, 0):
+        # 覆盖率正常却没日子 = 值存在但评估窗内无可配对样本（探针类因子高发）
+        if isinstance(cov, (int, float)) and not isinstance(cov, bool) and cov > 0.0:
+            return "no_eval_days_with_value"
+        return "no_eval_days"
+    if cov in (None, 0.0):
+        return "zero_coverage_or_constant"
+    if nd == 1:
+        return "single_eval_day"   # 1 天算不出 ICIR / autocorr，必然 None
+    return "null_ic_unknown"
 
 
 def _normalize_expr_text(expr: str) -> str:
@@ -323,14 +387,25 @@ def _filter_factors_for_diversity(
     *,
     dedup_exact: bool = True,
     max_per_skeleton: int = 2,
+    seen_skeletons: dict[str, list[str]] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """批内去重 + 同骨架窗长配额（防纯滑动窗口变体刷屏）。
 
     返回 ``(kept_factors, skipped_rows)``；每个 kept_factor 附带 ``_skeleton_fp``。
     解析不出指纹的表达式一律放行到评估阶段，保证语法错误原样暴露。
+
+    ``seen_skeletons``（2026-12-20 修）：**跨批累计**的骨架台账
+    ``{fp: [已评过的因子名, ...]}``。传同一个 dict 给连续几批，配额就是
+    整夜全局的；不传则退化为批内配额（旧行为）。
+
+    为什么必须跨批：实测 2026-12-20 整夜 304 个因子只用了 170 个骨架，
+    **同一个骨架在一批里 41 个变体、跨 8 批**（``dd77b61502f7ba`` = prem×il 窗长网格）。
+    批内配额每批从 0 开始，于是「批内 2 个合规」× 8 批 = 16 个同骨架变体全放行。
+    按跨批限 2 个算，那一夜可评 208 个（砍 32%）。
     """
     seen_expr: dict[str, str] = {}
     skel_counts: dict[str, int] = {}
+    ledger = seen_skeletons if seen_skeletons is not None else {}
     kept: list[dict] = []
     skipped: list[dict] = []
     for f in factors:
@@ -348,21 +423,32 @@ def _filter_factors_for_diversity(
             continue
         fp = _skeleton_fingerprint(expr)
         if max_per_skeleton > 0 and fp:
-            cnt = skel_counts.get(fp, 0)
+            # 跨批台账里的历史计数 + 本批已放行的计数 = 该骨架的全局用量
+            prior = list(ledger.get(fp) or [])
+            cnt = len(prior) + skel_counts.get(fp, 0)
             if cnt >= max_per_skeleton:
+                via = f",跨批已评{','.join(prior[:2])}" if prior else ""
                 skipped.append({
                     "name": name,
                     "why": f.get("why", ""),
                     "expr": expr,
                     "skeleton_fp": fp,
-                    "skipped_reason": f"skeleton_budget_exceeded(fp={fp[:12]},limit={max_per_skeleton})",
+                    "skipped_reason": (
+                        f"skeleton_budget_exceeded(fp={fp[:12]},limit={max_per_skeleton}"
+                        f",global={cnt}{via})"
+                    ),
                 })
                 continue
-            skel_counts[fp] = cnt + 1
+            skel_counts[fp] = skel_counts.get(fp, 0) + 1
         seen_expr[norm] = name
         item = dict(f)
         item["_skeleton_fp"] = fp
         kept.append(item)
+    # 只把**真正要评的**记进台账（被跳过的没评过，不该占配额）
+    for f in kept:
+        fp = f.get("_skeleton_fp")
+        if fp:
+            ledger.setdefault(fp, []).append(str(f.get("name") or ""))
     return kept, skipped
 
 
@@ -661,8 +747,15 @@ def main() -> int:
     ap.add_argument("--no-dedup-exact", dest="dedup_exact", action="store_false",
                     help="关闭批内完全相同表达式自动去重")
     ap.add_argument("--max-per-skeleton", type=int, default=2,
-                    help="同一 AST 骨架（窗长归一化）在单批内最多评估变体数，防滑动窗口刷屏；"
+                    help="同一 AST 骨架（窗长归一化）最多评估变体数，防滑动窗口刷屏；"
                          "0=不限（默认 2）")
+    ap.add_argument("--skeleton-ledger", default="",
+                    help="跨批骨架台账 JSON 路径：传了就按「整夜全局」计配额，"
+                         "不再是每批从 0 开始。同一晚的多批请传同一个路径。"
+                         "空=批内配额（旧行为）")
+    ap.add_argument("--precheck-registry", default="",
+                    help="候选注册表路径：开跑前报告「与候选池同骨架」的因子数（信息性，"
+                         "不拦）。空=跳过")
     args = ap.parse_args()
 
     label = MODE_LABEL[args.mode]
@@ -672,11 +765,42 @@ def main() -> int:
     if args.limit:
         factors = factors[: args.limit]
     total_input_factors = len(factors)
+
+    # 跨批骨架台账（2026-12-20）：整夜共用一份，配额才是全局的。
+    ledger_fps: dict[str, list[str]] = {}
+    ledger_path = Path(args.skeleton_ledger) if args.skeleton_ledger else None
+    if ledger_path is not None:
+        if ledger_path.is_file():
+            try:
+                raw_ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+                ledger_fps = {str(k): list(v) for k, v in (raw_ledger or {}).items()}
+            except Exception as exc:  # noqa: BLE001 — 坏台账不该毁掉整批
+                print(f"[mine] ⚠ 骨架台账读取失败，本批按空台账计：{exc}", flush=True)
+        _prior_n = sum(len(v) for v in ledger_fps.values())
+        print(f"[mine] 跨批骨架台账: {ledger_path}（已有 {len(ledger_fps)} 个骨架 / "
+              f"{_prior_n} 个因子）", flush=True)
+
+    if args.precheck_registry:
+        _report_registry_skeleton_overlap(factors, Path(args.precheck_registry))
+
     factors, skipped_factors = _filter_factors_for_diversity(
         factors,
         dedup_exact=args.dedup_exact,
         max_per_skeleton=max(0, int(args.max_per_skeleton)),
+        seen_skeletons=ledger_fps,
     )
+    if ledger_path is not None:
+        # 追加写回：只合并本批「真正要评」的（_filter 已在台账里记账）
+        try:
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            ledger_path.write_text(
+                json.dumps(ledger_fps, ensure_ascii=False, indent=1, sort_keys=True),
+                encoding="utf-8",
+            )
+            print(f"[mine] 骨架台账已更新 → {ledger_path}（{len(ledger_fps)} 个骨架）",
+                  flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[mine] ⚠ 骨架台账写回失败（不影响本批评估）：{exc}", flush=True)
     uniq_fps = {f.get("_skeleton_fp") for f in factors if f.get("_skeleton_fp")}
     if skipped_factors or uniq_fps:
         n_dup = sum(1 for s in skipped_factors if s["skipped_reason"].startswith("duplicate_expr"))
@@ -684,7 +808,8 @@ def main() -> int:
         print(
             f"[mine] 骨架多样性: unique_skeletons={len(uniq_fps)} / kept={len(factors)} "
             f"(输入={total_input_factors}, 重复跳过={n_dup}, 超窗长配额跳过={n_skel}, "
-            f"max_per_skeleton={args.max_per_skeleton})",
+            f"max_per_skeleton={args.max_per_skeleton}, "
+            f"口径={'跨批全局' if ledger_path else '批内'})",
             flush=True,
         )
         for s in skipped_factors:
@@ -829,8 +954,9 @@ def main() -> int:
                 fails = ["eval_error"]
             else:
                 fails = _flags(args.mode, got)
-                if got.get("ic") is None and got.get("coverage") in (None, 0.0):
-                    fails.append("zero_coverage_or_constant")
+                _nr = _null_ic_reason(got)
+                if _nr:
+                    fails.append(_nr)
             # pass_stage_one_pre = 统计预筛结果（不含正交门，与 mcp eval_batch 同名字段契约一致）
             pass_stage_one_pre = not fails
             ortho: dict[str, Any] | None = None
