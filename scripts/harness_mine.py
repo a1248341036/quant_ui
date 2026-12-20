@@ -293,6 +293,79 @@ def _attach_increment(rows: list[dict], factors: list[dict], args) -> None:
         print("[mine] 增量轨：本批没有满足 raw 门或增量门的因子", flush=True)
 
 
+def _eval_error(res: Any) -> str | None:
+    """从 eval_train/eval_val 返回 dict 中提取被 response.py 吞掉的错误文本。"""
+    if not isinstance(res, dict):
+        return None
+    if res.get("ok") is False or res.get("error"):
+        msg = str(res.get("error") or "eval_failed").replace("\n", " ").strip()
+        return msg[:300]
+    return None
+
+
+def _normalize_expr_text(expr: str) -> str:
+    return "\n".join(ln.strip() for ln in str(expr or "").splitlines() if ln.strip())
+
+
+def _skeleton_fingerprint(expr: str) -> str:
+    """复用 memory/expressions.py 的 AST 拓扑指纹（变量/窗长数字归一化）。"""
+    try:
+        from alphaagent.factor.mining.memory.expressions import expression_features
+
+        fp = str((expression_features(expr or "") or {}).get("fingerprint") or "")
+        return fp
+    except Exception:  # noqa: BLE001 — 解析失败的表达式留待评估阶段暴露真实报错
+        return ""
+
+
+def _filter_factors_for_diversity(
+    factors: list[dict],
+    *,
+    dedup_exact: bool = True,
+    max_per_skeleton: int = 2,
+) -> tuple[list[dict], list[dict]]:
+    """批内去重 + 同骨架窗长配额（防纯滑动窗口变体刷屏）。
+
+    返回 ``(kept_factors, skipped_rows)``；每个 kept_factor 附带 ``_skeleton_fp``。
+    解析不出指纹的表达式一律放行到评估阶段，保证语法错误原样暴露。
+    """
+    seen_expr: dict[str, str] = {}
+    skel_counts: dict[str, int] = {}
+    kept: list[dict] = []
+    skipped: list[dict] = []
+    for f in factors:
+        name = str(f.get("name") or "")
+        expr = str(f.get("expr") or "")
+        norm = _normalize_expr_text(expr)
+        if dedup_exact and norm in seen_expr:
+            skipped.append({
+                "name": name,
+                "why": f.get("why", ""),
+                "expr": expr,
+                "skeleton_fp": "",
+                "skipped_reason": f"duplicate_expr(of={seen_expr[norm]})",
+            })
+            continue
+        fp = _skeleton_fingerprint(expr)
+        if max_per_skeleton > 0 and fp:
+            cnt = skel_counts.get(fp, 0)
+            if cnt >= max_per_skeleton:
+                skipped.append({
+                    "name": name,
+                    "why": f.get("why", ""),
+                    "expr": expr,
+                    "skeleton_fp": fp,
+                    "skipped_reason": f"skeleton_budget_exceeded(fp={fp[:12]},limit={max_per_skeleton})",
+                })
+                continue
+            skel_counts[fp] = cnt + 1
+        seen_expr[norm] = name
+        item = dict(f)
+        item["_skeleton_fp"] = fp
+        kept.append(item)
+    return kept, skipped
+
+
 def _extract(res: dict) -> dict:
     s = res.get("summary") if isinstance(res, dict) else None
     s = s if isinstance(s, dict) else {}
@@ -583,6 +656,13 @@ def main() -> int:
                          "szcomp / chinext（规则池可自填数字，如 top500cap）")
     ap.add_argument("--panel", default=str(CNE_SOURCE),
                     help="面板路径：默认 cne:// 实时构建；也可传已有 parquet 缓存（省构建时间）")
+    ap.add_argument("--dedup-exact", dest="dedup_exact", action="store_true", default=True,
+                    help="自动跳过批内完全相同的归一化表达式（默认开）")
+    ap.add_argument("--no-dedup-exact", dest="dedup_exact", action="store_false",
+                    help="关闭批内完全相同表达式自动去重")
+    ap.add_argument("--max-per-skeleton", type=int, default=2,
+                    help="同一 AST 骨架（窗长归一化）在单批内最多评估变体数，防滑动窗口刷屏；"
+                         "0=不限（默认 2）")
     args = ap.parse_args()
 
     label = MODE_LABEL[args.mode]
@@ -591,6 +671,27 @@ def main() -> int:
     factors = json.loads(Path(args.factors).read_text(encoding="utf-8"))
     if args.limit:
         factors = factors[: args.limit]
+    total_input_factors = len(factors)
+    factors, skipped_factors = _filter_factors_for_diversity(
+        factors,
+        dedup_exact=args.dedup_exact,
+        max_per_skeleton=max(0, int(args.max_per_skeleton)),
+    )
+    uniq_fps = {f.get("_skeleton_fp") for f in factors if f.get("_skeleton_fp")}
+    if skipped_factors or uniq_fps:
+        n_dup = sum(1 for s in skipped_factors if s["skipped_reason"].startswith("duplicate_expr"))
+        n_skel = len(skipped_factors) - n_dup
+        print(
+            f"[mine] 骨架多样性: unique_skeletons={len(uniq_fps)} / kept={len(factors)} "
+            f"(输入={total_input_factors}, 重复跳过={n_dup}, 超窗长配额跳过={n_skel}, "
+            f"max_per_skeleton={args.max_per_skeleton})",
+            flush=True,
+        )
+        for s in skipped_factors:
+            print(f"  [skip] {s['name']:34s} {s['skipped_reason']}", flush=True)
+    if not factors:
+        print("[mine] 过滤后无待评估因子，退出", flush=True)
+        return 0
     c = DeliveryCriteria.from_spec(effective_research_spec(args.mode))
     spec = effective_research_spec(args.mode)
     if args.cold_track:
@@ -714,14 +815,22 @@ def main() -> int:
                     _flush()
                     continue
             try:
-                got = _extract(svc.eval_train(EvalTrainRequest(
+                raw_res = svc.eval_train(EvalTrainRequest(
                     session_id=sid, multi_line_expr=expr, factor_name=name,
                     include_detail_tables=False, label_quantile_n=10,
-                )))
-                err = None
+                ))
+                err = _eval_error(raw_res)
+                got = {} if err else _extract(raw_res)
             except Exception as exc:  # noqa: BLE001 — 单因子失败不中断批量
                 got, err = {}, f"{type(exc).__name__}: {str(exc)[:300]}"
-            fails = _flags(args.mode, got) if got else ["eval_error"]
+            if err:
+                fails = ["eval_error"]
+            elif not got:
+                fails = ["eval_error"]
+            else:
+                fails = _flags(args.mode, got)
+                if got.get("ic") is None and got.get("coverage") in (None, 0.0):
+                    fails.append("zero_coverage_or_constant")
             # pass_stage_one_pre = 统计预筛结果（不含正交门，与 mcp eval_batch 同名字段契约一致）
             pass_stage_one_pre = not fails
             ortho: dict[str, Any] | None = None
@@ -740,6 +849,7 @@ def main() -> int:
                         )
             rows.append({"mode": args.mode, "universe": universe, "name": name,
                          "why": f.get("why", ""), "expr": expr,
+                         "skeleton_fp": f.get("_skeleton_fp") or "",
                          "ms": round((time.perf_counter() - t) * 1000), "err": err, **got,
                          "fails": fails, "pass_stage_one_pre": pass_stage_one_pre,
                          "orthogonality": ortho})
@@ -778,15 +888,22 @@ def main() -> int:
             print(f"\n[mine] 送 val 的因子 {len(survivors)} 个", flush=True)
             for r in survivors:
                 try:
-                    v = _extract(svc.eval_val(EvalValRequest(
+                    raw_v = svc.eval_val(EvalValRequest(
                         session_id=sid, multi_line_expr=r["expr"], factor_name=r["name"],
                         include_detail_tables=False, label_quantile_n=10,
-                    )))
-                    r["val"] = v
-                    r["val_ok"] = (v.get("ic") is not None
-                                   and abs(v["ic"]) >= c.candidate.min_val_abs_ic)
-                    print(f"  val {r['name']:34s} ic={v.get('ic')} icir={v.get('icir')} "
-                          f"cov={v.get('coverage')} ok={r['val_ok']}", flush=True)
+                    ))
+                    v_err = _eval_error(raw_v)
+                    if v_err:
+                        r["val_err"] = v_err
+                        r["val_ok"] = False
+                        print(f"  val {r['name']:34s} ERROR {v_err}", flush=True)
+                    else:
+                        v = _extract(raw_v)
+                        r["val"] = v
+                        r["val_ok"] = (v.get("ic") is not None
+                                       and abs(v["ic"]) >= c.candidate.min_val_abs_ic)
+                        print(f"  val {r['name']:34s} ic={v.get('ic')} icir={v.get('icir')} "
+                              f"cov={v.get('coverage')} ok={r['val_ok']}", flush=True)
                 except Exception as exc:  # noqa: BLE001
                     r["val_err"] = f"{type(exc).__name__}: {str(exc)[:200]}"
                     print(f"  val {r['name']:34s} ERROR {r['val_err']}", flush=True)
