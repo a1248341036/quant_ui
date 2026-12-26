@@ -8,5 +8,17 @@
     "expect_analyst_monthly": 0.0,
     "event_holder_monthly": 0.0
   },
-  "field_horizon_map": {}
+  "field_horizon_map": {
+    "funda_": "20d",
+    "exp_": "20d",
+    "ac_": "20d",
+    "rc_": "20d",
+    "holder_": "20d",
+    "unlock_": "20d",
+    "clos": "5d",
+    "vol": "5d",
+    "turn": "5d",
+    "vwa": "5d",
+    "amou": "5d"
+  }
 }
