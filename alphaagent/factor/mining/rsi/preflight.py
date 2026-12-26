@@ -55,8 +55,41 @@ def _empty_result() -> dict[str, Any]:
     return {"ok": False, "errors": [], "warnings": [], "referenced_fields": [], "unknown_ops": []}
 
 
-def preflight_dsl(expr: str, known_columns: Sequence[str] | None = None) -> dict[str, Any]:
-    """对 DSL 表达式做静态预检，返回结构化结果。"""
+def _apply_extra_rules(
+    expr: str, res: dict[str, Any], extra_rules: Sequence[Any] | None
+) -> None:
+    """逐条正则匹配基因组扩展规则；正则异常安全降级为 warning。"""
+    if not extra_rules:
+        return
+    for idx, rule in enumerate(extra_rules):
+        if not isinstance(rule, dict):
+            res["warnings"].append(f"扩展规则[{idx}] 非法跳过")
+            continue
+        rid = str(rule.get("id") or f"rule_{idx}")
+        pattern = rule.get("pattern")
+        if not isinstance(pattern, str) or not pattern:
+            res["warnings"].append(f"扩展规则[{rid}] 缺少 pattern 跳过")
+            continue
+        try:
+            matched = re.search(pattern, expr)
+        except re.error as exc:
+            res["warnings"].append(f"扩展规则[{rid}] 正则非法跳过: {exc}")
+            continue
+        if not matched:
+            continue
+        message = str(rule.get("message") or rid)
+        if rule.get("severity") == "error":
+            res["errors"].append(f"[{rid}] {message}")
+        else:
+            res["warnings"].append(f"[{rid}] {message}")
+
+
+def preflight_dsl(
+    expr: str,
+    known_columns: Sequence[str] | None = None,
+    extra_rules: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """对 DSL 表达式做静态预检，返回结构化结果（extra_rules=None 完全兼容旧行为）。"""
     res = _empty_result()
     text = (expr or "").strip() if isinstance(expr, str) else ""
     if not text:
@@ -69,12 +102,14 @@ def preflight_dsl(expr: str, known_columns: Sequence[str] | None = None) -> dict
         check_parentheses_balance(text)
     except Exception as exc:  # noqa: BLE001
         res["errors"].append(f"括号检查失败: {exc}")
+        _apply_extra_rules(text, res, extra_rules)
         return res
 
     try:
         check_for_invalid_operators(text)
     except Exception as exc:  # noqa: BLE001
         res["errors"].append(f"非法运算符: {exc}")
+        _apply_extra_rules(text, res, extra_rules)
         return res
 
     try:
@@ -84,6 +119,7 @@ def preflight_dsl(expr: str, known_columns: Sequence[str] | None = None) -> dict
         )
     except Exception as exc:  # noqa: BLE001
         res["errors"].append(f"编译失败: {exc}")
+        _apply_extra_rules(text, res, extra_rules)
         return res
 
     legal = legal_operators()
@@ -91,6 +127,7 @@ def preflight_dsl(expr: str, known_columns: Sequence[str] | None = None) -> dict
     if unknown:
         res["unknown_ops"] = unknown
         res["errors"].append(f"未知算子: {', '.join(unknown)}")
+        _apply_extra_rules(text, res, extra_rules)
         return res
 
     try:
@@ -108,6 +145,7 @@ def preflight_dsl(expr: str, known_columns: Sequence[str] | None = None) -> dict
             else:
                 res["warnings"].append(str(risk))
 
+    _apply_extra_rules(text, res, extra_rules)
     res["ok"] = not res["errors"]
     return res
 
@@ -124,14 +162,16 @@ def _item_expr(item: Any) -> str:
 
 
 def preflight_batch(
-    items: Iterable[Any], known_columns: Sequence[str] | None = None
+    items: Iterable[Any],
+    known_columns: Sequence[str] | None = None,
+    extra_rules: Sequence[Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """批量预检，返回 (passed, rejected)。每项带原 item 与预检结果。"""
     passed: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     for idx, item in enumerate(items):
         expr = _item_expr(item)
-        result = preflight_dsl(expr, known_columns=known_columns)
+        result = preflight_dsl(expr, known_columns=known_columns, extra_rules=extra_rules)
         record = {"index": idx, "item": item, "expr": expr, "result": result}
         (passed if result["ok"] else rejected).append(record)
     return passed, rejected

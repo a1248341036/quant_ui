@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "explore_c": 1.0,
+  "arm_priors": {
+    "tech_pv_weekly": 0.0,
+    "tech_flow_weekly": 0.0,
+    "funda_quality_monthly": 0.0,
+    "expect_analyst_monthly": 0.0,
+    "event_holder_monthly": 0.0
+  },
+  "field_horizon_map": {}
+}

@@ -29,6 +29,17 @@ from alphaagent.factor.mining.rsi.reducer import (
     format_observation_text,
     reduce_observation,
 )
+from alphaagent.factor.mining.rsi.harness_spec import (
+    GENOME_FILES,
+    default_genome_dir,
+    load_genome,
+    spec_fingerprint,
+    validate_genome,
+)
+from alphaagent.factor.mining.rsi.meta_bench import (
+    evaluate_harness,
+    format_meta_diagnosis,
+)
 from alphaagent.factor.mining.rsi.sandbox import GitSandbox
 from alphaagent.factor.mining.rsi.runner import run_rsi_round
 
@@ -38,17 +49,22 @@ __all__ = [
     "FitnessConfig",
     "FROZEN_FILES",
     "FROZEN_PREFIXES",
+    "GENOME_FILES",
     "GitSandbox",
     "ArmBandit",
     "PolicyViolation",
     "TrajectoryArchive",
     "VISIBLE_END_MAX",
     "assert_visible_window",
+    "default_genome_dir",
     "dedup_key",
+    "evaluate_harness",
+    "format_meta_diagnosis",
     "format_observation_text",
     "is_evolvable",
     "is_frozen",
     "legal_operators",
+    "load_genome",
     "normalize_relpath",
     "preflight_batch",
     "preflight_dsl",
@@ -56,5 +72,7 @@ __all__ = [
     "run_rsi_round",
     "score_batch",
     "should_keep",
+    "spec_fingerprint",
+    "validate_genome",
     "validate_paths",
 ]
