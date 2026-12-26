@@ -12,11 +12,14 @@ from alphaagent.factor.mining.rsi.policy import (
     EVOLVABLE_PREFIXES,
     FROZEN_FILES,
     FROZEN_PREFIXES,
+    META_EVOLVABLE_CODE_FILES,
+    META_EVOLVABLE_GENOME_PREFIX,
     VISIBLE_END_MAX,
     PolicyViolation,
     assert_visible_window,
     is_evolvable,
     is_frozen,
+    is_meta_evolvable,
     normalize_relpath,
     validate_paths,
 )
@@ -40,7 +43,11 @@ from alphaagent.factor.mining.rsi.meta_bench import (
     evaluate_harness,
     format_meta_diagnosis,
 )
-from alphaagent.factor.mining.rsi.meta_loop import MetaArchive, run_meta_step
+from alphaagent.factor.mining.rsi.meta_loop import (
+    MetaArchive,
+    meta_code_fingerprint,
+    run_meta_step,
+)
 from alphaagent.factor.mining.rsi.sandbox import GitSandbox
 from alphaagent.factor.mining.rsi.runner import run_rsi_round
 from alphaagent.factor.mining.rsi.probe_adapter import (
@@ -58,6 +65,8 @@ __all__ = [
     "GENOME_FILES",
     "GitSandbox",
     "ArmBandit",
+    "META_EVOLVABLE_CODE_FILES",
+    "META_EVOLVABLE_GENOME_PREFIX",
     "MetaArchive",
     "PolicyViolation",
     "TrajectoryArchive",
@@ -70,11 +79,13 @@ __all__ = [
     "format_observation_text",
     "is_evolvable",
     "is_frozen",
+    "is_meta_evolvable",
     "legal_operators",
     "load_genome",
     "load_gate8_results",
     "make_dgate_probe8_evaluator",
     "make_file_evaluator",
+    "meta_code_fingerprint",
     "normalize_relpath",
     "preflight_batch",
     "preflight_dsl",

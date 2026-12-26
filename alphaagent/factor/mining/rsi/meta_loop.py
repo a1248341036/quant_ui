@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 from alphaagent.factor.mining.rsi.harness_spec import default_genome_dir
 from alphaagent.factor.mining.rsi.meta_bench import evaluate_harness, format_meta_diagnosis
 from alphaagent.factor.mining.rsi.policy import (
-    PolicyViolation, assert_visible_window, normalize_relpath, validate_paths,
+    META_EVOLVABLE_CODE_FILES, PolicyViolation, assert_visible_window,
+    is_meta_evolvable, normalize_relpath, validate_paths,
 )
 from alphaagent.factor.mining.rsi.sandbox import GitSandbox
 
@@ -64,10 +68,60 @@ def _genome_prefix(repo_root, genome_dir) -> str:
 def _scores(res: dict) -> dict:
     return {k: (v or {}).get("score") for k, v in (res.get("tasks") or {}).items()}
 
+def meta_code_fingerprint(repo_root) -> str:
+    root = Path(repo_root).resolve()
+    h = hashlib.sha256()
+    for rel in META_EVOLVABLE_CODE_FILES:
+        fp = root / rel
+        if fp.is_file():
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(fp.read_bytes())
+        else:
+            h.update(f"<missing:{rel}>".encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+def _default_safety_runner(repo_root) -> dict:
+    cmd = [
+        sys.executable, "-m", "pytest",
+        "tests/test_factor_rsi_core.py",
+        "tests/test_factor_rsi_loop.py",
+        "tests/test_factor_rsi_m3.py",
+        "tests/test_factor_rsi_wiring.py",
+        "-o", "addopts=", "-q", "--no-header",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, cwd=str(repo_root), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120,
+        )
+        tail = ((proc.stdout or "") + (proc.stderr or ""))[-400:]
+        return {"ok": proc.returncode == 0, "rc": proc.returncode, "tail": tail}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "rc": None, "tail": str(exc)[-400:]}
+
+def _net_line_growth(sandbox, snap, py_paths) -> int:
+    paths = [str(p) for p in py_paths]
+    if not paths:
+        return 0
+    out = sandbox._git("diff", "--numstat", snap["head_sha"], "--", *paths)
+    growth = 0
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        added, deleted = parts[0].strip(), parts[1].strip()
+        if added.isdigit() and deleted.isdigit():
+            growth += int(added) - int(deleted)
+    return growth
+
 def run_meta_step(
     *, repo_root, genome_dir, proposer=None, eval_end="2024-12-31", archive_path=None,
     min_delta=0.01, max_files=1, patch_summary="", commit_on_keep=True, snap=None, baseline=None,
+    mode: str = "genome", max_code_growth: int = 120, safety_runner=None, evaluator=None,
 ) -> dict:
+    evaluator = evaluator or evaluate_harness
     assert_visible_window(eval_end)
     sandbox = GitSandbox(repo_root)
     sandbox.ensure_safe_branch()
@@ -75,7 +129,7 @@ def run_meta_step(
     prefix = _genome_prefix(repo_root, genome)
     archive = MetaArchive(archive_path or (Path(repo_root) / "artifacts/alphaagent/rsi_meta_archive.jsonl"))
     if baseline is None:
-        baseline = evaluate_harness(genome, eval_end=eval_end)
+        baseline = evaluator(genome, eval_end=eval_end)
     if snap is None:
         snap = sandbox.snapshot()
     if proposer is not None:
@@ -86,10 +140,12 @@ def run_meta_step(
     candidate, commit_sha, meta_score, delta = None, None, base_score, 0.0
     spec_fp, task_scores = baseline.get("spec_fp"), _scores(baseline)
     status, reason = "noop", "no_changes"
+    safety = None
     if changed:
-        bad, violation = _genome_only_paths(changed, prefix), ""
+        bad = [p for p in changed if not is_meta_evolvable(p, mode=mode)]
+        violation = ""
         if bad:
-            violation = f"paths_outside_genome: {bad}"
+            violation = f"paths_outside_whitelist: {bad} (legacy: paths_outside_genome)"
         else:
             try:
                 validate_paths(changed, repo_root=repo_root)
@@ -101,26 +157,42 @@ def run_meta_step(
             sandbox.revert(snap)
             status, reason = "rejected", violation
         else:
-            candidate = evaluate_harness(genome, eval_end=eval_end)
-            meta_score = float(candidate.get("meta_score") or 0.0)
-            delta = round(meta_score - base_score, 6)
-            spec_fp, task_scores = candidate.get("spec_fp"), _scores(candidate)
-            ac = candidate.get("anti_cheat") or {}
-            if ac.get("passed") and meta_score >= base_score + float(min_delta):
-                status, reason = "kept", "score_improved"
-                if commit_on_keep:
-                    commit_sha = sandbox.commit(
-                        f"chore(rsi-meta): gen {delta:+.4f} {patch_summary}".strip(), changed)
-            else:
+            py_changed = [p for p in changed if p.endswith(".py")]
+            growth = _net_line_growth(sandbox, snap, py_changed) if py_changed else 0
+            if py_changed and growth > int(max_code_growth):
                 sandbox.revert(snap, target_paths=changed)
-                status = "reverted"
-                reason = (f"anti_cheat_fail: {(ac.get('issues') or [])[:2]}" if not ac.get("passed")
-                          else f"score_not_improved: delta={delta:+.4f} < min_delta={min_delta}")
+                status = "rejected"
+                reason = f"code_bloat: +{growth} > {max_code_growth}"
+            else:
+                candidate = evaluator(genome, eval_end=eval_end)
+                meta_score = float(candidate.get("meta_score") or 0.0)
+                delta = round(meta_score - base_score, 6)
+                spec_fp, task_scores = candidate.get("spec_fp"), _scores(candidate)
+                ac = candidate.get("anti_cheat") or {}
+                if ac.get("passed") and meta_score >= base_score + float(min_delta):
+                    if py_changed:
+                        safety = (safety_runner or _default_safety_runner)(repo_root)
+                    if py_changed and not safety.get("ok"):
+                        sandbox.revert(snap, target_paths=changed)
+                        status = "reverted"
+                        reason = f"safety_tests_failed: {str(safety.get('tail', ''))[:120]}"
+                    else:
+                        status, reason = "kept", "score_improved"
+                        if commit_on_keep:
+                            prefix_tag = "chore(rsi-meta)" if mode == "genome" else f"chore(rsi-meta-{mode})"
+                            commit_sha = sandbox.commit(
+                                f"{prefix_tag}: gen {delta:+.4f} {patch_summary}".strip(), changed)
+                else:
+                    sandbox.revert(snap, target_paths=changed)
+                    status = "reverted"
+                    reason = (f"anti_cheat_fail: {(ac.get('issues') or [])[:2]}" if not ac.get("passed")
+                              else f"score_not_improved: delta={delta:+.4f} < min_delta={min_delta}")
     rec = archive.append({
         "parent_fp": baseline.get("spec_fp"), "spec_fp": spec_fp,
         "parent_score": base_score, "meta_score": meta_score, "delta": delta,
         "task_scores": task_scores, "status": status, "reason": reason,
         "changed_files": changed, "patch_summary": patch_summary, "commit": commit_sha,
+        "mode": mode, "code_fp": meta_code_fingerprint(repo_root), "safety_tests": safety,
     })
     return {**rec, "baseline": baseline, "candidate": candidate,
             "snapshot": {"head_sha": snap["head_sha"], "untracked": sorted(snap.get("untracked", []))}}
@@ -152,6 +224,8 @@ def main(argv=None) -> int:
     parser.add_argument("--max-files", type=int, default=1)
     parser.add_argument("--patch-summary", default="")
     parser.add_argument("--no-commit", action="store_true")
+    parser.add_argument("--mode", choices=["genome", "code", "auto"], default="genome")
+    parser.add_argument("--max-code-growth", type=int, default=120)
     args = parser.parse_args(argv)
     repo_root, genome_dir, archive_path = _paths(args)
     if args.eval:
@@ -177,9 +251,16 @@ def main(argv=None) -> int:
             repo_root=repo_root, genome_dir=genome_dir, eval_end=args.eval_end,
             archive_path=archive_path, min_delta=args.min_delta, max_files=args.max_files,
             patch_summary=args.patch_summary, commit_on_keep=not args.no_commit,
-            snap=snap, baseline=baseline)
+            snap=snap, baseline=baseline, mode=args.mode,
+            max_code_growth=args.max_code_growth)
         keys = ("gen", "status", "reason", "delta", "parent_fp", "spec_fp", "changed_files", "commit")
-        print(json.dumps({k: res.get(k) for k in keys}, ensure_ascii=False))
+        out = {k: res.get(k) for k in keys}
+        safety = res.get("safety_tests")
+        out.update({
+            "mode": res.get("mode"), "code_fp": res.get("code_fp"),
+            "safety_ok": (safety or {}).get("ok") if safety is not None else None,
+        })
+        print(json.dumps(out, ensure_ascii=False))
         return 0
     archive = MetaArchive(archive_path)
     rows, keys = archive.load(), ("gen", "status", "delta", "commit", "reason")

@@ -23,6 +23,12 @@ FROZEN_FILES = (
     "alphaagent/factor/stacking/pbo.py",
     "alphaagent/factor/mining/research_spec.py",
 )
+META_EVOLVABLE_GENOME_PREFIX = "alphaagent/factor/mining/rsi/genome/"
+META_EVOLVABLE_CODE_FILES = (
+    "alphaagent/factor/mining/rsi/reducer.py",
+    "alphaagent/factor/mining/rsi/bandit.py",
+    "alphaagent/factor/mining/rsi/archive.py",
+)
 VISIBLE_END_MAX = "2024-12-31"
 _DATE_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}"
@@ -95,6 +101,21 @@ def is_evolvable(path) -> bool:
         return False
     key = _normalize_any(path).lower()
     return any(key.startswith(p.lower()) for p in EVOLVABLE_PREFIXES)
+
+
+def is_meta_evolvable(path, mode: str = "genome") -> bool:
+    if is_frozen(path):
+        return False
+    key = _normalize_any(path).lower()
+    genome_ok = key.startswith(META_EVOLVABLE_GENOME_PREFIX.lower())
+    code_ok = key in {f.lower() for f in META_EVOLVABLE_CODE_FILES}
+    if mode == "genome":
+        return genome_ok
+    if mode == "code":
+        return code_ok
+    if mode == "auto":
+        return genome_ok or code_ok
+    raise ValueError(f"未知 meta 进化模式: {mode!r}")
 
 
 def validate_paths(paths, repo_root=None) -> list[str]:
