@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 
+from alphaagent.factor.mining.rsi.fitness import _is_eval_error, _is_pass
+
 _FITNESS_KEYS = ("score", "pass_rate", "eval_error_rate", "ortho_bonus", "token_penalty")
 _CAND_KEYS = ("name", "expr", "passed", "train_ic", "train_icir",
               "mean_rho", "max_prod_corr", "winsor_decay", "fails")
@@ -27,22 +29,18 @@ def _fails(rec: dict) -> list[str]:
     return [str(f) for f in ([raw] if isinstance(raw, str) else raw)]
 
 
-def _failed(rec: dict) -> bool:
-    err = rec.get("eval_error")
-    return not rec.get("passed") or (bool(err.strip()) if isinstance(err, str) else bool(err))
-
-
 def reduce_observation(summary: dict, *, max_failures: int = 5, max_top: int = 3) -> dict:
     """把完整 round summary 压成 ObservationPack（保留失败计数、top 证据与建议）。"""
     summary = summary if isinstance(summary, dict) else {}
     records = [r for r in (summary.get("records") or []) if isinstance(r, dict)]
     raw_bytes = len(_dumps(summary))
 
-    ranked = sorted(records, key=lambda r: (bool(r.get("passed")), _num(r, "train_icir"),
+    ranked = sorted(records, key=lambda r: (_is_pass(r), _num(r, "train_icir"),
                                             _num(r, "train_ic")), reverse=True)
     top = []
     for r in ranked[: max(0, int(max_top))]:
         item = {k: r.get(k) for k in _CAND_KEYS}
+        item["passed"] = _is_pass(r)
         item["expr"] = str(r.get("expr") or "")[:120]
         item["fails"] = _fails(r)
         top.append(item)
@@ -51,12 +49,13 @@ def reduce_observation(summary: dict, *, max_failures: int = 5, max_top: int = 3
     samples: list[dict] = []
     n_eval_error = 0
     for r in records:
-        if not _failed(r):
+        is_pass = _is_pass(r)
+        if is_pass:
             continue
         for f in _fails(r):
             counts[f] = counts.get(f, 0) + 1
         err = r.get("eval_error")
-        if (err.strip() if isinstance(err, str) else err):
+        if _is_eval_error(r):
             n_eval_error += 1
         if len(samples) < max(0, int(max_failures)):
             samples.append({"name": r.get("name"), "eval_error": err, "fails": _fails(r)})

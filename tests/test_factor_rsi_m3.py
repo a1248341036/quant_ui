@@ -107,6 +107,28 @@ def test_reduce_observation_compresses_and_preserves_evidence():
     assert "tech_pv_weekly" in text
 
 
+def test_reduce_observation_dgate_probe8_records_without_passed_key():
+    passed_rec = {"name": "dgate_pass", "expr": GOOD, "fails": [], "eval_error": None,
+                  "train_ic": 0.03, "train_icir": 0.5, "max_prod_corr": 0.2}
+    failed_rec = {"name": "dgate_fail", "expr": "close / low - 1",
+                  "fails": ["prod_corr"], "eval_error": None,
+                  "train_ic": 0.02, "train_icir": 0.4, "max_prod_corr": 0.5}
+    err_rec = {"name": "dgate_err", "expr": "volume / amount - 1",
+               "fails": [], "eval_error": "parse_error",
+               "train_ic": 0.01, "train_icir": 0.3, "max_prod_corr": 0.1}
+    assert "passed" not in passed_rec
+    pack = reduce_observation({"eval_end": "2024-12-31",
+                               "records": [failed_rec, err_rec, passed_rec]})
+    assert pack["top_candidates"][0]["name"] == "dgate_pass"
+    assert pack["top_candidates"][0]["passed"] is True
+    digest = pack["failure_digest"]
+    assert digest["eval_error"] == 1
+    assert digest["counts"] == {"prod_corr": 1}
+    names = [s["name"] for s in digest["samples"]]
+    assert "dgate_pass" not in names
+    assert set(names) == {"dgate_fail", "dgate_err"}
+
+
 # ── MCP catalog ───────────────────────────────────────────────────────
 def test_catalog_has_new_rsi_tools_and_old_ones_intact():
     names = {d["name"] for d in DESCRIPTORS}
