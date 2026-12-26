@@ -25,6 +25,10 @@ from alphaagent.factor.mining.rsi.preflight import (
     preflight_batch,
     preflight_dsl,
 )
+from alphaagent.factor.mining.rsi.reducer import (
+    format_observation_text,
+    reduce_observation,
+)
 from alphaagent.factor.mining.rsi.sandbox import GitSandbox
 from alphaagent.factor.mining.rsi.runner import run_rsi_round
 
@@ -41,12 +45,14 @@ __all__ = [
     "VISIBLE_END_MAX",
     "assert_visible_window",
     "dedup_key",
+    "format_observation_text",
     "is_evolvable",
     "is_frozen",
     "legal_operators",
     "normalize_relpath",
     "preflight_batch",
     "preflight_dsl",
+    "reduce_observation",
     "run_rsi_round",
     "score_batch",
     "should_keep",

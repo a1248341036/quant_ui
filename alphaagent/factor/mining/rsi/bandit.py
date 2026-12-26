@@ -102,10 +102,10 @@ class ArmBandit:
         )
 
     @classmethod
-    def load(cls, path, arms=None, explore_c: float = 1.0) -> "ArmBandit":
+    def load(cls, path, arms=None, explore_c: float | None = None) -> "ArmBandit":
         source = Path(path)
         if not source.exists():
-            return cls(arms=arms, explore_c=explore_c)
+            return cls(arms=arms, explore_c=1.0 if explore_c is None else explore_c)
         payload = json.loads(source.read_text(encoding="utf-8-sig"))
         stored_arms = payload.get("arms")
         bandit = cls(

@@ -13,16 +13,6 @@ from alphaagent.factor.mining.rsi.policy import assert_visible_window
 from alphaagent.factor.mining.rsi.preflight import preflight_batch
 
 
-def _expr_of(item) -> str:
-    if isinstance(item, str):
-        return item
-    if isinstance(item, dict):
-        for key in ("expr", "expression"):
-            if isinstance(item.get(key), str):
-                return item[key]
-    return ""
-
-
 def _align(passed: list[dict], raw_results) -> list[dict]:
     if isinstance(raw_results, dict):
         raw_results = list(raw_results.values())
@@ -48,7 +38,8 @@ def _align(passed: list[dict], raw_results) -> list[dict]:
             used.add(match[0])
             raw = match[1]
         else:
-            raw = {"passed": True, "fails": [], "eval_error": None}
+            raw = {"passed": False, "fails": ["missing_eval_result"],
+                   "eval_error": "missing_eval_result"}
         merged = dict(raw)
         merged["expr"] = merged.get("expr") or rec["expr"]
         merged.setdefault("index", rec["index"])
@@ -169,6 +160,7 @@ def run_rsi_round(
         row = dict(rec)
         row["arm"] = arm["name"]
         row["eval_end"] = date_str
+        row.setdefault("fitness_score", fitness["score"])
         res = archive.append(row)
         if not res.get("skipped"):
             stored += 1
