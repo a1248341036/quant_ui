@@ -23,22 +23,54 @@ def _expr_of(rec: dict) -> str:
     return ""
 
 
+_REAL_KEYS = ("winsor_decay", "mean_rho", "eval_error", "submit_ready")
+def _has_real(rec: dict) -> bool:
+    return any(k in rec for k in _REAL_KEYS)
+def _is_eval_error(rec: dict) -> bool:
+    err = rec.get("eval_error")
+    if isinstance(err, bool):
+        return err
+    if err is not None and str(err).strip():
+        return True
+    joined = " ".join(_as_fails(rec)).lower()
+    return any(t in joined for t in ("error", "exception", "parse"))
+def _risk_score(rec: dict, corr_weight: float) -> float:
+    fs, icir = _num(rec, "fitness_score"), _num(rec, "train_icir")
+    if fs is None and icir is None:
+        return float("-inf")
+    score = fs if fs is not None else abs(icir)
+    corr, decay, rho = _num(rec, "max_prod_corr"), _num(rec, "winsor_decay"), _num(rec, "mean_rho")
+    if corr is not None:
+        score -= corr_weight * max(0.0, corr)
+    if decay is not None:
+        score -= 0.35 * max(0.0, min(1.0, decay))
+    if rho is not None:
+        score += 0.15 * max(-1.0, min(1.0, rho)) - 0.15 * max(0.0, 0.1 - rho)
+    if rec.get("submit_ready") is True or (_num(rec, "submit_ready") or 0.0) > 0:
+        score += 0.25
+    return score
 def _rank_value(rec: dict) -> float:
+    if _has_real(rec):
+        return float("-inf") if _is_eval_error(rec) else _risk_score(rec, 0.30)
     for key in ("fitness_score", "train_icir"):
         val = rec.get(key)
         if isinstance(val, (int, float)) and not isinstance(val, bool):
             return float(val)
     return float("-inf")
-
-
 def _effective_score(rec: dict, memory_policy: dict | None) -> float:
-    base = _rank_value(rec)
-    if not memory_policy or base == float("-inf"):
-        return base
-    penalty = _num(memory_policy, "crowd_corr_penalty") if isinstance(memory_policy, dict) else None
+    real = _has_real(rec)
+    if real and _is_eval_error(rec):
+        return float("-inf")
+    base = _risk_score(rec, 0.0) if real else _rank_value(rec)
     corr = _num(rec, "max_prod_corr")
-    if penalty is not None and corr is not None:
-        return base - penalty * max(0.0, corr)
+    if not memory_policy or base == float("-inf"):
+        return base - 0.30 * max(0.0, corr) if real and corr is not None else base
+    penalty = _num(memory_policy, "crowd_corr_penalty") if isinstance(memory_policy, dict) else None
+    if corr is not None:
+        if penalty is not None:
+            return base - penalty * max(0.0, corr)
+        if real:
+            return base - 0.30 * max(0.0, corr)
     return base
 
 
@@ -124,6 +156,11 @@ class TrajectoryArchive:
         fails = _as_fails(parent)
         joined = " ".join(fails).lower()
         actions: list[dict] = []
+        if _is_eval_error(parent) or "parse" in joined or "syntax" in joined:
+            actions.append({
+                "reason": "eval_error",
+                "action": "先过 preflight_dsl 修复语法/括号/算子签名，再重跑评估",
+            })
         corr = _num(parent, "max_prod_corr")
         if corr is not None and corr >= 0.40 or "prod_corr" in joined:
             actions.append({
