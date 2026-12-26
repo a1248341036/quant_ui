@@ -40,6 +40,7 @@ from alphaagent.factor.mining.rsi.meta_bench import (
     evaluate_harness,
     format_meta_diagnosis,
 )
+from alphaagent.factor.mining.rsi.meta_loop import MetaArchive, run_meta_step
 from alphaagent.factor.mining.rsi.sandbox import GitSandbox
 from alphaagent.factor.mining.rsi.runner import run_rsi_round
 
@@ -52,6 +53,7 @@ __all__ = [
     "GENOME_FILES",
     "GitSandbox",
     "ArmBandit",
+    "MetaArchive",
     "PolicyViolation",
     "TrajectoryArchive",
     "VISIBLE_END_MAX",
@@ -70,6 +72,7 @@ __all__ = [
     "preflight_dsl",
     "reduce_observation",
     "run_rsi_round",
+    "run_meta_step",
     "score_batch",
     "should_keep",
     "spec_fingerprint",
