@@ -1,8 +1,8 @@
 {
   "version": 1,
   "max_age_rounds": 10,
-  "crowd_corr_penalty": 0.2,
+  "crowd_corr_penalty": 0.32,
   "dedup_strict": true,
-  "min_confidence": 0.3,
+  "min_confidence": 0.42,
   "prefer_cross_arm": true
 }
