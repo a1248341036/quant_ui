@@ -107,12 +107,17 @@ class ArmBandit:
                 if prior > best_prior:
                     best, best_prior = arm, prior
             return best
+        means = [self.stats[arm["name"]]["mean_reward"] for arm in self.arms]
+        avg = sum(means) / len(means)
+        scale = math.sqrt(sum((m - avg) ** 2 for m in means) / len(means))
+        if scale <= 0.0:
+            scale = 1.0
         total = sum(s["count"] for s in self.stats.values())
         best = None
         best_value = float("-inf")
         for arm in self.arms:
             stat = self.stats[arm["name"]]
-            value = stat["mean_reward"] + self.explore_c * math.sqrt(
+            value = stat["mean_reward"] + self.explore_c * scale * math.sqrt(
                 math.log(total + 1) / stat["count"]
             )
             if value > best_value:
