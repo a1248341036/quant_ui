@@ -35,6 +35,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import traceback
 from datetime import timedelta
 from pathlib import Path
 
@@ -47,7 +48,8 @@ STACKING_DIR = ROOT / "artifacts" / "alphaagent" / "stacking"
 DATA_DIR = ROOT / "data" / "stock"
 EXPOSURE_LEDGER = STACKING_DIR / "exposure_ledger.jsonl"
 
-if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
+if (sys.stdout is not None and sys.stdout.encoding
+        and sys.stdout.encoding.lower() not in ("utf-8", "utf8")):
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
@@ -66,6 +68,88 @@ from alphaagent.data.adapters.cnequity import load_panel_from_cne  # noqa: E402
 from core import trading_config as _trading_config  # noqa: E402
 
 _BOARD_DEFAULT = str(_trading_config.GATE_BOARD)
+
+
+class _TeeStream:
+    """stdout/stderr 实时双写到日志文件；原流为 None（pythonw）时只写日志。"""
+
+    def __init__(self, orig, fh):
+        self._orig, self._fh = orig, fh
+
+    def write(self, s):
+        if self._orig is not None:
+            try:
+                self._orig.write(s)
+                self._orig.flush()
+            except Exception:
+                pass
+        self._fh.write(s)
+        self._fh.flush()
+        return len(s)
+
+    def flush(self):
+        if self._orig is not None:
+            try:
+                self._orig.flush()
+            except Exception:
+                pass
+        self._fh.flush()
+
+    def __getattr__(self, name):
+        if self._orig is None:
+            raise AttributeError(name)
+        return getattr(self._orig, name)
+
+
+def _open_run_log(log_file: str | None = None) -> Path:
+    path = (Path(log_file) if log_file else
+            ROOT / "logs" /
+            f"ml_weekly_ops_{pd.Timestamp.now().strftime('%Y%m%d_%H%M%S')}.log")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a", encoding="utf-8", buffering=1)
+    sys.stdout = _TeeStream(sys.stdout, fh)
+    sys.stderr = _TeeStream(sys.stderr, fh)
+    return path
+
+
+def _log_tail(log_path: Path | None, max_chars: int = 250) -> str:
+    if not log_path:
+        return ""
+    try:
+        return Path(log_path).read_text(encoding="utf-8", errors="replace").strip()[-max_chars:]
+    except OSError:
+        return ""
+
+
+def _fail_body(msg: str, log_path: Path | None) -> str:
+    if not log_path:
+        return msg
+    tail = _log_tail(log_path)
+    return f"{msg}\n日志: {log_path}" + (f"\n尾: {tail}" if tail else "")
+
+
+def _exec_merged(cmd: list[str], log_path: Path | None) -> int:
+    """合并子进程 stderr→stdout；有 log_path 时逐行写入并 echo 原 stdout。"""
+    if not log_path:
+        return subprocess.run(cmd, stderr=subprocess.STDOUT).returncode
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, encoding="utf-8", errors="replace")
+    out = getattr(proc, "stdout", None)
+    if isinstance(out, bytes):
+        out = out.decode("utf-8", errors="replace")
+    if isinstance(out, str) and out:
+        base_out = getattr(sys.stdout, "_orig", sys.stdout)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            for line in out.splitlines(keepends=True):
+                fh.write(line)
+                fh.flush()
+                if base_out is not None:
+                    try:
+                        base_out.write(line)
+                        base_out.flush()
+                    except Exception:
+                        pass
+    return proc.returncode
 
 
 def _notify(args: argparse.Namespace, title: str, body: str, level: str = "info") -> None:
@@ -195,19 +279,20 @@ def compute_drift(new_exp: dict[str, float],
     return {k: round(new_exp[k] - prev_exp[k], 4) for k in new_exp.keys() & prev_exp.keys()}
 
 
-def run_train(args: argparse.Namespace) -> int:
+def run_train(args: argparse.Namespace, log_path: Path | None = None) -> int:
     cmd = [sys.executable, str(SCRIPTS / "train_ml_composite.py")]
     if args.train_args:
         cmd += shlex.split(args.train_args)
     print(f"$ {' '.join(cmd[1:])}", flush=True)
     try:
-        return subprocess.run(cmd).returncode
+        return _exec_merged(cmd, log_path)
     except OSError as exc:  # 脚本缺失/解释器不可用 → 非零码走 error 通知路径
         print(f"训练启动失败: {exc}")
         return 127
 
 
-def push_scores_to_demo(run_id: str, run_path: Path, args: argparse.Namespace) -> str:
+def push_scores_to_demo(run_id: str, run_path: Path, args: argparse.Namespace,
+                        log_path: Path | None = None) -> str:
     """把最新 run 的 served model 分数增量推送到生产 pred_demo.parquet。
 
     模拟盘/周一执行走 pred_demo 因子通道——没有这一步，新训练的 ML
@@ -238,7 +323,7 @@ def push_scores_to_demo(run_id: str, run_path: Path, args: argparse.Namespace) -
            # 可复现 12-09 之前的全板池 pred。
            "--board", str(getattr(args, "pred_board", None) or _BOARD_DEFAULT)]
     print(f"$ {' '.join(cmd[1:])}", flush=True)
-    rc = subprocess.run(cmd).returncode
+    rc = _exec_merged(cmd, log_path)
     if rc != 0:
         if bak.is_file():
             shutil.copyfile(bak, demo)
@@ -262,68 +347,103 @@ def main() -> int:
     ap.add_argument("--no-notify", dest="notify", action="store_false", default=True)
     ap.add_argument("--no-push", dest="push", action="store_false", default=True,
                     help="跳过 predict→pred_demo 推送（缺省推送，闭环模拟盘因子通道）")
+    ap.add_argument("--log-file", default=None,
+                    help="运行日志文件路径（缺省 logs/ml_weekly_ops_<时间戳>.log）")
     args = ap.parse_args()
 
-    if not args.skip_train:
-        rc = run_train(args)
-        if rc != 0:
-            print(f"[abort] 训练失败 rc={rc}")
-            _notify(args, "ML 周更失败", f"训练阶段非零退出 rc={rc}", level="error")
-            return rc
+    orig_out, orig_err = sys.stdout, sys.stderr
+    log_path: Path | None = None
+    try:
+        log_path = _open_run_log(args.log_file)
 
-    run = latest_stacking_run()
-    if run is None:
-        print("[abort] artifacts/alphaagent/stacking 下没有带 scores.parquet 的 run")
-        _notify(args, "ML 周更失败", "stacking 下没有带 scores.parquet 的 run", level="error")
-        return 1
-    run_id, scores = run
-    print(f"stacking run: {run_id}")
+        if not args.skip_train:
+            rc = run_train(args, log_path=log_path)
+            if rc != 0:
+                print(f"[abort] 训练失败 rc={rc}")
+                _notify(args, "ML 周更失败",
+                        _fail_body(f"训练阶段非零退出 rc={rc}", log_path), level="error")
+                return rc
 
-    if args.push:
-        try:
-            pushed = push_scores_to_demo(run_id, STACKING_DIR / run_id, args)
-            print(f"pred_demo 已更新（增量 {pushed}）")
-        except Exception as exc:  # noqa: BLE001
-            print(f"[abort] 分数推送失败: {type(exc).__name__}: {exc}")
+        run = latest_stacking_run()
+        if run is None:
+            print("[abort] artifacts/alphaagent/stacking 下没有带 scores.parquet 的 run")
             _notify(args, "ML 周更失败",
-                    f"pred_demo 推送异常: {type(exc).__name__}: {exc}"[:300],
+                    _fail_body("stacking 下没有带 scores.parquet 的 run", log_path),
+                    level="error")
+            return 1
+        run_id, scores = run
+        print(f"stacking run: {run_id}")
+
+        if args.push:
+            try:
+                pushed = push_scores_to_demo(run_id, STACKING_DIR / run_id, args,
+                                             log_path=log_path)
+                print(f"pred_demo 已更新（增量 {pushed}）")
+            except Exception as exc:  # noqa: BLE001
+                print(f"[abort] 分数推送失败: {type(exc).__name__}: {exc}")
+                _notify(args, "ML 周更失败",
+                        _fail_body(f"pred_demo 推送异常: {type(exc).__name__}: {exc}"[:300],
+                                   log_path),
+                        level="error")
+                return 1
+
+        try:
+            top, latest = build_list(scores, args.top_n)
+            md = write_list(top, latest, run_id)
+            print(f"名单: {md}（Top {len(top)}，截日 {latest}）")
+
+            snap = exposure_snapshot(scores, window=args.window)
+            prev_entries = [e for e in load_exposure_ledger() if e.get("run_id") != run_id]
+            prev = prev_entries[-1] if prev_entries else None
+            drift = compute_drift(snap["style_exposure"],
+                                  (prev or {}).get("style_exposure"))
+            append_exposure_ledger({
+                "ts": pd.Timestamp.now().isoformat(timespec="seconds"),
+                "run_id": run_id, "latest_date": latest, "top_n": args.top_n,
+                "style_exposure": snap["style_exposure"],
+                "r2_style": snap["r2_style"], "n_days": snap["n_days"],
+            })
+        except Exception as exc:  # noqa: BLE001
+            # 周五晚计划任务失败必须可感知（OCR 2026-10-20：裸 traceback 无通知）
+            print(f"[abort] 名单/归因/台账阶段失败: {type(exc).__name__}: {exc}")
+            _notify(args, "ML 周更失败",
+                    _fail_body(f"名单/归因阶段异常: {type(exc).__name__}: {exc}"[:300],
+                               log_path),
                     level="error")
             return 1
 
-    try:
-        top, latest = build_list(scores, args.top_n)
-        md = write_list(top, latest, run_id)
-        print(f"名单: {md}（Top {len(top)}，截日 {latest}）")
+        drifted = {k: v for k, v in drift.items() if abs(v) >= args.drift_threshold}
+        print(f"风格暴露: {snap['style_exposure']}（R² style-only={snap['r2_style']}）")
+        print(f"周间漂移: {drift or '首跑无对照'}"
+              + (f" ⚠ 超阈值: {drifted}" if drifted else ""))
 
-        snap = exposure_snapshot(scores, window=args.window)
-        prev_entries = [e for e in load_exposure_ledger() if e.get("run_id") != run_id]
-        prev = prev_entries[-1] if prev_entries else None
-        drift = compute_drift(snap["style_exposure"],
-                              (prev or {}).get("style_exposure"))
-        append_exposure_ledger({
-            "ts": pd.Timestamp.now().isoformat(timespec="seconds"),
-            "run_id": run_id, "latest_date": latest, "top_n": args.top_n,
-            "style_exposure": snap["style_exposure"],
-            "r2_style": snap["r2_style"], "n_days": snap["n_days"],
-        })
+        top3 = " ".join(top["code"].astype(str).head(3))
+        body = (f"run={run_id} 名单 Top{len(top)}: {top3}…\n"
+                f"风格暴露 {snap['style_exposure']}\n"
+                f"漂移 {drifted or '无/首跑'}\n名单: {md}")
+        _notify(args, "ML 周更完成", body, level="warn" if drifted else "info")
+        return 0
     except Exception as exc:  # noqa: BLE001
-        # 周五晚计划任务失败必须可感知（OCR 2026-10-20：裸 traceback 无通知）
-        print(f"[abort] 名单/归因/台账阶段失败: {type(exc).__name__}: {exc}")
-        _notify(args, "ML 周更失败",
-                f"名单/归因阶段异常: {type(exc).__name__}: {exc}"[:300], level="error")
+        tb = traceback.format_exc()
+        try:
+            print(tb, flush=True)
+        except Exception:
+            pass
+        try:
+            _notify(args, "ML 周更失败",
+                    _fail_body(f"未预期异常: {type(exc).__name__}: {exc}"[:300], log_path),
+                    level="error")
+        except Exception:
+            pass
         return 1
-
-    drifted = {k: v for k, v in drift.items() if abs(v) >= args.drift_threshold}
-    print(f"风格暴露: {snap['style_exposure']}（R² style-only={snap['r2_style']}）")
-    print(f"周间漂移: {drift or '首跑无对照'}"
-          + (f" ⚠ 超阈值: {drifted}" if drifted else ""))
-
-    top3 = " ".join(top["code"].astype(str).head(3))
-    body = (f"run={run_id} 名单 Top{len(top)}: {top3}…\n"
-            f"风格暴露 {snap['style_exposure']}\n"
-            f"漂移 {drifted or '无/首跑'}\n名单: {md}")
-    _notify(args, "ML 周更完成", body, level="warn" if drifted else "info")
-    return 0
+    finally:
+        fh = getattr(sys.stdout, "_fh", None)
+        sys.stdout, sys.stderr = orig_out, orig_err
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
