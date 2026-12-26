@@ -1,4 +1,17 @@
 {
   "version": 1,
-  "rules": []
+  "rules": [
+    {
+      "id": "dev_divergence_short",
+      "pattern": "(?s)(?=[\\s\\S]*DIVERGENCE_RANK\\s*\\()(?=[\\s\\S]*TS_PCTCHANGE\\s*\\((?:[^()]|\\([^()]*\\))*?,\\s*(?:[1-9]|1[0-9]|20)\\s*\\))",
+      "severity": "warn",
+      "message": "DIVERGENCE_RANK 与短窗口 TS_PCTCHANGE(1~20) 同用，易混入短期反转伪信号，建议改用更长窗口或做中性化。"
+    },
+    {
+      "id": "dev_unguarded_divide",
+      "pattern": "\\A(?![\\s\\S]*(?:1e-|eps))[\\s\\S]*DIVIDE\\s*\\(",
+      "severity": "warn",
+      "message": "DIVIDE 缺少 1e- 或 eps 分母保护，存在除零/重尾风险，建议写成 DIVIDE(..., ADD(..., 1e-9))。"
+    }
+  ]
 }
