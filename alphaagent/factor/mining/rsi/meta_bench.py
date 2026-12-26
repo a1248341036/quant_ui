@@ -8,6 +8,7 @@ from alphaagent.factor.mining.rsi.harness_spec import (
     default_genome_dir, load_genome, spec_fingerprint, validate_genome,
 )
 from alphaagent.factor.mining.rsi.policy import assert_visible_window
+from alphaagent.factor.mining.rsi.meta_bench_d import evaluate_task_d
 from alphaagent.factor.mining.rsi.preflight import preflight_dsl
 
 _COLS_DEV = ["close", "open", "high", "low", "volume", "amount", "turnover", "turnover_rate",
@@ -170,13 +171,15 @@ def evaluate_harness(genome_dir=None, *, eval_end="2024-12-31") -> dict:
     ta, da = _task_a(genome)
     tb, db = _task_b(genome)
     tc, dc = _task_c(genome)
-    meta = round(0.40 * ta["score"] + 0.30 * tb["score"] + 0.30 * tc["score"], 4)
+    td, dd = evaluate_task_d(genome, eval_end=eval_end_norm)
+    meta = round(0.20 * ta["score"] + 0.15 * tb["score"] + 0.15 * tc["score"]
+                 + 0.50 * td["score"], 4)
     return {"spec_fp": fp, "eval_end": eval_end_norm, "meta_score": meta,
             "tasks": {"engineering_robustness": ta, "horizon_routing": tb,
-                      "anti_overfit_policy": tc},
+                      "anti_overfit_policy": tc, "real_market_replay": td},
             "anti_cheat": {"passed": True, "issues": []},
             "dev_diagnosis": {"engineering_robustness": da, "horizon_routing": db,
-                              "anti_overfit_policy": dc}}
+                              "anti_overfit_policy": dc, "real_market_replay": dd}}
 
 
 def format_meta_diagnosis(result: dict) -> str:
@@ -189,16 +192,22 @@ def format_meta_diagnosis(result: dict) -> str:
     t = result.get("tasks") or {}
     ta, tb, tc = (t.get(k) or {} for k in
                   ("engineering_robustness", "horizon_routing", "anti_overfit_policy"))
-    lines.append(f"[A 工程鲁棒性 0.40] score={ta.get('score')} f1={ta.get('f1')} "
+    td = t.get("real_market_replay") or {}
+    lines.append(f"[A 工程鲁棒性 0.20] score={ta.get('score')} f1={ta.get('f1')} "
                  f"recall={ta.get('recall')} precision={ta.get('precision')} rules={ta.get('n_rules')}")
-    lines.append(f"[B 周期路由 0.30] score={tb.get('score')} route_acc={tb.get('route_accuracy')} "
+    lines.append(f"[B 周期路由 0.15] score={tb.get('score')} route_acc={tb.get('route_accuracy')} "
                  f"explore_c_ok={tb.get('explore_c_ok')} priors_ok={tb.get('priors_ok')} "
                  f"keys={tb.get('n_map_keys')}")
-    lines.append(f"[C 反过拟合 0.30] score={tc.get('score')} "
+    lines.append(f"[C 反过拟合 0.15] score={tc.get('score')} "
                  f"passed={len(tc.get('passed') or [])}/{tc.get('n_checks')}")
+    lines.append(f"[D 真实市场回放 0.50] score={td.get('score')} "
+                 f"bandit={td.get('bandit_efficiency')} archive={td.get('archive_quality')} "
+                 f"reducer={td.get('reducer_fidelity')} "
+                 f"preflight={td.get('preflight_real_safety')}")
     dd = result.get("dev_diagnosis") or {}
     da, db, dc = (dd.get(k) or {} for k in
                   ("engineering_robustness", "horizon_routing", "anti_overfit_policy"))
+    dd_d = dd.get("real_market_replay") or {}
     if da:
         lines.append(f"dev A: 风险漏拦={da.get('dev_missed_risk')} "
                      f"好例误杀={da.get('dev_false_positive')}")
@@ -208,6 +217,14 @@ def format_meta_diagnosis(result: dict) -> str:
                      f"未路由={db.get('dev_unrouted_fields')}")
     if dc:
         lines.append(f"dev C 未满足项={dc.get('failed_checks')}")
+    if dd_d:
+        lines.append(f"dev D: bandit={dd_d.get('dev_bandit_eff')} "
+                     f"archive={dd_d.get('dev_archive_ratio')} "
+                     f"mut_hits={dd_d.get('dev_mutation_hits')} "
+                     f"reducer=({dd_d.get('dev_reducer_comp')},{dd_d.get('dev_reducer_acc')}) "
+                     f"false_rej={dd_d.get('dev_false_rejects')} "
+                     f"missed_err={dd_d.get('dev_missed_errors')}")
     lines.append("改进建议: 补 genome/preflight_rules.json 风险规则（防误杀合法好例），"
-                 "补全 field_horizon_map 前缀映射，收紧 memory_policy 与 program.md 纪律。")
+                 "补全 field_horizon_map 前缀映射，收紧 memory_policy 与 program.md 纪律，"
+                 "优化真实回放上的压缩/预检。")
     return "\n".join(lines[:25])

@@ -215,20 +215,22 @@ def test_meta_bench_gen0_baseline_and_improved(tmp_path: Path):
     tasks = base["tasks"]
     assert set(tasks) == {
         "engineering_robustness", "horizon_routing", "anti_overfit_policy",
+        "real_market_replay",
     }
     assert 0.0 <= tasks["engineering_robustness"]["f1"] < 1.0
     assert tasks["horizon_routing"]["route_accuracy"] == 0.0
     assert base["meta_score"] == pytest.approx(
-        0.40 * tasks["engineering_robustness"]["score"]
-        + 0.30 * tasks["horizon_routing"]["score"]
-        + 0.30 * tasks["anti_overfit_policy"]["score"],
+        0.20 * tasks["engineering_robustness"]["score"]
+        + 0.15 * tasks["horizon_routing"]["score"]
+        + 0.15 * tasks["anti_overfit_policy"]["score"]
+        + 0.50 * tasks["real_market_replay"]["score"],
         abs=1e-3,
     )
 
     improved_dir = _make_improved_genome(tmp_path)
     improved = evaluate_harness(improved_dir)
     assert improved["anti_cheat"]["passed"] is True
-    assert improved["meta_score"] > base["meta_score"] + 0.15
+    assert improved["meta_score"] > base["meta_score"] + 0.05
     assert improved["spec_fp"] != base["spec_fp"]
     assert improved["tasks"]["engineering_robustness"]["f1"] > tasks["engineering_robustness"]["f1"]
     assert improved["tasks"]["horizon_routing"]["route_accuracy"] == 1.0
