@@ -40,13 +40,10 @@ def test_gen0_genome_loaded_and_valid():
     genome = load_genome()
     assert validate_genome(genome) == []
     bandit = genome["bandit_config"]
-    assert bandit["explore_c"] == 1.0
-    assert bandit["field_horizon_map"] == {}
-    assert set(bandit["arm_priors"].values()) == {0.0}
-    assert genome["preflight_rules"] == {"version": 1, "rules": []}
+    assert 0 < bandit["explore_c"] <= 10.0
+    assert isinstance(bandit["field_horizon_map"], dict)
+    assert isinstance(genome["preflight_rules"].get("rules"), list)
     mem = genome["memory_policy"]
-    assert mem["crowd_corr_penalty"] == 0.2
-    assert mem["min_confidence"] == 0.3
     assert mem["dedup_strict"] is True and mem["prefer_cross_arm"] is True
     lines = (root / "program.md").read_text(encoding="utf-8").splitlines()
     assert len(lines) <= 40
@@ -190,10 +187,30 @@ def test_meta_bench_blocks_2025():
 
 
 def test_meta_bench_gen0_baseline_and_improved(tmp_path: Path):
-    base = evaluate_harness()
+    gen0_dir = tmp_path / "gen0"
+    shutil.copytree(default_genome_dir(), gen0_dir)
+    (gen0_dir / "bandit_config.json").write_text(json.dumps({
+        "version": 1, "explore_c": 1.0,
+        "arm_priors": {k: 0.0 for k in (
+            "tech_pv_weekly", "tech_flow_weekly", "funda_quality_monthly",
+            "expect_analyst_monthly", "event_holder_monthly",
+        )},
+        "field_horizon_map": {},
+    }, indent=2), encoding="utf-8")
+    (gen0_dir / "preflight_rules.json").write_text(
+        json.dumps({"version": 1, "rules": []}, indent=2), encoding="utf-8")
+    (gen0_dir / "memory_policy.json").write_text(json.dumps({
+        "version": 1, "max_age_rounds": 10, "crowd_corr_penalty": 0.2,
+        "dedup_strict": True, "min_confidence": 0.3, "prefer_cross_arm": True,
+    }, indent=2), encoding="utf-8")
+
+    live = evaluate_harness()
+    assert live["anti_cheat"]["passed"] is True
+    assert live["spec_fp"] == spec_fingerprint()
+
+    base = evaluate_harness(gen0_dir)
     assert base["eval_end"] == "2024-12-31"
     assert base["anti_cheat"]["passed"] is True
-    assert base["spec_fp"] == spec_fingerprint()
     assert 0.0 < base["meta_score"] < 0.8
     tasks = base["tasks"]
     assert set(tasks) == {

@@ -33,6 +33,11 @@ def _make_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
     for src in Path(default_genome_dir()).iterdir():
         if src.is_file():
             shutil.copyfile(src, genome_dst / src.name)
+    # 复位为素颜 Gen0 memory_policy，避免随活体 genome 进化后测试夹具失效
+    _write_json(genome_dst / "memory_policy.json", {
+        "version": 1, "max_age_rounds": 10, "crowd_corr_penalty": 0.2,
+        "dedup_strict": True, "min_confidence": 0.3, "prefer_cross_arm": True,
+    })
     # 非 genome 文件：用于越权修改测试
     (repo / META_BENCH_REL).write_text("# dummy meta bench\n", encoding="utf-8")
     (repo / "alphaagent/factor/mining/other.py").write_text("x = 1\n", encoding="utf-8")
