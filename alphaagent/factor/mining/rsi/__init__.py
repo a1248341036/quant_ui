@@ -1,6 +1,8 @@
 """RSI 挖掘核心守卫：policy / sandbox / preflight / fitness。"""
 from __future__ import annotations
 
+from alphaagent.factor.mining.rsi.archive import TrajectoryArchive, dedup_key
+from alphaagent.factor.mining.rsi.bandit import DEFAULT_ARMS, ArmBandit
 from alphaagent.factor.mining.rsi.fitness import (
     FitnessConfig,
     score_batch,
@@ -24,22 +26,28 @@ from alphaagent.factor.mining.rsi.preflight import (
     preflight_dsl,
 )
 from alphaagent.factor.mining.rsi.sandbox import GitSandbox
+from alphaagent.factor.mining.rsi.runner import run_rsi_round
 
 __all__ = [
+    "DEFAULT_ARMS",
     "EVOLVABLE_PREFIXES",
     "FitnessConfig",
     "FROZEN_FILES",
     "FROZEN_PREFIXES",
     "GitSandbox",
+    "ArmBandit",
     "PolicyViolation",
+    "TrajectoryArchive",
     "VISIBLE_END_MAX",
     "assert_visible_window",
+    "dedup_key",
     "is_evolvable",
     "is_frozen",
     "legal_operators",
     "normalize_relpath",
     "preflight_batch",
     "preflight_dsl",
+    "run_rsi_round",
     "score_batch",
     "should_keep",
     "validate_paths",
