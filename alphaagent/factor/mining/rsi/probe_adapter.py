@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 from alphaagent.factor.mining.rsi.policy import assert_visible_window
@@ -35,7 +36,7 @@ def make_dgate_probe8_evaluator(
         script = Path(script_path) if script_path else Path.cwd() / "artifacts/_tmp/dgate_probe8.py"
         if not script.is_file():
             raise FileNotFoundError(f"dgate_probe8 script not found: {script}")
-        base = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix="rsi_probe8_"))
+        base = Path(out_dir) if out_dir else (Path(tempfile.gettempdir()) / f"rsi_probe8_{uuid.uuid4().hex}")
         base.mkdir(parents=True, exist_ok=True)
         cand_path = base / "candidates.json"
         out_path = base / "gate8_results.json"

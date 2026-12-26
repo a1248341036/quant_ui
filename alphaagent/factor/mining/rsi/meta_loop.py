@@ -126,7 +126,6 @@ def run_meta_step(
     sandbox = GitSandbox(repo_root)
     sandbox.ensure_safe_branch()
     genome = Path(genome_dir).resolve()
-    prefix = _genome_prefix(repo_root, genome)
     archive = MetaArchive(archive_path or (Path(repo_root) / "artifacts/alphaagent/rsi_meta_archive.jsonl"))
     if baseline is None:
         baseline = evaluator(genome, eval_end=eval_end)
@@ -172,10 +171,11 @@ def run_meta_step(
                 if ac.get("passed") and meta_score >= base_score + float(min_delta):
                     if py_changed:
                         safety = (safety_runner or _default_safety_runner)(repo_root)
-                    if py_changed and not safety.get("ok"):
+                    if py_changed and not (isinstance(safety, dict) and safety.get("ok")):
                         sandbox.revert(snap, target_paths=changed)
                         status = "reverted"
-                        reason = f"safety_tests_failed: {str(safety.get('tail', ''))[:120]}"
+                        tail = (safety or {}).get("tail", "") if isinstance(safety, dict) else str(safety)
+                        reason = f"safety_tests_failed: {str(tail)[:120]}"
                     else:
                         status, reason = "kept", "score_improved"
                         if commit_on_keep:
