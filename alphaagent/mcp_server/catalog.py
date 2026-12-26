@@ -179,6 +179,10 @@ DESCRIPTORS: list[dict[str, Any]] = [
                       "description": "[{name, expr}] 或 ['表达式', ...]"},
             "known_columns": {"type": "array", "items": {"type": "string"},
                               "description": "可用列清单（可选，缺省不校验字段）"},
+            "use_genome": {"type": "boolean", "default": True,
+                           "description": "是否启用基因组（默认 True）"},
+            "genome_dir": {"type": "string",
+                           "description": "基因组目录（仓库内可选，缺省用内置 genome）"},
         }, ["exprs"]),
     },
     {
@@ -195,6 +199,10 @@ DESCRIPTORS: list[dict[str, Any]] = [
             "dry_run": {"type": "boolean", "default": False},
             "max_items": {"type": "integer", "default": 20},
             "tokens_used": {"type": "integer", "default": 0},
+            "use_genome": {"type": "boolean", "default": True,
+                           "description": "是否启用基因组（默认 True）"},
+            "genome_dir": {"type": "string",
+                           "description": "基因组目录（仓库内可选，缺省用内置 genome）"},
         }, ["candidates", "eval_end", "state_dir"]),
     },
 ]

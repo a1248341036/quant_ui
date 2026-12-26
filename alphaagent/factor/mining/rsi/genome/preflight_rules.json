@@ -9,7 +9,7 @@
     },
     {
       "id": "dev_unguarded_divide",
-      "pattern": "\\A(?![\\s\\S]*(?:1e-|eps))[\\s\\S]*DIVIDE\\s*\\(",
+      "pattern": "DIVIDE\\s*\\(\\s*(?:[^(),]|\\((?:[^()]|\\([^()]*\\))*\\))*\\s*,\\s*(?:(?:(?!1e-|eps)[^(),])|\\((?:(?:(?!1e-|eps)[^()])|\\((?:(?!1e-|eps)[^()])*\\))*\\))*\\s*\\)",
       "severity": "warn",
       "message": "DIVIDE 缺少 1e- 或 eps 分母保护，存在除零/重尾风险，建议写成 DIVIDE(..., ADD(..., 1e-9))。"
     }

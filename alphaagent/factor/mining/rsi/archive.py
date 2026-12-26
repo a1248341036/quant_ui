@@ -31,6 +31,17 @@ def _rank_value(rec: dict) -> float:
     return float("-inf")
 
 
+def _effective_score(rec: dict, memory_policy: dict | None) -> float:
+    base = _rank_value(rec)
+    if not memory_policy or base == float("-inf"):
+        return base
+    penalty = _num(memory_policy, "crowd_corr_penalty") if isinstance(memory_policy, dict) else None
+    corr = _num(rec, "max_prod_corr")
+    if penalty is not None and corr is not None:
+        return base - penalty * max(0.0, corr)
+    return base
+
+
 def _as_fails(rec: dict) -> list[str]:
     fails = rec.get("fails") or []
     if isinstance(fails, str):
@@ -68,11 +79,19 @@ class TrajectoryArchive:
                 rows.append(rec)
         return rows
 
-    def append(self, record: dict, *, allow_dup: bool = False) -> dict:
+    def append(
+        self,
+        record: dict,
+        *,
+        allow_dup: bool = False,
+        memory_policy: dict | None = None,
+    ) -> dict:
         rec = dict(record)
         key = dedup_key(_expr_of(rec))
         rec.setdefault("dedup_key", key)
         rec.setdefault("ts", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        if isinstance(memory_policy, dict) and memory_policy.get("dedup_strict") is False:
+            allow_dup = True
         if not allow_dup and any(r.get("dedup_key") == key for r in self.load()):
             return {"skipped": True, "dedup_key": key, "reason": "duplicate"}
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,9 +99,25 @@ class TrajectoryArchive:
             fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
         return rec
 
-    def top_k(self, k: int = 5, *, arm: str | None = None) -> list[dict]:
+    def top_k(
+        self,
+        k: int = 5,
+        *,
+        arm: str | None = None,
+        memory_policy: dict | None = None,
+    ) -> list[dict]:
         rows = [r for r in self.load() if arm is None or r.get("arm") == arm]
-        rows.sort(key=_rank_value, reverse=True)
+        if isinstance(memory_policy, dict):
+            min_conf = _num(memory_policy, "min_confidence")
+            if min_conf is not None:
+                rows = [
+                    r for r in rows
+                    if _num(r, "confidence") is None or _num(r, "confidence") >= min_conf
+                ]
+        if memory_policy is None:
+            rows.sort(key=_rank_value, reverse=True)
+        else:
+            rows.sort(key=lambda r: _effective_score(r, memory_policy), reverse=True)
         return rows[: max(0, int(k))]
 
     def propose_mutation(self, parent: dict) -> dict:
@@ -123,7 +158,13 @@ class TrajectoryArchive:
             "suggested": [a["action"] for a in actions],
         }
 
-    def propose_crossover(self, parent_a: dict, parent_b: dict) -> dict | None:
+    def propose_crossover(
+        self,
+        parent_a: dict,
+        parent_b: dict,
+        *,
+        memory_policy: dict | None = None,
+    ) -> dict | None:
         key_a = parent_a.get("dedup_key") or dedup_key(_expr_of(parent_a))
         key_b = parent_b.get("dedup_key") or dedup_key(_expr_of(parent_b))
         if key_a == key_b:
@@ -131,6 +172,15 @@ class TrajectoryArchive:
         arm_a = parent_a.get("arm")
         arm_b = parent_b.get("arm")
         cross_arm = bool(arm_a and arm_b and arm_a != arm_b)
+        prefer_cross_arm = bool(
+            isinstance(memory_policy, dict) and memory_policy.get("prefer_cross_arm")
+        )
+        if prefer_cross_arm and cross_arm:
+            hint = "跨族融合两父因子独立腿"
+        elif cross_arm:
+            hint = "跨族融合两父因子独立腿"
+        else:
+            hint = "同臂重组两父因子腿并去冗余"
         return {
             "parents": [key_a, key_b],
             "mode": "cross_arm" if cross_arm else "same_arm",
@@ -138,6 +188,6 @@ class TrajectoryArchive:
             "skeleton": {
                 "expr_a": _expr_of(parent_a),
                 "expr_b": _expr_of(parent_b),
-                "hint": "跨族融合两父因子独立腿" if cross_arm else "同臂重组两父因子腿并去冗余",
+                "hint": hint,
             },
         }

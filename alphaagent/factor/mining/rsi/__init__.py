@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from alphaagent.factor.mining.rsi.archive import TrajectoryArchive, dedup_key
-from alphaagent.factor.mining.rsi.bandit import DEFAULT_ARMS, ArmBandit
+from alphaagent.factor.mining.rsi.bandit import DEFAULT_ARMS, ArmBandit, route_field_horizon
 from alphaagent.factor.mining.rsi.fitness import (
     FitnessConfig,
     score_batch,
@@ -43,6 +43,11 @@ from alphaagent.factor.mining.rsi.meta_bench import (
 from alphaagent.factor.mining.rsi.meta_loop import MetaArchive, run_meta_step
 from alphaagent.factor.mining.rsi.sandbox import GitSandbox
 from alphaagent.factor.mining.rsi.runner import run_rsi_round
+from alphaagent.factor.mining.rsi.probe_adapter import (
+    load_gate8_results,
+    make_dgate_probe8_evaluator,
+    make_file_evaluator,
+)
 
 __all__ = [
     "DEFAULT_ARMS",
@@ -67,12 +72,16 @@ __all__ = [
     "is_frozen",
     "legal_operators",
     "load_genome",
+    "load_gate8_results",
+    "make_dgate_probe8_evaluator",
+    "make_file_evaluator",
     "normalize_relpath",
     "preflight_batch",
     "preflight_dsl",
     "reduce_observation",
     "run_rsi_round",
     "run_meta_step",
+    "route_field_horizon",
     "score_batch",
     "should_keep",
     "spec_fingerprint",

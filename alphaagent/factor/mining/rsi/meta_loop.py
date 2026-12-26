@@ -110,7 +110,7 @@ def run_meta_step(
                 status, reason = "kept", "score_improved"
                 if commit_on_keep:
                     commit_sha = sandbox.commit(
-                        f"chore(rsi-meta): gen+{delta:+.4f} {patch_summary}".strip(), changed)
+                        f"chore(rsi-meta): gen {delta:+.4f} {patch_summary}".strip(), changed)
             else:
                 sandbox.revert(snap, target_paths=changed)
                 status = "reverted"

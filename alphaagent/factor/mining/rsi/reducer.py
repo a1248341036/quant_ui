@@ -75,6 +75,9 @@ def reduce_observation(summary: dict, *, max_failures: int = 5, max_top: int = 3
         "top_candidates": top,
         "failure_digest": {"counts": counts, "eval_error": n_eval_error, "samples": samples},
         "next_proposals": proposals,
+        "spec_fp": summary.get("spec_fp"),
+        "genome_active": bool(summary.get("genome_active", False)),
+        "preflight_warnings_count": int(summary.get("preflight_warnings_count") or 0),
     }
     compact_bytes = len(_dumps(pack))
     ratio = round(1.0 - compact_bytes / raw_bytes, 3) if raw_bytes else 0.0
@@ -88,8 +91,11 @@ def format_observation_text(pack: dict) -> str:
     pack = pack if isinstance(pack, dict) else {}
     arm, fit = pack.get("arm") or {}, pack.get("fitness") or {}
     digest, stats = pack.get("failure_digest") or {}, pack.get("stats") or {}
+    head = f"RSI round eval_end={pack.get('eval_end')} dry_run={bool(pack.get('dry_run'))}"
+    if pack.get("spec_fp"):
+        head += f" spec_fp={pack.get('spec_fp')}"
     lines = [
-        f"RSI round eval_end={pack.get('eval_end')} dry_run={bool(pack.get('dry_run'))}",
+        head,
         f"arm={arm.get('name')} mode={arm.get('mode')} label_days={arm.get('label_days')}",
         f"candidates={pack.get('n_candidates')} passed_preflight={pack.get('n_passed_preflight')} "
         f"rejected_preflight={pack.get('n_rejected_preflight')}",

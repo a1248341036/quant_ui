@@ -890,15 +890,34 @@ def rsi_preflight(
     ctx: ServerContext,
     exprs: list[dict] | list[str],
     known_columns: list[str] | None = None,
+    use_genome: bool = True,
+    genome_dir: str | None = None,
 ) -> dict:
     """零面板批量静态预检（纯 DSL AST，不触碰评估预算）。"""
-    from alphaagent.factor.mining.rsi import preflight_batch
+    from alphaagent.factor.mining.rsi import load_genome, preflight_batch, spec_fingerprint
 
     items = list(exprs or [])
     if not items:
         raise ToolError("exprs is required (non-empty)")
-    passed, rejected = preflight_batch(items, known_columns=known_columns)
-    return {
+    resolved_genome_dir = _in_root(ctx, genome_dir, "genome_dir") if genome_dir else None
+    extra_rules: list = []
+    spec_fp = None
+    genome_active = False
+    genome_errors: list[str] = []
+    if use_genome:
+        genome = load_genome(resolved_genome_dir)
+        genome_errors = list(genome.get("_load_errors") or [])
+        spec_fp = spec_fingerprint(resolved_genome_dir)
+        if not genome_errors:
+            extra_rules = (genome.get("preflight_rules") or {}).get("rules") or []
+        genome_active = not genome_errors
+    passed, rejected = preflight_batch(
+        items, known_columns=known_columns, extra_rules=extra_rules
+    )
+    warnings_count = sum(
+        len(rec["result"].get("warnings") or []) for rec in (*passed, *rejected)
+    )
+    result = {
         "n_total": len(items),
         "n_passed": len(passed),
         "n_rejected": len(rejected),
@@ -909,7 +928,13 @@ def rsi_preflight(
              "warnings": list(rec["result"].get("warnings") or [])}
             for rec in rejected
         ],
+        "spec_fp": spec_fp,
+        "genome_active": genome_active,
+        "warnings_count": warnings_count,
     }
+    if genome_errors:
+        result["genome_errors"] = genome_errors
+    return result
 
 
 def rsi_eval_round(
@@ -922,6 +947,8 @@ def rsi_eval_round(
     dry_run: bool = False,
     max_items: int = 20,
     tokens_used: int = 0,
+    use_genome: bool = True,
+    genome_dir: str | None = None,
 ) -> dict:
     """跑一轮 RSI 闭环并直接返回压缩后的 ObservationPack（默认省 token）。"""
     from alphaagent.factor.mining.rsi import (
@@ -936,6 +963,7 @@ def rsi_eval_round(
     except PolicyViolation as exc:
         raise ToolError(str(exc)) from exc
     state = _in_root(ctx, state_dir, "state_dir")
+    resolved_genome_dir = _in_root(ctx, genome_dir, "genome_dir") if genome_dir else None
     evaluator = None
     if probe_results_path:
         probe_path = _in_root(ctx, probe_results_path, "probe_results_path")
@@ -955,6 +983,8 @@ def rsi_eval_round(
             tokens_used=int(tokens_used),
             max_items=int(max_items),
             dry_run=bool(dry_run),
+            use_genome=bool(use_genome),
+            genome_dir=str(resolved_genome_dir) if resolved_genome_dir else None,
         )
     except (PolicyViolation, KeyError, ValueError) as exc:
         raise ToolError(str(exc)) from exc

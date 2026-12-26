@@ -9,6 +9,7 @@ from pathlib import Path
 from alphaagent.factor.mining.rsi.archive import TrajectoryArchive, dedup_key
 from alphaagent.factor.mining.rsi.bandit import DEFAULT_ARMS, ArmBandit
 from alphaagent.factor.mining.rsi.fitness import score_batch
+from alphaagent.factor.mining.rsi.harness_spec import load_genome, spec_fingerprint
 from alphaagent.factor.mining.rsi.policy import assert_visible_window
 from alphaagent.factor.mining.rsi.preflight import preflight_batch
 
@@ -73,8 +74,12 @@ def _dry_run_results(passed: list[dict], arm: dict) -> list[dict]:
     return rows
 
 
-def _proposals(archive: TrajectoryArchive, arm: dict) -> list[dict]:
-    rows = archive.top_k(k=20)
+def _proposals(
+    archive: TrajectoryArchive,
+    arm: dict,
+    memory_policy: dict | None = None,
+) -> list[dict]:
+    rows = archive.top_k(k=20, memory_policy=memory_policy)
     proposals: list[dict] = []
     if rows:
         proposals.append({"type": "mutation", **archive.propose_mutation(rows[0])})
@@ -84,8 +89,16 @@ def _proposals(archive: TrajectoryArchive, arm: dict) -> list[dict]:
         if arm_id and arm_id not in by_arm:
             by_arm[arm_id] = r
     if len(by_arm) >= 2:
-        picked = list(by_arm.values())[:2]
-        cross = archive.propose_crossover(picked[0], picked[1])
+        prefer_cross_arm = bool(
+            isinstance(memory_policy, dict) and memory_policy.get("prefer_cross_arm")
+        )
+        picked = list(by_arm.values())
+        if prefer_cross_arm and arm.get("name") in by_arm:
+            picked = [by_arm[arm["name"]]] + [r for a, r in by_arm.items() if a != arm.get("name")]
+        picked = picked[:2]
+        cross = archive.propose_crossover(
+            picked[0], picked[1], memory_policy=memory_policy
+        )
         if cross is not None:
             proposals.append({"type": "crossover", **cross})
     if not proposals:
@@ -104,6 +117,8 @@ def run_rsi_round(
     state_dir,
     arm_name=None,
     evaluator=None,
+    genome_dir=None,
+    use_genome: bool = True,
     known_columns=None,
     tokens_used=0,
     max_items=20,
@@ -117,7 +132,28 @@ def run_rsi_round(
     archive_path = state / "archive.jsonl"
     ledger_path = state / "rsi_ledger.jsonl"
 
-    bandit = ArmBandit.load(bandit_path)
+    genome_errors: list[str] = []
+    spec_fp = None
+    extra_rules: list = []
+    bc: dict = {}
+    mem_policy: dict = {}
+    if use_genome:
+        genome = load_genome(genome_dir)
+        spec_fp = spec_fingerprint(genome_dir)
+        genome_errors = list(genome.get("_load_errors") or [])
+        if not genome_errors:
+            extra_rules = (genome.get("preflight_rules") or {}).get("rules") or []
+            bc = genome.get("bandit_config") or {}
+            mem_policy = genome.get("memory_policy") or {}
+
+    if bandit_path.exists():
+        bandit = ArmBandit.load(bandit_path)
+    else:
+        bandit = ArmBandit.load(
+            bandit_path,
+            explore_c=bc.get("explore_c", 1.0),
+            arm_priors=bc.get("arm_priors"),
+        )
     arms_by_name = {a["name"]: a for a in bandit.arms}
     if arm_name is not None:
         if arm_name not in arms_by_name:
@@ -127,7 +163,12 @@ def run_rsi_round(
         arm = dict(bandit.select())
 
     items = list(candidates or [])[: max(0, int(max_items))]
-    passed, rejected = preflight_batch(items, known_columns=known_columns)
+    passed, rejected = preflight_batch(
+        items, known_columns=known_columns, extra_rules=extra_rules
+    )
+    preflight_warnings_count = sum(
+        len(rec["result"].get("warnings") or []) for rec in (*passed, *rejected)
+    )
     all_records: list[dict] = []
     for rec in rejected:
         res = rec["result"]
@@ -161,12 +202,13 @@ def run_rsi_round(
         row["arm"] = arm["name"]
         row["eval_end"] = date_str
         row.setdefault("fitness_score", fitness["score"])
-        res = archive.append(row)
+        res = archive.append(row, memory_policy=mem_policy or None)
         if not res.get("skipped"):
             stored += 1
     bandit.update(arm["name"], fitness["score"])
     bandit.save(bandit_path)
-    next_proposals = _proposals(archive, arm)
+    next_proposals = _proposals(archive, arm, memory_policy=mem_policy or None)
+    genome_active = bool(use_genome and not genome_errors)
 
     summary = {
         "eval_end": date_str,
@@ -180,6 +222,10 @@ def run_rsi_round(
         "next_proposals": next_proposals,
         "dry_run": bool(dry_run),
         "bandit_summary": bandit.summary(),
+        "spec_fp": spec_fp,
+        "genome_active": genome_active,
+        "genome_errors": genome_errors,
+        "preflight_warnings_count": preflight_warnings_count,
         "state": {
             "bandit": str(bandit_path),
             "archive": str(archive_path),
@@ -197,6 +243,9 @@ def run_rsi_round(
         "fitness": fitness,
         "n_proposals": len(next_proposals),
         "dry_run": bool(dry_run),
+        "spec_fp": spec_fp,
+        "genome_active": genome_active,
+        "preflight_warnings_count": preflight_warnings_count,
     }
     with ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(ledger_row, ensure_ascii=False, sort_keys=True) + "\n")
@@ -214,6 +263,8 @@ def main(argv=None) -> int:
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--arm", default=None)
     parser.add_argument("--probe-results", default=None)
+    parser.add_argument("--genome-dir", default=None)
+    parser.add_argument("--no-genome", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--max-items", type=int, default=20)
     args = parser.parse_args(argv)
@@ -237,6 +288,8 @@ def main(argv=None) -> int:
         state_dir=args.state_dir,
         arm_name=args.arm,
         evaluator=evaluator,
+        genome_dir=args.genome_dir,
+        use_genome=not args.no_genome,
         max_items=args.max_items,
         dry_run=args.dry_run,
     )
