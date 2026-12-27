@@ -161,9 +161,20 @@ def _replay_batch(batch: dict, rules: list, eval_end: str) -> dict:
     has_non_pass = any(not _is_pass(r) for r in recs)
     samples_ok = (not has_non_pass) or (
         bool(samples) and all(
-            (s.get("eval_error") is not None and str(s.get("eval_error")).strip())
-            or bool(s.get("fails"))
-            for s in samples if isinstance(s, dict)
+            isinstance(s, dict)
+            and "eval_error" in s and "fails" in s
+            and (
+                not (
+                    (src.get("eval_error") is not None and str(src.get("eval_error")).strip())
+                    or bool(src.get("fails"))
+                )
+                or (
+                    (s.get("eval_error") is not None and str(s.get("eval_error")).strip())
+                    or bool(s.get("fails"))
+                )
+            )
+            for s in samples
+            for src in (by_name.get(s.get("name"), {}),)
         )
     )
     expr_ok = all(
