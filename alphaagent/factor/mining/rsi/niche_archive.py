@@ -115,11 +115,15 @@ class NicheArchive:
                       key=lambda r: float(r.get("elite_score", elite_score(r))), reverse=True)
 
     def sample_parents(self, k: int = 6, *, exploit_ratio: float = 0.5,
-                       seed: int | None = None) -> list[dict]:
+                       seed: int | None = None, min_cov: float | None = None) -> list[dict]:
         k = max(0, int(k))
         if k == 0 or not self._cells:
             return []
         rows = self.elites()
+        if min_cov is not None:
+            eligible = [r for r in rows if _fin(r, "coverage") is None or _fin(r, "coverage") >= float(min_cov)]
+            if eligible:
+                rows = eligible
         rng = random.Random(seed) if seed is not None else random.Random()
         ratio = max(0.0, min(1.0, float(exploit_ratio)))
         n_exploit = min(len(rows), int(round(k * ratio)))

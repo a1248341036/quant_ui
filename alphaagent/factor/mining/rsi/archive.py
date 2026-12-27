@@ -272,12 +272,16 @@ class TrajectoryArchive:
 
     def propose_auto_combos(
         self, *, k_legs: int = 5, max_combos: int = 6, max_prod_corr: float = 0.38,
-        memory_policy: dict | None = None,
+        memory_policy: dict | None = None, min_cov: float | None = None,
+        target_label_days: int | None = None,
     ) -> list[dict]:
         rows = [r for r in self.load()
                 if not _is_eval_error(r) and _expr_of(r).strip()
                 and _fin(r, "train_icir") is not None
-                and (_fin(r, "max_prod_corr") is None or _fin(r, "max_prod_corr") <= max_prod_corr)]
+                and (_fin(r, "max_prod_corr") is None or _fin(r, "max_prod_corr") <= max_prod_corr)
+                and (min_cov is None or _fin(r, "coverage") is None or _fin(r, "coverage") >= float(min_cov))
+                and (target_label_days is None or _fin(r, "label_days") is None
+                     or int(round(_fin(r, "label_days"))) == int(target_label_days))]
         rows.sort(key=lambda r: _effective_score(r, memory_policy), reverse=True)
         picked, seen, arms = [], set(), set()
         for per_arm in (True, False):
