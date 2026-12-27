@@ -17,6 +17,7 @@ from alphaagent.factor.mining.rsi.preflight import preflight_dsl
 from alphaagent.factor.mining.rsi.reducer import reduce_observation
 
 _BENCH = Path(__file__).resolve().parent / "bench_data" / "real_gate8_2020_2024.json"
+_REAL_FAILURES = Path(__file__).resolve().parent / "bench_data" / "real_failures_20261227.json"
 _ARM_GROUPS = (
     ("legs_early", ("screen_step20_legs", "screen_step25_legs")),
     ("mech_mid", ("screen_step26_mech",)),
@@ -44,6 +45,34 @@ def _load_bench() -> dict:
     if str(data.get("eval_end") or "") > "2024-12-31":
         raise PolicyViolation(f"bench_data eval_end 越界: {data.get('eval_end')}")
     return data
+
+
+def _load_real_failures() -> dict:
+    data = json.loads(_REAL_FAILURES.read_text(encoding="utf-8"))
+    if str(data.get("eval_end") or "") > "2024-12-31":
+        raise PolicyViolation(f"real_failures eval_end 越界: {data.get('eval_end')}")
+    for split in ("dev", "holdout"):
+        for rec in data.get(split) or []:
+            if str(rec.get("eval_end") or "") > "2024-12-31":
+                raise PolicyViolation(
+                    f"real_failures record eval_end 越界: {rec.get('eval_end')}"
+                )
+    return data
+
+
+def _real_fail_kind(rec: dict) -> str:
+    fails = rec.get("fails") or []
+    if isinstance(fails, str):
+        fails = [fails]
+    text = " ".join([str(rec.get("eval_error") or "")] + [str(f) for f in fails])
+    if "未知算子" in text or "未定义的名称 'MUL'" in text or "未定义的名称 'CLIP'" in text:
+        for op in ("CLIP", "MUL"):
+            if op in text:
+                return f"unknown_op_{op}"
+        return "unknown_op_other"
+    if "未定义的名称" in text:
+        return "missing_dollar_column"
+    return "eval_error"
 
 
 def _sim_bandit(arm_seqs: dict, explore_c: float, rounds: int = 20) -> float:
@@ -137,6 +166,7 @@ def evaluate_task_d(genome: dict, *, eval_end: str = "2024-12-31") -> tuple[dict
     """在真实 2020-2024 回放数据上评估基因组，返回 (task, dev_diag)。"""
     eval_end_norm = assert_visible_window(eval_end)
     data = _load_bench()
+    real_fail = _load_real_failures()
     genome = genome if isinstance(genome, dict) else {}
     bc = genome.get("bandit_config") or {}
     mem = genome.get("memory_policy") or {}
@@ -159,11 +189,16 @@ def evaluate_task_d(genome: dict, *, eval_end: str = "2024-12-31") -> tuple[dict
     ho_ratio = _archive_ratio(hold_recs, mem)
     ranking_ratio = (dev_ratio + ho_ratio) / 2.0
 
-    dummy = TrajectoryArchive(Path(tempfile.gettempdir()) / f"rsi_mbd_mut_{uuid.uuid4().hex}")
+    dummy_dir = Path(tempfile.gettempdir()) / f"rsi_mbd_mut_{uuid.uuid4().hex}"
     fail_samples = [r for r in dev_recs if not _is_pass(r)]
-    hits = sum(1 for r in fail_samples
-               if any(a.get("reason") in _HIT_REASONS
-                      for a in (dummy.propose_mutation(r).get("actions") or [])))
+    hits = 0
+    try:
+        dummy = TrajectoryArchive(dummy_dir / "archive.jsonl")
+        hits = sum(1 for r in fail_samples
+                   if any(a.get("reason") in _HIT_REASONS
+                          for a in (dummy.propose_mutation(r).get("actions") or [])))
+    finally:
+        shutil.rmtree(dummy_dir, ignore_errors=True)
     hit_rate = hits / len(fail_samples) if fail_samples else 0.0
     archive = 0.80 * ranking_ratio + 0.20 * hit_rate
 
@@ -179,7 +214,12 @@ def evaluate_task_d(genome: dict, *, eval_end: str = "2024-12-31") -> tuple[dict
     dev_comp = sum(x["comp"] for x in dev_replays) / dn
     dev_acc = sum(x["ev"] for x in dev_replays) / dn
 
-    pre_pairs = [pair for x in replays for pair in x["pre"]]
+    real_recs = list(real_fail.get("dev") or []) + list(real_fail.get("holdout") or [])
+    real_pre_pairs = [
+        (r, preflight_dsl(r.get("expr") or "", known_columns=None, extra_rules=rules))
+        for r in real_recs
+    ]
+    pre_pairs = [pair for x in replays for pair in x["pre"]] + real_pre_pairs
     non_err = [(r, res) for r, res in pre_pairs if not _is_eval_error(r)]
     errs = [(r, res) for r, res in pre_pairs if _is_eval_error(r)]
     no_false_reject = sum(1 for _, res in non_err if res.get("ok")) / len(non_err) if non_err else 0.0
@@ -192,6 +232,22 @@ def evaluate_task_d(genome: dict, *, eval_end: str = "2024-12-31") -> tuple[dict
                             if not _is_eval_error(r) and not res.get("ok"))
     dev_missed_errors = sum(1 for r, res in dev_pairs
                             if _is_eval_error(r) and res.get("ok") and not res.get("warnings"))
+    dev_real = real_fail.get("dev") or []
+    dev_real_pairs = real_pre_pairs[:len(dev_real)]
+    dev_real_fail_pairs = [(r, res) for r, res in dev_real_pairs if _is_eval_error(r)]
+    dev_real_fail_total = len(dev_real_fail_pairs)
+    dev_real_fail_caught = sum(
+        1 for _, res in dev_real_fail_pairs
+        if (not res.get("ok")) or res.get("warnings")
+    )
+    dev_real_fail_false_reject = sum(
+        1 for r, res in dev_real_pairs
+        if not _is_eval_error(r) and not res.get("ok")
+    )
+    dev_real_fail_kinds: dict[str, int] = {}
+    for r, _ in dev_real_fail_pairs:
+        kind = _real_fail_kind(r)
+        dev_real_fail_kinds[kind] = dev_real_fail_kinds.get(kind, 0) + 1
 
     dsr_info = None
     try:
@@ -214,6 +270,11 @@ def evaluate_task_d(genome: dict, *, eval_end: str = "2024-12-31") -> tuple[dict
         "dev_bandit_eff": round(dev_bandit, 4), "dev_archive_ratio": round(dev_ratio, 4),
         "dev_mutation_hits": hits, "dev_reducer_comp": round(dev_comp, 4),
         "dev_reducer_acc": round(dev_acc, 4), "dev_false_rejects": dev_false_rejects,
-        "dev_missed_errors": dev_missed_errors, "dsr_info": dsr_info,
+        "dev_missed_errors": dev_missed_errors,
+        "dev_real_fail_total": dev_real_fail_total,
+        "dev_real_fail_caught": dev_real_fail_caught,
+        "dev_real_fail_false_reject": dev_real_fail_false_reject,
+        "dev_real_fail_kinds": dev_real_fail_kinds,
+        "dsr_info": dsr_info,
     }
     return task, diag

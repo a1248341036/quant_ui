@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -86,6 +87,33 @@ def _num(rec: dict, key: str):
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
     return None
+
+
+def _fin(rec: dict, key: str):
+    val = _num(rec, key)
+    return val if val is not None and math.isfinite(val) else None
+
+
+def _prep_leg(rec: dict) -> tuple[str, list[str]]:
+    """把父因子表达式转为可组合的合法 DSL 腿（仅用合法算子）。"""
+    expr = _expr_of(rec).strip()
+    if not expr:
+        return "", []
+    tf: list[str] = []
+    ic, icir = _fin(rec, "train_ic"), _fin(rec, "train_icir")
+    neg = ic < 0 if ic is not None else (icir is not None and icir < 0)
+    if neg:
+        expr = f"NEG({expr})"
+        tf.append("neg_align")
+    cov = _fin(rec, "coverage")
+    if cov is not None and cov < 0.75:
+        expr = f"FILLNA({expr}, 0.0)"
+        tf.append("fillna_low_cov")
+    decay = _fin(rec, "winsor_decay")
+    if decay is not None and decay > 0.10:
+        expr = f"CS_WINSORIZE({expr}, 0.02, 0.98)"
+        tf.append("winsor_high_decay")
+    return f"CS_ZSCORE({expr})", tf
 
 
 class TrajectoryArchive:
@@ -218,13 +246,106 @@ class TrajectoryArchive:
             hint = "跨族融合两父因子独立腿"
         else:
             hint = "同臂重组两父因子腿并去冗余"
+        mode = "cross_arm" if cross_arm else "same_arm"
+        leg_a, ta = _prep_leg(parent_a)
+        leg_b, tb = _prep_leg(parent_b)
+        candidates: list[dict] = []
+        if leg_a and leg_b:
+            from alphaagent.factor.mining.rsi.preflight import preflight_dsl
+            for wa, wb in ((0.50, 0.50), (0.65, 0.35), (0.35, 0.65)):
+                expr = f"ADD(MULTIPLY({wa:.2f}, {leg_a}), MULTIPLY({wb:.2f}, {leg_b}))"
+                if not preflight_dsl(expr)["ok"]:
+                    continue
+                candidates.append({
+                    "name": f"xo_{key_a[:4]}_{key_b[:4]}_{int(wa * 100)}_{int(wb * 100)}",
+                    "expr": expr, "parents": [key_a, key_b], "weights": [wa, wb],
+                    "transforms_a": ta, "transforms_b": tb, "mode": mode,
+                })
         return {
             "parents": [key_a, key_b],
-            "mode": "cross_arm" if cross_arm else "same_arm",
+            "mode": mode,
             "cross_arm": cross_arm,
-            "skeleton": {
-                "expr_a": _expr_of(parent_a),
-                "expr_b": _expr_of(parent_b),
-                "hint": hint,
-            },
+            "skeleton": {"expr_a": _expr_of(parent_a), "expr_b": _expr_of(parent_b), "hint": hint},
+            "candidates": candidates,
         }
+
+    def propose_auto_combos(
+        self, *, k_legs: int = 5, max_combos: int = 6, max_prod_corr: float = 0.38,
+        memory_policy: dict | None = None,
+    ) -> list[dict]:
+        rows = [r for r in self.load()
+                if not _is_eval_error(r) and _expr_of(r).strip()
+                and _fin(r, "train_icir") is not None
+                and (_fin(r, "max_prod_corr") is None or _fin(r, "max_prod_corr") <= max_prod_corr)]
+        rows.sort(key=lambda r: _effective_score(r, memory_policy), reverse=True)
+        picked, seen, arms = [], set(), set()
+        for per_arm in (True, False):
+            for r in rows:
+                if len(picked) >= k_legs:
+                    break
+                arm = r.get("arm")
+                k = r.get("dedup_key") or dedup_key(_expr_of(r))
+                if k in seen or (per_arm and arm and arm in arms):
+                    continue
+                seen.add(k)
+                picked.append((k, r))
+                if arm:
+                    arms.add(arm)
+        legs = []
+        for k, r in picked:
+            leg, tf = _prep_leg(r)
+            if leg:
+                legs.append({"key": k, "leg": leg, "tf": tf, "arm": r.get("arm")})
+        from alphaagent.factor.mining.rsi.preflight import preflight_dsl
+        items: list[dict] = []
+        pairs = [(i, j) for i in range(len(legs)) for j in range(i + 1, len(legs))]
+        pairs.sort(key=lambda ij: int(not (legs[ij[0]]["arm"] and legs[ij[1]]["arm"]
+                                           and legs[ij[0]]["arm"] != legs[ij[1]]["arm"])))
+        for i, j in pairs:
+            a, b = legs[i], legs[j]
+            arms_ij = [a["arm"], b["arm"]]
+            mode = "cross_arm" if arms_ij[0] and arms_ij[1] and arms_ij[0] != arms_ij[1] else "same_arm"
+            for wa, wb in ((0.50, 0.50), (0.65, 0.35)):
+                items.append({
+                    "name": f"auto_xo_{a['key'][:4]}_{b['key'][:4]}_{int(wa * 100)}_{int(wb * 100)}",
+                    "expr": f"ADD(MULTIPLY({wa:.2f}, {a['leg']}), MULTIPLY({wb:.2f}, {b['leg']}))",
+                    "parents": [a["key"], b["key"]], "weights": [wa, wb], "arms": arms_ij,
+                    "mode": mode, "transforms": [a["tf"], b["tf"]],
+                    "rationale": f"2-leg {mode} blend {wa:.2f}/{wb:.2f}",
+                })
+        three = []
+        for i in range(len(legs)):
+            for j in range(i + 1, len(legs)):
+                for m in range(j + 1, len(legs)):
+                    a, b, c = legs[i], legs[j], legs[m]
+                    arms_ijm = [a["arm"], b["arm"], c["arm"]]
+                    cross = bool(all(arms_ijm) and len(set(arms_ijm)) > 1)
+                    three.append({
+                        "name": f"auto_xo3_{a['key'][:4]}_{b['key'][:4]}_{c['key'][:4]}",
+                        "expr": f"ADD(ADD(MULTIPLY(0.34, {a['leg']}), MULTIPLY(0.33, {b['leg']})), "
+                                f"MULTIPLY(0.33, {c['leg']}))",
+                        "parents": [a["key"], b["key"], c["key"]],
+                        "weights": [0.34, 0.33, 0.33], "arms": arms_ijm,
+                        "mode": "cross_arm" if cross else "same_arm",
+                        "transforms": [a["tf"], b["tf"], c["tf"]],
+                        "rationale": "3-leg equal-weight blend 0.34/0.33/0.33",
+                    })
+                    if len(three) >= 2:
+                        break
+                if len(three) >= 2:
+                    break
+            if len(three) >= 2:
+                break
+        ordered = items[:2] + three + items[2:]
+        out: list[dict] = []
+        seen_expr: set[str] = set()
+        limit = max(0, int(max_combos))
+        for item in ordered:
+            if len(out) >= limit:
+                break
+            key = dedup_key(item["expr"])
+            if key in seen_expr or not preflight_dsl(item["expr"])["ok"]:
+                continue
+            seen_expr.add(key)
+            out.append(item)
+        return out

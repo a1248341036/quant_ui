@@ -1,6 +1,8 @@
 """L2 meta 代码进化白名单 / 安全回滚测试。"""
 from __future__ import annotations
 
+import shutil
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -15,10 +17,30 @@ from alphaagent.factor.mining.rsi.policy import META_EVOLVABLE_CODE_FILES
 R = "alphaagent/factor/mining/rsi/"
 GEN = R + "genome"
 BASE = {"meta_score": 0.5, "spec_fp": "base", "tasks": {}, "anti_cheat": {"passed": True}}
+_TMP_DIRS: list[Path] = []
+
+
+def _rmtree(path: Path) -> None:
+    def _on_error(func, p, exc_info):
+        try:
+            Path(p).chmod(stat.S_IWRITE)
+            func(p)
+        except OSError:
+            pass
+    shutil.rmtree(path, onerror=_on_error)
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_tmp_dirs():
+    yield
+    while _TMP_DIRS:
+        _rmtree(_TMP_DIRS.pop())
+
 
 def _tmp() -> Path:
     d = Path(tempfile.gettempdir()) / f"rsi_l2_{uuid.uuid4().hex}"
     d.mkdir(parents=True, exist_ok=True)
+    _TMP_DIRS.append(d)
     return d
 
 def _git(repo: Path, *a: str) -> str:

@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import pytest
 
 from alphaagent.factor.mining.rsi import PolicyViolation, evaluate_harness, load_genome
+from alphaagent.factor.mining.rsi import meta_bench_d
 from alphaagent.factor.mining.rsi.meta_bench_d import evaluate_task_d
 
 
@@ -27,6 +30,41 @@ def test_task_d_blocks_2025():
     genome = load_genome()
     with pytest.raises(PolicyViolation):
         evaluate_task_d(genome, eval_end="2025-01-01")
+
+
+def test_real_failures_fixture_scope_and_diag_no_holdout_leak():
+    path = Path(meta_bench_d.__file__).resolve().parent / "bench_data" / "real_failures_20261227.json"
+    text = path.read_text(encoding="utf-8")
+    assert not re.search(r"20(?:2[5-9])", text)
+    data = json.loads(text)
+    assert data["eval_end"] == "2024-12-31"
+    records = list(data["dev"]) + list(data["holdout"])
+    assert records
+    assert all(str(r["eval_end"]) <= "2024-12-31" for r in records)
+    assert any(r.get("eval_error") for r in records)
+    assert any(not r.get("eval_error") for r in records)
+    assert any("$funda_" in (r.get("expr") or "") and not r.get("eval_error") for r in records)
+    assert all("per_prod" not in r for r in records)
+
+    genome = load_genome()
+    _, diag = evaluate_task_d(genome, eval_end="2024-12-31")
+    for key in ("dev_real_fail_total", "dev_real_fail_caught",
+                "dev_real_fail_false_reject", "dev_real_fail_kinds"):
+        assert key in diag
+    assert 0 <= diag["dev_real_fail_caught"] <= diag["dev_real_fail_total"]
+    assert diag["dev_real_fail_false_reject"] >= 0
+    assert isinstance(diag["dev_real_fail_kinds"], dict)
+
+    blob = json.dumps(diag, ensure_ascii=False, default=str)
+    for marker in ("screen_step29", "screen_step30", "screen_step31", "s31_", "holdout"):
+        assert marker not in blob
+    holdout_markers = {
+        r["name"] for r in data["holdout"] if r.get("name")
+    } | {
+        r["expr"] for r in data["holdout"] if r.get("expr")
+    }
+    for marker in holdout_markers:
+        assert marker not in blob
 
 
 def test_harness_includes_task_d_and_weighted_score():
