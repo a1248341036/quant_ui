@@ -42,7 +42,7 @@ def reduce_observation(summary: dict, *, max_failures: int = 5, max_top: int = 3
     for r in ranked[: max(0, int(max_top))]:
         item = {k: r.get(k) for k in _CAND_KEYS if r.get(k) is not None}
         item["passed"] = _is_pass(r)
-        item["expr"] = str(r.get("expr") or "")[:24]
+        item["expr"] = str(r.get("expr") or "")[:120]
         item["fails"] = _fails(r)
         top.append(item)
 
@@ -59,7 +59,7 @@ def reduce_observation(summary: dict, *, max_failures: int = 5, max_top: int = 3
         if _is_eval_error(r):
             n_eval_error += 1
         if len(samples) < max(0, int(max_failures)):
-            samples.append({"name": r.get("name")})
+            samples.append({"name": r.get("name"), "eval_error": err, "fails": _fails(r)})
 
     fitness = summary.get("fitness") if isinstance(summary.get("fitness"), dict) else {}
     arm = summary.get("arm") if isinstance(summary.get("arm"), dict) else {}

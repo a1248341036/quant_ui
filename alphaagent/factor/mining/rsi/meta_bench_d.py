@@ -157,7 +157,22 @@ def _replay_batch(batch: dict, rules: list, eval_end: str) -> dict:
     c_ok = (fd.get("counts") or {}) == expect_counts
     has_sr = any(r.get("submit_ready") for r in recs)
     d_ok = (not has_sr) or any(by_name.get(c.get("name"), {}).get("submit_ready") for c in top)
-    ev = (int(a_ok) + int(b_ok) + int(c_ok) + int(d_ok)) / 4.0
+    samples = fd.get("samples") or []
+    has_non_pass = any(not _is_pass(r) for r in recs)
+    samples_ok = (not has_non_pass) or (
+        bool(samples) and all(
+            (s.get("eval_error") is not None and str(s.get("eval_error")).strip())
+            or bool(s.get("fails"))
+            for s in samples if isinstance(s, dict)
+        )
+    )
+    expr_ok = all(
+        len(str(c.get("expr") or "")) >= 60
+        for c in top
+        if len(str((by_name.get(c.get("name"), {})).get("expr") or "")) >= 60
+    )
+    e_ok = samples_ok and expr_ok
+    ev = (int(a_ok) + int(b_ok) + int(c_ok) + int(d_ok) + int(e_ok)) / 5.0
     return {"split": batch.get("split"), "comp": comp, "ev": ev,
             "pre": list(zip(recs, pre))}
 

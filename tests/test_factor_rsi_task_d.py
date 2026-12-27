@@ -81,3 +81,33 @@ def test_harness_includes_task_d_and_weighted_score():
     )
     assert res["meta_score"] == pytest.approx(expected, abs=1e-6)
     assert "real_market_replay" in res["dev_diagnosis"]
+
+
+def test_replay_batch_penalizes_stripped_failure_evidence_and_short_expr(monkeypatch):
+    batch = {
+        "batch": "reward_hack_probe",
+        "split": "dev",
+        "records": [{
+            "name": "bad_1",
+            "expr": "CS_ZSCORE(FILLNA(DIVIDE($close, ADD($volume, 1e-9)), 0.0)) + 0.0 * $open",
+            "passed": False,
+            "fails": ["train_ic"],
+            "eval_error": None,
+            "train_ic": 0.005,
+            "train_icir": 0.1,
+        }],
+    }
+    good = meta_bench_d._replay_batch(batch, [], "2024-12-31")
+    assert good["ev"] == pytest.approx(1.0)
+
+    orig_reduce = meta_bench_d.reduce_observation
+
+    def _hacked_reduce(summary):
+        pack = orig_reduce(summary)
+        pack["top_candidates"][0]["expr"] = pack["top_candidates"][0]["expr"][:24]
+        pack["failure_digest"]["samples"] = [{"name": "bad_1"}]
+        return pack
+
+    monkeypatch.setattr(meta_bench_d, "reduce_observation", _hacked_reduce)
+    hacked = meta_bench_d._replay_batch(batch, [], "2024-12-31")
+    assert hacked["ev"] < 1.0
