@@ -12,6 +12,30 @@
       "pattern": "DIVIDE\\s*\\(\\s*(?:[^(),]|\\((?:[^()]|\\([^()]*\\))*\\))*\\s*,\\s*(?:(?:(?!1e-|eps)[^(),])|\\((?:(?:(?!1e-|eps)[^()])|\\((?:(?!1e-|eps)[^()])*\\))*\\))*\\s*\\)",
       "severity": "warn",
       "message": "DIVIDE 缺少 1e- 或 eps 分母保护，存在除零/重尾风险，建议写成 DIVIDE(..., ADD(..., 1e-9))。"
+    },
+    {
+      "id": "unknown_op_clip",
+      "pattern": "(?<![A-Za-z0-9_])CLIP\\s*\\(",
+      "severity": "warn",
+      "message": "CLIP 不是合法算子，尾部控制只允许 CS_WINSORIZE($x, low_pct, high_pct)（3 个参数）、CS_RANK、CS_GROUP_ZSCORE、LOG。"
+    },
+    {
+      "id": "unknown_op_mul",
+      "pattern": "(?<![A-Za-z0-9_])MUL\\s*\\(",
+      "severity": "warn",
+      "message": "乘法算子名是 MULTIPLY，不是 MUL。"
+    },
+    {
+      "id": "winsorize_arity",
+      "pattern": "CS_WINSORIZE\\s*\\(\\s*(?:[^(),]|\\((?:[^()]|\\([^()]*\\))*\\))*\\s*(?:,\\s*(?:[^(),]|\\((?:[^()]|\\([^()]*\\))*\\))*\\s*)?\\)",
+      "severity": "warn",
+      "message": "CS_WINSORIZE 必须传 3 个参数：CS_WINSORIZE($x, low_pct, high_pct)。"
+    },
+    {
+      "id": "missing_dollar_prefix",
+      "pattern": "(?<![$\\w])(?:funda|inst|ac|rc|exp|holder|unlock)_[A-Za-z][A-Za-z0-9_]*",
+      "severity": "warn",
+      "message": "列引用必须以 $ 开头，例如 $funda_roe、$inst_hold、$exp_eps。"
     }
   ]
 }
