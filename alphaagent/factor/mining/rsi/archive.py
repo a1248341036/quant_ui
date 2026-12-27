@@ -106,14 +106,15 @@ def _prep_leg(rec: dict) -> tuple[str, list[str]]:
         expr = f"NEG({expr})"
         tf.append("neg_align")
     cov = _fin(rec, "coverage")
-    if cov is not None and cov < 0.75:
-        expr = f"FILLNA({expr}, 0.0)"
-        tf.append("fillna_low_cov")
     decay = _fin(rec, "winsor_decay")
     if decay is not None and decay > 0.10:
         expr = f"CS_WINSORIZE({expr}, 0.02, 0.98)"
         tf.append("winsor_high_decay")
-    return f"CS_ZSCORE({expr})", tf
+    expr = f"CS_ZSCORE({expr})"
+    if cov is not None and cov < 0.75:
+        expr = f"FILLNA({expr}, 0.0)"
+        tf.append("fillna_low_cov")
+    return expr, tf
 
 
 class TrajectoryArchive:

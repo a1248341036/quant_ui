@@ -10,6 +10,14 @@ import pytest
 
 from alphaagent.factor.mining.rsi import TrajectoryArchive, dedup_key, preflight_dsl
 from alphaagent.factor.mining.rsi.archive import _prep_leg
+from alphaagent.factor.mining.rsi.ast_novelty import (
+    ast_subtrees,
+    check_structural_novelty,
+    complexity_metrics,
+    containment_overlap,
+    parse_dsl_tree,
+    subtree_overlap,
+)
 
 
 class _TempArchive:
@@ -55,7 +63,7 @@ def test_prep_leg_negative_icir_when_ic_missing():
 def test_prep_leg_low_coverage_gets_fillna():
     expr, tf = _prep_leg({"expr": "high / low", "train_ic": 0.02, "coverage": 0.55})
     assert tf == ["fillna_low_cov"]
-    assert expr == "CS_ZSCORE(FILLNA(high / low, 0.0))"
+    assert expr == "FILLNA(CS_ZSCORE(high / low), 0.0)"
 
 
 def test_prep_leg_high_winsor_decay_gets_winsorize():
@@ -76,14 +84,16 @@ def test_prep_leg_all_transforms_legal_and_no_clip_or_mul():
         "coverage": 0.4,
         "winsor_decay": 0.3,
     })
-    assert tf == ["neg_align", "fillna_low_cov", "winsor_high_decay"]
+    assert tf == ["neg_align", "winsor_high_decay", "fillna_low_cov"]
     assert expr == (
-        "CS_ZSCORE(CS_WINSORIZE(FILLNA(NEG(volume / amount), 0.0), 0.02, 0.98))"
+        "FILLNA(CS_ZSCORE(CS_WINSORIZE(NEG(volume / amount), 0.02, 0.98)), 0.0)"
     )
     assert "CLIP(" not in expr and "MUL(" not in expr
     assert "NEG(" in expr and "FILLNA(" in expr and "CS_WINSORIZE(" in expr
     assert expr.count("CS_WINSORIZE(") == 1
     assert "CS_WINSORIZE(" in expr and ", 0.02, 0.98)" in expr
+    # M0: FILLNA 必须在 CS_ZSCORE 外层，避免 NaN 传播把覆盖率再打穿
+    assert expr.startswith("FILLNA(CS_ZSCORE(") and expr.endswith("), 0.0)")
 
 
 def test_propose_crossover_legacy_keys_and_candidates(ta):
@@ -122,7 +132,7 @@ def test_propose_crossover_legacy_keys_and_candidates(ta):
         assert c["parents"] == res["parents"]
         assert c["mode"] == "cross_arm"
         assert c["transforms_a"] == []
-        assert c["transforms_b"] == ["neg_align", "fillna_low_cov", "winsor_high_decay"]
+        assert c["transforms_b"] == ["neg_align", "winsor_high_decay", "fillna_low_cov"]
         assert c["name"] == (
             f"xo_{res['parents'][0][:4]}_{res['parents'][1][:4]}_"
             f"{int(c['weights'][0] * 100)}_{int(c['weights'][1] * 100)}"
@@ -130,7 +140,7 @@ def test_propose_crossover_legacy_keys_and_candidates(ta):
         assert c["expr"] == (
             f"ADD(MULTIPLY({c['weights'][0]:.2f}, CS_ZSCORE(close / open - 1)), "
             f"MULTIPLY({c['weights'][1]:.2f}, "
-            "CS_ZSCORE(CS_WINSORIZE(FILLNA(NEG(volume / amount), 0.0), 0.02, 0.98))))"
+            "FILLNA(CS_ZSCORE(CS_WINSORIZE(NEG(volume / amount), 0.02, 0.98)), 0.0)))"
         )
 
 
@@ -229,3 +239,89 @@ def test_propose_auto_combos_no_rows_returns_empty():
         assert archive.archive.propose_auto_combos() == []
     finally:
         archive.close()
+
+
+def test_m0_outer_fillna_preflight_ok():
+    expr, tf = _prep_leg({
+        "expr": "volume / amount",
+        "train_ic": -0.05,
+        "coverage": 0.4,
+        "winsor_decay": 0.3,
+    })
+    assert "fillna_low_cov" in tf
+    assert expr.index("FILLNA(") < expr.index("CS_ZSCORE(")
+    res = preflight_dsl(expr)
+    assert res["ok"] is True, res["errors"]
+
+
+def test_m1_parse_tree_identical_and_renamed():
+    a = "$close / $open - 1"
+    b = "$close / $open - 1"
+    assert parse_dsl_tree(a) == parse_dsl_tree(b)
+    assert parse_dsl_tree("") == ("empty",)
+    assert parse_dsl_tree("(((") == ("empty",)
+
+    # 列名不同：默认不同，normalized_cols=True 结构骨架相同
+    c = "$high / $low - 1"
+    assert parse_dsl_tree(a) != parse_dsl_tree(c)
+    assert ast_subtrees(a, normalized_cols=True) == ast_subtrees(c, normalized_cols=True)
+    assert ast_subtrees(a, normalized_cols=False) != ast_subtrees(c, normalized_cols=False)
+    assert subtree_overlap(a, c, ignore_cols=True) == 1.0
+    assert subtree_overlap(a, c, ignore_cols=False) < 1.0
+
+
+def test_m1_different_trees_low_overlap():
+    a = "CS_ZSCORE($close / $open - 1)"
+    b = "CS_RANK(TS_MEAN($volume, 20))"
+    assert parse_dsl_tree(a) != parse_dsl_tree(b)
+    ov = subtree_overlap(a, b)
+    assert 0.0 <= ov < 0.5
+    assert containment_overlap(a, b) <= 0.5
+
+
+def test_m1_multiline_expression_inlined():
+    expr = "a = $close / $open\nb = CS_ZSCORE(a)\nb + 1"
+    assert parse_dsl_tree(expr) == parse_dsl_tree("CS_ZSCORE($close / $open) + 1")
+    assert subtree_overlap(expr, "CS_ZSCORE($close / $open) + 1") == 1.0
+
+
+def test_m1_complexity_metrics():
+    simple = complexity_metrics("$close / $open")
+    complex_expr = "CS_ZSCORE(CS_WINSORIZE($close / $open - 1, 0.02, 0.98))"
+    assert simple["node_count"] >= 3
+    assert simple["unique_cols"] == 2
+    assert simple["symbolic_length"] == len("$close/$open")
+    assert 0.0 <= simple["free_num_ratio"] <= 1.0
+    assert complex_expr and complexity_metrics(complex_expr)["depth"] > simple["depth"]
+    assert complexity_metrics(complex_expr)["op_count"] > simple["op_count"]
+    assert complexity_metrics("") == {
+        "depth": 0, "node_count": 0, "op_count": 0, "unique_cols": 0,
+        "free_num_ratio": 0.0, "symbolic_length": 0,
+    }
+
+
+def test_m1_novelty_rejection_and_acceptance():
+    refs = ["CS_ZSCORE($close / $open - 1)", "TS_MEAN($volume, 20)"]
+    dup = check_structural_novelty("CS_ZSCORE($close / $open - 1)", refs)
+    assert dup["novel"] is False
+    assert dup["max_overlap"] == 1.0
+    assert dup["closest_ref"] is not None
+    assert ">" in dup["reason"]
+    assert set(dup["complexity"]) == {
+        "depth", "node_count", "op_count", "unique_cols",
+        "free_num_ratio", "symbolic_length",
+    }
+
+    renamed = check_structural_novelty(
+        "CS_ZSCORE($high / $low - 1)", refs, ignore_cols=True, max_overlap=0.75
+    )
+    assert renamed["novel"] is False
+    assert renamed["max_overlap"] == 1.0
+
+    fresh = check_structural_novelty("CS_RANK($amount)", refs)
+    assert fresh["novel"] is True
+    assert fresh["max_overlap"] <= 0.75
+    assert "closest_ref" in fresh
+
+    empty = check_structural_novelty("CS_RANK($amount)", {})
+    assert empty["novel"] is True and empty["closest_ref"] is None
