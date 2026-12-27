@@ -247,3 +247,26 @@ def test_optional_llm_fn_hook_is_used_and_failure_falls_back():
     mem2 = ms2.update(_records(), eval_end="2024-12-31")
     assert len(mem2["recommendations"]) >= 1
     assert any("$" in r for r in mem2["recommendations"])
+
+
+def test_replace_mode_idempotent_and_dedups_winning_from_risky():
+    tmp_dir = Path(__file__).parent / f"_rsi_meta_{uuid.uuid4().hex[:10]}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        ms = MetaSummarizer(tmp_dir / "meta_memory.json")
+        recs_in = _records()
+        mem1 = ms.update(recs_in, eval_end="2024-12-31", replace=True)
+        mem2 = ms.update(recs_in, eval_end="2024-12-31", replace=True)
+        assert mem1["total_cards"] == mem2["total_cards"] == len(recs_in)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    recs = step3_recommendations({
+        "defect_counts": {"high_prod_corr": 2},
+        "winning_cols": ["industry_sw_l1", "close", "amount", "ret"],
+        "risky_cols": ["industry_sw_l1", "mgn_balance", "bt_amt_90d"],
+    })
+    corr_line = recs[0]
+    assert "de-emphasize $mgn_balance" in corr_line
+    assert "de-emphasize $industry_sw_l1" not in corr_line
+    assert corr_line.count("$industry_sw_l1") == 1

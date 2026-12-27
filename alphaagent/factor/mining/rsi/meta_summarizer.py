@@ -247,8 +247,11 @@ def step3_recommendations(scratchpad: dict, max_recs: int = 8) -> list[str]:
     """Turn aggregated defects into concrete, executable prompt bullets."""
     sp = scratchpad if isinstance(scratchpad, dict) else {}
     defects = sp.get("defect_counts") if isinstance(sp.get("defect_counts"), dict) else {}
-    win = "、".join("$" + c for c in (sp.get("winning_cols") or [])[:4]) or "$close"
-    risky = "、".join("$" + c for c in (sp.get("risky_cols") or [])[:4])
+    win_list = list((sp.get("winning_cols") or [])[:4])
+    win_set = set(win_list)
+    win = "、".join("$" + c for c in win_list) or "$close"
+    risky_list = [c for c in (sp.get("risky_cols") or []) if c not in win_set][:4]
+    risky = "、".join("$" + c for c in risky_list)
     recs = [
         _RULES[t].format(win=win, risky=f"; de-emphasize {risky}." if risky else ".")
         for t in _DEFECT_ORDER if defects.get(t, 0) > 0
@@ -307,9 +310,9 @@ class MetaSummarizer:
         cleaned = [s for s in (str(x).strip().lstrip("-*• ").strip() for x in items) if s]
         return cleaned[:max_recs] if cleaned else det_recs
 
-    def update(self, records: list[dict], *, eval_end: str = "2024-12-31") -> dict:
+    def update(self, records: list[dict], *, eval_end: str = "2024-12-31", replace: bool = False) -> dict:
         checked_end = assert_visible_window(eval_end)
-        prev = self.load() or self._memory
+        prev = None if replace else (self.load() or self._memory)
         cards = step1_lesson_cards(records or [])
         scratch = step2_global_scratchpad(cards, prev_memory=prev)
         recs = self._refine(scratch, step3_recommendations(scratch), 8)

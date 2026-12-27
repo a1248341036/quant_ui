@@ -325,3 +325,23 @@ def test_m1_novelty_rejection_and_acceptance():
 
     empty = check_structural_novelty("CS_RANK($amount)", {})
     assert empty["novel"] is True and empty["closest_ref"] is None
+
+
+def test_auto_combos_respect_min_cov_and_target_label_days():
+    archive = _TempArchive("min_cov.jsonl")
+    try:
+        archive.append([
+            {"name": "sparse_hi", "arm": "event_holder_monthly", "label_days": 5, "expr": "CS_RANK($holder_count)", "train_icir": 1.2, "coverage": 0.17, "max_prod_corr": 0.05},
+            {"name": "wrong_hz", "arm": "event_holder_monthly", "label_days": 20, "expr": "CS_RANK($unlock_ratio_next)", "train_icir": 0.9, "coverage": 0.95, "max_prod_corr": 0.05},
+            {"name": "good_5d_a", "arm": "tech_pv_weekly", "label_days": 5, "expr": "CS_RANK($close)", "train_icir": 0.5, "coverage": 0.96, "max_prod_corr": 0.10},
+            {"name": "good_5d_b", "arm": "tech_flow_weekly", "label_days": 5, "expr": "CS_RANK($ff_main_net)", "train_icir": 0.45, "coverage": 0.92, "max_prod_corr": 0.12},
+        ])
+        combos = archive.archive.propose_auto_combos(k_legs=5, max_combos=4, min_cov=0.50, target_label_days=5)
+        assert combos
+        for c in combos:
+            expr = c["expr"]
+            assert "holder_count" not in expr
+            assert "unlock_ratio_next" not in expr
+            assert "close" in expr and "ff_main_net" in expr
+    finally:
+        archive.close()

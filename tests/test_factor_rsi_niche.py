@@ -278,3 +278,18 @@ def test_json_and_jsonl_persistence_roundtrip(workdir):
     assert arch2.summary()["n_cells_filled"] == 3
     arch2.load()
     assert arch2.summary()["n_cells_filled"] == 2
+
+
+def test_sample_parents_min_cov_filters_sparse_elites():
+    arch = NicheArchive()
+    arch.add(_by_cell("20d|low|clean", seed=1, train_icir=1.5, coverage=0.17))
+    arch.add(_by_cell("20d|high|clean", seed=2, train_icir=0.6, coverage=0.90))
+    arch.add(_by_cell("5d|mid|clean", seed=3, train_icir=0.5, coverage=None))
+    picked = arch.sample_parents(3, exploit_ratio=1.0, seed=1, min_cov=0.50)
+    covs = [r.get("coverage") for r in picked]
+    assert 0.17 not in covs
+    assert 0.90 in covs and None in covs
+    # Fallback when all elites fall below min_cov
+    sparse_only = NicheArchive()
+    sparse_only.add(_by_cell("20d|low|clean", seed=4, train_icir=0.8, coverage=0.17))
+    assert len(sparse_only.sample_parents(2, min_cov=0.50)) == 1
