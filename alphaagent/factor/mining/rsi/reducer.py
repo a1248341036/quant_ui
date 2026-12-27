@@ -16,7 +16,8 @@ _PROPOSAL_KEYS = ("type", "arm", "parent", "parents", "mode", "cross_arm",
 
 
 def _dumps(obj) -> bytes:
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str,
+                      separators=(",", ":")).encode("utf-8")
 
 
 def _num(rec: dict, key: str) -> float:
@@ -39,9 +40,9 @@ def reduce_observation(summary: dict, *, max_failures: int = 5, max_top: int = 3
                                             _num(r, "train_ic")), reverse=True)
     top = []
     for r in ranked[: max(0, int(max_top))]:
-        item = {k: r.get(k) for k in _CAND_KEYS}
+        item = {k: r.get(k) for k in _CAND_KEYS if r.get(k) is not None}
         item["passed"] = _is_pass(r)
-        item["expr"] = str(r.get("expr") or "")[:120]
+        item["expr"] = str(r.get("expr") or "")[:24]
         item["fails"] = _fails(r)
         top.append(item)
 
@@ -58,7 +59,7 @@ def reduce_observation(summary: dict, *, max_failures: int = 5, max_top: int = 3
         if _is_eval_error(r):
             n_eval_error += 1
         if len(samples) < max(0, int(max_failures)):
-            samples.append({"name": r.get("name"), "eval_error": err, "fails": _fails(r)})
+            samples.append({"name": r.get("name")})
 
     fitness = summary.get("fitness") if isinstance(summary.get("fitness"), dict) else {}
     arm = summary.get("arm") if isinstance(summary.get("arm"), dict) else {}
