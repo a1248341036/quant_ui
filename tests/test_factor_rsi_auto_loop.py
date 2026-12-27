@@ -1,0 +1,231 @@
+"""RSI 自动交叉与正交组合生成测试。"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from alphaagent.factor.mining.rsi import TrajectoryArchive, dedup_key, preflight_dsl
+from alphaagent.factor.mining.rsi.archive import _prep_leg
+
+
+class _TempArchive:
+    """不依赖 pytest tmp_path 的本地临时存档（沙箱目录权限受限）。"""
+
+    def __init__(self, name: str = "a.jsonl"):
+        self.dir = Path(os.getcwd()) / "tests" / f".rsi_auto_{os.getpid()}_{id(self)}"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.path = self.dir / name
+        self.archive = TrajectoryArchive(self.path)
+
+    def close(self) -> None:
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def append(self, rows: list[dict]) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8", newline="\n") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+@pytest.fixture()
+def ta():
+    archive = _TempArchive()
+    try:
+        yield archive
+    finally:
+        archive.close()
+
+
+def test_prep_leg_negative_ic_gets_neg():
+    expr, tf = _prep_leg({"expr": "close / open - 1", "train_ic": -0.03})
+    assert tf == ["neg_align"]
+    assert expr == "CS_ZSCORE(NEG(close / open - 1))"
+
+
+def test_prep_leg_negative_icir_when_ic_missing():
+    expr, tf = _prep_leg({"expr": "volume / amount", "train_icir": -0.4})
+    assert tf == ["neg_align"]
+    assert "NEG(" in expr and expr.startswith("CS_ZSCORE(")
+
+
+def test_prep_leg_low_coverage_gets_fillna():
+    expr, tf = _prep_leg({"expr": "high / low", "train_ic": 0.02, "coverage": 0.55})
+    assert tf == ["fillna_low_cov"]
+    assert expr == "CS_ZSCORE(FILLNA(high / low, 0.0))"
+
+
+def test_prep_leg_high_winsor_decay_gets_winsorize():
+    expr, tf = _prep_leg({"expr": "close / open", "train_ic": 0.02, "winsor_decay": 0.2})
+    assert tf == ["winsor_high_decay"]
+    assert expr == "CS_ZSCORE(CS_WINSORIZE(close / open, 0.02, 0.98))"
+
+
+def test_prep_leg_empty_returns_empty():
+    assert _prep_leg({}) == ("", [])
+    assert _prep_leg({"expr": "   "}) == ("", [])
+
+
+def test_prep_leg_all_transforms_legal_and_no_clip_or_mul():
+    expr, tf = _prep_leg({
+        "expr": "volume / amount",
+        "train_ic": -0.05,
+        "coverage": 0.4,
+        "winsor_decay": 0.3,
+    })
+    assert tf == ["neg_align", "fillna_low_cov", "winsor_high_decay"]
+    assert expr == (
+        "CS_ZSCORE(CS_WINSORIZE(FILLNA(NEG(volume / amount), 0.0), 0.02, 0.98))"
+    )
+    assert "CLIP(" not in expr and "MUL(" not in expr
+    assert "NEG(" in expr and "FILLNA(" in expr and "CS_WINSORIZE(" in expr
+    assert expr.count("CS_WINSORIZE(") == 1
+    assert "CS_WINSORIZE(" in expr and ", 0.02, 0.98)" in expr
+
+
+def test_propose_crossover_legacy_keys_and_candidates(ta):
+    a = {
+        "expr": "close / open - 1",
+        "arm": "tech_pv_weekly",
+        "train_ic": 0.03,
+        "max_prod_corr": 0.1,
+    }
+    b = {
+        "expr": "volume / amount",
+        "arm": "funda_quality_monthly",
+        "train_ic": -0.02,
+        "coverage": 0.5,
+        "winsor_decay": 0.25,
+        "max_prod_corr": 0.12,
+    }
+    res = ta.archive.propose_crossover(a, b)
+    assert res is not None
+    # 遗留键完整保留
+    for key in ("parents", "mode", "cross_arm", "skeleton"):
+        assert key in res
+    assert res["parents"] == [dedup_key(a["expr"]), dedup_key(b["expr"])]
+    assert res["mode"] == "cross_arm" and res["cross_arm"] is True
+    assert set(res["skeleton"]) >= {"expr_a", "expr_b", "hint"}
+    assert res["skeleton"]["expr_a"] == a["expr"]
+    assert res["skeleton"]["expr_b"] == b["expr"]
+
+    cands = res["candidates"]
+    assert len(cands) == 3
+    weights = [(c["weights"][0], c["weights"][1]) for c in cands]
+    assert weights == [(0.5, 0.5), (0.65, 0.35), (0.35, 0.65)]
+    for c in cands:
+        assert preflight_dsl(c["expr"])["ok"] is True
+        assert "CLIP(" not in c["expr"] and "MUL(" not in c["expr"]
+        assert c["parents"] == res["parents"]
+        assert c["mode"] == "cross_arm"
+        assert c["transforms_a"] == []
+        assert c["transforms_b"] == ["neg_align", "fillna_low_cov", "winsor_high_decay"]
+        assert c["name"] == (
+            f"xo_{res['parents'][0][:4]}_{res['parents'][1][:4]}_"
+            f"{int(c['weights'][0] * 100)}_{int(c['weights'][1] * 100)}"
+        )
+        assert c["expr"] == (
+            f"ADD(MULTIPLY({c['weights'][0]:.2f}, CS_ZSCORE(close / open - 1)), "
+            f"MULTIPLY({c['weights'][1]:.2f}, "
+            "CS_ZSCORE(CS_WINSORIZE(FILLNA(NEG(volume / amount), 0.0), 0.02, 0.98))))"
+        )
+
+
+def test_propose_crossover_empty_legs_no_candidates(ta):
+    res = ta.archive.propose_crossover(
+        {"expr": "close / open", "arm": "a"}, {"expr": "", "arm": "b"}
+    )
+    assert res is not None
+    assert res["candidates"] == []
+    assert res["skeleton"]["expr_b"] == ""
+
+
+def _seed_rows(ta: _TempArchive) -> None:
+    rows = [
+        {"expr": "close / open - 1", "arm": "arm_a", "train_ic": 0.03, "train_icir": 0.8,
+         "max_prod_corr": 0.10, "coverage": 0.9, "winsor_decay": 0.05},
+        {"expr": "volume / amount", "arm": "arm_b", "train_ic": -0.02, "train_icir": 0.7,
+         "max_prod_corr": 0.12, "coverage": 0.6, "winsor_decay": 0.0},
+        {"expr": "high / low", "arm": "arm_c", "train_ic": 0.02, "train_icir": 0.6,
+         "max_prod_corr": 0.15, "coverage": 0.9, "winsor_decay": 0.0},
+        # 同臂第二条（分更高但同臂，先让位于 diversity）
+        {"expr": "open / close", "arm": "arm_a", "train_ic": 0.04, "train_icir": 0.9,
+         "max_prod_corr": 0.05, "coverage": 0.9, "winsor_decay": 0.0},
+        # eval_error 必须排除（即使分数很高）
+        {"expr": "close * open", "arm": "arm_d", "train_ic": 0.09, "train_icir": 9.0,
+         "max_prod_corr": 0.01, "eval_error": "timeout"},
+        # 高 prod_corr 必须排除
+        {"expr": "amount / close", "arm": "arm_e", "train_ic": -0.05, "train_icir": 0.9,
+         "max_prod_corr": 0.80},
+        # 非有限 train_icir 必须排除
+        {"expr": "low / high", "arm": "arm_f", "train_ic": 0.05,
+         "train_icir": float("nan"), "max_prod_corr": 0.1},
+        {"expr": "close / high", "arm": "arm_g", "train_ic": 0.05,
+         "train_icir": float("inf"), "max_prod_corr": 0.1},
+        # 空表达式必须排除
+        {"expr": "", "arm": "arm_h", "train_ic": 0.05, "train_icir": 1.0, "max_prod_corr": 0.1},
+    ]
+    ta.append(rows)
+
+
+def test_propose_auto_combos_diverse_valid_and_filtered(ta):
+    _seed_rows(ta)
+    combos = ta.archive.propose_auto_combos(k_legs=5, max_combos=6, max_prod_corr=0.38)
+    assert 1 <= len(combos) <= 6
+    allowed_keys = {
+        dedup_key(e) for e in (
+            "close / open - 1", "volume / amount", "high / low", "open / close"
+        )
+    }
+    banned_keys = {
+        dedup_key(e) for e in (
+            "close * open", "amount / close", "low / high", "close / high", ""
+        )
+    }
+    has_three = False
+    for c in combos:
+        assert set(c) == {
+            "name", "expr", "parents", "weights", "arms", "mode", "transforms", "rationale"
+        }
+        assert preflight_dsl(c["expr"])["ok"] is True, c["expr"]
+        assert "CLIP(" not in c["expr"] and "MUL(" not in c["expr"]
+        assert all(p in allowed_keys for p in c["parents"])
+        assert not any(p in banned_keys for p in c["parents"])
+        assert dedup_key(c["expr"]) in {dedup_key(x["expr"]) for x in combos}
+        assert len(set(c["parents"])) == len(c["parents"])
+        if len(c["parents"]) == 3:
+            has_three = True
+            assert c["weights"] == [0.34, 0.33, 0.33]
+            assert c["expr"].startswith("ADD(ADD(MULTIPLY(0.34,")
+            assert "MULTIPLY(0.33," in c["expr"]
+        else:
+            assert c["weights"] in ([0.5, 0.5], [0.65, 0.35])
+    assert has_three, ">=3 条腿应产出 3-leg 等权 blend"
+    # 去重
+    keys = [dedup_key(c["expr"]) for c in combos]
+    assert len(keys) == len(set(keys))
+    # 首条优先跨臂
+    assert combos[0]["mode"] == "cross_arm"
+    assert len(set(combos[0]["arms"])) == 2
+
+
+def test_propose_auto_combos_respects_k_legs_and_max_combos(ta):
+    _seed_rows(ta)
+    combos = ta.archive.propose_auto_combos(k_legs=2, max_combos=1, max_prod_corr=0.38)
+    assert len(combos) == 1
+    assert len(combos[0]["parents"]) == 2
+    assert combos[0]["mode"] == "cross_arm"
+
+    combos_none = ta.archive.propose_auto_combos(k_legs=1, max_combos=6, max_prod_corr=0.38)
+    assert combos_none == []
+
+
+def test_propose_auto_combos_no_rows_returns_empty():
+    archive = _TempArchive("missing.jsonl")
+    try:
+        assert archive.archive.propose_auto_combos() == []
+    finally:
+        archive.close()

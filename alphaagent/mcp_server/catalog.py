@@ -166,6 +166,45 @@ DESCRIPTORS: list[dict[str, Any]] = [
                              "universe": _UNIVERSE},
                             ["multi_line_expr"]),
     },
+    {
+        "name": "rsi_status",
+        "description": "只读查看 RSI 状态：老虎机摘要 / 存档计数 / top3 / 最近 3 条台账（state_dir 必须仓库内）。",
+        "inputSchema": _obj({"state_dir": {"type": "string"}}, ["state_dir"]),
+    },
+    {
+        "name": "rsi_preflight",
+        "description": "零面板批量静态预检 DSL 表达式（括号/算子/字段/结构风险），不耗评估预算。",
+        "inputSchema": _obj({
+            "exprs": {"type": "array", "items": {"type": ["object", "string"]},
+                      "description": "[{name, expr}] 或 ['表达式', ...]"},
+            "known_columns": {"type": "array", "items": {"type": "string"},
+                              "description": "可用列清单（可选，缺省不校验字段）"},
+            "use_genome": {"type": "boolean", "default": True,
+                           "description": "是否启用基因组（默认 True）"},
+            "genome_dir": {"type": "string",
+                           "description": "基因组目录（仓库内可选，缺省用内置 genome）"},
+        }, ["exprs"]),
+    },
+    {
+        "name": "rsi_eval_round",
+        "description": "跑一轮 RSI 闭环（预检→评估→打分→存档/老虎机更新）并直接返回压缩 ObservationPack。"
+                       "eval_end 严禁 2025+；state_dir/probe_results_path 必须仓库内。",
+        "inputSchema": _obj({
+            "candidates": {"type": "array", "items": {"type": ["object", "string"]},
+                           "description": "[{name, expr}] 或 ['表达式', ...]"},
+            "eval_end": {"type": "string", "description": "可见窗截止日（≤2024-12-31）"},
+            "state_dir": {"type": "string", "description": "RSI 状态目录（仓库内）"},
+            "arm": {"type": "string", "description": "指定臂名（缺省由 UCB1 选择）"},
+            "probe_results_path": {"type": "string", "description": "外部评估结果 JSON（可选）"},
+            "dry_run": {"type": "boolean", "default": False},
+            "max_items": {"type": "integer", "default": 20},
+            "tokens_used": {"type": "integer", "default": 0},
+            "use_genome": {"type": "boolean", "default": True,
+                           "description": "是否启用基因组（默认 True）"},
+            "genome_dir": {"type": "string",
+                           "description": "基因组目录（仓库内可选，缺省用内置 genome）"},
+        }, ["candidates", "eval_end", "state_dir"]),
+    },
 ]
 
 HANDLERS: dict[str, Callable[..., Any]] = {
@@ -185,6 +224,9 @@ HANDLERS: dict[str, Callable[..., Any]] = {
     "dry_run_delivery": tools.dry_run_delivery,
     "submit_factor": tools.submit_factor,
     "memory_record": tools.memory_record,
+    "rsi_status": tools.rsi_status,
+    "rsi_preflight": tools.rsi_preflight,
+    "rsi_eval_round": tools.rsi_eval_round,
 }
 
 assert set(HANDLERS) == {d["name"] for d in DESCRIPTORS}, "DESCRIPTORS 与 HANDLERS 必须一一对应"

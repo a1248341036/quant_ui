@@ -838,3 +838,154 @@ def memory_record(
     return {"recorded": bool(wrote), "run_id": run_id, "universe": universe,
             "metrics": {k: metrics.get(k) for k in ("ic", "icir", "coverage")},
             "entry": wrote}
+
+
+# ── RSI（M3 观察包与 MCP 接入） ────────────────────────────────────────
+
+
+def _in_root(ctx: ServerContext, raw: str | Path, label: str) -> Path:
+    """把入参路径解析到 ctx.root 内；越界（含 .. 逃逸）抛 ToolError。"""
+    if raw is None or not str(raw).strip():
+        raise ToolError(f"{label} is required")
+    root = Path(ctx.root).resolve()
+    p = Path(str(raw))
+    if not p.is_absolute():
+        p = root / p
+    resolved = p.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ToolError(f"{label} must be inside ROOT ({root}): got {raw!r}")
+    return resolved
+
+
+def rsi_status(ctx: ServerContext, state_dir: str) -> dict:
+    """只读查看 RSI 状态：老虎机摘要 / 存档计数 / top3 / 最近 3 条台账。"""
+    state = _in_root(ctx, state_dir, "state_dir")
+    from alphaagent.factor.mining.rsi import ArmBandit, TrajectoryArchive
+
+    bandit_path = state / "bandit.json"
+    bandit_summary = ArmBandit.load(bandit_path).summary() if bandit_path.is_file() else []
+    archive = TrajectoryArchive(state / "archive.jsonl")
+    rows = archive.load()
+    top3 = [
+        {k: r.get(k) for k in ("name", "expr", "arm", "passed", "train_ic",
+                               "train_icir", "fitness_score", "fails")}
+        for r in archive.top_k(k=3)
+    ]
+    ledger_path = state / "rsi_ledger.jsonl"
+    latest: list[dict] = []
+    if ledger_path.is_file():
+        lines = [ln for ln in ledger_path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+        for ln in lines[-3:]:
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                latest.append(rec)
+    return {"state_dir": str(state), "bandit_summary": bandit_summary,
+            "archive_count": len(rows), "top3": top3, "latest_ledger": latest}
+
+
+def rsi_preflight(
+    ctx: ServerContext,
+    exprs: list[dict] | list[str],
+    known_columns: list[str] | None = None,
+    use_genome: bool = True,
+    genome_dir: str | None = None,
+) -> dict:
+    """零面板批量静态预检（纯 DSL AST，不触碰评估预算）。"""
+    from alphaagent.factor.mining.rsi import load_genome, preflight_batch, spec_fingerprint
+
+    items = list(exprs or [])
+    if not items:
+        raise ToolError("exprs is required (non-empty)")
+    resolved_genome_dir = _in_root(ctx, genome_dir, "genome_dir") if genome_dir else None
+    extra_rules: list = []
+    spec_fp = None
+    genome_active = False
+    genome_errors: list[str] = []
+    if use_genome:
+        genome = load_genome(resolved_genome_dir)
+        genome_errors = list(genome.get("_load_errors") or [])
+        spec_fp = spec_fingerprint(resolved_genome_dir)
+        if not genome_errors:
+            extra_rules = (genome.get("preflight_rules") or {}).get("rules") or []
+        genome_active = not genome_errors
+    passed, rejected = preflight_batch(
+        items, known_columns=known_columns, extra_rules=extra_rules
+    )
+    warnings_count = sum(
+        len(rec["result"].get("warnings") or []) for rec in (*passed, *rejected)
+    )
+    result = {
+        "n_total": len(items),
+        "n_passed": len(passed),
+        "n_rejected": len(rejected),
+        "passed_exprs": [rec["expr"] for rec in passed],
+        "rejected": [
+            {"index": rec["index"], "expr": rec["expr"],
+             "errors": list(rec["result"].get("errors") or []),
+             "warnings": list(rec["result"].get("warnings") or [])}
+            for rec in rejected
+        ],
+        "spec_fp": spec_fp,
+        "genome_active": genome_active,
+        "warnings_count": warnings_count,
+    }
+    if genome_errors:
+        result["genome_errors"] = genome_errors
+    return result
+
+
+def rsi_eval_round(
+    ctx: ServerContext,
+    candidates: list[dict] | list[str],
+    eval_end: str,
+    state_dir: str,
+    arm: str | None = None,
+    probe_results_path: str | None = None,
+    dry_run: bool = False,
+    max_items: int = 20,
+    tokens_used: int = 0,
+    use_genome: bool = True,
+    genome_dir: str | None = None,
+) -> dict:
+    """跑一轮 RSI 闭环并直接返回压缩后的 ObservationPack（默认省 token）。"""
+    from alphaagent.factor.mining.rsi import (
+        PolicyViolation,
+        assert_visible_window,
+        reduce_observation,
+        run_rsi_round,
+    )
+
+    try:
+        date_str = assert_visible_window(eval_end)
+    except PolicyViolation as exc:
+        raise ToolError(str(exc)) from exc
+    state = _in_root(ctx, state_dir, "state_dir")
+    resolved_genome_dir = _in_root(ctx, genome_dir, "genome_dir") if genome_dir else None
+    evaluator = None
+    if probe_results_path:
+        probe_path = _in_root(ctx, probe_results_path, "probe_results_path")
+        if not probe_path.is_file():
+            raise ToolError(f"probe_results_path not found: {probe_path}")
+        probe = json.loads(probe_path.read_text(encoding="utf-8-sig"))
+        if isinstance(probe, dict):
+            probe = probe.get("results") or probe.get("items") or []
+        evaluator = lambda passed, arm, eval_end: probe  # noqa: E731
+    try:
+        summary = run_rsi_round(
+            candidates=list(candidates or []),
+            eval_end=date_str,
+            state_dir=str(state),
+            arm_name=arm,
+            evaluator=evaluator,
+            tokens_used=int(tokens_used),
+            max_items=int(max_items),
+            dry_run=bool(dry_run),
+            use_genome=bool(use_genome),
+            genome_dir=str(resolved_genome_dir) if resolved_genome_dir else None,
+        )
+    except (PolicyViolation, KeyError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
+    return reduce_observation(summary)
