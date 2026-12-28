@@ -1,6 +1,7 @@
 """RSI batch fitness 评分（零 IO，严格固定可见窗）。"""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from alphaagent.factor.mining.rsi.policy import assert_visible_window
@@ -30,7 +31,22 @@ def _is_eval_error(rec: dict) -> bool:
     return any("error" in str(f).lower() or "exception" in str(f).lower() for f in fails)
 
 
+def _has_invalid_train_ic(rec: dict) -> bool:
+    if "train_ic" not in rec:
+        return False
+    val = rec.get("train_ic")
+    if val is None or isinstance(val, bool):
+        return True
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return True
+    return not math.isfinite(num)
+
+
 def _is_pass(rec: dict) -> bool:
+    if _has_invalid_train_ic(rec):
+        return False
     if _is_eval_error(rec):
         return False
     if "passed" in rec:
@@ -77,6 +93,8 @@ def score_batch(
     ortho_vals = []
     for r in recs:
         if _is_eval_error(r):
+            continue
+        if _has_invalid_train_ic(r):
             continue
         corr = _max_prod_corr(r)
         if corr is not None and corr < cfg.prod_corr_limit:

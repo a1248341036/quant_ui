@@ -238,6 +238,30 @@ def test_fitness_should_keep_boundary():
     assert "reason" in low
 
 
+def test_fitness_invalid_train_ic_never_passes_or_earns_ortho_bonus():
+    nan_res = score_batch(
+        [{"fails": [], "train_ic": float("nan"), "max_prod_corr": 0.01}],
+        eval_end="2024-12-31",
+    )
+    assert nan_res["n_pass"] == 0
+    assert nan_res["ortho_bonus"] == 0.0
+    assert nan_res["score"] == 0.0
+
+    none_res = score_batch(
+        [{"fails": [], "train_ic": None, "max_prod_corr": 0.01}],
+        eval_end="2024-12-31",
+    )
+    assert none_res["n_pass"] == 0
+    assert none_res["ortho_bonus"] == 0.0
+
+    ok_res = score_batch(
+        [{"fails": [], "train_ic": 0.02, "max_prod_corr": 0.10}],
+        eval_end="2024-12-31",
+    )
+    assert ok_res["n_pass"] == 1
+    assert ok_res["ortho_bonus"] > 0.0
+
+
 def test_fitness_empty_batch():
     res = score_batch([], eval_end="2024-12-31", tokens_used=250000)
     assert res["n_total"] == 0
