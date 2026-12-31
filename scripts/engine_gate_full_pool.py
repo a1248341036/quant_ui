@@ -55,7 +55,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-PANEL = ROOT / "artifacts/panel/cache/panel_v11_d0ce05c81aeb1493_all.parquet"
+PANEL = ROOT / "artifacts/panel/cache/panel_v13_a01b92b4ca0d58f3_all.parquet"
 REGISTRY = ROOT / "artifacts/alphaagent/factorzoo/candidate_main/mining_candidate_registry.json"
 DEFAULT_OUT = ROOT / "_engine_gate_full152_aq0.json"
 
@@ -82,11 +82,12 @@ def _collect_fields(exprs: dict[str, str]) -> set[str]:
     return out
 
 
-def _load_panel(cols: list[str], end: str) -> pd.DataFrame:
+def _load_panel(cols: list[str], end: str, panel_path: Path | None = None) -> pd.DataFrame:
     """直读 parquet 缓存并重建 (datetime, instrument) MultiIndex。"""
     import pyarrow.parquet as pq
 
-    have = set(pq.read_schema(PANEL).names)
+    target = panel_path or PANEL
+    have = set(pq.read_schema(target).names)
     missing_req = [c for c in REQUIRED if c not in have]
     if missing_req:
         raise SystemExit("缓存缺必需列: %s" % missing_req)
@@ -94,20 +95,24 @@ def _load_panel(cols: list[str], end: str) -> pd.DataFrame:
     keep = ["datetime", "instrument"] + [c for c in cols if c not in ("datetime", "instrument")]
 
     t0 = time.time()
-    raw = pd.read_parquet(PANEL, columns=keep)
+    raw = pd.read_parquet(target, columns=keep)
     raw = raw[raw["datetime"] <= pd.Timestamp(end)].reset_index(drop=True)
     panel = raw.drop(columns=["datetime", "instrument"])
     panel.index = pd.MultiIndex.from_arrays(
         [raw["datetime"].to_numpy(), raw["instrument"].to_numpy()],
         names=["datetime", "instrument"],
     )
-    print("      panel %d 行 / %d 列 (%.1fs)" % (len(panel), panel.shape[1], time.time() - t0), flush=True)
+    print("      panel %s: %d 行 / %d 列 (%.1fs)" % (target.name, len(panel), panel.shape[1], time.time() - t0), flush=True)
     return panel
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(DEFAULT_OUT))
+    ap.add_argument("--panel", default=str(PANEL),
+                    help="面板缓存 parquet 路径（缺省最新全窗口 245 列 panel_v13_a01b92b4ca0d58f3_all.parquet）。")
+    ap.add_argument("--registry", default=str(REGISTRY),
+                    help="因子 registry JSON 路径（缺省 candidate_main）。")
     ap.add_argument("--end", default="2025-12-31")
     ap.add_argument("--val-start", default=None,
                     help="回测区间起点；缺省用 DEFAULT_VAL_START（2023-01-01）。"
@@ -140,9 +145,11 @@ def main() -> int:
     from core.panel_schema import alpha_panel_to_engine_frame
 
     out_path = Path(args.out)
+    panel_path = Path(args.panel)
+    registry_path = Path(args.registry)
 
-    print("[1/5] 读 registry ...", flush=True)
-    reg = json.loads(REGISTRY.read_text(encoding="utf-8"))
+    print("[1/5] 读 registry: %s ..." % registry_path.name, flush=True)
+    reg = json.loads(registry_path.read_text(encoding="utf-8"))
 
     def _jsonish(x):
         if isinstance(x, str):
@@ -163,16 +170,23 @@ def main() -> int:
         ic = m.get("ic")
         if ic is None:
             ic = m.get("train_ic")
-        freq = c.get("rebalance_freq") or "weekly"
+        label_col = m.get("label_col") or c.get("eval_label")
+        freq = c.get("rebalance_freq")
         if freq not in ("daily", "weekly", "monthly"):
-            freq = "weekly"
+            if isinstance(label_col, str) and "20d" in label_col:
+                freq = "monthly"
+            elif isinstance(label_col, str) and "1d" in label_col:
+                freq = "daily"
+            else:
+                freq = "weekly"
         cands.append({
             "factor": uid,
             "expr": expr,
             "freq": freq,
             "ic": ic,
             "direction": 1 if float(ic or 0.0) >= 0 else -1,
-            "label_col": m.get("label_col"),
+            "label_col": label_col,
+            "research_mode": c.get("research_mode"),
             "promotion_status": c.get("promotion_status"),
         })
     cands.sort(key=lambda r: r["factor"])
@@ -195,7 +209,7 @@ def main() -> int:
 
     print("[2/5] 载入 panel（直读缓存，绕开签名）...", flush=True)
     need = set(BASE_COLS) | _collect_fields({r["factor"]: r["expr"] for r in cands})
-    panel = _load_panel(sorted(need), args.end)
+    panel = _load_panel(sorted(need), args.end, panel_path=panel_path)
 
     print("[3/5] 构造 engine_frame（一次性，全部候选复用）...", flush=True)
     t0 = time.time()
@@ -233,6 +247,7 @@ def main() -> int:
         rec: dict = {
             "factor": uid, "freq": c["freq"], "direction": c["direction"],
             "ic": c["ic"], "label_col": c["label_col"],
+            "research_mode": c["research_mode"],
             "promotion_status": c["promotion_status"],
         }
         try:
@@ -347,7 +362,8 @@ def main() -> int:
                 "buffer_ratio": eg_spec.get("buffer_ratio"),
                 "no_trade_band": eg_spec.get("no_trade_band"),
                 "val_start": val_start, "val_end": val_end,
-                "panel": PANEL.name,
+                "panel": panel_path.name,
+                "registry": registry_path.name,
                 # 把**生效中的整份 engine_gate 策略**原样落盘。
                 # 起因（2026-12-05）：原先只记 9 个标量，`min_daily_overlap` /
                 # `max_drawdown` / `min_excess_annual` / `min_excess_sharpe` /
