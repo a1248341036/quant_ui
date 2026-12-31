@@ -29,8 +29,8 @@ def data_status() -> dict:
     """返回所有数据源状态：本地行情文件 + 衍生缓存 + Tushare parquet + 舆情文件。"""
     files = [
         ("panel", _file_entry(
-            "股票日线+因子面板", PANEL_FILE,
-            "全股票池前复权日线，含 turn20/am20 滚动因子", "腾讯行情", "一键更新 / refresh_data.py")),
+            "旧股票预计算面板（已停用）", PANEL_FILE,
+            "历史兼容文件，主路径已改读年度 stock_daily.parquet", "遗留归档", "已停用")),
         ("universe", _file_entry(
             "股票池", DATA_DIR / "universe.csv",
             "沪深300 + 中证500 + 中证1000 成分股", "中证指数官网", "一键更新")),

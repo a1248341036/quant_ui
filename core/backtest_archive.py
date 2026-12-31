@@ -31,8 +31,15 @@ def _data_snapshot_hash(params: dict | None) -> str | None:
     """
     from .store import ETF_PANEL_FILE, FUND_NAV_FILE, PANEL_FILE
     universe = str((params or {}).get("universe", ""))
-    path = ETF_PANEL_FILE if universe.upper() == "ETF" else (
-        FUND_NAV_FILE if "基金" in universe else PANEL_FILE)
+    if universe.upper() == "ETF":
+        path = ETF_PANEL_FILE
+    elif "基金" in universe:
+        path = FUND_NAV_FILE
+    elif PANEL_FILE.exists():
+        path = PANEL_FILE
+    else:
+        from .data.panel import _cne_latest_year_file
+        path = _cne_latest_year_file() or PANEL_FILE
     key = str(path)
     try:
         st = path.stat()

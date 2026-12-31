@@ -761,13 +761,14 @@ def load_signal_panel(codes: list[str], end: str | None = None) -> pd.DataFrame:
         calc_start = (pd.Timestamp(end or pd.Timestamp.today())
                       - pd.Timedelta(days=SIGNAL_LOOKBACK_DAYS + FACTOR_BUFFER_DAYS * 2)
                       ).date().isoformat()
-        try:
-            df = _duck_panel_slice(start=calc_start, end=end, codes=codes)
-            return _prefer_fresh_signal_panel(df, calc_start, end, codes)
-        except Exception as exc:
-            print(f"[duck] 信号面板加载失败，回退预计算面板: {exc}",
-                  file=sys.stderr)
-        return _load_panel_precomputed(start=calc_start, end=end, codes=codes)
+        if PANEL_FILE.exists():
+            try:
+                df = _duck_panel_slice(start=calc_start, end=end, codes=codes)
+                return _prefer_fresh_signal_panel(df, calc_start, end, codes)
+            except Exception as exc:
+                print(f"[duck] 信号面板加载失败，改读日线湖: {exc}",
+                      file=sys.stderr)
+        return _load_panel_pg_parquet(start=calc_start, end=end, codes=codes)
     return _load_panel_precomputed(start=calc_start, end=end, codes=codes)
 
 

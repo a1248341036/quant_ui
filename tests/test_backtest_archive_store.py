@@ -195,9 +195,12 @@ def test_snapshot_hash_recomputed_when_file_changes(snap):
     assert counter.n == 2 and second != first
 
 
-def test_snapshot_hash_missing_file_is_none_and_warns_once(snap, capsys):
+def test_snapshot_hash_missing_file_is_none_and_warns_once(snap, capsys, monkeypatch):
+    from core.data import panel as panel_mod
+
     panel, counter = snap
     panel.unlink()
+    monkeypatch.setattr(panel_mod, "_cne_latest_year_file", lambda: None)
     assert ba._data_snapshot_hash({"universe": "全部A股"}) is None
     assert ba._data_snapshot_hash({"universe": "全部A股"}) is None
     err = capsys.readouterr().out
