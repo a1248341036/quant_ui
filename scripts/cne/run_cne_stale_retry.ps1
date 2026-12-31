@@ -72,13 +72,13 @@ function Test-LockConflict([object]$Lines) {
 }
 
 # 跑一条 cne 命令，锁冲突时短退避重试；返回 @{ exit=..; locked=$true/$false; out=@(行) }
-function Invoke-CneWithLockRetry([string[]]$Args, [string]$Label) {
+function Invoke-CneWithLockRetry([string[]]$CmdArgs, [string]$Label) {
     $attempt = 0
     $out = @()
     $exit = 0
     while ($attempt -lt $MaxAttempts) {
         $attempt++
-        $out = @(& $Cne @Args 2>&1 | ForEach-Object { $_.ToString() })
+        $out = @(& $Cne @CmdArgs 2>&1 | ForEach-Object { $_.ToString() })
         $exit = $LASTEXITCODE
         foreach ($l in $out) { Write-Log $l }
         if ($exit -eq 0) { return @{ exit = 0; locked = $false; attempts = $attempt } }
