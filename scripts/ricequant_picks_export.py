@@ -26,8 +26,9 @@ sys.path.insert(0, str(ROOT))
 
 import pandas as pd
 
+from core.data import load_panel as _load_panel, load_panel_codes
 from core.engine import run_backtest
-from core.store import PANEL_FILE, STOCK_DIR
+from core.store import STOCK_DIR
 
 
 def build_codes(universe: str = "tech",
@@ -39,9 +40,7 @@ def build_codes(universe: str = "tech",
     else:
         tech = pd.read_csv(STOCK_DIR / "tech.csv", dtype={"code": str})
         codes = set(tech["code"].astype(str).str.zfill(6))
-    panel_codes = set(pd.read_parquet(PANEL_FILE, columns=["code"])["code"]
-                      .astype(str).str.zfill(6))
-    codes &= panel_codes
+    codes &= load_panel_codes()
     if exclude_kechuang:
         codes = {c for c in codes
                  if not c.startswith(("300", "301", "688", "689"))}
@@ -52,15 +51,10 @@ def load_panel(codes: list[str], start: str, end: str,
                warmup_days: int = 450) -> pd.DataFrame:
     calc_start = (pd.Timestamp(start) - pd.Timedelta(days=warmup_days)
                   ).strftime("%Y-%m-%d")
-    df = pd.read_parquet(
-        PANEL_FILE,
-        columns=["date", "open", "high", "low", "close", "turnover",
-                 "amount", "code", "turn20", "am20", "volume"],
-        filters=[("code", "in", codes)],
-    )
+    df = _load_panel(start=calc_start, end=end, codes=codes)
     df["code"] = df["code"].astype(str).str.zfill(6)
     df["date"] = pd.to_datetime(df["date"])
-    return df[(df["date"] >= calc_start) & (df["date"] <= end)].copy()
+    return df
 
 
 def monthly_targets(trades_detail: list[dict]) -> pd.DataFrame:

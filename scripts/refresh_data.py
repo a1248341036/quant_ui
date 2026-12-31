@@ -72,15 +72,18 @@ def _parquet_max_trade_date() -> str:
 def _refresh_summary(started: datetime, rebuild_panel: bool = True) -> str:
     now = datetime.now()
     elapsed = str(now - started).split(".")[0]
-    panel_label = "股票 panel 最新" if rebuild_panel else "旧股票 panel（未重建）"
-    return "\n".join([
+    lines = [
         "【quant_ui】数据刷新完成 ✅",
         f"时间：{now.strftime('%Y-%m-%d %H:%M:%S')}（耗时 {elapsed}）",
-        f"{panel_label}：{_max_date_parquet(PANEL_FILE) or 'N/A'}",
+    ]
+    if rebuild_panel and PANEL_FILE.exists():
+        lines.append(f"股票 panel 最新：{_max_date_parquet(PANEL_FILE) or 'N/A'}")
+    lines.extend([
         f"ETF panel 最新：{_max_date_parquet(ETF_PANEL_FILE) or 'N/A'}",
         f"基金 panel 最新：{_max_date_parquet(FUND_PANEL_FILE) or 'N/A'}",
-        f"Tushare 日线最新：{_parquet_max_trade_date() or 'N/A'}",
+        f"CNE 股票日线最新：{_parquet_max_trade_date() or 'N/A'}",
     ])
+    return "\n".join(lines)
 
 
 def main() -> int:
