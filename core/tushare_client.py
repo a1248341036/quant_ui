@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -71,6 +72,39 @@ def to_ts_code(code: str) -> str:
     return code + ".SH"
 
 
+def _apply_http_url(pro, url: str) -> None:
+    """将自定义代理 URL 应用到 Tushare pro 对象（优先公开 API，兼容旧版私有属性）。"""
+    setter = getattr(pro, "set_http_url", None)
+    if callable(setter):
+        try:
+            setter(url)
+            return
+        except Exception:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                "Tushare set_http_url failed; proxy URL %s not applied", url)
+            return
+    if hasattr(pro, "_DataApi__http_url"):
+        pro._DataApi__http_url = url
+    else:
+        logging.getLogger(__name__).warning(
+            "Tushare SDK has no set_http_url/_DataApi__http_url; proxy URL %s not applied", url)
+
+
+def build_pro(token: str | None = None, url: str | None = None,
+              timeout: int | None = None):
+    """构建一个新的 Tushare pro_api 实例（不缓存单例，供需要重试/自定义 timeout 的调用方复用）。"""
+    if ts is None:
+        raise RuntimeError("tushare 未安装，请先 pip install tushare")
+    tok = (token if token is not None else TUSHARE_TOKEN).strip().strip('"').strip("'")
+    if not tok:
+        raise RuntimeError("未配置 TUSHARE_TOKEN（quant_ui/.env）")
+    pro = ts.pro_api(tok, timeout=timeout) if timeout is not None else ts.pro_api(tok)
+    proxy_url = (url if url is not None else TUSHARE_URL).strip().strip('"').strip("'")
+    if proxy_url:
+        _apply_http_url(pro, proxy_url)
+    return pro
+
+
 def get_pro():
     """返回绑定代理地址的 Tushare pro 对象（进程内单例）。"""
     global _pro
@@ -79,11 +113,7 @@ def get_pro():
     if _pro is None:
         with _pro_lock:
             if _pro is None:
-                if not TUSHARE_TOKEN:
-                    raise RuntimeError("未配置 TUSHARE_TOKEN（quant_ui/.env）")
-                pro = ts.pro_api(TUSHARE_TOKEN)
-                pro._DataApi__http_url = TUSHARE_URL
-                _pro = pro
+                _pro = build_pro()
     return _pro
 
 

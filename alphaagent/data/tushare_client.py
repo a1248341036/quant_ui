@@ -133,32 +133,16 @@ class _RetryingPro:
 
 
 def get_pro():
-    """初始化并返回 Tushare pro_api（带自动重试）。"""
+    """初始化并返回 Tushare pro_api（复用 core.tushare_client.build_pro，外包自动重试）。"""
+    from core.tushare_client import build_pro
+
     token = _read_token()
     if not token:
         raise ValueError(
             f"未找到 TUSHARE_TOKEN。请在 {ENV_FILE} 中配置，"
             "格式: TUSHARE_TOKEN=your_token"
         )
-    timeout = int(_config["timeout"])
-    pro = ts.pro_api(token, timeout=timeout)
-    url = _read_url()
-    if url:
-        # 优先走公开 API（tushare 0.9.60+ 支持 set_token 后按 URL 请求）；
-        # 私有属性 _DataApi__http_url 仅作旧版 SDK 兜底，避免依赖内部命名 mangling。
-        setter = getattr(pro, "set_http_url", None)
-        if callable(setter):
-            try:
-                setter(url)
-            except Exception:  # noqa: BLE001
-                logging.getLogger(__name__).warning(
-                    "Tushare set_http_url failed; proxy URL %s not applied", url)
-        elif hasattr(pro, "_DataApi__http_url"):
-            pro._DataApi__http_url = url
-        else:
-            # SDK 版本变更时私有属性名可能变化，记录警告但不阻断
-            logging.getLogger(__name__).warning(
-                "Tushare SDK has no set_http_url/_DataApi__http_url; proxy URL %s not applied", url)
+    pro = build_pro(token=token, url=_read_url(), timeout=int(_config["timeout"]))
     max_retries = int(_config["max_retries"])
     if max_retries <= 0:
         return pro

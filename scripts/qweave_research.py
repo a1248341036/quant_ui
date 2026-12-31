@@ -3,7 +3,7 @@
 """qweave 研究层：Alpha158/101/191 因子计算 + IC/分组/换手评估 + LightGBM 预测分数。
 
 替代已删除的旧 Qlib 工具链（export_qlib.py / dump_bin.py / qlib_alpha158_demo.py）：
-- 直接读 data/pg_parquet/stock_daily.parquet（与回测面板同口径，qweave 无需 qlib 二进制数据）
+- 直接读 CNE data/quant_dataset/*/day/stock_daily.parquet（与回测面板同口径，qweave 无需 qlib 二进制数据）
 - 用 Polars/Rust 原生计算因子，不再需要 pyqlib/qlib_data
 
 用法示例:
