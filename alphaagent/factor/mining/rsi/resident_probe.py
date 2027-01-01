@@ -30,10 +30,21 @@ if str(REPO_ROOT) not in sys.path:
 
 from alphaagent.factor.mining.rsi.policy import assert_visible_window
 
-DEFAULT_PANEL = REPO_ROOT / "artifacts" / "panel" / "cache" / "panel_v13_37d1a7e0d0db550e_all.parquet"
-DEFAULT_MATRIX_META = REPO_ROOT / "artifacts" / "panel" / "cache" / "panel_v13_37d1a7e0d0db550e_all.matrix.json"
+
+def _artifacts_root() -> Path:
+    override = os.environ.get("QUANT_ARTIFACTS_ROOT", "").strip()
+    if override:
+        return Path(override)
+    if not (REPO_ROOT / "artifacts").is_dir() and REPO_ROOT.parent.name == ".worktrees":
+        return REPO_ROOT.parent.parent
+    return REPO_ROOT
+
+
+ARTIFACTS_ROOT = _artifacts_root()
+DEFAULT_PANEL = ARTIFACTS_ROOT / "artifacts" / "panel" / "cache" / "panel_v13_37d1a7e0d0db550e_all.parquet"
+DEFAULT_MATRIX_META = ARTIFACTS_ROOT / "artifacts" / "panel" / "cache" / "panel_v13_37d1a7e0d0db550e_all.matrix.json"
 DEFAULT_PROD_REGISTRY = (
-    REPO_ROOT / "artifacts" / "alphaagent" / "factorzoo" / "production_main" / "mining_delivered_registry.json"
+    ARTIFACTS_ROOT / "artifacts" / "alphaagent" / "factorzoo" / "production_main" / "mining_delivered_registry.json"
 )
 
 LABEL_MAP = {
