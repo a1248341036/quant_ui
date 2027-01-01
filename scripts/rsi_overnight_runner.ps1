@@ -12,7 +12,10 @@ param(
     [string]$EvolveBranch = "rsi/auto-evolve",
     [int]$MaxSelfHealPatches = 2,
     [int]$MaxSelfHealRetries = 2,
-    [int]$MaxCachedCols = 40
+    [int]$MaxCachedCols = 40,
+    [switch]$NonPvOnly,
+    [string]$Arms = "",
+    [double]$AstMaxOverlap = 0.78
 )
 
 # PowerShell 7 overnight runner for RSI factor discovery.
@@ -185,7 +188,12 @@ try {
             continue
         }
 
-        $prepJson = & $Py $Helper prep --state-dir $StateDir --round $roundIdx --items-per-round $ItemsPerRound --eval-end $EvalEnd
+        if ([string]::IsNullOrWhiteSpace($Arms) -and $NonPvOnly) {
+    $Arms = "funda_quality_monthly,expect_analyst_monthly,event_holder_monthly"
+}
+$prepArgs = @($Helper, "prep", "--state-dir", $StateDir, "--round", "$roundIdx", "--items-per-round", "$ItemsPerRound", "--eval-end", $EvalEnd)
+if (-not [string]::IsNullOrWhiteSpace($Arms)) { $prepArgs += @("--arms", $Arms) }
+$prepJson = & $Py @prepArgs
         if ($LASTEXITCODE -ne 0) { throw "step helper prep failed rc=$LASTEXITCODE" }
         $prep = $prepJson | ConvertFrom-Json
         $prompt = [System.IO.File]::ReadAllText($prep.prompt_path, $Utf8NoBom)
@@ -219,7 +227,7 @@ try {
             continue
         }
 
-        $pfJson = & $Py $Helper preflight --state-dir $StateDir --dsh-out $dshOutFile --items-per-round $ItemsPerRound
+        $pfJson = & $Py $Helper preflight --state-dir $StateDir --dsh-out $dshOutFile --items-per-round $ItemsPerRound --arm $prep.arm --ast-max-overlap $AstMaxOverlap
         if ($LASTEXITCODE -ne 0) { throw "step helper preflight failed rc=$LASTEXITCODE" }
         $pf = $pfJson | ConvertFrom-Json
         if ($pf.n_parsed -eq 0) {

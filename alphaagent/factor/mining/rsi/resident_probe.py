@@ -36,7 +36,7 @@ def _artifacts_root() -> Path:
     override = os.environ.get("QUANT_ARTIFACTS_ROOT", "").strip()
     if override:
         return Path(override)
-    if not (REPO_ROOT / "artifacts").is_dir() and REPO_ROOT.parent.name == ".worktrees":
+    if not (REPO_ROOT / "artifacts" / "panel" / "cache").is_dir() and REPO_ROOT.parent.name == ".worktrees":
         return REPO_ROOT.parent.parent
     return REPO_ROOT
 
