@@ -9,6 +9,13 @@ import pandas as pd
 from ..execution import ETFExecutionAdapter, FundNavExecutionAdapter, StockExecutionAdapter
 from ..metrics import TRADING_DAYS_PER_YEAR
 from ..selection import PortfolioBuilder
+from .stale_signal import (
+    ACTION_HOLD,
+    signal_row_state,
+    stale_hold_decision,
+    summarize_holds,
+    warn_if_stale,
+)
 
 
 # 缺陷 GE（§70.107）：权重向量支路（`long_short=True` 或 `cash_mode=False`）**没有消费**
@@ -153,6 +160,15 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
         "rebalance_days": 0,
     }
     _warned_name_shortfall = False
+    # 缺陷 QA（2026-12-16）：分数停更守卫的留痕。`hold_events` 逐次记录，
+    # `once_flag` 只控告警刷屏——「连续 10 天」这种事实必须能从读数里数出来。
+    _stale_hold_events: list[dict] = []
+    _stale_warn_once: list = [False]
+    # 只有 pred 类分数才有「外部推分停更」这个成因：其他因子（mom20/vol20/财务）
+    # 的分数由面板现算，整行无分数只可能是池子/掩码收窄，那是正常截面收窄。
+    # 判据取 `pred_coverage["used"]`（`_inject_pred_factor` 就地写的既有读数，
+    # 纪律 116：不另造一份判断）。
+    _pred_like = bool((fctx.get("pred_coverage") or {}).get("used"))
     # 基准口径（缺陷 EJ）：现金/整手支路的净值按 close 估值 ⇒ 基准默认收盘对收盘。
     # 权重连续支路按 o2o 复利，那里继续用 o2o 基准（同口径），不受本开关影响。
     _bench_close = str(getattr(cfg, "bench_basis_cash", "close") or "close").strip().lower() == "close"
@@ -452,6 +468,30 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 buy_amt = 0.0
                 sell_amt = 0.0
 
+                # ── 分数停更守卫（缺陷 QA，2026-12-16）──
+                # 判据只看「信号日整行有没有分数」，且**只对 pred 类分数启用**
+                # （其他因子由面板现算，整行空只可能是掩码收窄，那是正常截面）。
+                # 命中时**跳过 execute_targets**：卖出段的
+                # `if targets.get(k, 0.0) > 0: continue` 会把空目标读成空仓并清仓，
+                # 那是「数据没到位」被记账成「策略决定空仓」。
+                # 不调仓日仍要记 `trades` 一行（换手 0、持仓照旧），否则持仓天数
+                # 与调仓日历在读数上对不齐。
+                _stale_action = "proceed"
+                _stale_msg = ""
+                _row = None
+                if _pred_like and not skip_rebalance:
+                    _row = signal_row_state(fmat, sig, dates)
+                    _stale_action, _stale_msg = stale_hold_decision(
+                        _row, bool(positions))
+                    if _stale_action == ACTION_HOLD:
+                        _stale_hold_events.append({
+                            "date": exec_d, "signal_date": signal_d,
+                            "gap_days": _row.gap_days,
+                            "last_covered": (None if _row.last_covered is None
+                                             else _row.last_covered.date().isoformat()),
+                            "num_hold": int(sum(1 for v in positions.values() if v > 0)),
+                        })
+
                 if skip_rebalance:
                     # band 内不调：沿用老持仓，换手记 0
                     trades.append({
@@ -463,6 +503,22 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                         "sold": "",
                         # 缺陷 HL：不调仓也可能有成本（当日 Chandelier 止损卖出）
                         "fee": _fee_since(_td_start),
+                    })
+                elif _stale_action == ACTION_HOLD:
+                    # 分数停更：保持原持仓、不成交、换手 0。止损已在上面执行过，
+                    # 所以成本仍要记（`_fee_since`），与 band 分支同口径。
+                    warn_if_stale(_row, _stale_action, _stale_msg,
+                                  once_flag=_stale_warn_once)
+                    trades.append({
+                        "date": dates[t],
+                        "signal_date": dates[sig],
+                        "num_hold": int(sum(1 for v in positions.values() if v > 0)),
+                        "turnover": 0.0,
+                        "bought": "",
+                        "sold": "",
+                        "fee": _fee_since(_td_start),
+                        "stale_signal_hold": True,
+                        "stale_gap_days": _row.gap_days,
                     })
                 else:
                     # sell-down-to-target 开关透传（getattr 兜底：旧 cfg 对象安全默认关）
@@ -642,8 +698,30 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                 if limit_down is not None:
                     _blocked_sell = _blocked_sell | limit_down[t]
                 cant_sell = np.where((hold != 0) & _blocked_sell)[0]
-                new_hold = np.zeros(K)
-                if len(cand) > 0:
+                # ── 分数停更守卫（缺陷 QA，2026-12-16）──
+                # 权重支路同一判据：信号日整行无分数时**不按空目标清仓**，整体沿用老权重。
+                # 与现金支路逐字同源（同一个 `signal_row_state` / `stale_hold_decision`），
+                # 两条支路对同一个数据故障给出同一个动作（纪律 116）。
+                _stale_hold_w = False
+                if _pred_like:
+                    _row_w = signal_row_state(fmat, sig, dates)
+                    _act_w, _msg_w = stale_hold_decision(
+                        _row_w, bool(np.abs(hold).sum() > 0))
+                    if _act_w == ACTION_HOLD:
+                        _stale_hold_w = True
+                        warn_if_stale(_row_w, _act_w, _msg_w,
+                                      once_flag=_stale_warn_once)
+                        _stale_hold_events.append({
+                            "date": dates[t].date().isoformat(),
+                            "signal_date": dates[sig].date().isoformat(),
+                            "gap_days": _row_w.gap_days,
+                            "last_covered": (None if _row_w.last_covered is None
+                                             else _row_w.last_covered.date().isoformat()),
+                            "num_hold": int((np.abs(hold) > 1e-9).sum()),
+                            "branch": "vector",
+                        })
+                new_hold = hold.copy() if _stale_hold_w else np.zeros(K)
+                if len(cand) > 0 and not _stale_hold_w:
                     scores = fmat[sig, cand]
                     if affordable:
                         per_budget = capital / top_n
@@ -826,6 +904,10 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
                     "trade_fee": _cost_trade * _eq_prev,
                     "borrow_fee": _borrow_today * _eq_prev,
                     "fee_pct": _cost_trade,
+                    # 缺陷 QA：本行是否因「信号整行缺失」而保持原持仓（权重支路）。
+                    # 与现金支路同键，让「连续 N 天是数据没到还是策略空仓」可数。
+                    "stale_signal_hold": bool(_stale_hold_w),
+                    **({"stale_gap_days": _row_w.gap_days} if _stale_hold_w else {}),
                 })
                 hold = new_hold
 
@@ -927,5 +1009,8 @@ def _simulate(cfg, prep: dict, fctx: dict) -> dict:
         # 缺陷 NP（§70.255）：三态——没融券腿（`long_short=False` 或从未计费）落
         # `None`，计过费落金额（真零也落 0.0）。修前恒 0.0 ⇒ 读侧把「没算」当「算了是零」。
         "borrow_fee_total": borrow_fee_total if borrow_charged else None,
+        # 缺陷 QA（2026-12-16）：分数停更守卫的画像。`applied=False` 表示这段读数
+        # **根本没遇到停更**（不是「守卫生效且无异常」），两者在盘上必须可区分。
+        "stale_signal": summarize_holds(_stale_hold_events),
         "rejections": rejections, "last_chosen": last_chosen, "hold": hold,
     }
