@@ -41,12 +41,14 @@ from alphaagent.factor.mining.rsi.auditor_prompt import (
     build_auditor_prompt,
     parse_audit_findings,
 )
+from alphaagent.factor.mining.rsi.ast_novelty import check_structural_novelty
 from alphaagent.factor.mining.rsi.bandit import ArmBandit
 from alphaagent.factor.mining.rsi.invariant_probes import (
     format_invariant_summary,
     run_invariant_probes,
     update_meta_memory,
 )
+from alphaagent.factor.mining.rsi.niche_archive import NicheArchive
 from alphaagent.factor.mining.rsi.pareto_archive import (
     format_pareto_context,
     pareto_frontier,
@@ -71,7 +73,7 @@ def _artifacts_root() -> Path:
     override = os.environ.get("QUANT_ARTIFACTS_ROOT", "").strip()
     if override:
         return Path(override)
-    if not (REPO_ROOT / "artifacts").is_dir() and REPO_ROOT.parent.name == ".worktrees":
+    if not (REPO_ROOT / "artifacts" / "panel" / "cache").is_dir() and REPO_ROOT.parent.name == ".worktrees":
         return REPO_ROOT.parent.parent
     return REPO_ROOT
 
@@ -96,6 +98,8 @@ _FROZEN_PATH_TOKENS = (
     "research_spec.py",
 )
 _STRONG_ATOMIC_MIN_COV = 0.70
+NON_PV_ARMS = ("funda_quality_monthly", "expect_analyst_monthly", "event_holder_monthly")
+_DEFAULT_AST_MAX_OVERLAP = 0.78
 
 ARM_GUIDANCE: dict[str, str] = {
     "expect_analyst_monthly": (
@@ -412,6 +416,24 @@ def build_prompt(
         else ""
     )
 
+    # MAP-Elites niche champions keep diverse (horizon, cov, risk) & non-PV cells alive.
+    niche_lines: list[str] = []
+    if archive_rows:
+        na = NicheArchive()
+        na.bulk_add(archive_rows)
+        for el in na.sample_parents(k=5, exploit_ratio=0.4, seed=round_idx, min_cov=0.70):
+            niche_lines.append(
+                f"- [{el.get('cell_id')}] {el.get('name')} ({el.get('arm')}): "
+                f"score={float(el.get('elite_score') or 0.0):.3f} expr={str(el.get('expr') or '')[:100]}"
+            )
+    niche_section = (
+        "MAP-Elites niche champions (diverse horizons/coverage/orthogonality — do NOT copy, explore different cells or non-PV mechanisms):\n"
+        + "\n".join(niche_lines)
+        + "\n"
+        if niche_lines
+        else ""
+    )
+
     return (
         f"CRITICAL: Do NOT call any tools (no read/glob/grep/pwsh/skill). All context you need is already below. "
         f"Keep internal reasoning brief (<150 words) and keep expressions concise (max nesting depth 5, avoid over-nested wrappers) so you reply immediately in ONE turn with ONLY a strict JSON array.\n"
@@ -434,6 +456,7 @@ def build_prompt(
         + ("Outer-loop audit advisories (verified defects from earlier rounds — strictly avoid):\n" + audit_guidance.strip() + "\n" if audit_guidance.strip() else "")
         + ("Recent clean signals to beat/diversify from:\n" + "\n".join(good_lines) + "\n" if good_lines else "")
         + pareto_section
+        + niche_section
         + ("Already tested in this arm (DO NOT repeat or change only the window/wrapper of these — invent a NEW numerator/denominator economic mechanism):\n" + "\n".join(already_lines) + "\n" if already_lines else "")
         + ("Recent failures in this arm (avoid repeating):\n" + "\n".join(fail_lines) + "\n" if fail_lines else "")
         + "Output ONLY a strict JSON array (no markdown commentary outside JSON) of exactly "
@@ -524,6 +547,7 @@ def write_morning_report(out_path: Path, digest: dict[str, Any], meta: dict[str,
         f"| `audit_findings`（外环自审计已验证缺陷） | {meta.get('n_audit_findings', 0)} |",
         f"| `dynamic_dead_cols`（外环自动拉黑稀疏/坏列） | {meta.get('n_dynamic_dead_cols', 0)} |",
         f"| `self_healed_commits`（L3 代码级自修复提交数） | {meta.get('n_self_healed', 0)} |",
+        f"| `niche_cells_filled`（MAP-Elites 已填充生态位） | {meta.get('niche_cells_filled', 0)} |",
         "",
         "## 分臂表现",
         "",
@@ -655,6 +679,62 @@ def _write_audit_summary_md(
     return md_path
 
 
+def _parse_allowed_arms(raw_arms: str | None) -> list[str]:
+    if not raw_arms or not str(raw_arms).strip():
+        return []
+    return [a.strip() for a in str(raw_arms).split(",") if a.strip()]
+
+
+def _filter_ast_novel(
+    passed_recs: list[dict[str, Any]],
+    archive_rows: list[dict[str, Any]],
+    *,
+    arm_name: str = "",
+    max_overlap: float = _DEFAULT_AST_MAX_OVERLAP,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Reject AST subtree near-duplicates against same-arm archive & current batch."""
+    if max_overlap <= 0 or max_overlap >= 1.0:
+        return passed_recs, []
+    refs: dict[str, str] = {}
+    pool = [r for r in archive_rows if not arm_name or r.get("arm") == arm_name]
+    for r in reversed(pool[-200:]):
+        ex = str(r.get("expr") or r.get("expression") or "").strip()
+        if not ex:
+            continue
+        label = str(r.get("name") or ex[:40])
+        if ex not in refs.values():
+            refs[label] = ex
+        if len(refs) >= 80:
+            break
+
+    kept: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    for rec in passed_recs:
+        it = rec.get("item") if isinstance(rec.get("item"), dict) else {}
+        expr = str(rec.get("expr") or "").strip()
+        name = str(it.get("name") or f"cand_{rec.get('index')}")
+        nov = check_structural_novelty(expr, refs, max_overlap=max_overlap, min_size=2, ignore_cols=False)
+        if nov["novel"]:
+            kept.append(rec)
+            refs[name] = expr
+        else:
+            dropped.append({
+                "index": rec.get("index"),
+                "name": name,
+                "expr": expr,
+                "reason": f"ast_duplicate:{nov['max_overlap']:.3f}:{nov['closest_ref']}",
+            })
+    return kept, dropped
+
+
+def _update_niche_archive(state_dir: Path, archive_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    path = Path(state_dir) / "niche_archive.json"
+    na = NicheArchive(path)
+    na.bulk_add(archive_rows)
+    na.save()
+    return na.summary()
+
+
 def cmd_prep(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -667,14 +747,22 @@ def cmd_prep(args: argparse.Namespace) -> int:
     live_cols = [c for c in live_cols if c not in dyn_dead_set]
     safe_ops = get_safe_ops()
     bandit = ArmBandit.load(state_dir / "bandit.json")
-    # Anti-starvation floor: ensure no data plane gets locked out after early bugs/outages.
-    counts = {a["name"]: int(bandit.stats.get(a["name"], {}).get("count", 0)) for a in bandit.arms}
+    allowed = _parse_allowed_arms(getattr(args, "arms", ""))
+    eligible_arms = [a for a in bandit.arms if not allowed or a["name"] in allowed]
+    if not eligible_arms:
+        eligible_arms = list(bandit.arms)
+    # Anti-starvation floor inside eligible arms so no target data plane gets locked out.
+    counts = {a["name"]: int(bandit.stats.get(a["name"], {}).get("count", 0)) for a in eligible_arms}
     min_arm_name = min(counts, key=lambda k: counts[k])
     max_cnt = max(counts.values())
     if counts[min_arm_name] < 3 or (max_cnt - counts[min_arm_name]) >= 5:
-        arm = dict(next(a for a in bandit.arms if a["name"] == min_arm_name))
+        arm = dict(next(a for a in eligible_arms if a["name"] == min_arm_name))
     else:
-        arm = dict(bandit.select())
+        chosen = dict(bandit.select())
+        if chosen["name"] in counts:
+            arm = chosen
+        else:
+            arm = dict(next(a for a in eligible_arms if a["name"] == min_arm_name))
     round_idx = int(args.round)
     guidance_path = state_dir / "audit_guidance.txt"
     audit_guidance = (
@@ -714,7 +802,13 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     if dyn_dead_set:
         live_cols = [c for c in live_cols if c not in dyn_dead_set]
     passed, rejected = preflight_batch(cands[: int(args.items_per_round)], known_columns=live_cols)
+    max_ov = float(getattr(args, "ast_max_overlap", _DEFAULT_AST_MAX_OVERLAP))
+    arm_name = str(getattr(args, "arm", "") or "")
+    passed, ast_rejected = _filter_ast_novel(
+        passed, read_jsonl(state_dir / "archive.jsonl"), arm_name=arm_name, max_overlap=max_ov
+    )
     eval_items: list[dict[str, Any]] = []
+    kept_indices = {int(rec["index"]) for rec in passed if rec.get("index") is not None}
     for rec in passed:
         it = rec.get("item") if isinstance(rec.get("item"), dict) else {}
         eval_items.append({
@@ -722,13 +816,18 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             "name": str(it.get("name") or f"cand_{rec['index']}"),
             "expr": str(rec["expr"]),
         })
+    raw_batch = cands[: int(args.items_per_round)]
+    ast_dropped_idx = {int(d["index"]) for d in ast_rejected if d.get("index") is not None}
+    if ast_dropped_idx:
+        raw_batch = [c for i, c in enumerate(raw_batch) if i not in ast_dropped_idx or i in kept_indices]
     (state_dir / "_cur_cands.json").write_text(
-        json.dumps(cands[: int(args.items_per_round)], ensure_ascii=False), encoding="utf-8"
+        json.dumps(raw_batch, ensure_ascii=False), encoding="utf-8"
     )
     print(json.dumps({
         "n_parsed": len(cands),
         "n_passed_pf": len(passed),
         "n_rejected_pf": len(rejected),
+        "n_ast_rejected": len(ast_rejected),
         "eval_items": eval_items,
     }, ensure_ascii=False))
     return 0
@@ -778,6 +877,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             json.dumps(dig, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         _write_v3_artifacts(state_dir, archive_rows, eval_end=eval_end)
+        _update_niche_archive(state_dir, archive_rows)
     print(json.dumps(rec, ensure_ascii=False))
     return 0
 
@@ -1128,6 +1228,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     dyn_dead = _load_dynamic_dead_cols(state_dir)
     heal_ledger = read_jsonl(state_dir / "self_heal_ledger.jsonl")
     n_self_healed = sum(1 for r in heal_ledger if r.get("healed"))
+    niche_summary = _update_niche_archive(state_dir, archive_rows)
     write_morning_report(
         Path(args.report),
         dig,
@@ -1140,6 +1241,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             "n_audit_findings": len(all_findings),
             "n_dynamic_dead_cols": len(dyn_dead),
             "n_self_healed": n_self_healed,
+            "niche_cells_filled": niche_summary["n_cells_filled"],
         },
     )
     print(json.dumps({
@@ -1151,6 +1253,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         "audit_findings": len(all_findings),
         "dynamic_dead_cols": len(dyn_dead),
         "self_healed": n_self_healed,
+        "niche_cells_filled": niche_summary["n_cells_filled"],
     }, ensure_ascii=False))
     return 0
 
@@ -1164,12 +1267,15 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--round", type=int, required=True)
     sp.add_argument("--items-per-round", type=int, default=6)
     sp.add_argument("--eval-end", default="2024-12-31")
+    sp.add_argument("--arms", default="")
     sp.set_defaults(fn=cmd_prep)
 
     sf = sub.add_parser("preflight")
     sf.add_argument("--state-dir", required=True)
     sf.add_argument("--dsh-out", required=True)
     sf.add_argument("--items-per-round", type=int, default=6)
+    sf.add_argument("--arm", default="")
+    sf.add_argument("--ast-max-overlap", type=float, default=_DEFAULT_AST_MAX_OVERLAP)
     sf.set_defaults(fn=cmd_preflight)
 
     sr = sub.add_parser("record")
