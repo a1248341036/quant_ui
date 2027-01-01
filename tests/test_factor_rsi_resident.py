@@ -492,6 +492,80 @@ def test_strong_atomic_excludes_failed_candidates():
     assert [r["name"] for r in dig["top_strong"]] == ["clean_pass"]
 
 
+def test_lazy_column_cache_matches_eager_and_evicts_lru(work_tmp: Path):
+    import numpy as np
+    import pandas as pd
+    import alphaagent.factor.mining.rsi.resident_probe as rp
+
+    rng = np.random.default_rng(123)
+    dates = pd.bdate_range("2022-01-03", periods=45)
+    # Include dates after eval_end=2024-12-31 to exercise _row_mask
+    dates = dates.append(pd.bdate_range("2025-01-02", periods=3))
+    codes = [f"0000{i:02d}.SZ" for i in range(40)]
+    rows = []
+    for d in dates:
+        for c in codes:
+            rows.append({
+                "datetime": d,
+                "instrument": c,
+                "is_trade": 1.0,
+                "not_st": 1.0,
+                "float_cap": float(1000.0 + rng.uniform(0, 500)),
+                "amount": float(1e6 + rng.uniform(0, 1e5)),
+                "ret": float(rng.normal(0, 0.02)),
+                "turnover_rate_f": float(rng.uniform(0.5, 5.0)),
+                "close": float(10.0 + rng.uniform(-2, 2)),
+                "volume": float(1e5 + rng.uniform(0, 1e4)),
+                "pb": float(1.0 + rng.uniform(0, 3)),
+                "pe_ttm": float(10.0 + rng.uniform(0, 20)),
+                "label_5d_close_to_close": float(rng.normal(0, 0.03)),
+            })
+    # Deliberately shuffle rows to exercise _sort_perm alignment!
+    df = pd.DataFrame(rows).sample(frac=1.0, random_state=7).reset_index(drop=True)
+    pq_path = work_tmp / "mini_panel.parquet"
+    df.to_parquet(pq_path, index=False)
+
+    reg_expr = work_tmp / "prod_p1.txt"
+    reg_expr.write_text("CS_RANK($close)", encoding="utf-8")
+    reg_path = work_tmp / "reg.json"
+    reg_path.write_text(json.dumps({"p1": {"expression_file": str(reg_expr)}}), encoding="utf-8")
+    meta_path = work_tmp / "meta.json"
+    meta_path.write_text(json.dumps({"all_nan_columns": []}), encoding="utf-8")
+
+    # Point ARTIFACTS_ROOT so relative path isn't needed; use monkeypatch-free absolute path?
+    # Note: resident_probe resolves ep = ARTIFACTS_ROOT / ef; Path('/abs') / '/abs2' == '/abs2' on Windows!
+    cands = [
+        {"index": 0, "name": "c0", "expr": "CS_RANK($volume)"},
+        {"index": 1, "name": "c1", "expr": "CS_RANK($pb)"},
+        {"index": 2, "name": "c2", "expr": "CS_RANK($pe_ttm)"},
+        {"index": 3, "name": "c3", "expr": "CS_RANK($volume)"},
+    ]
+    ctx_eager = rp.ResidentContext("2024-12-31", pq_path, meta_path, reg_path, max_cached_cols=0)
+    ctx_lazy = rp.ResidentContext("2024-12-31", pq_path, meta_path, reg_path, max_cached_cols=2)
+    r_eager = ctx_eager.eval_batch(cands, label_days=5)
+    r_lazy = ctx_lazy.eval_batch(cands, label_days=5)
+
+    for a, b in zip(r_eager, r_lazy):
+        assert a["passed"] == b["passed"]
+        assert a["fails"] == b["fails"]
+        assert a["train_ic"] == b["train_ic"]
+        assert a["val_ic"] == b["val_ic"]
+        assert a["max_prod_corr"] == b["max_prod_corr"]
+        assert a["size_corr"] == b["size_corr"]
+        assert a["style_r2"] == b["style_r2"]
+
+    assert len(ctx_lazy._col_cache) <= 2
+    assert ctx_lazy.cache_evictions >= 1
+    assert ctx_lazy.cache_misses >= 3
+    assert ctx_lazy.panel is None
+
+
+def test_runner_ps1_passes_max_cached_cols():
+    ps1 = (REPO_ROOT / "scripts" / "rsi_overnight_runner.ps1").read_text(encoding="utf-8")
+    assert "$MaxCachedCols" in ps1
+    assert "--max-cached-cols $MaxCachedCols" in ps1
+
+
 def test_build_trace_digest_filters_low_coverage_from_strong_atomic():
     rows = [
         {

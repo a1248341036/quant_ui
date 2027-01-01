@@ -11,7 +11,8 @@ param(
     [switch]$SelfHeal,
     [string]$EvolveBranch = "rsi/auto-evolve",
     [int]$MaxSelfHealPatches = 2,
-    [int]$MaxSelfHealRetries = 2
+    [int]$MaxSelfHealRetries = 2,
+    [int]$MaxCachedCols = 40
 )
 
 # PowerShell 7 overnight runner for RSI factor discovery.
@@ -106,7 +107,7 @@ function Start-ResidentWorker {
     Stop-ResidentWorker
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $Py
-    $workerArgs = "-u `"$Worker`" --eval-end $EvalEnd --idle-timeout 600 --max-batches $MaxBatches"
+    $workerArgs = "-u `"$Worker`" --eval-end $EvalEnd --idle-timeout 600 --max-batches $MaxBatches --max-cached-cols $MaxCachedCols"
     if ($RejectStyleDominated) {
         $workerArgs += " --reject-style-dominated"
     }

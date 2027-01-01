@@ -14,6 +14,7 @@ Design goals:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import ctypes
 import json
 import math
@@ -381,15 +382,37 @@ def _dry_run_eval(
 
 
 class ResidentContext:
-    """Lazy-loaded panel & cached production vectors."""
+    """Lazy-loaded panel & cached production vectors with bounded LRU column cache.
 
-    def __init__(self, eval_end: str, panel_path: Path, matrix_meta: Path, prod_registry: Path) -> None:
+    When max_cached_cols > 0 (default 40), only core skeleton columns (~12 cols) +
+    style/label/prod_z float32 vectors stay resident; expression columns are loaded
+    on demand from parquet via _row_mask + _sort_perm and evicted O(1) via OrderedDict.
+    Set max_cached_cols=0 to restore legacy eager full-panel loading.
+    """
+
+    def __init__(
+        self,
+        eval_end: str,
+        panel_path: Path,
+        matrix_meta: Path,
+        prod_registry: Path,
+        max_cached_cols: int = 40,
+    ) -> None:
         self.eval_end = assert_visible_window(eval_end)
         self.panel_path = panel_path
         self.matrix_meta = matrix_meta
         self.prod_registry = prod_registry
+        self.max_cached_cols = max(0, int(max_cached_cols))
         self.loaded = False
         self.panel = None
+        self._index = None
+        self._row_mask = None
+        self._sort_perm = None
+        self._available_cols: set[str] = set()
+        self._col_cache: OrderedDict[str, Any] = OrderedDict()
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.cache_evictions = 0
         self.dates = None
         self.bounds = None
         self.train_day_mask = None
@@ -401,17 +424,82 @@ class ResidentContext:
         self.style_z = None
         self.style_names: list[str] = []
         self.labels: dict[int, Any] = {}
+        self.prod_z: dict[str, Any] = {}
         self.prod_vecs: dict[str, Any] = {}
         self.load_seconds = 0.0
+
+    def _align_raw_col(self, arr: Any) -> Any:
+        import numpy as np
+
+        if self._row_mask is not None:
+            arr = arr[self._row_mask]
+        if self._sort_perm is not None:
+            arr = arr[self._sort_perm]
+        if hasattr(arr, "dtype") and arr.dtype == np.float64:
+            arr = arr.astype(np.float32, copy=False)
+        return arr
+
+    def _ensure_columns(self, needed: list[str], *, protected: set[str] | None = None) -> list[str]:
+        """Load missing columns from parquet in one batched call and apply LRU eviction."""
+        import pyarrow.parquet as pq
+
+        wanted = []
+        seen: set[str] = set()
+        for raw_c in needed:
+            c = str(raw_c).lstrip("$").strip()
+            if not c or c in seen or c not in self._available_cols:
+                continue
+            seen.add(c)
+            wanted.append(c)
+
+        missing = []
+        for c in wanted:
+            if c in self._col_cache:
+                self._col_cache.move_to_end(c)
+                self.cache_hits += 1
+            else:
+                missing.append(c)
+
+        if missing:
+            tbl = pq.read_table(self.panel_path, columns=missing)
+            for i, c in enumerate(missing):
+                arr = tbl.column(i).to_numpy(zero_copy_only=False)
+                self._col_cache[c] = self._align_raw_col(arr)
+                self.cache_misses += 1
+            del tbl
+
+        keep_set = set(protected or ()) | set(wanted)
+        if self.max_cached_cols > 0 and len(self._col_cache) > self.max_cached_cols:
+            for k in list(self._col_cache.keys()):
+                if len(self._col_cache) <= self.max_cached_cols:
+                    break
+                if k in keep_set:
+                    continue
+                self._col_cache.pop(k, None)
+                self.cache_evictions += 1
+        return wanted
+
+    def _frame_for_expr(self, expr: str) -> Any:
+        import pandas as pd
+        from alphaagent.dsl.eval import referenced_column_names
+
+        if self.max_cached_cols == 0 and self.panel is not None:
+            return self.panel
+        refs = [str(c).lstrip("$").strip() for c in (referenced_column_names(expr) or [])]
+        present = self._ensure_columns(refs, protected=set(refs))
+        cols = {c: self._col_cache[c] for c in present}
+        return pd.DataFrame(cols, index=self._index, copy=False)
 
     def ensure_loaded(self) -> None:
         if self.loaded:
             return
         t0 = time.perf_counter()
+        import gc
         import numpy as np
         import pandas as pd
         import pyarrow.parquet as pq
         from alphaagent.dsl import eval_factor
+        from alphaagent.dsl.eval import referenced_column_names
 
         dead_cols: set[str] = set()
         if self.matrix_meta.is_file():
@@ -420,23 +508,49 @@ class ResidentContext:
 
         pf = pq.ParquetFile(self.panel_path)
         all_names = pf.schema_arrow.names
-        keep_cols = [c for c in all_names if c not in dead_cols]
+        live_names = [c for c in all_names if c not in dead_cols]
+        self._available_cols = {c for c in live_names if c not in ("datetime", "instrument")}
+
+        core_candidates = (
+            "datetime",
+            "instrument",
+            "is_trade",
+            "not_st",
+            "float_cap",
+            "amount",
+            "ret",
+            "turnover_rate_f",
+            "turnover_rate",
+            *LABEL_MAP.values(),
+        )
+        if self.max_cached_cols == 0:
+            keep_cols = live_names
+        else:
+            keep_cols = [c for c in core_candidates if c in live_names]
+            # Preserve schema order uniqueness
+            keep_cols = list(dict.fromkeys(keep_cols))
 
         tbl = pq.read_table(self.panel_path, columns=keep_cols)
         df = tbl.to_pandas(types_mapper=None)
         del tbl
 
         dt = pd.to_datetime(df["datetime"])
-        mask = dt <= pd.Timestamp(self.eval_end)
+        mask = (dt <= pd.Timestamp(self.eval_end)).to_numpy(dtype=bool)
         if not bool(mask.all()):
+            self._row_mask = mask
             df = df.loc[mask].copy()
             dt = dt.loc[mask]
+        else:
+            self._row_mask = None
         df["datetime"] = dt
+        df["_orig_pos"] = np.arange(len(df), dtype=np.int32)
         # Sort by (datetime, instrument) for contiguous daily bounds required by metrics_fast.
         df = df.sort_values(["datetime", "instrument"], kind="mergesort")
+        self._sort_perm = df.pop("_orig_pos").to_numpy(dtype=np.int32)
         df = df.set_index(["datetime", "instrument"])
+        self._index = df.index
 
-        # Downcast float64 columns to float32 to keep RAM around ~5-6 GB.
+        # Downcast float64 columns to float32 to minimize RAM.
         for col in df.columns:
             if df[col].dtype == np.float64:
                 df[col] = df[col].astype(np.float32, copy=False)
@@ -580,6 +694,14 @@ class ResidentContext:
             self.log_cap_z = _rank_zscore_day_f32(self.log_cap)
             self.log_cap = None
 
+        # Release skeleton DataFrame before loading production factor columns in lazy mode.
+        if self.max_cached_cols > 0:
+            del df
+            gc.collect()
+            self.panel = None
+        else:
+            self.panel = df
+
         if self.prod_registry.is_file():
             reg = json.loads(self.prod_registry.read_text(encoding="utf-8"))
             for pname, meta in reg.items():
@@ -589,24 +711,33 @@ class ResidentContext:
                     continue
                 expr = ep.read_text(encoding="utf-8").strip()
                 try:
-                    s = eval_factor(expr, df, operator_monitor=False)
+                    frame = self._frame_for_expr(expr)
+                    s = eval_factor(expr, frame, operator_monitor=False)
                     vec = s.to_numpy(dtype=np.float64, copy=True)
-                    del s
+                    del s, frame
                     vec[~tradable] = np.nan
                     self.prod_z[pname] = _rank_zscore_day_f32(vec)
                     del vec
                 except Exception as exc:
                     sys.stderr.write(f"[resident_probe] warn prod factor {pname} failed: {exc}\n")
                     sys.stderr.flush()
+            # Clear temporary production columns so daytime RSS starts near skeleton floor.
+            if self.max_cached_cols > 0:
+                self._col_cache.clear()
+                self.cache_hits = 0
+                self.cache_misses = 0
+                self.cache_evictions = 0
 
-        self.panel = df
         self.loaded = True
-        import gc
         gc.collect()
         self.load_seconds = round(time.perf_counter() - t0, 2)
+        mode_lbl = f"lazy(max_cols={self.max_cached_cols})" if self.max_cached_cols > 0 else "eager(all)"
+        shape_str = (
+            f"({n}, {len(self._available_cols)})" if self.max_cached_cols > 0 else str(self.panel.shape)
+        )
         sys.stderr.write(
-            f"[resident_probe] loaded panel shape={df.shape} days={len(bounds) - 1} "
-            f"prod_cached={len(self.prod_z)} eval_end={self.eval_end} in {self.load_seconds}s\n"
+            f"[resident_probe] loaded panel shape={shape_str} mode={mode_lbl} "
+            f"days={len(bounds) - 1} prod_cached={len(self.prod_z)} eval_end={self.eval_end} in {self.load_seconds}s\n"
         )
         sys.stderr.flush()
 
@@ -662,7 +793,9 @@ class ResidentContext:
             idx = item.get("index", i)
             t1 = time.perf_counter()
             try:
-                s = eval_factor(expr, self.panel, operator_monitor=False)
+                frame = self._frame_for_expr(expr)
+                s = eval_factor(expr, frame, operator_monitor=False)
+                del frame
                 f = s.to_numpy(dtype=np.float64, copy=True)
                 if len(f) != len(y):
                     raise ValueError(f"length_mismatch:{len(f)}!={len(y)}")
@@ -823,6 +956,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prod-registry", default=str(DEFAULT_PROD_REGISTRY))
     parser.add_argument("--idle-timeout", type=float, default=600.0)
     parser.add_argument("--max-batches", type=int, default=20)
+    parser.add_argument("--max-cached-cols", type=int, default=40)
     parser.add_argument("--dry-run-protocol", action="store_true")
     parser.add_argument("--reject-style-dominated", action="store_true")
     args = parser.parse_args(argv)
@@ -833,6 +967,7 @@ def main(argv: list[str] | None = None) -> int:
         panel_path=Path(args.panel),
         matrix_meta=Path(args.matrix_meta),
         prod_registry=Path(args.prod_registry),
+        max_cached_cols=int(args.max_cached_cols),
     )
 
     _emit({
@@ -842,6 +977,7 @@ def main(argv: list[str] | None = None) -> int:
         "dry_run": bool(args.dry_run_protocol),
         "reject_style_dominated": bool(args.reject_style_dominated),
         "max_batches": int(args.max_batches),
+        "max_cached_cols": int(args.max_cached_cols),
         "idle_timeout": float(args.idle_timeout),
         "rss_mb": _get_rss_mb(),
     })
@@ -878,6 +1014,11 @@ def main(argv: list[str] | None = None) -> int:
                 "pong": True,
                 "loaded": ctx.loaded,
                 "batches": batches,
+                "max_cached_cols": ctx.max_cached_cols,
+                "cached_cols": len(ctx._col_cache),
+                "cache_hits": ctx.cache_hits,
+                "cache_misses": ctx.cache_misses,
+                "cache_evictions": ctx.cache_evictions,
                 "rss_mb": _get_rss_mb(),
             })
             continue
