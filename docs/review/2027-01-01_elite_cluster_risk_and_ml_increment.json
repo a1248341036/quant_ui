@@ -1,0 +1,5927 @@
+{
+  "eval_end": "2024-12-31",
+  "n_prod": 9,
+  "n_elite_in": 82,
+  "n_orthogonal": 32,
+  "dropped_clusters": [
+    {
+      "name": "r102_revision_persistence",
+      "reason": "cluster_dup=0.959>=0.60 (r077_upgrade_persistence)"
+    },
+    {
+      "name": "r167_forecast_direction_consensus",
+      "reason": "cluster_dup=0.971>=0.60 (r077_upgrade_persistence)"
+    },
+    {
+      "name": "r172_direction_magnitude_asymmetry",
+      "reason": "cluster_dup=0.929>=0.60 (r077_upgrade_persistence)"
+    },
+    {
+      "name": "r506_forecast_direction_persistence",
+      "reason": "cluster_dup=0.965>=0.60 (r077_upgrade_persistence)"
+    },
+    {
+      "name": "r057_pred_upgrade_breadth",
+      "reason": "cluster_dup=0.930>=0.60 (r077_upgrade_persistence)"
+    },
+    {
+      "name": "r094_surprise_persistence",
+      "reason": "cluster_dup=0.694>=0.60 (r077_upgrade_persistence)"
+    },
+    {
+      "name": "r386_positive_surprise_hit_rate",
+      "reason": "cluster_dup=0.694>=0.60 (r077_upgrade_persistence)"
+    },
+    {
+      "name": "r318_eps_repricing_lag",
+      "reason": "cluster_dup=0.635>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r238_pe_repricing_lag",
+      "reason": "cluster_dup=0.866>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r223_inst_liquidity_lock",
+      "reason": "cluster_dup=0.890>=0.60 (r447_inst_liquidity_absorption)"
+    },
+    {
+      "name": "r363_earnings_accel_repricing",
+      "reason": "cluster_dup=0.634>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r468_earnings_repricing_lag",
+      "reason": "cluster_dup=0.643>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r157_fcst_valuation_surprise",
+      "reason": "cluster_dup=0.707>=0.60 (r371_forecast_surprise_decay)"
+    },
+    {
+      "name": "r252_surprise_per_valuation",
+      "reason": "cluster_dup=0.707>=0.60 (r371_forecast_surprise_decay)"
+    },
+    {
+      "name": "r326_revision_per_turnover_attention",
+      "reason": "cluster_dup=0.757>=0.60 (r077_upgrade_persistence)"
+    },
+    {
+      "name": "r291_revision_attention_neglect",
+      "reason": "cluster_dup=0.748>=0.60 (r077_upgrade_persistence)"
+    },
+    {
+      "name": "r315_amount_concentration",
+      "reason": "cluster_dup=0.992>=0.60 (r029_amt_dominance)"
+    },
+    {
+      "name": "r340_amount_concentration_spike",
+      "reason": "cluster_dup=0.997>=0.60 (r029_amt_dominance)"
+    },
+    {
+      "name": "r389_liquidity_spike_concentration",
+      "reason": "cluster_dup=0.997>=0.60 (r029_amt_dominance)"
+    },
+    {
+      "name": "r440_turnover_instability",
+      "reason": "cluster_dup=0.913>=0.60 (r029_amt_dominance)"
+    },
+    {
+      "name": "r350_turnover_clock_dispersion",
+      "reason": "cluster_dup=0.913>=0.60 (r029_amt_dominance)"
+    },
+    {
+      "name": "r274_volume_instability",
+      "reason": "cluster_dup=0.915>=0.60 (r029_amt_dominance)"
+    },
+    {
+      "name": "r050_surprise_pricedelay",
+      "reason": "cluster_dup=0.681>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r313_equity_repricing_lag",
+      "reason": "cluster_dup=0.671>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r076_roe_pb_repricing_gap",
+      "reason": "cluster_dup=0.645>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r345_amihud_volume_shock",
+      "reason": "cluster_dup=0.784>=0.60 (r117_amihud_illiquidity)"
+    },
+    {
+      "name": "r346_surprise_price_underreaction",
+      "reason": "cluster_dup=0.683>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r436_surprise_price_gap",
+      "reason": "cluster_dup=0.683>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r220_valuation_repricing_lag",
+      "reason": "cluster_dup=0.881>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r253_receivables_channel_stuffing",
+      "reason": "cluster_dup=1.000>=0.60 (r240_receivable_cash_gap)"
+    },
+    {
+      "name": "r022_vol_confirm",
+      "reason": "cluster_dup=0.683>=0.60 (r164_urgency_asymmetry)"
+    },
+    {
+      "name": "r255_volume_clock_dispersion",
+      "reason": "cluster_dup=0.994>=0.60 (r390_turnover_dispersion)"
+    },
+    {
+      "name": "r419_volume_lumpiness",
+      "reason": "cluster_dup=0.994>=0.60 (r390_turnover_dispersion)"
+    },
+    {
+      "name": "r463_roe_pb_gap",
+      "reason": "cluster_dup=0.646>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r383_roe_pb_repricing_gap",
+      "reason": "cluster_dup=0.646>=0.60 (r478_earnings_yield_lag)"
+    },
+    {
+      "name": "r149_amount_spike_concentration",
+      "reason": "cluster_dup=0.988>=0.60 (r029_amt_dominance)"
+    },
+    {
+      "name": "r397_holder_value_ex_price_accum",
+      "reason": "cluster_dup=0.635>=0.60 (r099_holder_value_inflow)"
+    },
+    {
+      "name": "r043_liquidity_dispersion",
+      "reason": "cluster_dup=0.798>=0.60 (r029_amt_dominance)"
+    },
+    {
+      "name": "r453_valuation_derating_lag",
+      "reason": "cluster_dup=0.611>=0.60 (r438_fundamental_repricing_lag)"
+    },
+    {
+      "name": "r046_amount_spike_concentration",
+      "reason": "cluster_dup=0.809>=0.60 (r029_amt_dominance)"
+    },
+    {
+      "name": "r165_quick_liquidity",
+      "reason": "cluster_dup=0.806>=0.60 (r233_cash_coverage_safety)"
+    },
+    {
+      "name": "r393_fundamental_price_lag",
+      "reason": "cluster_dup=0.757>=0.60 (r014_earnings_repricing_lag)"
+    },
+    {
+      "name": "r380_turnover_clock_dispersion",
+      "reason": "cluster_dup=0.986>=0.60 (r390_turnover_dispersion)"
+    },
+    {
+      "name": "r237_current_ratio_safety",
+      "reason": "cluster_dup=0.785>=0.60 (r233_cash_coverage_safety)"
+    },
+    {
+      "name": "r373_working_capital_turn",
+      "reason": "cluster_dup=0.785>=0.60 (r233_cash_coverage_safety)"
+    },
+    {
+      "name": "r378_cash_liability_coverage",
+      "reason": "cluster_dup=0.992>=0.60 (r233_cash_coverage_safety)"
+    },
+    {
+      "name": "r510_signed_amount_acceleration",
+      "reason": "cluster_dup=0.857>=0.60 (r164_urgency_asymmetry)"
+    },
+    {
+      "name": "r009_repricing_lag",
+      "reason": "cluster_dup=0.609>=0.60 (r386_revision_price_underreaction)"
+    },
+    {
+      "name": "r280_turnover_burst_reversal",
+      "reason": "cluster_dup=0.786>=0.60 (r029_amt_dominance)"
+    },
+    {
+      "name": "r369_signed_volume_churn",
+      "reason": "cluster_dup=0.807>=0.60 (r164_urgency_asymmetry)"
+    }
+  ],
+  "verdict_counts": {
+    "alpha_clean": 1,
+    "mixed": 1,
+    "style_dominated": 30
+  },
+  "attribution": [
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.02072,
+      "icir_raw": 0.1924,
+      "ic_neut": 0.01712,
+      "icir_neut": 0.3975,
+      "ic_drop_pct": 17.4,
+      "icir_drop_pct": -106.6,
+      "r2_style": 10.5,
+      "r2_ind": 11.5,
+      "r2_full": 17.8,
+      "exposures": {
+        "size": 0.139,
+        "liquidity": 0.0051,
+        "momentum": 0.0413,
+        "volatility": -0.3221,
+        "turnover": 0.0687
+      },
+      "exposure_t": {
+        "size": 35.84,
+        "liquidity": 1.52,
+        "momentum": 8.7,
+        "volatility": -86.54,
+        "turnover": 14.81
+      },
+      "neg_neut_months": 6,
+      "total_months": 24,
+      "verdict": "alpha_clean",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0062,
+          "neut": 0.0306
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0392,
+          "neut": 0.0498
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0091,
+          "neut": 0.0299
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0469,
+          "neut": 0.0398
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0671,
+          "neut": 0.0171
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0907,
+          "neut": 0.0114
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0886,
+          "neut": 0.0065
+        },
+        {
+          "month": "2023-08",
+          "raw": -0.0044,
+          "neut": 0.0347
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0258,
+          "neut": 0.0015
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.1201,
+          "neut": -0.0454
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0272,
+          "neut": 0.0216
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.2035,
+          "neut": 0.085
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.1679,
+          "neut": 0.0551
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.1101,
+          "neut": -0.0056
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1896,
+          "neut": 0.0796
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.012,
+          "neut": 0.0025
+        },
+        {
+          "month": "2024-05",
+          "raw": -0.0202,
+          "neut": -0.003
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0509,
+          "neut": 0.0362
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0285,
+          "neut": 0.025
+        },
+        {
+          "month": "2024-08",
+          "raw": -0.0405,
+          "neut": -0.0295
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.1497,
+          "neut": -0.0619
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0381,
+          "neut": -0.0316
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0148,
+          "neut": 0.0128
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1121,
+          "neut": 0.048
+        }
+      ],
+      "name": "r376_revision_cheapness_interaction",
+      "arm": "expect_analyst_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.047494,
+      "val_ic_orig": 0.043569,
+      "max_prod_corr_full": 0.1512,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(SUBTRACT(CS_RANK($pred_change_mid), CS_RANK($pb)), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.03087,
+      "icir_raw": 0.2524,
+      "ic_neut": -0.01228,
+      "icir_neut": -0.4873,
+      "ic_drop_pct": 139.8,
+      "icir_drop_pct": 293.0,
+      "r2_style": 59.5,
+      "r2_ind": 12.0,
+      "r2_full": 60.2,
+      "exposures": {
+        "size": 0.041,
+        "liquidity": -0.037,
+        "momentum": -0.7745,
+        "volatility": 0.0167,
+        "turnover": 0.072
+      },
+      "exposure_t": {
+        "size": 12.53,
+        "liquidity": -13.28,
+        "momentum": -45.48,
+        "volatility": 7.37,
+        "turnover": 16.19
+      },
+      "neg_neut_months": 17,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.1052,
+          "neut": -0.0221
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.0382,
+          "neut": -0.0181
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.1157,
+          "neut": 0.0106
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0927,
+          "neut": 0.0127
+        },
+        {
+          "month": "2023-05",
+          "raw": 0.0415,
+          "neut": -0.0174
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1083,
+          "neut": -0.0027
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0794,
+          "neut": 0.0058
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0763,
+          "neut": -0.0016
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0762,
+          "neut": 0.001
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.01,
+          "neut": -0.0187
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0461,
+          "neut": -0.0497
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0101,
+          "neut": -0.0477
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0438,
+          "neut": -0.0098
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.2875,
+          "neut": -0.0029
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1442,
+          "neut": 0.0101
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0418,
+          "neut": 0.0048
+        },
+        {
+          "month": "2024-05",
+          "raw": -0.0162,
+          "neut": -0.0277
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0228,
+          "neut": -0.0311
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0432,
+          "neut": -0.0344
+        },
+        {
+          "month": "2024-08",
+          "raw": -0.006,
+          "neut": -0.0165
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0223,
+          "neut": 0.009
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0092,
+          "neut": -0.0162
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0326,
+          "neut": -0.017
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1449,
+          "neut": -0.015
+        }
+      ],
+      "name": "r099_holder_value_inflow",
+      "arm": "event_holder_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.050931,
+      "val_ic_orig": 0.047235,
+      "max_prod_corr_full": 0.3203,
+      "expr": "CS_ZSCORE(CS_RESIDUALIZE(CS_RANK(TS_PCTCHANGE($holder_avg_value, 3)), CS_RANK(TS_MEAN($ret, 20))))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.03301,
+      "icir_raw": 0.4072,
+      "ic_neut": 0.01207,
+      "icir_neut": 0.4906,
+      "ic_drop_pct": 63.4,
+      "icir_drop_pct": -20.5,
+      "r2_style": 14.1,
+      "r2_ind": 12.3,
+      "r2_full": 22.8,
+      "exposures": {
+        "size": 0.1553,
+        "liquidity": -0.2015,
+        "momentum": 0.0322,
+        "volatility": -0.114,
+        "turnover": 0.1274
+      },
+      "exposure_t": {
+        "size": 60.5,
+        "liquidity": -13.09,
+        "momentum": 11.54,
+        "volatility": -35.16,
+        "turnover": 29.65
+      },
+      "neg_neut_months": 4,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0258,
+          "neut": 0.027
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.0284,
+          "neut": 0.0074
+        },
+        {
+          "month": "2023-03",
+          "raw": 0.0216,
+          "neut": 0.0123
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0702,
+          "neut": 0.0437
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0474,
+          "neut": 0.0218
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1555,
+          "neut": 0.0263
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1019,
+          "neut": 0.0022
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0826,
+          "neut": 0.0167
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0079,
+          "neut": 0.002
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0425,
+          "neut": 0.0098
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.038,
+          "neut": 0.0037
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0419,
+          "neut": 0.0282
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.1087,
+          "neut": 0.0142
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.0668,
+          "neut": 0.011
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1269,
+          "neut": 0.0468
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0505,
+          "neut": 0.049
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0491,
+          "neut": 0.0015
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0301,
+          "neut": 0.0122
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.1073,
+          "neut": -0.0011
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0185,
+          "neut": -0.0081
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0996,
+          "neut": -0.0304
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0605,
+          "neut": -0.0229
+        },
+        {
+          "month": "2024-11",
+          "raw": -0.0023,
+          "neut": 0.0024
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1064,
+          "neut": 0.061
+        }
+      ],
+      "name": "r240_cash_earnings_quality",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.030576,
+      "val_ic_orig": 0.046834,
+      "max_prod_corr_full": 0.0836,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(DIVIDE($fsi_net_cash_operate, ADD(ABS($funda_net_profit), 1e-6)), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.02873,
+      "icir_raw": 0.4239,
+      "ic_neut": 0.01473,
+      "icir_neut": 0.3811,
+      "ic_drop_pct": 48.7,
+      "icir_drop_pct": 10.1,
+      "r2_style": 9.5,
+      "r2_ind": 5.4,
+      "r2_full": 12.9,
+      "exposures": {
+        "size": 0.1302,
+        "liquidity": -0.2075,
+        "momentum": 0.0265,
+        "volatility": -0.0583,
+        "turnover": 0.0722
+      },
+      "exposure_t": {
+        "size": 27.49,
+        "liquidity": -17.23,
+        "momentum": 9.35,
+        "volatility": -16.85,
+        "turnover": 14.07
+      },
+      "neg_neut_months": 8,
+      "total_months": 24,
+      "verdict": "mixed",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0884,
+          "neut": 0.0104
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0399,
+          "neut": 0.0209
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0108,
+          "neut": 0.0333
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.102,
+          "neut": 0.0379
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0127,
+          "neut": 0.0104
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0374,
+          "neut": 0.012
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0177,
+          "neut": -0.0093
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0229,
+          "neut": -0.005
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0207,
+          "neut": -0.0033
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0323,
+          "neut": 0.0017
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.064,
+          "neut": 0.0478
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.069,
+          "neut": 0.0605
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.1104,
+          "neut": 0.078
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.0314,
+          "neut": 0.0035
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1183,
+          "neut": 0.0744
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0446,
+          "neut": 0.0428
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0762,
+          "neut": 0.0411
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0075,
+          "neut": 0.0027
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0782,
+          "neut": -0.0461
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0242,
+          "neut": -0.0227
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.067,
+          "neut": -0.0144
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0466,
+          "neut": -0.0204
+        },
+        {
+          "month": "2024-11",
+          "raw": -0.0557,
+          "neut": -0.027
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.0619,
+          "neut": 0.0344
+        }
+      ],
+      "name": "r478_fcf_profit_backing",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.049013,
+      "val_ic_orig": 0.037678,
+      "max_prod_corr_full": 0.1388,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(DIVIDE($funda_free_cashflow, ADD(ABS($funda_net_profit), 1e-6)), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": -1.0,
+      "n_days": 463,
+      "ic_raw": 0.02129,
+      "icir_raw": 0.2916,
+      "ic_neut": -0.00979,
+      "icir_neut": -0.3778,
+      "ic_drop_pct": 146.0,
+      "icir_drop_pct": 229.6,
+      "r2_style": 33.4,
+      "r2_ind": 8.4,
+      "r2_full": 36.7,
+      "exposures": {
+        "size": -0.9817,
+        "liquidity": 0.7057,
+        "momentum": -0.03,
+        "volatility": -0.049,
+        "turnover": -1.2543
+      },
+      "exposure_t": {
+        "size": -117.12,
+        "liquidity": 92.72,
+        "momentum": -9.43,
+        "volatility": -12.9,
+        "turnover": -46.46
+      },
+      "neg_neut_months": 17,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.1303,
+          "neut": -0.0085
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.0008,
+          "neut": -0.004
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0669,
+          "neut": -0.0022
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0236,
+          "neut": -0.0251
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0258,
+          "neut": -0.0365
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1103,
+          "neut": 0.0
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0264,
+          "neut": 0.0018
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0879,
+          "neut": -0.0024
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0541,
+          "neut": 0.004
+        },
+        {
+          "month": "2023-10",
+          "raw": 0.036,
+          "neut": -0.0219
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0095,
+          "neut": -0.02
+        },
+        {
+          "month": "2023-12",
+          "raw": -0.021,
+          "neut": -0.0534
+        },
+        {
+          "month": "2024-01",
+          "raw": -0.1292,
+          "neut": -0.0082
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.023,
+          "neut": -0.0387
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.0548,
+          "neut": 0.0004
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0192,
+          "neut": -0.0104
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.002,
+          "neut": -0.0198
+        },
+        {
+          "month": "2024-06",
+          "raw": -0.0124,
+          "neut": -0.0328
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0486,
+          "neut": -0.0031
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0495,
+          "neut": 0.005
+        },
+        {
+          "month": "2024-09",
+          "raw": 0.0385,
+          "neut": 0.029
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0977,
+          "neut": 0.032
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0357,
+          "neut": -0.0154
+        },
+        {
+          "month": "2024-12",
+          "raw": -0.0289,
+          "neut": -0.0498
+        }
+      ],
+      "name": "r447_inst_liquidity_absorption",
+      "arm": "event_holder_monthly",
+      "label_days": 20,
+      "train_ic_orig": -0.062903,
+      "val_ic_orig": -0.051106,
+      "max_prod_corr_full": 0.2088,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(DIVIDE($inst_mv, ADD($amount, 1e-6)), CS_RANK($turnover_rate_f)), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.04004,
+      "icir_raw": 0.2949,
+      "ic_neut": 0.00974,
+      "icir_neut": 0.3331,
+      "ic_drop_pct": 75.7,
+      "icir_drop_pct": -13.0,
+      "r2_style": 45.5,
+      "r2_ind": 13.2,
+      "r2_full": 48.8,
+      "exposures": {
+        "size": 0.0977,
+        "liquidity": -0.4058,
+        "momentum": 0.0242,
+        "volatility": -0.1213,
+        "turnover": 0.1151
+      },
+      "exposure_t": {
+        "size": 36.01,
+        "liquidity": -15.39,
+        "momentum": 7.93,
+        "volatility": -34.39,
+        "turnover": 33.09
+      },
+      "neg_neut_months": 9,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": -0.0106,
+          "neut": -0.0125
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.1107,
+          "neut": -0.0105
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.1369,
+          "neut": -0.0154
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.2006,
+          "neut": 0.0324
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0971,
+          "neut": 0.0068
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.2383,
+          "neut": 0.0098
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1813,
+          "neut": 0.0263
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.1416,
+          "neut": 0.0263
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0542,
+          "neut": -0.0105
+        },
+        {
+          "month": "2023-10",
+          "raw": 0.0666,
+          "neut": -0.009
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0246,
+          "neut": 0.0217
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0581,
+          "neut": 0.0523
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0843,
+          "neut": 0.0018
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.0373,
+          "neut": 0.0172
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1816,
+          "neut": 0.0587
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0803,
+          "neut": 0.0371
+        },
+        {
+          "month": "2024-05",
+          "raw": -0.0921,
+          "neut": -0.0402
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0209,
+          "neut": 0.0079
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0504,
+          "neut": 0.0323
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0127,
+          "neut": 0.0253
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.1449,
+          "neut": -0.024
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0756,
+          "neut": -0.0145
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.1019,
+          "neut": -0.012
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.0204,
+          "neut": 0.0039
+        }
+      ],
+      "name": "r190_deducted_profit_fidelity",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.063085,
+      "val_ic_orig": 0.063441,
+      "max_prod_corr_full": 0.1776,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(SUBTRACT(DIVIDE($funda_profit_dedt, ADD(ABS($funda_total_revenue), 1e-6)), DIVIDE($funda_net_profit, ADD(ABS($funda_total_revenue), 1e-6))), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.02764,
+      "icir_raw": 0.2282,
+      "ic_neut": -0.01287,
+      "icir_neut": -0.2487,
+      "ic_drop_pct": 146.6,
+      "icir_drop_pct": 209.0,
+      "r2_style": 39.6,
+      "r2_ind": 9.6,
+      "r2_full": 41.2,
+      "exposures": {
+        "size": 0.2509,
+        "liquidity": -0.5824,
+        "momentum": -0.0467,
+        "volatility": 0.0209,
+        "turnover": -0.2873
+      },
+      "exposure_t": {
+        "size": 39.02,
+        "liquidity": -87.85,
+        "momentum": -13.29,
+        "volatility": 6.4,
+        "turnover": -33.84
+      },
+      "neg_neut_months": 10,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0601,
+          "neut": -0.0549
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0199,
+          "neut": -0.0217
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.1279,
+          "neut": 0.0009
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.1051,
+          "neut": 0.0215
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0783,
+          "neut": 0.013
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1654,
+          "neut": 0.0169
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1425,
+          "neut": 0.0087
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.1273,
+          "neut": 0.0109
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0894,
+          "neut": -0.1109
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0994,
+          "neut": -0.063
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0509,
+          "neut": 0.0086
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.1954,
+          "neut": 0.0273
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.057,
+          "neut": 0.0137
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.0667,
+          "neut": -0.0274
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1591,
+          "neut": 0.029
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0801,
+          "neut": 0.0295
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0222,
+          "neut": 0.0491
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0235,
+          "neut": 0.0102
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0484,
+          "neut": -0.0364
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0172,
+          "neut": -0.0288
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.2017,
+          "neut": -0.0833
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0944,
+          "neut": -0.1235
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.036,
+          "neut": -0.0303
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1711,
+          "neut": 0.0676
+        }
+      ],
+      "name": "r452_inst_freshness_breadth",
+      "arm": "event_holder_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.097154,
+      "val_ic_orig": 0.059857,
+      "max_prod_corr_full": 0.2904,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(DIVIDE($inst_count, ADD($inst_days_since,1)), CS_RANK(TS_MEAN($amount,20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 478,
+      "ic_raw": 0.01667,
+      "icir_raw": 0.1554,
+      "ic_neut": -0.01025,
+      "icir_neut": -0.3108,
+      "ic_drop_pct": 161.5,
+      "icir_drop_pct": 300.0,
+      "r2_style": 41.0,
+      "r2_ind": 11.3,
+      "r2_full": 44.7,
+      "exposures": {
+        "size": 0.4648,
+        "liquidity": -0.4081,
+        "momentum": -0.0833,
+        "volatility": -0.074,
+        "turnover": -0.2829
+      },
+      "exposure_t": {
+        "size": 93.05,
+        "liquidity": -63.1,
+        "momentum": -8.39,
+        "volatility": -15.96,
+        "turnover": -37.83
+      },
+      "neg_neut_months": 16,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.018,
+          "neut": -0.0198
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0418,
+          "neut": -0.0083
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0422,
+          "neut": 0.0015
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.062,
+          "neut": 0.0101
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0377,
+          "neut": 0.0021
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0199,
+          "neut": -0.0003
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1126,
+          "neut": 0.0052
+        },
+        {
+          "month": "2023-08",
+          "raw": -0.0034,
+          "neut": -0.0192
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0073,
+          "neut": -0.0128
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0041,
+          "neut": -0.0141
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.027,
+          "neut": -0.0072
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0365,
+          "neut": -0.0465
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.1092,
+          "neut": -0.0095
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.0387,
+          "neut": 0.0039
+        },
+        {
+          "month": "2024-03",
+          "raw": -0.0057,
+          "neut": -0.0161
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.1184,
+          "neut": 0.0204
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0067,
+          "neut": -0.0205
+        },
+        {
+          "month": "2024-06",
+          "raw": -0.0497,
+          "neut": -0.0667
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.019,
+          "neut": -0.0116
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0259,
+          "neut": -0.0132
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0201,
+          "neut": 0.0054
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0515,
+          "neut": 0.0093
+        },
+        {
+          "month": "2024-11",
+          "raw": -0.0267,
+          "neut": -0.0181
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.056,
+          "neut": -0.0182
+        }
+      ],
+      "name": "r465_trend_efficiency_per_turnover",
+      "arm": "tech_flow_weekly",
+      "label_days": 5,
+      "train_ic_orig": 0.055938,
+      "val_ic_orig": 0.050363,
+      "max_prod_corr_full": 0.3281,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(DIVIDE(TS_EFFICIENCY_RATIO($close, 10), ADD(TS_MEAN($turnover_rate_f, 10), 1e-6)), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.04289,
+      "icir_raw": 0.3328,
+      "ic_neut": 0.01052,
+      "icir_neut": 0.3011,
+      "ic_drop_pct": 75.5,
+      "icir_drop_pct": 9.5,
+      "r2_style": 43.2,
+      "r2_ind": 14.5,
+      "r2_full": 48.2,
+      "exposures": {
+        "size": 0.1694,
+        "liquidity": -0.3147,
+        "momentum": 0.0292,
+        "volatility": -0.1154,
+        "turnover": 0.1224
+      },
+      "exposure_t": {
+        "size": 47.06,
+        "liquidity": -10.89,
+        "momentum": 9.92,
+        "volatility": -28.23,
+        "turnover": 24.74
+      },
+      "neg_neut_months": 8,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": -0.226,
+          "neut": 0.0167
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.1018,
+          "neut": 0.0029
+        },
+        {
+          "month": "2023-03",
+          "raw": 0.1197,
+          "neut": -0.0039
+        },
+        {
+          "month": "2023-04",
+          "raw": -0.0725,
+          "neut": 0.0166
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0552,
+          "neut": 0.0273
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.2476,
+          "neut": 0.0301
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1782,
+          "neut": 0.002
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.1593,
+          "neut": 0.0149
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0308,
+          "neut": -0.0139
+        },
+        {
+          "month": "2023-10",
+          "raw": 0.0107,
+          "neut": -0.012
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0699,
+          "neut": 0.009
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.2002,
+          "neut": 0.0563
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0146,
+          "neut": 0.0355
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.0582,
+          "neut": 0.0046
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.2213,
+          "neut": 0.0577
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.1024,
+          "neut": 0.0564
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0013,
+          "neut": 0.0341
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0544,
+          "neut": 0.0342
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0595,
+          "neut": -0.0141
+        },
+        {
+          "month": "2024-08",
+          "raw": -0.0375,
+          "neut": -0.0224
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0159,
+          "neut": -0.0621
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.1086,
+          "neut": -0.0349
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0346,
+          "neut": -0.0035
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1248,
+          "neut": 0.0685
+        }
+      ],
+      "name": "r413_nwc_cash_efficiency",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.047338,
+      "val_ic_orig": 0.05819,
+      "max_prod_corr_full": 0.1259,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(DIVIDE($fsi_net_cash_operate, ADD(ABS(SUBTRACT($funda_current_assets, $funda_current_liabilities)), 1e-6)), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.03199,
+      "icir_raw": 0.2164,
+      "ic_neut": 0.00916,
+      "icir_neut": 0.3319,
+      "ic_drop_pct": 71.4,
+      "icir_drop_pct": -53.4,
+      "r2_style": 57.0,
+      "r2_ind": 11.1,
+      "r2_full": 58.5,
+      "exposures": {
+        "size": -0.0106,
+        "liquidity": -0.3585,
+        "momentum": 0.011,
+        "volatility": 0.0161,
+        "turnover": -0.0227
+      },
+      "exposure_t": {
+        "size": -2.84,
+        "liquidity": -11.13,
+        "momentum": 6.63,
+        "volatility": 6.24,
+        "turnover": -5.01
+      },
+      "neg_neut_months": 10,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.1023,
+          "neut": 0.0005
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.1029,
+          "neut": 0.0074
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.119,
+          "neut": 0.0246
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0891,
+          "neut": 0.036
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0489,
+          "neut": 0.0232
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.2719,
+          "neut": 0.0042
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.2055,
+          "neut": 0.0055
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0655,
+          "neut": 0.0185
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0101,
+          "neut": 0.0219
+        },
+        {
+          "month": "2023-10",
+          "raw": 0.0048,
+          "neut": -0.0088
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0345,
+          "neut": -0.0087
+        },
+        {
+          "month": "2023-12",
+          "raw": -0.1968,
+          "neut": -0.0024
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.1295,
+          "neut": 0.034
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.0608,
+          "neut": -0.0102
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1717,
+          "neut": 0.032
+        },
+        {
+          "month": "2024-04",
+          "raw": -0.0429,
+          "neut": -0.0085
+        },
+        {
+          "month": "2024-05",
+          "raw": -0.0676,
+          "neut": -0.0026
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0641,
+          "neut": 0.0473
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0854,
+          "neut": -0.0058
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0483,
+          "neut": -0.0116
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0353,
+          "neut": 0.0218
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0235,
+          "neut": -0.0226
+        },
+        {
+          "month": "2024-11",
+          "raw": -0.126,
+          "neut": 0.0072
+        },
+        {
+          "month": "2024-12",
+          "raw": -0.0198,
+          "neut": -0.0174
+        }
+      ],
+      "name": "r240_receivable_cash_gap",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.047359,
+      "val_ic_orig": 0.044677,
+      "max_prod_corr_full": 0.1112,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(SUBTRACT(TS_PCTCHANGE($funda_total_revenue, 60), TS_PCTCHANGE($funda_accounts_receivable, 60)), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.0269,
+      "icir_raw": 0.2868,
+      "ic_neut": 0.0091,
+      "icir_neut": 0.3254,
+      "ic_drop_pct": 66.2,
+      "icir_drop_pct": -13.5,
+      "r2_style": 24.5,
+      "r2_ind": 8.9,
+      "r2_full": 29.2,
+      "exposures": {
+        "size": 0.0072,
+        "liquidity": -0.2569,
+        "momentum": 0.0466,
+        "volatility": -0.0285,
+        "turnover": 0.0233
+      },
+      "exposure_t": {
+        "size": 1.54,
+        "liquidity": -12.65,
+        "momentum": 12.19,
+        "volatility": -6.7,
+        "turnover": 4.41
+      },
+      "neg_neut_months": 9,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0209,
+          "neut": -0.0037
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.103,
+          "neut": 0.0073
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.1185,
+          "neut": 0.0244
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0773,
+          "neut": 0.0341
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.023,
+          "neut": 0.0317
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0295,
+          "neut": 0.0231
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.039,
+          "neut": 0.0008
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0894,
+          "neut": 0.0218
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0182,
+          "neut": 0.0198
+        },
+        {
+          "month": "2023-10",
+          "raw": 0.0049,
+          "neut": -0.0066
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0045,
+          "neut": 0.0162
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0324,
+          "neut": 0.0111
+        },
+        {
+          "month": "2024-01",
+          "raw": -0.1012,
+          "neut": -0.023
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.061,
+          "neut": -0.0084
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1728,
+          "neut": 0.0337
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.043,
+          "neut": 0.0055
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0505,
+          "neut": 0.0212
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0537,
+          "neut": 0.0431
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0034,
+          "neut": -0.0128
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.053,
+          "neut": -0.0103
+        },
+        {
+          "month": "2024-09",
+          "raw": 0.0884,
+          "neut": 0.0243
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.014,
+          "neut": -0.0299
+        },
+        {
+          "month": "2024-11",
+          "raw": -0.0344,
+          "neut": -0.0164
+        },
+        {
+          "month": "2024-12",
+          "raw": -0.0709,
+          "neut": -0.0544
+        }
+      ],
+      "name": "r241_fixed_asset_turn_improvement",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.045497,
+      "val_ic_orig": 0.039868,
+      "max_prod_corr_full": 0.0879,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(TS_PCTCHANGE($funda_fa_turn, 60), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": -1.0,
+      "n_days": 463,
+      "ic_raw": 0.02583,
+      "icir_raw": 0.2491,
+      "ic_neut": 0.01118,
+      "icir_neut": 0.2054,
+      "ic_drop_pct": 56.7,
+      "icir_drop_pct": 17.6,
+      "r2_style": 11.1,
+      "r2_ind": 14.4,
+      "r2_full": 20.7,
+      "exposures": {
+        "size": 0.2841,
+        "liquidity": -0.4242,
+        "momentum": 0.0139,
+        "volatility": -0.1077,
+        "turnover": 0.1903
+      },
+      "exposure_t": {
+        "size": 88.04,
+        "liquidity": -98.51,
+        "momentum": 2.86,
+        "volatility": -20.05,
+        "turnover": 28.24
+      },
+      "neg_neut_months": 8,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0328,
+          "neut": -0.0103
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.006,
+          "neut": -0.0212
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.115,
+          "neut": -0.0471
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0356,
+          "neut": 0.0026
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0753,
+          "neut": 0.0076
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1614,
+          "neut": 0.0447
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1634,
+          "neut": 0.0474
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0245,
+          "neut": 0.0336
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0267,
+          "neut": 0.0671
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0334,
+          "neut": 0.0251
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.047,
+          "neut": 0.0281
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.144,
+          "neut": 0.0076
+        },
+        {
+          "month": "2024-01",
+          "raw": -0.1107,
+          "neut": -0.096
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.0267,
+          "neut": 0.0273
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.0932,
+          "neut": -0.032
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0243,
+          "neut": -0.0303
+        },
+        {
+          "month": "2024-05",
+          "raw": -0.137,
+          "neut": -0.0854
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0498,
+          "neut": 0.0234
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0983,
+          "neut": 0.0682
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0596,
+          "neut": 0.0678
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0497,
+          "neut": 0.0365
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0802,
+          "neut": 0.0678
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0536,
+          "neut": 0.0361
+        },
+        {
+          "month": "2024-12",
+          "raw": -0.0318,
+          "neut": -0.0482
+        }
+      ],
+      "name": "r233_cash_coverage_safety",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": -0.04049,
+      "val_ic_orig": -0.041379,
+      "max_prod_corr_full": 0.1151,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(DIVIDE($fsi_monetary_funds, ADD($fsi_total_liabilities, 1e-6)), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.02479,
+      "icir_raw": 0.1964,
+      "ic_neut": -0.01117,
+      "icir_neut": -0.1883,
+      "ic_drop_pct": 145.1,
+      "icir_drop_pct": 195.9,
+      "r2_style": 25.9,
+      "r2_ind": 10.0,
+      "r2_full": 31.0,
+      "exposures": {
+        "size": -0.0513,
+        "liquidity": -0.0271,
+        "momentum": -0.3277,
+        "volatility": -0.0083,
+        "turnover": -0.2236
+      },
+      "exposure_t": {
+        "size": -6.38,
+        "liquidity": -4.54,
+        "momentum": -31.48,
+        "volatility": -0.82,
+        "turnover": -21.95
+      },
+      "neg_neut_months": 13,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0857,
+          "neut": -0.0064
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.0126,
+          "neut": -0.0246
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.1457,
+          "neut": -0.0408
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0338,
+          "neut": -0.06
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0816,
+          "neut": -0.0542
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1497,
+          "neut": 0.042
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1266,
+          "neut": 0.0614
+        },
+        {
+          "month": "2023-08",
+          "raw": -0.0167,
+          "neut": -0.0352
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0125,
+          "neut": -0.0203
+        },
+        {
+          "month": "2023-10",
+          "raw": 0.0323,
+          "neut": 0.0211
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0242,
+          "neut": -0.0236
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.1335,
+          "neut": 0.0037
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.083,
+          "neut": 0.0236
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.2676,
+          "neut": 0.0116
+        },
+        {
+          "month": "2024-03",
+          "raw": -0.133,
+          "neut": -0.0826
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0594,
+          "neut": 0.0019
+        },
+        {
+          "month": "2024-05",
+          "raw": -0.0453,
+          "neut": -0.0551
+        },
+        {
+          "month": "2024-06",
+          "raw": -0.0093,
+          "neut": -0.0454
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.1207,
+          "neut": 0.0529
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0307,
+          "neut": 0.0074
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0197,
+          "neut": -0.0063
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0381,
+          "neut": -0.0442
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.052,
+          "neut": 0.0073
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.2237,
+          "neut": 0.1002
+        }
+      ],
+      "name": "r039_holder_value_accum",
+      "arm": "event_holder_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.053003,
+      "val_ic_orig": 0.04524,
+      "max_prod_corr_full": 0.2165,
+      "expr": "CS_ZSCORE(CS_RESIDUALIZE(TS_PCTCHANGE($holder_avg_value, 3), TS_SUM($ret, 60)))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.01575,
+      "icir_raw": 0.1729,
+      "ic_neut": -0.00537,
+      "icir_neut": -0.2382,
+      "ic_drop_pct": 134.1,
+      "icir_drop_pct": 237.7,
+      "r2_style": 21.8,
+      "r2_ind": 5.4,
+      "r2_full": 23.0,
+      "exposures": {
+        "size": 0.3097,
+        "liquidity": -0.2869,
+        "momentum": 0.0,
+        "volatility": -0.1042,
+        "turnover": -0.1392
+      },
+      "exposure_t": {
+        "size": 33.34,
+        "liquidity": -34.02,
+        "momentum": 0.01,
+        "volatility": -44.3,
+        "turnover": -20.76
+      },
+      "neg_neut_months": 14,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0587,
+          "neut": 0.0125
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0311,
+          "neut": 0.0007
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0267,
+          "neut": 0.0038
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0374,
+          "neut": -0.0092
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.1149,
+          "neut": 0.003
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1022,
+          "neut": 0.0088
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0877,
+          "neut": 0.0036
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0185,
+          "neut": -0.0116
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0188,
+          "neut": -0.0146
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.1126,
+          "neut": -0.038
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0218,
+          "neut": -0.0451
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.1109,
+          "neut": -0.0175
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.1435,
+          "neut": 0.0156
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.1335,
+          "neut": -0.0065
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1292,
+          "neut": 0.0112
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0298,
+          "neut": -0.0079
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0304,
+          "neut": -0.0134
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0482,
+          "neut": 0.033
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0307,
+          "neut": 0.0048
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0122,
+          "neut": -0.0001
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0976,
+          "neut": -0.0021
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0467,
+          "neut": -0.0245
+        },
+        {
+          "month": "2024-11",
+          "raw": -0.0143,
+          "neut": -0.0314
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.0962,
+          "neut": -0.0126
+        }
+      ],
+      "name": "r091_disclosure_recency_gap",
+      "arm": "event_holder_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.064861,
+      "val_ic_orig": 0.04238,
+      "max_prod_corr_full": 0.2559,
+      "expr": "CS_ZSCORE(CS_RESIDUALIZE(CS_RANK(NEG(SUBTRACT($holder_days_since, $inst_days_since))), CS_RANK(TS_MEAN($turnover_rate_f, 20))))"
+    },
+    {
+      "ok": true,
+      "sign": -1.0,
+      "n_days": 478,
+      "ic_raw": 0.02368,
+      "icir_raw": 0.2863,
+      "ic_neut": 0.00624,
+      "icir_neut": 0.1831,
+      "ic_drop_pct": 73.7,
+      "icir_drop_pct": 36.1,
+      "r2_style": 17.1,
+      "r2_ind": 7.4,
+      "r2_full": 21.4,
+      "exposures": {
+        "size": 0.1324,
+        "liquidity": 0.0305,
+        "momentum": -0.3529,
+        "volatility": -0.1229,
+        "turnover": 0.0468
+      },
+      "exposure_t": {
+        "size": 24.89,
+        "liquidity": 5.44,
+        "momentum": -68.95,
+        "volatility": -19.07,
+        "turnover": 5.49
+      },
+      "neg_neut_months": 6,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0129,
+          "neut": -0.0024
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0301,
+          "neut": 0.0046
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0332,
+          "neut": 0.0027
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0199,
+          "neut": 0.0229
+        },
+        {
+          "month": "2023-05",
+          "raw": 0.007,
+          "neut": 0.0053
+        },
+        {
+          "month": "2023-06",
+          "raw": -0.0003,
+          "neut": 0.0075
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0606,
+          "neut": 0.0146
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0293,
+          "neut": 0.0197
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0134,
+          "neut": 0.0019
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.006,
+          "neut": 0.0041
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0109,
+          "neut": 0.0102
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0189,
+          "neut": 0.0066
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.048,
+          "neut": -0.025
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.1,
+          "neut": -0.0018
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.0635,
+          "neut": 0.031
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0463,
+          "neut": 0.0069
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0637,
+          "neut": 0.0257
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0268,
+          "neut": 0.0102
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0286,
+          "neut": -0.0028
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.051,
+          "neut": 0.0097
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0016,
+          "neut": -0.0233
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0378,
+          "neut": 0.0096
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0203,
+          "neut": 0.0155
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.0285,
+          "neut": -0.0114
+        }
+      ],
+      "name": "r219_turnover_accel_return_precision",
+      "arm": "tech_flow_weekly",
+      "label_days": 5,
+      "train_ic_orig": -0.031823,
+      "val_ic_orig": -0.047513,
+      "max_prod_corr_full": 0.2003,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(DIVIDE(TS_SUM(MULTIPLY($ret,DELTA($turnover_rate_f,5)),10),ADD(TS_SUM(ABS(DELTA($turnover_rate_f,5)),10),1e-6)),CS_RANK(TS_MEAN($amount,20))),0.01,0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.02619,
+      "icir_raw": 0.1775,
+      "ic_neut": -0.00997,
+      "icir_neut": -0.1113,
+      "ic_drop_pct": 138.1,
+      "icir_drop_pct": 162.7,
+      "r2_style": 49.7,
+      "r2_ind": 15.0,
+      "r2_full": 54.2,
+      "exposures": {
+        "size": 0.1857,
+        "liquidity": -0.0102,
+        "momentum": -0.6731,
+        "volatility": -0.248,
+        "turnover": 0.1726
+      },
+      "exposure_t": {
+        "size": 32.26,
+        "liquidity": -1.98,
+        "momentum": -226.28,
+        "volatility": -49.66,
+        "turnover": 34.28
+      },
+      "neg_neut_months": 13,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0348,
+          "neut": 0.0093
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.0248,
+          "neut": 0.0264
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0883,
+          "neut": 0.054
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0561,
+          "neut": 0.0064
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.014,
+          "neut": 0.0313
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0945,
+          "neut": -0.001
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0976,
+          "neut": -0.0269
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0588,
+          "neut": -0.0353
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.1174,
+          "neut": -0.0658
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.1482,
+          "neut": -0.1146
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0526,
+          "neut": -0.0455
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.1694,
+          "neut": 0.0722
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.3013,
+          "neut": 0.1685
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.1137,
+          "neut": -0.0264
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.3134,
+          "neut": 0.1175
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0595,
+          "neut": 0.0503
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0555,
+          "neut": 0.0533
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0255,
+          "neut": -0.0221
+        },
+        {
+          "month": "2024-07",
+          "raw": -0.0289,
+          "neut": -0.1151
+        },
+        {
+          "month": "2024-08",
+          "raw": -0.0642,
+          "neut": -0.1048
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.1789,
+          "neut": -0.1091
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.1139,
+          "neut": -0.159
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0017,
+          "neut": -0.0399
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.2783,
+          "neut": 0.1592
+        }
+      ],
+      "name": "r478_earnings_yield_lag",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.064557,
+      "val_ic_orig": 0.054324,
+      "max_prod_corr_full": 0.3114,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(SUBTRACT(CS_RANK(DIVIDE($funda_eps, ADD(ABS($close), 1e-6))), CS_RANK(TS_MEAN($ret, 20))), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 478,
+      "ic_raw": 0.02086,
+      "icir_raw": 0.2192,
+      "ic_neut": 0.00617,
+      "icir_neut": 0.1468,
+      "ic_drop_pct": 70.4,
+      "icir_drop_pct": 33.0,
+      "r2_style": 27.8,
+      "r2_ind": 1.3,
+      "r2_full": 34.4,
+      "exposures": {
+        "size": -0.0114,
+        "liquidity": 0.082,
+        "momentum": -0.5905,
+        "volatility": 0.0494,
+        "turnover": 0.0991
+      },
+      "exposure_t": {
+        "size": -2.27,
+        "liquidity": 12.0,
+        "momentum": -102.62,
+        "volatility": 6.14,
+        "turnover": 13.15
+      },
+      "neg_neut_months": 8,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0481,
+          "neut": -0.0001
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0168,
+          "neut": 0.0131
+        },
+        {
+          "month": "2023-03",
+          "raw": 0.0044,
+          "neut": 0.0093
+        },
+        {
+          "month": "2023-04",
+          "raw": -0.0098,
+          "neut": 0.0063
+        },
+        {
+          "month": "2023-05",
+          "raw": 0.0688,
+          "neut": 0.0421
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0318,
+          "neut": 0.0281
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0373,
+          "neut": 0.016
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0504,
+          "neut": 0.0274
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0458,
+          "neut": 0.0462
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0048,
+          "neut": 0.0045
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0051,
+          "neut": 0.0022
+        },
+        {
+          "month": "2023-12",
+          "raw": -0.0121,
+          "neut": -0.0031
+        },
+        {
+          "month": "2024-01",
+          "raw": -0.0816,
+          "neut": -0.014
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.1545,
+          "neut": -0.0243
+        },
+        {
+          "month": "2024-03",
+          "raw": -0.0373,
+          "neut": -0.0119
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0764,
+          "neut": 0.0257
+        },
+        {
+          "month": "2024-05",
+          "raw": -0.0061,
+          "neut": -0.0162
+        },
+        {
+          "month": "2024-06",
+          "raw": -0.0002,
+          "neut": -0.0401
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.029,
+          "neut": 0.0004
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0189,
+          "neut": 0.0033
+        },
+        {
+          "month": "2024-09",
+          "raw": 0.0385,
+          "neut": -0.0155
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0206,
+          "neut": 0.0028
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0658,
+          "neut": 0.0282
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.0354,
+          "neut": 0.0041
+        }
+      ],
+      "name": "r117_l3_relative_reversal",
+      "arm": "tech_pv_weekly",
+      "label_days": 5,
+      "train_ic_orig": 0.031195,
+      "val_ic_orig": 0.030026,
+      "max_prod_corr_full": 0.2917,
+      "expr": "CS_ZSCORE(CS_RESIDUALIZE(TS_MEAN(SUBTRACT($ind_l3_ret_eq, $ret), 10), CS_RANK(TS_MEAN($amount, 20))))"
+    },
+    {
+      "ok": true,
+      "sign": -1.0,
+      "n_days": 478,
+      "ic_raw": 0.01391,
+      "icir_raw": 0.2155,
+      "ic_neut": -0.00511,
+      "icir_neut": -0.1441,
+      "ic_drop_pct": 136.8,
+      "icir_drop_pct": 166.9,
+      "r2_style": 20.6,
+      "r2_ind": 4.9,
+      "r2_full": 25.3,
+      "exposures": {
+        "size": 0.1471,
+        "liquidity": 0.0487,
+        "momentum": -0.1444,
+        "volatility": -0.449,
+        "turnover": 0.2763
+      },
+      "exposure_t": {
+        "size": 20.0,
+        "liquidity": 9.92,
+        "momentum": -35.87,
+        "volatility": -63.51,
+        "turnover": 16.9
+      },
+      "neg_neut_months": 16,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0171,
+          "neut": -0.0041
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0178,
+          "neut": -0.0315
+        },
+        {
+          "month": "2023-03",
+          "raw": 0.0094,
+          "neut": 0.0131
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0092,
+          "neut": -0.0036
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0053,
+          "neut": 0.005
+        },
+        {
+          "month": "2023-06",
+          "raw": -0.0379,
+          "neut": -0.0118
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.045,
+          "neut": -0.0179
+        },
+        {
+          "month": "2023-08",
+          "raw": -0.0101,
+          "neut": -0.01
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0183,
+          "neut": -0.016
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0433,
+          "neut": -0.0305
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.014,
+          "neut": -0.0138
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0069,
+          "neut": -0.0138
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0941,
+          "neut": -0.0328
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.0156,
+          "neut": 0.0109
+        },
+        {
+          "month": "2024-03",
+          "raw": -0.0004,
+          "neut": -0.0013
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0192,
+          "neut": -0.0168
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0342,
+          "neut": -0.0089
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0021,
+          "neut": 0.0022
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0229,
+          "neut": 0.0121
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0222,
+          "neut": -0.0069
+        },
+        {
+          "month": "2024-09",
+          "raw": 0.0424,
+          "neut": 0.0455
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0535,
+          "neut": 0.0385
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0212,
+          "neut": 0.006
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.0554,
+          "neut": -0.0348
+        }
+      ],
+      "name": "r390_turnover_dispersion",
+      "arm": "tech_flow_weekly",
+      "label_days": 5,
+      "train_ic_orig": -0.037382,
+      "val_ic_orig": -0.031466,
+      "max_prod_corr_full": 0.3233,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(DIVIDE(TS_STD($turnover_rate_f,20),ADD(TS_MEAN($turnover_rate_f,20),1e-6)),CS_RANK(TS_MEAN($amount,20))),0.01,0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.0231,
+      "icir_raw": 0.2501,
+      "ic_neut": 0.00493,
+      "icir_neut": 0.115,
+      "ic_drop_pct": 78.7,
+      "icir_drop_pct": 54.0,
+      "r2_style": 21.5,
+      "r2_ind": 10.6,
+      "r2_full": 27.7,
+      "exposures": {
+        "size": 0.0527,
+        "liquidity": 0.0176,
+        "momentum": -0.4823,
+        "volatility": -0.0166,
+        "turnover": 0.0353
+      },
+      "exposure_t": {
+        "size": 8.42,
+        "liquidity": 3.46,
+        "momentum": -102.17,
+        "volatility": -2.1,
+        "turnover": 3.55
+      },
+      "neg_neut_months": 9,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": -0.0007,
+          "neut": -0.0229
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.0276,
+          "neut": 0.0015
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0872,
+          "neut": 0.0163
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0537,
+          "neut": 0.0213
+        },
+        {
+          "month": "2023-05",
+          "raw": 0.0211,
+          "neut": 0.0077
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1294,
+          "neut": 0.0347
+        },
+        {
+          "month": "2023-07",
+          "raw": -0.0424,
+          "neut": -0.044
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0755,
+          "neut": 0.0219
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0453,
+          "neut": -0.0099
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0445,
+          "neut": -0.0353
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0067,
+          "neut": 0.0206
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0958,
+          "neut": 0.0504
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0786,
+          "neut": 0.0566
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.1556,
+          "neut": 0.0315
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1208,
+          "neut": 0.0246
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0058,
+          "neut": -0.0238
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0315,
+          "neut": 0.0091
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0026,
+          "neut": -0.0274
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0498,
+          "neut": 0.0036
+        },
+        {
+          "month": "2024-08",
+          "raw": -0.0013,
+          "neut": -0.0208
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0625,
+          "neut": -0.0339
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0361,
+          "neut": -0.0273
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0485,
+          "neut": 0.0333
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1987,
+          "neut": 0.0938
+        }
+      ],
+      "name": "r386_revision_price_underreaction",
+      "arm": "expect_analyst_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.04283,
+      "val_ic_orig": 0.039935,
+      "max_prod_corr_full": 0.2127,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(SUBTRACT(CS_RANK(TS_MEAN($pred_change_mid, 10)), CS_RANK(TS_MEAN($ret, 10))), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": -1.0,
+      "n_days": 478,
+      "ic_raw": 0.02403,
+      "icir_raw": 0.2168,
+      "ic_neut": -0.00448,
+      "icir_neut": -0.1227,
+      "ic_drop_pct": 118.6,
+      "icir_drop_pct": 156.6,
+      "r2_style": 44.3,
+      "r2_ind": 10.8,
+      "r2_full": 46.1,
+      "exposures": {
+        "size": 0.0285,
+        "liquidity": -0.1705,
+        "momentum": 0.0097,
+        "volatility": -0.6989,
+        "turnover": 0.1736
+      },
+      "exposure_t": {
+        "size": 5.38,
+        "liquidity": -23.03,
+        "momentum": 2.47,
+        "volatility": -122.05,
+        "turnover": 27.38
+      },
+      "neg_neut_months": 12,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0297,
+          "neut": -0.0157
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0697,
+          "neut": 0.011
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0541,
+          "neut": -0.0134
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0451,
+          "neut": 0.009
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0532,
+          "neut": -0.0227
+        },
+        {
+          "month": "2023-06",
+          "raw": -0.0022,
+          "neut": -0.0127
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.123,
+          "neut": 0.0051
+        },
+        {
+          "month": "2023-08",
+          "raw": -0.0139,
+          "neut": -0.0332
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0169,
+          "neut": 0.0063
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0207,
+          "neut": -0.0345
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0201,
+          "neut": 0.0026
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0656,
+          "neut": -0.0092
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.1552,
+          "neut": 0.0195
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.0959,
+          "neut": 0.0226
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.0378,
+          "neut": 0.0008
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0503,
+          "neut": 0.005
+        },
+        {
+          "month": "2024-05",
+          "raw": -0.0048,
+          "neut": -0.0162
+        },
+        {
+          "month": "2024-06",
+          "raw": -0.002,
+          "neut": -0.0465
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0416,
+          "neut": 0.0044
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0372,
+          "neut": -0.0055
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0362,
+          "neut": -0.001
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0213,
+          "neut": -0.0161
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0452,
+          "neut": 0.0048
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1093,
+          "neut": 0.0336
+        }
+      ],
+      "name": "r117_amihud_illiquidity",
+      "arm": "tech_pv_weekly",
+      "label_days": 5,
+      "train_ic_orig": -0.05208,
+      "val_ic_orig": -0.05842,
+      "max_prod_corr_full": 0.3013,
+      "expr": "CS_ZSCORE(CS_RESIDUALIZE(TS_MEAN(DIVIDE(ABS($ret), ADD($amount, 1e-6)), 20), CS_RANK(TS_MEAN($amount, 20))))"
+    },
+    {
+      "ok": true,
+      "sign": -1.0,
+      "n_days": 463,
+      "ic_raw": 0.02665,
+      "icir_raw": 0.2887,
+      "ic_neut": 0.00459,
+      "icir_neut": 0.1076,
+      "ic_drop_pct": 82.8,
+      "icir_drop_pct": 62.7,
+      "r2_style": 15.9,
+      "r2_ind": 5.2,
+      "r2_full": 18.2,
+      "exposures": {
+        "size": 0.3444,
+        "liquidity": -0.2491,
+        "momentum": -0.0676,
+        "volatility": 0.0032,
+        "turnover": -0.1279
+      },
+      "exposure_t": {
+        "size": 43.58,
+        "liquidity": -30.02,
+        "momentum": -18.8,
+        "volatility": 0.66,
+        "turnover": -24.55
+      },
+      "neg_neut_months": 12,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.02,
+          "neut": -0.0306
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0133,
+          "neut": -0.0091
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0385,
+          "neut": -0.0344
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0549,
+          "neut": 0.0032
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0858,
+          "neut": -0.0156
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0725,
+          "neut": -0.0014
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1447,
+          "neut": 0.0132
+        },
+        {
+          "month": "2023-08",
+          "raw": -0.0283,
+          "neut": -0.0224
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0026,
+          "neut": 0.0224
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0279,
+          "neut": -0.0055
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0456,
+          "neut": 0.0411
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.1044,
+          "neut": 0.0497
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.1971,
+          "neut": 0.0111
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.1132,
+          "neut": -0.0246
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.0643,
+          "neut": -0.0497
+        },
+        {
+          "month": "2024-04",
+          "raw": -0.0068,
+          "neut": -0.0437
+        },
+        {
+          "month": "2024-05",
+          "raw": -0.0573,
+          "neut": -0.0556
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0304,
+          "neut": 0.0228
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0724,
+          "neut": 0.0417
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0682,
+          "neut": 0.0601
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.033,
+          "neut": 0.0365
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0196,
+          "neut": 0.0451
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.031,
+          "neut": 0.0379
+        },
+        {
+          "month": "2024-12",
+          "raw": -0.0149,
+          "neut": -0.0544
+        }
+      ],
+      "name": "r256_fresh_surprise_reversal",
+      "arm": "expect_analyst_monthly",
+      "label_days": 20,
+      "train_ic_orig": -0.039474,
+      "val_ic_orig": -0.044144,
+      "max_prod_corr_full": 0.2599,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(DIVIDE(NEG(ABS($pred_surprise)), ADD($pred_days_since, 1)), CS_RANK($turnover_rate_f)), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": -1.0,
+      "n_days": 478,
+      "ic_raw": 0.01392,
+      "icir_raw": 0.1802,
+      "ic_neut": -0.00328,
+      "icir_neut": -0.1096,
+      "ic_drop_pct": 123.6,
+      "icir_drop_pct": 160.8,
+      "r2_style": 20.2,
+      "r2_ind": 6.7,
+      "r2_full": 24.1,
+      "exposures": {
+        "size": 0.3079,
+        "liquidity": -0.1182,
+        "momentum": -0.2319,
+        "volatility": -0.0011,
+        "turnover": -0.1843
+      },
+      "exposure_t": {
+        "size": 44.0,
+        "liquidity": -19.43,
+        "momentum": -33.22,
+        "volatility": -0.21,
+        "turnover": -18.2
+      },
+      "neg_neut_months": 14,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0269,
+          "neut": 0.0042
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0004,
+          "neut": -0.0233
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0517,
+          "neut": -0.0196
+        },
+        {
+          "month": "2023-04",
+          "raw": -0.0053,
+          "neut": -0.0057
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0523,
+          "neut": -0.014
+        },
+        {
+          "month": "2023-06",
+          "raw": -0.0126,
+          "neut": 0.002
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0523,
+          "neut": -0.0049
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0081,
+          "neut": -0.0044
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0005,
+          "neut": -0.0226
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0288,
+          "neut": -0.0122
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0184,
+          "neut": -0.007
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0291,
+          "neut": 0.0102
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0995,
+          "neut": -0.0258
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.053,
+          "neut": 0.0093
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.0249,
+          "neut": 0.0312
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0389,
+          "neut": -0.0083
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0487,
+          "neut": 0.0137
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0181,
+          "neut": 0.0122
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0015,
+          "neut": -0.0128
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0308,
+          "neut": 0.0003
+        },
+        {
+          "month": "2024-09",
+          "raw": 0.0067,
+          "neut": -0.0085
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0072,
+          "neut": 0.0136
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0145,
+          "neut": 0.0117
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.0573,
+          "neut": -0.0111
+        }
+      ],
+      "name": "r279_price_volume_coherence",
+      "arm": "tech_pv_weekly",
+      "label_days": 5,
+      "train_ic_orig": -0.043078,
+      "val_ic_orig": -0.038305,
+      "max_prod_corr_full": 0.2388,
+      "expr": "CS_ZSCORE(CS_RESIDUALIZE(TS_CORR($adj_close,$amount,20),CS_RANK(TS_MEAN($amount,20))))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.02666,
+      "icir_raw": 0.2664,
+      "ic_neut": 0.00418,
+      "icir_neut": 0.0837,
+      "ic_drop_pct": 84.3,
+      "icir_drop_pct": 68.6,
+      "r2_style": 25.5,
+      "r2_ind": 10.1,
+      "r2_full": 29.9,
+      "exposures": {
+        "size": -0.052,
+        "liquidity": 0.1135,
+        "momentum": -0.4921,
+        "volatility": -0.0351,
+        "turnover": -0.0425
+      },
+      "exposure_t": {
+        "size": -9.71,
+        "liquidity": 19.36,
+        "momentum": -37.84,
+        "volatility": -7.06,
+        "turnover": -4.17
+      },
+      "neg_neut_months": 12,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0475,
+          "neut": -0.0147
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.0499,
+          "neut": -0.0116
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.1064,
+          "neut": -0.0138
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0033,
+          "neut": -0.0157
+        },
+        {
+          "month": "2023-05",
+          "raw": 0.0364,
+          "neut": 0.0449
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0529,
+          "neut": 0.0102
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0987,
+          "neut": -0.0166
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0482,
+          "neut": -0.0083
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0388,
+          "neut": -0.029
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0271,
+          "neut": -0.0378
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0335,
+          "neut": 0.0367
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0058,
+          "neut": 0.0251
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0442,
+          "neut": 0.0259
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.2627,
+          "neut": 0.0394
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.2046,
+          "neut": 0.0675
+        },
+        {
+          "month": "2024-04",
+          "raw": -0.0055,
+          "neut": -0.0181
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0897,
+          "neut": 0.0579
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0691,
+          "neut": 0.0851
+        },
+        {
+          "month": "2024-07",
+          "raw": -0.0017,
+          "neut": -0.036
+        },
+        {
+          "month": "2024-08",
+          "raw": -0.0115,
+          "neut": -0.043
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0049,
+          "neut": 0.0327
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.1135,
+          "neut": -0.0941
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0199,
+          "neut": 0.0057
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1751,
+          "neut": 0.0719
+        }
+      ],
+      "name": "r438_fundamental_repricing_lag",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.045328,
+      "val_ic_orig": 0.035046,
+      "max_prod_corr_full": 0.1913,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(SUBTRACT(CS_RANK($funda_netprofit_yoy), CS_RANK(TS_DELTA($pe_ttm, 20))), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.02963,
+      "icir_raw": 0.2913,
+      "ic_neut": 0.00389,
+      "icir_neut": 0.0701,
+      "ic_drop_pct": 86.9,
+      "icir_drop_pct": 75.9,
+      "r2_style": 14.1,
+      "r2_ind": 10.9,
+      "r2_full": 21.4,
+      "exposures": {
+        "size": -0.1682,
+        "liquidity": 0.1455,
+        "momentum": -0.2009,
+        "volatility": -0.0264,
+        "turnover": -0.3638
+      },
+      "exposure_t": {
+        "size": -17.52,
+        "liquidity": 23.19,
+        "momentum": -36.62,
+        "volatility": -3.38,
+        "turnover": -29.92
+      },
+      "neg_neut_months": 12,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0185,
+          "neut": -0.0025
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.1065,
+          "neut": -0.0535
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.1049,
+          "neut": -0.0164
+        },
+        {
+          "month": "2023-04",
+          "raw": -0.014,
+          "neut": -0.0735
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0729,
+          "neut": -0.0251
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1712,
+          "neut": 0.0663
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1251,
+          "neut": 0.0337
+        },
+        {
+          "month": "2023-08",
+          "raw": -0.0556,
+          "neut": -0.0735
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.047,
+          "neut": -0.0409
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0526,
+          "neut": -0.0266
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0153,
+          "neut": -0.0199
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.086,
+          "neut": 0.0553
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.2004,
+          "neut": 0.1104
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.1145,
+          "neut": -0.0194
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.018,
+          "neut": -0.0254
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0124,
+          "neut": -0.0203
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0396,
+          "neut": 0.0199
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0884,
+          "neut": 0.0709
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0844,
+          "neut": 0.0134
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0567,
+          "neut": 0.0265
+        },
+        {
+          "month": "2024-09",
+          "raw": 0.0721,
+          "neut": 0.0558
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0135,
+          "neut": 0.0007
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0481,
+          "neut": 0.0163
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.2501,
+          "neut": 0.1361
+        }
+      ],
+      "name": "r014_earnings_repricing_lag",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.058458,
+      "val_ic_orig": 0.041178,
+      "max_prod_corr_full": 0.1647,
+      "expr": "CS_ZSCORE(SUBTRACT(CS_RANK($funda_netprofit_yoy), CS_RANK(TS_PCTCHANGE($adj_close, 120))))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.01509,
+      "icir_raw": 0.2118,
+      "ic_neut": -0.00301,
+      "icir_neut": -0.064,
+      "ic_drop_pct": 120.0,
+      "icir_drop_pct": 130.2,
+      "r2_style": 8.4,
+      "r2_ind": 5.2,
+      "r2_full": 11.5,
+      "exposures": {
+        "size": -0.036,
+        "liquidity": -0.1554,
+        "momentum": 0.0143,
+        "volatility": -0.0764,
+        "turnover": -0.0889
+      },
+      "exposure_t": {
+        "size": -10.34,
+        "liquidity": -22.59,
+        "momentum": 3.4,
+        "volatility": -17.93,
+        "turnover": -15.22
+      },
+      "neg_neut_months": 14,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0874,
+          "neut": -0.019
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.0292,
+          "neut": -0.0056
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0222,
+          "neut": 0.0238
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.104,
+          "neut": -0.0043
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0425,
+          "neut": 0.0
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0742,
+          "neut": -0.0322
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0244,
+          "neut": -0.036
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0636,
+          "neut": 0.0121
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0139,
+          "neut": -0.0154
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0235,
+          "neut": -0.0506
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0071,
+          "neut": -0.0129
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0651,
+          "neut": 0.04
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0373,
+          "neut": 0.0804
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.0223,
+          "neut": 0.0227
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1079,
+          "neut": 0.0643
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0365,
+          "neut": 0.023
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0607,
+          "neut": 0.0492
+        },
+        {
+          "month": "2024-06",
+          "raw": -0.0425,
+          "neut": -0.0467
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0027,
+          "neut": -0.0593
+        },
+        {
+          "month": "2024-08",
+          "raw": -0.0324,
+          "neut": -0.0387
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0755,
+          "neut": -0.0193
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0517,
+          "neut": -0.0595
+        },
+        {
+          "month": "2024-11",
+          "raw": -0.001,
+          "neut": -0.0087
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1581,
+          "neut": 0.1127
+        }
+      ],
+      "name": "r371_forecast_surprise_decay",
+      "arm": "expect_analyst_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.062492,
+      "val_ic_orig": 0.030715,
+      "max_prod_corr_full": 0.1569,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(DIVIDE($pred_surprise, ADD($pred_days_since, 5)), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.02266,
+      "icir_raw": 0.3121,
+      "ic_neut": 0.0025,
+      "icir_neut": 0.0578,
+      "ic_drop_pct": 89.0,
+      "icir_drop_pct": 81.5,
+      "r2_style": 16.3,
+      "r2_ind": 3.9,
+      "r2_full": 18.5,
+      "exposures": {
+        "size": -0.58,
+        "liquidity": 0.3761,
+        "momentum": 0.0484,
+        "volatility": -0.3622,
+        "turnover": -0.3332
+      },
+      "exposure_t": {
+        "size": -68.23,
+        "liquidity": 38.13,
+        "momentum": 14.72,
+        "volatility": -62.16,
+        "turnover": -43.97
+      },
+      "neg_neut_months": 10,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0584,
+          "neut": 0.0064
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0273,
+          "neut": 0.0298
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.055,
+          "neut": -0.0013
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0501,
+          "neut": 0.0053
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.031,
+          "neut": -0.0074
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0876,
+          "neut": 0.0161
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1325,
+          "neut": 0.061
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0536,
+          "neut": 0.0006
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0387,
+          "neut": -0.0791
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0455,
+          "neut": -0.074
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0226,
+          "neut": -0.0117
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.1097,
+          "neut": 0.0306
+        },
+        {
+          "month": "2024-01",
+          "raw": -0.0328,
+          "neut": 0.0433
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.0082,
+          "neut": -0.0281
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.079,
+          "neut": 0.031
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0261,
+          "neut": 0.0066
+        },
+        {
+          "month": "2024-05",
+          "raw": -0.0507,
+          "neut": -0.028
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0613,
+          "neut": 0.0497
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0742,
+          "neut": 0.0446
+        },
+        {
+          "month": "2024-08",
+          "raw": -0.0056,
+          "neut": -0.0069
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.1178,
+          "neut": -0.0554
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0088,
+          "neut": -0.0438
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0798,
+          "neut": 0.0298
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.0125,
+          "neut": 0.0159
+        }
+      ],
+      "name": "r272_retail_value_per_institution",
+      "arm": "event_holder_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.0388,
+      "val_ic_orig": 0.042579,
+      "max_prod_corr_full": 0.1394,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(NEG(DIVIDE($holder_avg_value, ADD($inst_count, 1e-6))), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.02755,
+      "icir_raw": 0.3539,
+      "ic_neut": 0.00223,
+      "icir_neut": 0.0512,
+      "ic_drop_pct": 91.9,
+      "icir_drop_pct": 85.5,
+      "r2_style": 15.8,
+      "r2_ind": 7.2,
+      "r2_full": 18.9,
+      "exposures": {
+        "size": 0.0175,
+        "liquidity": -0.3609,
+        "momentum": -0.0659,
+        "volatility": -0.1099,
+        "turnover": 0.0296
+      },
+      "exposure_t": {
+        "size": 5.57,
+        "liquidity": -92.46,
+        "momentum": -17.06,
+        "volatility": -23.12,
+        "turnover": 5.56
+      },
+      "neg_neut_months": 10,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0868,
+          "neut": -0.0157
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.0071,
+          "neut": -0.0134
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0715,
+          "neut": 0.0078
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0788,
+          "neut": 0.0005
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0157,
+          "neut": 0.0091
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1344,
+          "neut": 0.0035
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.008,
+          "neut": -0.0378
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0676,
+          "neut": 0.0021
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0172,
+          "neut": -0.033
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0119,
+          "neut": -0.0358
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0667,
+          "neut": 0.0261
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.1487,
+          "neut": 0.0451
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.007,
+          "neut": 0.1056
+        },
+        {
+          "month": "2024-02",
+          "raw": -0.0286,
+          "neut": 0.0193
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1477,
+          "neut": 0.057
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0381,
+          "neut": 0.009
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0001,
+          "neut": 0.0332
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0076,
+          "neut": -0.0195
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0393,
+          "neut": -0.0246
+        },
+        {
+          "month": "2024-08",
+          "raw": -0.0233,
+          "neut": -0.0344
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.1247,
+          "neut": -0.035
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0115,
+          "neut": -0.0595
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0876,
+          "neut": 0.0142
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1243,
+          "neut": 0.0829
+        }
+      ],
+      "name": "r077_upgrade_persistence",
+      "arm": "expect_analyst_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.059636,
+      "val_ic_orig": 0.052928,
+      "max_prod_corr_full": 0.1824,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(CS_RANK(TS_MEAN($pred_direction, 20)), CS_RANK($amount)), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 400,
+      "ic_raw": 0.02556,
+      "icir_raw": 0.189,
+      "ic_neut": -0.00174,
+      "icir_neut": -0.0489,
+      "ic_drop_pct": 106.8,
+      "icir_drop_pct": 125.9,
+      "r2_style": 49.1,
+      "r2_ind": 10.2,
+      "r2_full": 50.4,
+      "exposures": {
+        "size": 0.0347,
+        "liquidity": -0.4046,
+        "momentum": -0.0155,
+        "volatility": 0.0815,
+        "turnover": -0.2488
+      },
+      "exposure_t": {
+        "size": 8.58,
+        "liquidity": -14.06,
+        "momentum": -4.91,
+        "volatility": 13.52,
+        "turnover": -13.1
+      },
+      "neg_neut_months": 14,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": -0.1593,
+          "neut": 0.0034
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0452,
+          "neut": 0.0133
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.1196,
+          "neut": 0.0237
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0863,
+          "neut": 0.015
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0521,
+          "neut": -0.0266
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1759,
+          "neut": -0.003
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0254,
+          "neut": 0.0047
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.1382,
+          "neut": 0.0208
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.002,
+          "neut": -0.0248
+        },
+        {
+          "month": "2023-10",
+          "raw": 0.0409,
+          "neut": -0.0086
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0455,
+          "neut": -0.0348
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.2703,
+          "neut": -0.0032
+        },
+        {
+          "month": "2024-01",
+          "raw": -0.3616,
+          "neut": -0.077
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.0824,
+          "neut": -0.01
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1701,
+          "neut": 0.0338
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0658,
+          "neut": 0.0237
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0538,
+          "neut": 0.0227
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0106,
+          "neut": 0.0561
+        },
+        {
+          "month": "2024-07",
+          "raw": -0.1285,
+          "neut": -0.0172
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0437,
+          "neut": -0.0114
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0356,
+          "neut": -0.0181
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0463,
+          "neut": -0.0156
+        },
+        {
+          "month": "2024-11",
+          "raw": -0.0743,
+          "neut": -0.0559
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.0089,
+          "neut": -0.0284
+        }
+      ],
+      "name": "r342_inst_ownership_churn",
+      "arm": "event_holder_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.083026,
+      "val_ic_orig": 0.04803,
+      "max_prod_corr_full": 0.1869,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(CS_RESIDUALIZE(TS_STD(DELTA($inst_ratio, 5), 20), CS_RANK(TS_MEAN($amount, 20))), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": -1.0,
+      "n_days": 478,
+      "ic_raw": 0.03118,
+      "icir_raw": 0.3165,
+      "ic_neut": -0.00111,
+      "icir_neut": -0.0374,
+      "ic_drop_pct": 103.6,
+      "icir_drop_pct": 111.8,
+      "r2_style": 32.9,
+      "r2_ind": 8.6,
+      "r2_full": 35.6,
+      "exposures": {
+        "size": 0.3131,
+        "liquidity": -0.3362,
+        "momentum": -0.2985,
+        "volatility": -0.0434,
+        "turnover": -0.1974
+      },
+      "exposure_t": {
+        "size": 44.54,
+        "liquidity": -61.24,
+        "momentum": -73.7,
+        "volatility": -13.24,
+        "turnover": -32.5
+      },
+      "neg_neut_months": 13,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0528,
+          "neut": -0.0071
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0378,
+          "neut": -0.0049
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0484,
+          "neut": 0.0129
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0344,
+          "neut": 0.0193
+        },
+        {
+          "month": "2023-05",
+          "raw": 0.0212,
+          "neut": 0.006
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0247,
+          "neut": 0.0068
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0894,
+          "neut": -0.0041
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0216,
+          "neut": -0.0031
+        },
+        {
+          "month": "2023-09",
+          "raw": 0.0035,
+          "neut": -0.0099
+        },
+        {
+          "month": "2023-10",
+          "raw": 0.0144,
+          "neut": -0.0106
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0028,
+          "neut": -0.0038
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0231,
+          "neut": -0.0254
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0238,
+          "neut": -0.0301
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.0967,
+          "neut": -0.0049
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.1151,
+          "neut": 0.0233
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.1125,
+          "neut": 0.0052
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0356,
+          "neut": -0.0006
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0208,
+          "neut": 0.0049
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0244,
+          "neut": 0.0001
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0599,
+          "neut": 0.0015
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0317,
+          "neut": -0.0151
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.0552,
+          "neut": 0.006
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0353,
+          "neut": 0.0149
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.0603,
+          "neut": -0.0118
+        }
+      ],
+      "name": "r164_urgency_asymmetry",
+      "arm": "tech_flow_weekly",
+      "label_days": 5,
+      "train_ic_orig": -0.057485,
+      "val_ic_orig": -0.072175,
+      "max_prod_corr_full": 0.3322,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(SUBTRACT(TS_SUM(IF_THEN_ELSE(GT($ret,0),DELTA($turnover_rate_f,1),0),10),TS_SUM(IF_THEN_ELSE(LT($ret,0),DELTA($turnover_rate_f,1),0),10)),0.01,0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.01983,
+      "icir_raw": 0.1914,
+      "ic_neut": 0.00032,
+      "icir_neut": 0.0079,
+      "ic_drop_pct": 98.4,
+      "icir_drop_pct": 95.9,
+      "r2_style": 15.5,
+      "r2_ind": 8.7,
+      "r2_full": 21.5,
+      "exposures": {
+        "size": -0.0681,
+        "liquidity": 0.1786,
+        "momentum": -0.3231,
+        "volatility": -0.0044,
+        "turnover": -0.2798
+      },
+      "exposure_t": {
+        "size": -9.27,
+        "liquidity": 30.14,
+        "momentum": -61.23,
+        "volatility": -0.56,
+        "turnover": -24.47
+      },
+      "neg_neut_months": 13,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0278,
+          "neut": -0.0134
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0004,
+          "neut": -0.0069
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0747,
+          "neut": -0.012
+        },
+        {
+          "month": "2023-04",
+          "raw": -0.0261,
+          "neut": -0.0429
+        },
+        {
+          "month": "2023-05",
+          "raw": -0.0778,
+          "neut": -0.0197
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.1421,
+          "neut": 0.0714
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.1448,
+          "neut": 0.0408
+        },
+        {
+          "month": "2023-08",
+          "raw": -0.0445,
+          "neut": -0.0498
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0314,
+          "neut": -0.0208
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0186,
+          "neut": -0.0003
+        },
+        {
+          "month": "2023-11",
+          "raw": -0.0287,
+          "neut": -0.0239
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0768,
+          "neut": 0.0178
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.1347,
+          "neut": 0.0455
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.2687,
+          "neut": 0.031
+        },
+        {
+          "month": "2024-03",
+          "raw": -0.0804,
+          "neut": -0.0267
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.021,
+          "neut": 0.0139
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0092,
+          "neut": -0.0211
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.061,
+          "neut": 0.0333
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0568,
+          "neut": 0.0265
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.016,
+          "neut": 0.0122
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0216,
+          "neut": 0.0062
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.062,
+          "neut": -0.0577
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0093,
+          "neut": -0.0006
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.1988,
+          "neut": 0.0811
+        }
+      ],
+      "name": "r170_margin_accel_repricing_lag",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.043611,
+      "val_ic_orig": 0.034347,
+      "max_prod_corr_full": 0.1388,
+      "expr": "CS_ZSCORE(CS_RESIDUALIZE(SUBTRACT(CS_RANK(TS_DELTA($funda_net_margin, 120)), CS_RANK(TS_PCTCHANGE($adj_close, 60))), CS_RANK(TS_MEAN($amount, 20))))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 463,
+      "ic_raw": 0.03414,
+      "icir_raw": 0.2955,
+      "ic_neut": -0.00022,
+      "icir_neut": -0.0066,
+      "ic_drop_pct": 100.7,
+      "icir_drop_pct": 102.2,
+      "r2_style": 26.4,
+      "r2_ind": 7.6,
+      "r2_full": 28.5,
+      "exposures": {
+        "size": 0.0437,
+        "liquidity": 0.0268,
+        "momentum": -0.4033,
+        "volatility": -0.0138,
+        "turnover": -0.013
+      },
+      "exposure_t": {
+        "size": 13.91,
+        "liquidity": 7.23,
+        "momentum": -22.93,
+        "volatility": -3.24,
+        "turnover": -1.88
+      },
+      "neg_neut_months": 11,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0234,
+          "neut": 0.003
+        },
+        {
+          "month": "2023-02",
+          "raw": -0.0508,
+          "neut": -0.039
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.1254,
+          "neut": 0.0071
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0467,
+          "neut": 0.0132
+        },
+        {
+          "month": "2023-05",
+          "raw": 0.0197,
+          "neut": 0.0379
+        },
+        {
+          "month": "2023-06",
+          "raw": 0.0372,
+          "neut": 0.0079
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0079,
+          "neut": -0.0302
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.1133,
+          "neut": 0.0036
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.012,
+          "neut": -0.0116
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0392,
+          "neut": -0.0309
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0097,
+          "neut": 0.0214
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.052,
+          "neut": 0.0287
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0691,
+          "neut": 0.0103
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.3732,
+          "neut": -0.005
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.2785,
+          "neut": 0.011
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.0142,
+          "neut": -0.0076
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0574,
+          "neut": 0.0417
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0773,
+          "neut": 0.0568
+        },
+        {
+          "month": "2024-07",
+          "raw": -0.0278,
+          "neut": -0.0547
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0104,
+          "neut": -0.0309
+        },
+        {
+          "month": "2024-09",
+          "raw": -0.0314,
+          "neut": -0.0102
+        },
+        {
+          "month": "2024-10",
+          "raw": -0.022,
+          "neut": -0.0191
+        },
+        {
+          "month": "2024-11",
+          "raw": -0.0199,
+          "neut": -0.0088
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.09,
+          "neut": 0.0503
+        }
+      ],
+      "name": "r072_earnings_price_lag",
+      "arm": "funda_quality_monthly",
+      "label_days": 20,
+      "train_ic_orig": 0.036044,
+      "val_ic_orig": 0.049739,
+      "max_prod_corr_full": 0.1461,
+      "expr": "CS_ZSCORE(CS_WINSORIZE(SUBTRACT(TS_PCTCHANGE($funda_eps, 60), TS_PCTCHANGE($adj_close, 20)), 0.01, 0.99))"
+    },
+    {
+      "ok": true,
+      "sign": 1.0,
+      "n_days": 478,
+      "ic_raw": 0.01513,
+      "icir_raw": 0.338,
+      "ic_neut": 0.00014,
+      "icir_neut": 0.0052,
+      "ic_drop_pct": 99.1,
+      "icir_drop_pct": 98.5,
+      "r2_style": 10.0,
+      "r2_ind": 3.6,
+      "r2_full": 13.3,
+      "exposures": {
+        "size": 0.0802,
+        "liquidity": -0.0522,
+        "momentum": -0.1403,
+        "volatility": -0.3113,
+        "turnover": 0.2763
+      },
+      "exposure_t": {
+        "size": 14.87,
+        "liquidity": -10.05,
+        "momentum": -33.14,
+        "volatility": -50.19,
+        "turnover": 20.23
+      },
+      "neg_neut_months": 12,
+      "total_months": 24,
+      "verdict": "style_dominated",
+      "monthly": [
+        {
+          "month": "2023-01",
+          "raw": 0.0262,
+          "neut": -0.0122
+        },
+        {
+          "month": "2023-02",
+          "raw": 0.0203,
+          "neut": -0.0118
+        },
+        {
+          "month": "2023-03",
+          "raw": -0.0138,
+          "neut": 0.0117
+        },
+        {
+          "month": "2023-04",
+          "raw": 0.0083,
+          "neut": -0.0023
+        },
+        {
+          "month": "2023-05",
+          "raw": 0.0219,
+          "neut": 0.013
+        },
+        {
+          "month": "2023-06",
+          "raw": -0.0087,
+          "neut": 0.0007
+        },
+        {
+          "month": "2023-07",
+          "raw": 0.0208,
+          "neut": -0.0112
+        },
+        {
+          "month": "2023-08",
+          "raw": 0.0093,
+          "neut": -0.0026
+        },
+        {
+          "month": "2023-09",
+          "raw": -0.0341,
+          "neut": -0.0197
+        },
+        {
+          "month": "2023-10",
+          "raw": -0.0199,
+          "neut": -0.0145
+        },
+        {
+          "month": "2023-11",
+          "raw": 0.0136,
+          "neut": -0.0002
+        },
+        {
+          "month": "2023-12",
+          "raw": 0.0022,
+          "neut": -0.0127
+        },
+        {
+          "month": "2024-01",
+          "raw": 0.0089,
+          "neut": -0.0333
+        },
+        {
+          "month": "2024-02",
+          "raw": 0.0314,
+          "neut": 0.0006
+        },
+        {
+          "month": "2024-03",
+          "raw": 0.0177,
+          "neut": 0.0196
+        },
+        {
+          "month": "2024-04",
+          "raw": 0.027,
+          "neut": -0.0063
+        },
+        {
+          "month": "2024-05",
+          "raw": 0.0311,
+          "neut": 0.0089
+        },
+        {
+          "month": "2024-06",
+          "raw": 0.0235,
+          "neut": 0.0136
+        },
+        {
+          "month": "2024-07",
+          "raw": 0.0332,
+          "neut": 0.011
+        },
+        {
+          "month": "2024-08",
+          "raw": 0.0336,
+          "neut": 0.0081
+        },
+        {
+          "month": "2024-09",
+          "raw": 0.0299,
+          "neut": 0.0291
+        },
+        {
+          "month": "2024-10",
+          "raw": 0.0135,
+          "neut": 0.002
+        },
+        {
+          "month": "2024-11",
+          "raw": 0.0412,
+          "neut": 0.0194
+        },
+        {
+          "month": "2024-12",
+          "raw": 0.031,
+          "neut": -0.0137
+        }
+      ],
+      "name": "r029_amt_dominance",
+      "arm": "tech_pv_weekly",
+      "label_days": 5,
+      "train_ic_orig": 0.040046,
+      "val_ic_orig": 0.035702,
+      "max_prod_corr_full": 0.2463,
+      "expr": "NEG(CS_ZSCORE(CS_RESIDUALIZE(DIVIDE(TS_MAX($amount, 10), ADD(TS_SUM($amount, 10), 1e-6)), CS_RANK(TS_MEAN(LOG($amount), 20)))))"
+    }
+  ],
+  "ml_increment": {
+    "20d_monthly": {
+      "added_factors": [
+        "r376_revision_cheapness_interaction"
+      ],
+      "base": {
+        "n_features": 9,
+        "features": [
+          "m_comb_skew_std_kurt120_volg",
+          "m_thtop1_capind_v20_ret5",
+          "z3_prem12_ema3",
+          "xf_pur90_sk15",
+          "b_pur25_dt25",
+          "s4g_i1",
+          "s13_y2_log",
+          "s24_d1_x1_dturn20",
+          "s31_er_turn_dturn_skew_acc_ind"
+        ],
+        "has_lgb": true,
+        "models": {
+          "equal": {
+            "val_ic": 0.10497,
+            "val_icir": 1.1583,
+            "n_days": 463,
+            "worst_fold_ic": 0.0629,
+            "fold_ics": {
+              "2023-01": 0.1357,
+              "2023-07": 0.1167,
+              "2024-01": 0.0629,
+              "2024-07": 0.1035
+            },
+            "ic_neut": 0.02024,
+            "icir_neut": 0.5544,
+            "ic_drop_pct": 67.8,
+            "r2_style": 47.2,
+            "r2_ind": 0.9,
+            "exposures": {
+              "size": 0.5903,
+              "liquidity": -0.8682,
+              "momentum": -0.2888,
+              "volatility": 0.1029,
+              "turnover": 0.0033
+            },
+            "verdict": "style_dominated"
+          },
+          "ridge": {
+            "val_ic": 0.1083,
+            "val_icir": 1.1107,
+            "n_days": 463,
+            "worst_fold_ic": 0.065,
+            "fold_ics": {
+              "2023-01": 0.1414,
+              "2023-07": 0.1236,
+              "2024-01": 0.065,
+              "2024-07": 0.1011
+            },
+            "ic_neut": 0.01761,
+            "icir_neut": 0.4671,
+            "ic_drop_pct": 73.2,
+            "r2_style": 49.0,
+            "r2_ind": 0.5,
+            "exposures": {
+              "size": 0.5338,
+              "liquidity": -0.8447,
+              "momentum": -0.2958,
+              "volatility": 0.0444,
+              "turnover": 0.0164
+            },
+            "verdict": "style_dominated"
+          },
+          "lgbm": {
+            "val_ic": 0.11077,
+            "val_icir": 1.0709,
+            "n_days": 463,
+            "worst_fold_ic": 0.0619,
+            "fold_ics": {
+              "2023-01": 0.1409,
+              "2023-07": 0.1314,
+              "2024-01": 0.0619,
+              "2024-07": 0.1069
+            },
+            "ic_neut": 0.01887,
+            "icir_neut": 0.4743,
+            "ic_drop_pct": 71.8,
+            "r2_style": 47.7,
+            "r2_ind": 0.6,
+            "exposures": {
+              "size": 0.4175,
+              "liquidity": -0.7364,
+              "momentum": -0.2836,
+              "volatility": -0.0131,
+              "turnover": -0.0457
+            },
+            "verdict": "style_dominated"
+          }
+        }
+      },
+      "plus": {
+        "n_features": 10,
+        "features": [
+          "m_comb_skew_std_kurt120_volg",
+          "m_thtop1_capind_v20_ret5",
+          "z3_prem12_ema3",
+          "xf_pur90_sk15",
+          "b_pur25_dt25",
+          "s4g_i1",
+          "s13_y2_log",
+          "s24_d1_x1_dturn20",
+          "s31_er_turn_dturn_skew_acc_ind",
+          "r376_revision_cheapness_interaction"
+        ],
+        "has_lgb": true,
+        "models": {
+          "equal": {
+            "val_ic": 0.10861,
+            "val_icir": 1.1052,
+            "n_days": 463,
+            "worst_fold_ic": 0.0739,
+            "fold_ics": {
+              "2023-01": 0.1405,
+              "2023-07": 0.1218,
+              "2024-01": 0.0739,
+              "2024-07": 0.0957
+            },
+            "ic_neut": 0.02254,
+            "icir_neut": 0.6418,
+            "ic_drop_pct": 64.7,
+            "r2_style": 47.5,
+            "r2_ind": 0.7,
+            "exposures": {
+              "size": 0.6005,
+              "liquidity": -0.8477,
+              "momentum": -0.2691,
+              "volatility": 0.0396,
+              "turnover": 0.037
+            },
+            "verdict": "style_dominated"
+          },
+          "ridge": {
+            "val_ic": 0.1102,
+            "val_icir": 1.0447,
+            "n_days": 463,
+            "worst_fold_ic": 0.0765,
+            "fold_ics": {
+              "2023-01": 0.1449,
+              "2023-07": 0.1278,
+              "2024-01": 0.0765,
+              "2024-07": 0.0878
+            },
+            "ic_neut": 0.01939,
+            "icir_neut": 0.5269,
+            "ic_drop_pct": 70.1,
+            "r2_style": 48.7,
+            "r2_ind": 0.8,
+            "exposures": {
+              "size": 0.5522,
+              "liquidity": -0.8238,
+              "momentum": -0.2743,
+              "volatility": -0.0159,
+              "turnover": 0.0519
+            },
+            "verdict": "style_dominated"
+          },
+          "lgbm": {
+            "val_ic": 0.11179,
+            "val_icir": 1.0199,
+            "n_days": 463,
+            "worst_fold_ic": 0.0714,
+            "fold_ics": {
+              "2023-01": 0.145,
+              "2023-07": 0.1345,
+              "2024-01": 0.0714,
+              "2024-07": 0.0925
+            },
+            "ic_neut": 0.01991,
+            "icir_neut": 0.5216,
+            "ic_drop_pct": 69.7,
+            "r2_style": 47.5,
+            "r2_ind": 0.8,
+            "exposures": {
+              "size": 0.4362,
+              "liquidity": -0.7239,
+              "momentum": -0.2626,
+              "volatility": -0.0662,
+              "turnover": -0.0067
+            },
+            "verdict": "style_dominated"
+          }
+        }
+      },
+      "paired_diff": {
+        "equal": {
+          "delta_ic": 0.00364,
+          "t_stat": 3.58,
+          "n_days": 463
+        },
+        "ridge": {
+          "delta_ic": 0.0019,
+          "t_stat": 1.62,
+          "n_days": 463
+        },
+        "lgbm": {
+          "delta_ic": 0.00102,
+          "t_stat": 0.96,
+          "n_days": 463
+        }
+      }
+    },
+    "20d_monthly_allclean": {
+      "added_factors": [
+        "r376_revision_cheapness_interaction"
+      ],
+      "base": {
+        "n_features": 9,
+        "features": [
+          "m_comb_skew_std_kurt120_volg",
+          "m_thtop1_capind_v20_ret5",
+          "z3_prem12_ema3",
+          "xf_pur90_sk15",
+          "b_pur25_dt25",
+          "s4g_i1",
+          "s13_y2_log",
+          "s24_d1_x1_dturn20",
+          "s31_er_turn_dturn_skew_acc_ind"
+        ],
+        "has_lgb": true,
+        "models": {
+          "equal": {
+            "val_ic": 0.10497,
+            "val_icir": 1.1583,
+            "n_days": 463,
+            "worst_fold_ic": 0.0629,
+            "fold_ics": {
+              "2023-01": 0.1357,
+              "2023-07": 0.1167,
+              "2024-01": 0.0629,
+              "2024-07": 0.1035
+            },
+            "ic_neut": 0.02024,
+            "icir_neut": 0.5544,
+            "ic_drop_pct": 67.8,
+            "r2_style": 47.2,
+            "r2_ind": 0.9,
+            "exposures": {
+              "size": 0.5903,
+              "liquidity": -0.8682,
+              "momentum": -0.2888,
+              "volatility": 0.1029,
+              "turnover": 0.0033
+            },
+            "verdict": "style_dominated"
+          },
+          "ridge": {
+            "val_ic": 0.1083,
+            "val_icir": 1.1107,
+            "n_days": 463,
+            "worst_fold_ic": 0.065,
+            "fold_ics": {
+              "2023-01": 0.1414,
+              "2023-07": 0.1236,
+              "2024-01": 0.065,
+              "2024-07": 0.1011
+            },
+            "ic_neut": 0.01761,
+            "icir_neut": 0.4671,
+            "ic_drop_pct": 73.2,
+            "r2_style": 49.0,
+            "r2_ind": 0.5,
+            "exposures": {
+              "size": 0.5338,
+              "liquidity": -0.8447,
+              "momentum": -0.2958,
+              "volatility": 0.0444,
+              "turnover": 0.0164
+            },
+            "verdict": "style_dominated"
+          },
+          "lgbm": {
+            "val_ic": 0.11077,
+            "val_icir": 1.0709,
+            "n_days": 463,
+            "worst_fold_ic": 0.0619,
+            "fold_ics": {
+              "2023-01": 0.1409,
+              "2023-07": 0.1314,
+              "2024-01": 0.0619,
+              "2024-07": 0.1069
+            },
+            "ic_neut": 0.01887,
+            "icir_neut": 0.4743,
+            "ic_drop_pct": 71.8,
+            "r2_style": 47.7,
+            "r2_ind": 0.6,
+            "exposures": {
+              "size": 0.4175,
+              "liquidity": -0.7364,
+              "momentum": -0.2836,
+              "volatility": -0.0131,
+              "turnover": -0.0457
+            },
+            "verdict": "style_dominated"
+          }
+        }
+      },
+      "plus": {
+        "n_features": 10,
+        "features": [
+          "m_comb_skew_std_kurt120_volg",
+          "m_thtop1_capind_v20_ret5",
+          "z3_prem12_ema3",
+          "xf_pur90_sk15",
+          "b_pur25_dt25",
+          "s4g_i1",
+          "s13_y2_log",
+          "s24_d1_x1_dturn20",
+          "s31_er_turn_dturn_skew_acc_ind",
+          "r376_revision_cheapness_interaction"
+        ],
+        "has_lgb": true,
+        "models": {
+          "equal": {
+            "val_ic": 0.10861,
+            "val_icir": 1.1052,
+            "n_days": 463,
+            "worst_fold_ic": 0.0739,
+            "fold_ics": {
+              "2023-01": 0.1405,
+              "2023-07": 0.1218,
+              "2024-01": 0.0739,
+              "2024-07": 0.0957
+            },
+            "ic_neut": 0.02254,
+            "icir_neut": 0.6418,
+            "ic_drop_pct": 64.7,
+            "r2_style": 47.5,
+            "r2_ind": 0.7,
+            "exposures": {
+              "size": 0.6005,
+              "liquidity": -0.8477,
+              "momentum": -0.2691,
+              "volatility": 0.0396,
+              "turnover": 0.037
+            },
+            "verdict": "style_dominated"
+          },
+          "ridge": {
+            "val_ic": 0.1102,
+            "val_icir": 1.0447,
+            "n_days": 463,
+            "worst_fold_ic": 0.0765,
+            "fold_ics": {
+              "2023-01": 0.1449,
+              "2023-07": 0.1278,
+              "2024-01": 0.0765,
+              "2024-07": 0.0878
+            },
+            "ic_neut": 0.01939,
+            "icir_neut": 0.5269,
+            "ic_drop_pct": 70.1,
+            "r2_style": 48.7,
+            "r2_ind": 0.8,
+            "exposures": {
+              "size": 0.5522,
+              "liquidity": -0.8238,
+              "momentum": -0.2743,
+              "volatility": -0.0159,
+              "turnover": 0.0519
+            },
+            "verdict": "style_dominated"
+          },
+          "lgbm": {
+            "val_ic": 0.11179,
+            "val_icir": 1.0199,
+            "n_days": 463,
+            "worst_fold_ic": 0.0714,
+            "fold_ics": {
+              "2023-01": 0.145,
+              "2023-07": 0.1345,
+              "2024-01": 0.0714,
+              "2024-07": 0.0925
+            },
+            "ic_neut": 0.01991,
+            "icir_neut": 0.5216,
+            "ic_drop_pct": 69.7,
+            "r2_style": 47.5,
+            "r2_ind": 0.8,
+            "exposures": {
+              "size": 0.4362,
+              "liquidity": -0.7239,
+              "momentum": -0.2626,
+              "volatility": -0.0662,
+              "turnover": -0.0067
+            },
+            "verdict": "style_dominated"
+          }
+        }
+      },
+      "paired_diff": {
+        "equal": {
+          "delta_ic": 0.00364,
+          "t_stat": 3.58,
+          "n_days": 463
+        },
+        "ridge": {
+          "delta_ic": 0.0019,
+          "t_stat": 1.62,
+          "n_days": 463
+        },
+        "lgbm": {
+          "delta_ic": 0.00102,
+          "t_stat": 0.96,
+          "n_days": 463
+        }
+      }
+    }
+  },
+  "ml_plus8_barra_survivors": {
+    "added": [
+      "r376_revision_cheapness_interaction",
+      "r240_cash_earnings_quality",
+      "r478_fcf_profit_backing",
+      "r190_deducted_profit_fidelity",
+      "r413_nwc_cash_efficiency",
+      "r240_receivable_cash_gap",
+      "r241_fixed_asset_turn_improvement",
+      "r233_cash_coverage_safety"
+    ],
+    "results": {
+      "equal": {
+        "base": {
+          "val_ic": 0.10497,
+          "val_icir": 1.1583,
+          "n_days": 463,
+          "worst_fold_ic": 0.0629,
+          "fold_ics": {
+            "2023-01": 0.1357,
+            "2023-07": 0.1167,
+            "2024-01": 0.0629,
+            "2024-07": 0.1035
+          },
+          "ic_neut": 0.02024,
+          "icir_neut": 0.5544,
+          "ic_drop_pct": 67.8,
+          "r2_style": 47.2,
+          "r2_ind": 0.9,
+          "exposures": {
+            "size": 0.5903,
+            "liquidity": -0.8682,
+            "momentum": -0.2888,
+            "volatility": 0.1029,
+            "turnover": 0.0033
+          },
+          "verdict": "style_dominated"
+        },
+        "plus": {
+          "val_ic": 0.12457,
+          "val_icir": 0.9397,
+          "n_days": 463,
+          "worst_fold_ic": 0.0854,
+          "fold_ics": {
+            "2023-01": 0.1428,
+            "2023-07": 0.1607,
+            "2024-01": 0.1026,
+            "2024-07": 0.0854
+          },
+          "ic_neut": 0.03007,
+          "icir_neut": 0.7908,
+          "ic_drop_pct": 60.9,
+          "r2_style": 53.6,
+          "r2_ind": 4.7,
+          "exposures": {
+            "size": 0.5678,
+            "liquidity": -0.9183,
+            "momentum": -0.1817,
+            "volatility": -0.0498,
+            "turnover": 0.1337
+          },
+          "verdict": "style_dominated"
+        },
+        "delta_ic": 0.0196,
+        "t_stat": 5.93
+      },
+      "ridge": {
+        "base": {
+          "val_ic": 0.1083,
+          "val_icir": 1.1107,
+          "n_days": 463,
+          "worst_fold_ic": 0.065,
+          "fold_ics": {
+            "2023-01": 0.1414,
+            "2023-07": 0.1236,
+            "2024-01": 0.065,
+            "2024-07": 0.1011
+          },
+          "ic_neut": 0.01761,
+          "icir_neut": 0.4671,
+          "ic_drop_pct": 73.2,
+          "r2_style": 49.0,
+          "r2_ind": 0.5,
+          "exposures": {
+            "size": 0.5338,
+            "liquidity": -0.8447,
+            "momentum": -0.2958,
+            "volatility": 0.0444,
+            "turnover": 0.0164
+          },
+          "verdict": "style_dominated"
+        },
+        "plus": {
+          "val_ic": 0.12058,
+          "val_icir": 0.897,
+          "n_days": 463,
+          "worst_fold_ic": 0.0842,
+          "fold_ics": {
+            "2023-01": 0.1464,
+            "2023-07": 0.1482,
+            "2024-01": 0.0976,
+            "2024-07": 0.0842
+          },
+          "ic_neut": 0.02332,
+          "icir_neut": 0.5859,
+          "ic_drop_pct": 68.1,
+          "r2_style": 55.3,
+          "r2_ind": 3.4,
+          "exposures": {
+            "size": 0.5389,
+            "liquidity": -0.8953,
+            "momentum": -0.2216,
+            "volatility": -0.0698,
+            "turnover": 0.1167
+          },
+          "verdict": "style_dominated"
+        },
+        "delta_ic": 0.01228,
+        "t_stat": 4.1
+      },
+      "lgbm": {
+        "base": {
+          "val_ic": 0.11077,
+          "val_icir": 1.0709,
+          "n_days": 463,
+          "worst_fold_ic": 0.0619,
+          "fold_ics": {
+            "2023-01": 0.1409,
+            "2023-07": 0.1314,
+            "2024-01": 0.0619,
+            "2024-07": 0.1069
+          },
+          "ic_neut": 0.01887,
+          "icir_neut": 0.4743,
+          "ic_drop_pct": 71.8,
+          "r2_style": 47.7,
+          "r2_ind": 0.6,
+          "exposures": {
+            "size": 0.4175,
+            "liquidity": -0.7364,
+            "momentum": -0.2836,
+            "volatility": -0.0131,
+            "turnover": -0.0457
+          },
+          "verdict": "style_dominated"
+        },
+        "plus": {
+          "val_ic": 0.11931,
+          "val_icir": 0.8592,
+          "n_days": 463,
+          "worst_fold_ic": 0.0865,
+          "fold_ics": {
+            "2023-01": 0.1426,
+            "2023-07": 0.1527,
+            "2024-01": 0.0896,
+            "2024-07": 0.0865
+          },
+          "ic_neut": 0.02114,
+          "icir_neut": 0.5318,
+          "ic_drop_pct": 70.4,
+          "r2_style": 54.1,
+          "r2_ind": 4.0,
+          "exposures": {
+            "size": 0.4105,
+            "liquidity": -0.7886,
+            "momentum": -0.2078,
+            "volatility": -0.119,
+            "turnover": 0.0539
+          },
+          "verdict": "style_dominated"
+        },
+        "delta_ic": 0.00855,
+        "t_stat": 2.79
+      }
+    }
+  }
+}
