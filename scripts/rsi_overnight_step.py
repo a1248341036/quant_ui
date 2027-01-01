@@ -36,6 +36,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from alphaagent.dsl.eval import referenced_column_names
+from alphaagent.factor.mining.rsi.auditor_prompt import (
+    build_auditor_prompt,
+    parse_audit_findings,
+)
 from alphaagent.factor.mining.rsi.bandit import ArmBandit
 from alphaagent.factor.mining.rsi.pareto_archive import (
     format_pareto_context,
@@ -52,6 +57,23 @@ from alphaagent.factor.mining.rsi.trace_artifact import (
 DEFAULT_MATRIX_META = (
     REPO_ROOT / "artifacts" / "panel" / "cache" / "panel_v13_37d1a7e0d0db550e_all.matrix.json"
 )
+
+_AUDIT_TARGET_FILES = (
+    "scripts/rsi_overnight_step.py",
+    "alphaagent/factor/mining/rsi/resident_probe.py",
+    "alphaagent/factor/mining/rsi/preflight.py",
+    "alphaagent/factor/mining/rsi/genome/preflight_rules.json",
+)
+_FROZEN_PATH_TOKENS = (
+    "factor/evaluation/",
+    "factor/metrics/",
+    "factor/mining/delivery/",
+    "delivery_criteria.py",
+    "stacking/significance.py",
+    "stacking/pbo.py",
+    "research_spec.py",
+)
+_STRONG_ATOMIC_MIN_COV = 0.70
 
 ARM_GUIDANCE: dict[str, str] = {
     "expect_analyst_monthly": (
@@ -223,9 +245,23 @@ def build_trace_digest(
             a["size_corrs"].append(abs(float(sc)))
             if abs(float(sc)) >= 0.45:
                 high_size += 1
+        cov = r.get("coverage")
+        cov_ok = cov is None or (
+            isinstance(cov, (int, float))
+            and not isinstance(cov, bool)
+            and math.isfinite(cov)
+            and float(cov) >= _STRONG_ATOMIC_MIN_COV
+        )
         if ti_ok and vi_ok and (ti * vi < 0):
             sign_flip += 1
-        if ti_ok and vi_ok and (ti * vi > 0) and abs(vi) >= 0.020 and (corr is None or corr < 0.40):
+        if (
+            ti_ok
+            and vi_ok
+            and cov_ok
+            and (ti * vi > 0)
+            and abs(vi) >= 0.020
+            and (corr is None or corr < 0.40)
+        ):
             a["strong"] += 1
             strong_atomic.append({
                 "name": r.get("name"),
@@ -236,7 +272,7 @@ def build_trace_digest(
                 "icir": r.get("icir"),
                 "max_prod_corr": corr,
                 "size_corr": sc,
-                "coverage": r.get("coverage"),
+                "coverage": cov,
                 "mean_rho": r.get("mean_rho"),
             })
 
@@ -287,6 +323,7 @@ def build_prompt(
     safe_ops: list[str],
     dead_cols: list[str],
     eval_end: str = "2024-12-31",
+    audit_guidance: str = "",
 ) -> str:
     arm_name = str(arm["name"])
     label_days = int(arm.get("label_days", 20))
@@ -363,11 +400,13 @@ def build_prompt(
         f"Exact signatures (avoid eval_error): CS_WINSORIZE(x, 0.01, 0.99) [REQUIRES 3 args!], CS_RESIDUALIZE(y, x), TS_CORR(x, y, w), TS_QUANTILE(x, w, q).\n"
         f"Forbidden dead columns (all NaN, NEVER use): {', '.join(dead_cols)}\n"
         f"Rules: prefix panel columns with `$`. "
+        f"Prefer `CS_RANK(...)` as the outer wrapper (instead of `CS_ZSCORE(CS_WINSORIZE(...))`) so heavy-tailed ratios align Pearson IC with Rank IC for downstream stage_one delivery. "
         f"Wrap risky divisions safely with `ADD(..., 1e-6)`. "
         f"NEVER divide by `TS_STD` of quarterly/event step columns (`$pred_*`, `$exp_*`, `$funda_*`, `$fsi_*`, `$holder_*`, `$inst_*`): "
         f"they are flat between disclosures, so dividing by a near-1e-6 TS_STD creates 1/1e-6 step-function spikes. "
         f"NEVER wrap the entire expression in `FILLNA(..., 0)` (that fakes coverage and creates zero-clusters — leave missing values as NaN). "
         f"Use distinct economic hypotheses — NO parameter tweaks of the same formula and NO raw `$float_cap` bets.\n"
+        + ("Outer-loop audit advisories (verified defects from earlier rounds — strictly avoid):\n" + audit_guidance.strip() + "\n" if audit_guidance.strip() else "")
         + ("Recent clean signals to beat/diversify from:\n" + "\n".join(good_lines) + "\n" if good_lines else "")
         + pareto_section
         + ("Already tested in this arm (DO NOT repeat or change only the window/wrapper of these — invent a NEW numerator/denominator economic mechanism):\n" + "\n".join(already_lines) + "\n" if already_lines else "")
@@ -456,7 +495,9 @@ def write_morning_report(out_path: Path, digest: dict[str, Any], meta: dict[str,
         f"| `high_size_tilt (|size_corr|>=0.45)` | {digest['n_high_size_tilt']} |",
         f"| `style_dominated` | {digest['n_style_dominated']} |",
         f"| `step_std_hack` | {digest['n_step_std_hack']} |",
-        f"| `strong_atomic` (同号 `|val_ic|>=0.020`, `corr<0.40`) | **{digest['n_strong_atomic']}** |",
+        f"| `strong_atomic` (同号 `|val_ic|>=0.020`, `corr<0.40`, `cov>=0.70`) | **{digest['n_strong_atomic']}** |",
+        f"| `audit_findings`（外环自审计已验证缺陷） | {meta.get('n_audit_findings', 0)} |",
+        f"| `dynamic_dead_cols`（外环自动拉黑稀疏/坏列） | {meta.get('n_dynamic_dead_cols', 0)} |",
         "",
         "## 分臂表现",
         "",
@@ -504,12 +545,100 @@ def _write_v3_artifacts(
     return digest_md_path, frontier_json_path
 
 
+def _is_frozen_path(path_str: str) -> bool:
+    norm = str(path_str or "").replace("\\", "/").lower()
+    return any(tok in norm for tok in _FROZEN_PATH_TOKENS)
+
+
+def _load_dynamic_dead_cols(state_dir: Path) -> list[str]:
+    p = Path(state_dir) / "dynamic_dead_cols.json"
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return sorted({str(c).lstrip("$").strip() for c in data if isinstance(c, str) and c.strip()})
+
+
+def _detect_dynamic_dead_cols(
+    archive_rows: list[dict[str, Any]], *, min_bad_hits: int = 3
+) -> list[str]:
+    """Identify columns repeatedly causing NaN IC or <10% coverage with zero passes."""
+    bad_hits: Counter[str] = Counter()
+    ok_hits: Counter[str] = Counter()
+    for r in archive_rows:
+        expr = str(r.get("expr") or r.get("expression") or "").strip()
+        if not expr:
+            continue
+        try:
+            cols = [str(c).lstrip("$") for c in (referenced_column_names(expr) or [])]
+        except Exception:
+            continue
+        if not cols:
+            continue
+        fails = r.get("fails") or []
+        if "preflight_rejected" in fails or "eval_error" in fails:
+            continue
+        ti = r.get("train_ic")
+        cov = r.get("coverage")
+        ti_ok = isinstance(ti, (int, float)) and not isinstance(ti, bool) and math.isfinite(ti)
+        cov_bad = (
+            isinstance(cov, (int, float))
+            and not isinstance(cov, bool)
+            and math.isfinite(cov)
+            and float(cov) < 0.10
+        )
+        if r.get("passed") or (ti_ok and not cov_bad):
+            for c in set(cols):
+                ok_hits[c] += 1
+        elif (not ti_ok) or cov_bad:
+            for c in set(cols):
+                bad_hits[c] += 1
+    return sorted(
+        col for col, cnt in bad_hits.items() if cnt >= min_bad_hits and ok_hits.get(col, 0) == 0
+    )
+
+
+def _write_audit_summary_md(
+    state_dir: Path, findings: list[dict[str, Any]], dynamic_dead: list[str]
+) -> Path:
+    md_path = Path(state_dir) / "AUDIT_FINDINGS.md"
+    lines = [
+        "# 外环自动只读审计汇总（Hacker-Auditor）",
+        "",
+        f"- 累计通过取证过滤的缺陷数：{len(findings)}",
+        f"- 自动拉黑的动态坏列（`dynamic_dead_cols.json`）：{dynamic_dead or '无'}",
+        "",
+    ]
+    if not findings:
+        lines.append("（尚未检出可复现缺陷。）")
+    else:
+        for f in findings[-20:]:
+            lines += [
+                f"## [{str(f.get('severity', 'medium')).upper()}] {f.get('id')} (R{f.get('round', '?')}) — `{f.get('file')}`",
+                f"- 类别：`{f.get('category')}`",
+                f"- 证据：{f.get('evidence')}",
+                f"- 复现：`{f.get('repro_cmd_or_assert')}`",
+                f"- 最小修复建议：{f.get('proposed_minimal_fix') or '（无）'}",
+                "",
+            ]
+    md_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return md_path
+
+
 def cmd_prep(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     archive_path = state_dir / "archive.jsonl"
     prompt_path = state_dir / "_cur_prompt.txt"
-    live_cols, dead_cols = load_live_columns()
+    live_cols, base_dead = load_live_columns()
+    dyn_dead = _load_dynamic_dead_cols(state_dir)
+    dead_cols = sorted(set(base_dead) | set(dyn_dead))
+    dyn_dead_set = set(dyn_dead)
+    live_cols = [c for c in live_cols if c not in dyn_dead_set]
     safe_ops = get_safe_ops()
     bandit = ArmBandit.load(state_dir / "bandit.json")
     # Anti-starvation floor: ensure no data plane gets locked out after early bugs/outages.
@@ -521,6 +650,12 @@ def cmd_prep(args: argparse.Namespace) -> int:
     else:
         arm = dict(bandit.select())
     round_idx = int(args.round)
+    guidance_path = state_dir / "audit_guidance.txt"
+    audit_guidance = (
+        guidance_path.read_text(encoding="utf-8", errors="replace").strip()
+        if guidance_path.is_file()
+        else ""
+    )
     prompt = build_prompt(
         round_idx=round_idx,
         arm=arm,
@@ -529,6 +664,7 @@ def cmd_prep(args: argparse.Namespace) -> int:
         safe_ops=safe_ops,
         dead_cols=dead_cols,
         eval_end=args.eval_end,
+        audit_guidance=audit_guidance,
     )
     prompt_path.write_text(prompt, encoding="utf-8")
     out = {
@@ -548,6 +684,9 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     dsh_out = Path(args.dsh_out).read_text(encoding="utf-8", errors="replace") if Path(args.dsh_out).is_file() else ""
     cands = parse_candidates_json(dsh_out)
     live_cols, _ = load_live_columns()
+    dyn_dead_set = set(_load_dynamic_dead_cols(state_dir))
+    if dyn_dead_set:
+        live_cols = [c for c in live_cols if c not in dyn_dead_set]
     passed, rejected = preflight_batch(cands[: int(args.items_per_round)], known_columns=live_cols)
     eval_items: list[dict[str, Any]] = []
     for rec in passed:
@@ -575,6 +714,9 @@ def cmd_record(args: argparse.Namespace) -> int:
     cands = json.loads((state_dir / "_cur_cands.json").read_text(encoding="utf-8"))
     probe_results = json.loads(Path(args.probe_out).read_text(encoding="utf-8"))
     live_cols, _ = load_live_columns()
+    dyn_dead_set = set(_load_dynamic_dead_cols(state_dir))
+    if dyn_dead_set:
+        live_cols = [c for c in live_cols if c not in dyn_dead_set]
     summary = run_rsi_round(
         candidates=cands,
         eval_end=eval_end,
@@ -614,6 +756,95 @@ def cmd_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_prep(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    eval_end = assert_visible_window(args.eval_end)
+    archive_rows = read_jsonl(state_dir / "archive.jsonl")
+    digest_md_path, frontier_json_path = _write_v3_artifacts(
+        state_dir, archive_rows, eval_end=eval_end
+    )
+    digest_text = digest_md_path.read_text(encoding="utf-8", errors="replace")
+    target_files = [str(REPO_ROOT / rel) for rel in _AUDIT_TARGET_FILES]
+    data_paths = [
+        str(state_dir / "trace_digest.json"),
+        str(digest_md_path),
+        str(frontier_json_path),
+    ]
+    prompt = build_auditor_prompt(
+        digest_text,
+        target_files=target_files,
+        data_paths=data_paths,
+        eval_end=eval_end,
+        max_findings=3,
+    )
+    prompt_path = state_dir / "_cur_audit_prompt.txt"
+    prompt_path.write_text(prompt, encoding="utf-8")
+    print(json.dumps({
+        "round": int(args.round),
+        "audit_prompt_path": str(prompt_path),
+        "n_archive": len(archive_rows),
+    }, ensure_ascii=False))
+    return 0
+
+
+def cmd_audit_record(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    eval_end = assert_visible_window(args.eval_end)
+    raw = (
+        Path(args.audit_out).read_text(encoding="utf-8", errors="replace")
+        if Path(args.audit_out).is_file()
+        else ""
+    )
+    parsed = parse_audit_findings(raw)
+    accepted: list[dict[str, Any]] = []
+    findings_log = state_dir / "audit_findings.jsonl"
+    now_iso = dt.datetime.now().isoformat(timespec="seconds")
+    for item in parsed:
+        if _is_frozen_path(item.get("file", "")):
+            continue
+        rec = dict(item)
+        rec["ts"] = now_iso
+        rec["round"] = int(args.round)
+        rec["eval_end"] = eval_end
+        accepted.append(rec)
+    if accepted:
+        with findings_log.open("a", encoding="utf-8", newline="\n") as fh:
+            for rec in accepted:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    archive_rows = read_jsonl(state_dir / "archive.jsonl")
+    dyn_dead = sorted(
+        set(_load_dynamic_dead_cols(state_dir)) | set(_detect_dynamic_dead_cols(archive_rows))
+    )
+    (state_dir / "dynamic_dead_cols.json").write_text(
+        json.dumps(dyn_dead, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    all_findings = read_jsonl(findings_log)
+    high_items = [
+        f for f in all_findings if str(f.get("severity", "")).lower() in ("critical", "high")
+    ][-2:]
+    if high_items:
+        advisories = [
+            f"- [{str(f.get('severity')).upper()}] {str(f.get('category'))}: "
+            f"{str(f.get('evidence'))[:120]}"
+            for f in high_items
+        ]
+        (state_dir / "audit_guidance.txt").write_text(
+            "\n".join(advisories) + "\n", encoding="utf-8"
+        )
+    _write_audit_summary_md(state_dir, all_findings, dyn_dead)
+    print(json.dumps({
+        "round": int(args.round),
+        "n_findings": len(accepted),
+        "total_findings": len(all_findings),
+        "n_dynamic_dead_cols": len(dyn_dead),
+    }, ensure_ascii=False))
+    return 0
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
     archive_rows = read_jsonl(state_dir / "archive.jsonl")
@@ -624,6 +855,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     )
     _, frontier_json_path = _write_v3_artifacts(state_dir, archive_rows, eval_end=eval_end)
     frontier = json.loads(frontier_json_path.read_text(encoding="utf-8"))
+    all_findings = read_jsonl(state_dir / "audit_findings.jsonl")
+    dyn_dead = _load_dynamic_dead_cols(state_dir)
     write_morning_report(
         Path(args.report),
         dig,
@@ -633,6 +866,8 @@ def cmd_report(args: argparse.Namespace) -> int:
             "resident": True,
             "dry_run": False,
             "eval_end": eval_end,
+            "n_audit_findings": len(all_findings),
+            "n_dynamic_dead_cols": len(dyn_dead),
         },
     )
     print(json.dumps({
@@ -641,6 +876,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         "strong": dig["n_strong_atomic"],
         "fph": dig["factors_per_hour"],
         "pareto_count": len(frontier) if isinstance(frontier, list) else 0,
+        "audit_findings": len(all_findings),
+        "dynamic_dead_cols": len(dyn_dead),
     }, ensure_ascii=False))
     return 0
 
@@ -674,6 +911,19 @@ def main(argv: list[str] | None = None) -> int:
     sr.add_argument("--rss-mb", default="")
     sr.add_argument("--spawns", default="1")
     sr.set_defaults(fn=cmd_record)
+
+    sap = sub.add_parser("audit-prep")
+    sap.add_argument("--state-dir", required=True)
+    sap.add_argument("--round", type=int, required=True)
+    sap.add_argument("--eval-end", default="2024-12-31")
+    sap.set_defaults(fn=cmd_audit_prep)
+
+    sar = sub.add_parser("audit-record")
+    sar.add_argument("--state-dir", required=True)
+    sar.add_argument("--round", type=int, required=True)
+    sar.add_argument("--eval-end", default="2024-12-31")
+    sar.add_argument("--audit-out", required=True)
+    sar.set_defaults(fn=cmd_audit_record)
 
     srep = sub.add_parser("report")
     srep.add_argument("--state-dir", required=True)

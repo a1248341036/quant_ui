@@ -6,7 +6,8 @@ param(
     [string]$EvalEnd = "2024-12-31",
     [string]$PythonExe = "",
     [switch]$RejectStyleDominated,
-    [string]$RunDir = ""
+    [string]$RunDir = "",
+    [int]$AuditEvery = 30
 )
 
 # PowerShell 7 overnight runner for RSI factor discovery.
@@ -256,6 +257,34 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "step helper record failed rc=$LASTEXITCODE" }
         $rec = $recJson | ConvertFrom-Json
         Write-Log "[overnight] R$('{0:d3}' -f $roundIdx) arm=$($prep.arm) pf=$($rec.n_passed_pf)/$($rec.n_cands) score=$($rec.score) dsh=${dshS}s eval=${evalS}s total=$($rec.total_s)s rss=${rssMb}MB"
+
+        if ($AuditEvery -gt 0 -and ($roundIdx % $AuditEvery) -eq 0) {
+            try {
+                $tAud = [System.Diagnostics.Stopwatch]::StartNew()
+                $apJson = & $Py $Helper audit-prep --state-dir $StateDir --round $roundIdx --eval-end $EvalEnd
+                if ($LASTEXITCODE -ne 0) { throw "audit-prep failed rc=$LASTEXITCODE" }
+                $ap = $apJson | ConvertFrom-Json
+                $auditPrompt = [System.IO.File]::ReadAllText($ap.audit_prompt_path, $Utf8NoBom)
+                $auditOutFile = Join-Path $StateDir "_cur_audit_out.txt"
+                Push-Location $env:TEMP
+                $audText = ""
+                try {
+                    $audLines = & dsh headless $auditPrompt 2>&1
+                    $audText = ($audLines | Out-String)
+                } finally {
+                    Pop-Location
+                }
+                [System.IO.File]::WriteAllText($auditOutFile, $audText, $Utf8NoBom)
+                $arJson = & $Py $Helper audit-record --state-dir $StateDir --round $roundIdx --eval-end $EvalEnd --audit-out $auditOutFile
+                if ($LASTEXITCODE -ne 0) { throw "audit-record failed rc=$LASTEXITCODE" }
+                $ar = $arJson | ConvertFrom-Json
+                $tAud.Stop()
+                $audS = [Math]::Round($tAud.Elapsed.TotalSeconds, 2)
+                Write-Log "[overnight] AUDIT R$('{0:d3}' -f $roundIdx) new_findings=$($ar.n_findings) total_findings=$($ar.total_findings) dyn_dead=$($ar.n_dynamic_dead_cols) audit_s=${audS}s"
+            } catch {
+                Write-Log "[overnight] AUDIT R$('{0:d3}' -f $roundIdx) skipped err=$($_.Exception.Message)"
+            }
+        }
     }
 } finally {
     Stop-ResidentWorker
