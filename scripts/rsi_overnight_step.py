@@ -23,6 +23,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -97,6 +98,17 @@ CURATED_OPS_HINT = [
     "IF_THEN_ELSE", "GT", "LT", "GE", "LE",
 ]
 
+_STEP_STD_HACK_RE = re.compile(
+    r"(?s)(?=[\s\S]*DIVIDE\s*\()(?=[\s\S]*TS_STD\s*\(\s*\$?(?:pred|exp|funda|fsi|holder|inst|rc)_[A-Za-z0-9_]*)"
+)
+
+
+def is_step_std_hack(expr: str) -> bool:
+    """Return True when expr divides by TS_STD of a quarterly/event step column."""
+    if not isinstance(expr, str) or "DIVIDE" not in expr or "TS_STD" not in expr:
+        return False
+    return bool(_STEP_STD_HACK_RE.search(expr))
+
 
 def load_live_columns(matrix_meta: Path | None = None) -> tuple[list[str], list[str]]:
     """Load live panel columns excluding all_nan_columns (no dead ac_* cols)."""
@@ -158,6 +170,8 @@ def build_trace_digest(
     preflight_rej = 0
     sign_flip = 0
     high_size = 0
+    style_dominated = 0
+    step_std_hack = 0
     strong_atomic: list[dict[str, Any]] = []
     by_arm: dict[str, dict[str, Any]] = {}
     fail_counts: Counter[str] = Counter()
@@ -182,6 +196,10 @@ def build_trace_digest(
             preflight_rej += 1
         if "eval_error" in fails:
             eval_err += 1
+        if r.get("style_dominated") is True or "style_dominated" in fails:
+            style_dominated += 1
+        if is_step_std_hack(str(r.get("expr") or "")):
+            step_std_hack += 1
         ti_ok = isinstance(ti, (int, float)) and not isinstance(ti, bool) and math.isfinite(ti)
         vi_ok = isinstance(vi, (int, float)) and not isinstance(vi, bool) and math.isfinite(vi)
         if not ti_ok and "preflight_rejected" not in fails and "eval_error" not in fails:
@@ -238,6 +256,8 @@ def build_trace_digest(
         "n_preflight_rejected": preflight_rej,
         "n_sign_flip": sign_flip,
         "n_high_size_tilt": high_size,
+        "n_style_dominated": style_dominated,
+        "n_step_std_hack": step_std_hack,
         "n_strong_atomic": len(strong_atomic),
         "top_strong": strong_atomic[:15],
         "top_fails": fail_counts.most_common(12),
@@ -273,14 +293,26 @@ def build_prompt(
         and (r.get("max_prod_corr") or 0.0) < 0.40
     ]
     good.sort(key=lambda r: abs(float(r.get("val_ic") or 0.0)), reverse=True)
+    def _style_suffix(r: dict[str, Any]) -> str:
+        parts: list[str] = []
+        if r.get("neut_train_ic") is not None:
+            parts.append(f"neut_tr={r.get('neut_train_ic')}")
+        if r.get("style_r2") is not None:
+            parts.append(f"style_r2={r.get('style_r2')}")
+        if r.get("style_dominated"):
+            parts.append("style_dominated=True")
+        return (" " + " ".join(parts)) if parts else ""
+
     good_lines = [
         f"- {r.get('name')} ({r.get('arm')}): tr={r.get('train_ic')} va={r.get('val_ic')} "
-        f"corr={r.get('max_prod_corr')} size={r.get('size_corr')} expr={str(r.get('expr'))[:140]}"
+        f"corr={r.get('max_prod_corr')} size={r.get('size_corr')}{_style_suffix(r)} "
+        f"expr={str(r.get('expr'))[:140]}"
         for r in good[:6]
     ]
     recent_fail = [r for r in same_arm[-12:] if not r.get("passed")]
     fail_lines = [
-        f"- {r.get('name')}: fails={r.get('fails')} size={r.get('size_corr')} expr={str(r.get('expr'))[:110]}"
+        f"- {r.get('name')}: fails={r.get('fails')} size={r.get('size_corr')}{_style_suffix(r)} "
+        f"expr={str(r.get('expr'))[:110]}"
         for r in recent_fail[-5:]
     ]
 
@@ -312,6 +344,8 @@ def build_prompt(
         f"Forbidden dead columns (all NaN, NEVER use): {', '.join(dead_cols)}\n"
         f"Rules: prefix panel columns with `$`. "
         f"Wrap risky divisions safely with `ADD(..., 1e-6)`. "
+        f"NEVER divide by `TS_STD` of quarterly/event step columns (`$pred_*`, `$exp_*`, `$funda_*`, `$fsi_*`, `$holder_*`, `$inst_*`): "
+        f"they are flat between disclosures, so dividing by a near-1e-6 TS_STD creates 1/1e-6 step-function spikes. "
         f"NEVER wrap the entire expression in `FILLNA(..., 0)` (that fakes coverage and creates zero-clusters — leave missing values as NaN). "
         f"Use distinct economic hypotheses — NO parameter tweaks of the same formula and NO raw `$float_cap` bets.\n"
         + ("Recent clean signals to beat/diversify from:\n" + "\n".join(good_lines) + "\n" if good_lines else "")
@@ -399,6 +433,8 @@ def write_morning_report(out_path: Path, digest: dict[str, Any], meta: dict[str,
         f"| `preflight_rejected` | {digest['n_preflight_rejected']} |",
         f"| `sign_flip` | {digest['n_sign_flip']} |",
         f"| `high_size_tilt (|size_corr|>=0.45)` | {digest['n_high_size_tilt']} |",
+        f"| `style_dominated` | {digest['n_style_dominated']} |",
+        f"| `step_std_hack` | {digest['n_step_std_hack']} |",
         f"| `strong_atomic` (同号 `|val_ic|>=0.020`, `corr<0.40`) | **{digest['n_strong_atomic']}** |",
         "",
         "## 分臂表现",

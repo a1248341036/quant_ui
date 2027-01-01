@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from alphaagent.factor.mining.rsi.resident_client import ResidentProbeClient
 import scripts.rsi_overnight_step as step
+from alphaagent.factor.mining.rsi.resident_probe import compute_style_residual_metrics
 
 
 @pytest.fixture
@@ -40,7 +41,11 @@ def test_dry_run_ping_eval_and_clean_close():
             {"index": 1, "name": "f1", "expr": "DIVIDE($close, ADD($amount, 1e-6))"},
         ], label_days=20)
         assert len(res) == 2
-        assert {"train_ic", "val_ic", "max_prod_corr", "size_corr", "coverage", "mean_rho"} <= set(res[0])
+        assert {
+            "train_ic", "val_ic", "max_prod_corr", "size_corr", "coverage", "mean_rho",
+            "neut_train_ic", "neut_val_ic", "neut_icir", "style_r2", "ic_drop_pct",
+            "style_dominated",
+        } <= set(res[0])
         assert c.spawn_count == 1
     assert c.spawn_count == 1
     assert c._proc is None
@@ -203,3 +208,101 @@ def test_dry_run_smoke_step_helper_prep_preflight_record_report(work_tmp: Path, 
     assert report.is_file()
     dig = json.loads((state / "trace_digest.json").read_text(encoding="utf-8"))
     assert dig["n_total"] >= 1
+
+
+def _synthetic_style_panel(n_days: int = 20, n_stocks: int = 120, seed: int = 7):
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    n = n_days * n_stocks
+    styles = rng.standard_normal((n, 2))
+    # Daily cross-sectional standardization per style column.
+    for d in range(n_days):
+        seg = styles[d * n_stocks:(d + 1) * n_stocks]
+        seg -= seg.mean(axis=0, keepdims=True)
+        seg /= seg.std(axis=0, keepdims=True)
+    style_z = styles.astype(np.float32)
+    bounds = np.arange(0, n + 1, n_stocks, dtype=np.int64)
+    train_mask = np.zeros(n_days, dtype=bool)
+    train_mask[: n_days * 3 // 5] = True
+    val_mask = ~train_mask
+    return rng, styles, style_z, bounds, train_mask, val_mask
+
+
+def test_compute_style_residual_metrics_pure_style():
+    rng, styles, style_z, bounds, train_mask, val_mask = _synthetic_style_panel()
+    n = len(styles)
+    f = styles[:, 0] + 0.01 * rng.standard_normal(n)
+    y = styles[:, 0] + 0.1 * rng.standard_normal(n)
+    got = compute_style_residual_metrics(f, y, style_z, bounds, train_mask, val_mask)
+    assert got["style_r2"] > 0.90
+    assert got["neut_train_ic"] is not None and abs(got["neut_train_ic"]) < 0.05
+    assert got["ic_drop_pct"] is not None and got["ic_drop_pct"] > 50.0
+    assert got["style_dominated"] is True
+
+
+def test_compute_style_residual_metrics_pure_alpha():
+    rng, styles, style_z, bounds, train_mask, val_mask = _synthetic_style_panel(seed=11)
+    n = len(styles)
+    alpha = rng.standard_normal(n)
+    f = alpha
+    y = alpha + 0.5 * rng.standard_normal(n)
+    got = compute_style_residual_metrics(f, y, style_z, bounds, train_mask, val_mask)
+    assert got["style_r2"] < 0.10
+    assert got["neut_train_ic"] is not None and got["neut_train_ic"] > 0.30
+    assert got["style_dominated"] is False
+
+
+def test_is_step_std_hack_catches_step_columns_only():
+    hack = "DIVIDE(ABS($pred_net_profit_mid), ADD(TS_STD($pred_net_profit_mid, 20), 1e-6))"
+    clean = "DIVIDE($ret, ADD(TS_STD($ret, 20), 1e-6))"
+    assert step.is_step_std_hack(hack) is True
+    assert step.is_step_std_hack(clean) is False
+
+
+def test_preflight_rules_include_step_col_div_ts_std():
+    from alphaagent.factor.mining.rsi import load_genome, preflight_dsl, validate_genome
+
+    genome = load_genome()
+    assert validate_genome(genome) == []
+    rules = (genome.get("preflight_rules") or {}).get("rules") or []
+    rule = next((r for r in rules if r.get("id") == "step_col_div_ts_std"), None)
+    assert rule is not None
+    assert rule.get("severity") == "warn"
+    cols = ["pred_net_profit_mid", "ret"]
+    hack = "DIVIDE(ABS($pred_net_profit_mid), ADD(TS_STD($pred_net_profit_mid, 20), 1e-6))"
+    res = preflight_dsl(hack, known_columns=cols, extra_rules=[rule])
+    assert any("step_col_div_ts_std" in w for w in res["warnings"])
+    clean = "DIVIDE($ret, ADD(TS_STD($ret, 20), 1e-6))"
+    res_clean = preflight_dsl(clean, known_columns=cols, extra_rules=[rule])
+    assert not any("step_col_div_ts_std" in w for w in res_clean["warnings"])
+
+
+def test_reject_style_dominated_client_dry_run_wiring():
+    with ResidentProbeClient(
+        eval_end="2024-12-31",
+        dry_run_protocol=True,
+        reject_style_dominated=True,
+        max_batches=5,
+    ) as c:
+        c.ping()
+        assert c.last_meta.get("reject_style_dominated") is True
+        cands = [
+            {"index": i, "name": f"c{i}", "expr": f"ADD($close, {i})"}
+            for i in range(24)
+        ]
+        res = c.eval_batch(cands, label_days=20)
+    dominated = [r for r in res if r.get("style_dominated")]
+    assert dominated, "expected at least one dry-run style_dominated record"
+    assert all("style_dominated" in r["fails"] and r["passed"] is False for r in dominated)
+
+    with ResidentProbeClient(
+        eval_end="2024-12-31",
+        dry_run_protocol=True,
+        reject_style_dominated=False,
+        max_batches=5,
+    ) as c2:
+        res2 = c2.eval_batch(cands, label_days=20)
+    dominated2 = [r for r in res2 if r.get("style_dominated")]
+    assert dominated2
+    assert all("style_dominated" not in r["fails"] for r in dominated2)

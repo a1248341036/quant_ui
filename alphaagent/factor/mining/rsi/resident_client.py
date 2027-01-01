@@ -25,6 +25,7 @@ class ResidentProbeClient:
         eval_end: str = "2024-12-31",
         worker_script: Path | str = DEFAULT_WORKER,
         dry_run_protocol: bool = False,
+        reject_style_dominated: bool = False,
         idle_timeout: float = 600.0,
         max_batches: int = 20,
         request_timeout: float = 300.0,
@@ -35,6 +36,7 @@ class ResidentProbeClient:
         self.eval_end = assert_visible_window(eval_end)
         self.worker_script = Path(worker_script)
         self.dry_run_protocol = bool(dry_run_protocol)
+        self.reject_style_dominated = bool(reject_style_dominated)
         self.idle_timeout = float(idle_timeout)
         self.max_batches = int(max_batches)
         self.request_timeout = float(request_timeout)
@@ -63,6 +65,8 @@ class ResidentProbeClient:
         ]
         if self.dry_run_protocol:
             cmd.append("--dry-run-protocol")
+        if self.reject_style_dominated:
+            cmd.append("--reject-style-dominated")
         # Intentionally do NOT pipe stderr so worker warnings cannot block pipe buffers.
         self._proc = subprocess.Popen(
             cmd,
