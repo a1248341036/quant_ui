@@ -77,6 +77,11 @@ PAPER_CALIBER_KEYS: tuple[str, ...] = (
     # 生效」的又一次命中。注意它不是「省钱旋钮」：`=1` 等于冻结组合（§70.39，超额
     # −15.5~−25.5pp），所以这条差异必须能被 `risk_caliber()` 报出来（纪律 123）。
     "max_swaps",
+    # 缺陷 MU（§70.231）：**单笔最低佣金**。`DEFAULT_RISK["min_commission"]=0.0` 而引擎
+    # profile 是 5.0 ⇒ 修前新建股票账户的每笔成本都是「金额×费率」，5 万级小单因此被低估
+    # 2~4 倍（实测同本金账户 7 中位 5.0000 元 / 账户 8 中位 1.2291 元，同一批单）。
+    # 按纪律 123，缺登记 = 这条差异永远不可能被 `risk_caliber()` 报出来。
+    "min_commission",
 )
 
 # 回测页/交付门禁的参照口径（唯一真源在 trading_config，不在这里重写字面量）。
@@ -100,6 +105,12 @@ BACKTEST_REFERENCE_CALIBER: dict[str, Any] = {
     # 缺陷 HV（§70.145）：页面/门禁的硬换手上限默认 0（= 不限），真源
     # `trading_config.GATE_MAX_SWAPS`（FB/FY 同一条纪律：口径数字只活在配置中心）。
     "max_swaps": int(trading_config.GATE_MAX_SWAPS),
+    # 缺陷 MU（§70.231）：单笔最低佣金。参照 = 引擎 profile 的 5.0（真源
+    # `trading_config.MIN_COMMISSION`）——页面请求模型经 `STOCK_PROFILE` 落到同一个数，
+    # 所以这里登记它是**把模拟盘拉回同一把尺子**，而不是发明新口径。
+    # 存量账户不受影响：`DEFAULT_RISK["min_commission"]` 仍是 0.0（= 历史重放口径），
+    # 见下面 `DEFAULT_RISK` 里的注释（与 GI / HU / HV 同一条理由）。
+    "min_commission": float(trading_config.MIN_COMMISSION),
 }
 
 # 生产（ML 组合）链路的参照口径（缺陷 HI，§70.134）：只登记**与页面/门禁默认刻意不同**
@@ -118,6 +129,12 @@ DEFAULT_RISK = {
     "buy_cost": trading_config.BUY_COST,
     "sell_cost": trading_config.SELL_COST,
     "spread_bps": 0.0,
+    # 缺陷 MU（§70.231）：**默认 0.0 = 历史模拟盘重放口径**，与 GI / HU / HV 同一条理由——
+    # 模拟盘每次执行都「从起始日全量重放并整体重写状态」，改这个默认会**重写已发出的历史成交**
+    # （那是改历史，不是修缺陷）。新账户由 `NEW_ACCOUNT_RISK_CALIBER` 写成
+    # `trading_config.MIN_COMMISSION`（5.0），旧账户重放逐位不变。
+    # 注意 0.0 与 None 语义不同：0.0 会被 `rebalance` 显式传给引擎（覆盖 profile 的 5.0），
+    # None 才会让 `prepare` 回落到 profile —— 所以这里**不能**改成 None。
     "min_commission": 0.0,
     "lot_size": trading_config.LOT_SIZE,
     "amount_q": trading_config.AMOUNT_Q,

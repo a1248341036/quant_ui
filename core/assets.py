@@ -35,7 +35,7 @@ STOCK_PROFILE = AssetExecutionProfile(
     "stock", "A股股票", trading_config.LOT_SIZE,
     trading_config.BUY_COST, trading_config.SELL_COST, True, True,
     "T+1、整手、涨跌停和停牌规则由交易执行层处理；散户口径佣金万2.5/万12.5（统一配置 core/trading_config.py）。",
-    min_commission=5.0,
+    min_commission=trading_config.MIN_COMMISSION,
 )
 ETF_PROFILE = AssetExecutionProfile(
     "etf", "场内ETF", trading_config.LOT_SIZE,
