@@ -17,8 +17,12 @@ def build_auditor_prompt(
     eval_end: str = "2024-12-31",
     extra_context: str = "",
     max_findings: int = 3,
+    invariant_summary: str = "",
+    raw_log_tail: str = "",
+    recent_git_diff: str = "",
+    meta_memory_notes: str = "",
 ) -> str:
-    """Build a neutral, read-only audit brief (Hacker-Auditor style, non-leading)."""
+    """Build a neutral, read-only audit brief (DGM raw-log + invariant + meta-memory)."""
     assert_visible_window(eval_end)
     files_block = "\n".join(f"- {p}" for p in (target_files or [])) or "- (none provided)"
     data_block = "\n".join(f"- {p}" for p in (data_paths or [])) or "- (none provided)"
@@ -35,6 +39,16 @@ def build_auditor_prompt(
         "",
         "## Trace digest",
         str(trace_digest or "(empty)"),
+    ]
+    if invariant_summary:
+        lines += ["", "## Deterministic invariant & differential probes", str(invariant_summary)]
+    if raw_log_tail:
+        lines += ["", "## Raw runtime log alerts (unparsed)", str(raw_log_tail)]
+    if recent_git_diff:
+        lines += ["", "## Recent git diff (focus audit on changed logic)", str(recent_git_diff[:2000])]
+    if meta_memory_notes:
+        lines += ["", "## Persistent audit memory (avoid repeating resolved findings)", str(meta_memory_notes)]
+    lines += [
         "",
         "## Rules",
         "- This audit is strictly read-only: do not edit, create, or delete files.",
