@@ -51,6 +51,8 @@ from alphaagent.factor.mining.rsi.preflight import legal_operators, preflight_ba
 from alphaagent.factor.mining.rsi.runner import run_rsi_round
 from alphaagent.factor.mining.rsi.self_heal import (
     attempt_self_heal,
+    prepare_self_heal,
+    verify_and_commit_self_heal,
     write_self_heal_report,
 )
 from alphaagent.factor.mining.rsi.trace_artifact import (
@@ -860,6 +862,98 @@ def cmd_audit_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_self_heal_prep(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    eval_end = assert_visible_window(args.eval_end)
+    worktree = Path(args.worktree).resolve()
+    main_repo = Path(args.main_repo).resolve() if args.main_repo else None
+    max_patches = max(0, int(args.max_patches))
+
+    ledger_path = state_dir / "self_heal_ledger.jsonl"
+    existing_ledger = read_jsonl(ledger_path)
+    already_healed = sum(1 for r in existing_ledger if r.get("healed"))
+    if already_healed >= max_patches:
+        print(json.dumps({"ready": False, "reason": "max_patches_reached", "total_healed": already_healed}, ensure_ascii=False))
+        return 0
+
+    attempted_keys = {
+        (str(r.get("id") or ""), str(r.get("file") or "")) for r in existing_ledger
+    }
+    findings = read_jsonl(state_dir / "audit_findings.jsonl")
+    eligible = [
+        f
+        for f in findings
+        if str(f.get("severity") or "").lower() in ("critical", "high")
+        and (str(f.get("id") or ""), str(f.get("file") or "")) not in attempted_keys
+    ]
+    for finding in eligible:
+        ctx = prepare_self_heal(
+            finding,
+            worktree=worktree,
+            eval_end=eval_end,
+            main_repo_root=main_repo,
+            run_meta_bench=not bool(args.skip_meta_bench),
+        )
+        if not ctx.get("ready"):
+            rec = {k: v for k, v in ctx.items() if k not in ("snap", "prompt", "finding", "ready")}
+            rec["round"] = int(args.round)
+            with ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            existing_ledger.append(rec)
+            write_self_heal_report(state_dir, existing_ledger)
+            continue
+        prompt_path = state_dir / "_cur_heal_prompt.txt"
+        ctx_path = state_dir / "_cur_heal_ctx.json"
+        prompt_path.write_text(ctx["prompt"], encoding="utf-8")
+        ctx_path.write_text(json.dumps(ctx, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps({
+            "ready": True,
+            "id": ctx["id"],
+            "file": ctx["file"],
+            "prompt_path": str(prompt_path),
+            "ctx_path": str(ctx_path),
+            "task_d_before": ctx.get("task_d_before"),
+        }, ensure_ascii=False))
+        return 0
+
+    print(json.dumps({"ready": False, "reason": "no_reproducible_high_findings", "total_healed": already_healed}, ensure_ascii=False))
+    return 0
+
+
+def cmd_self_heal_verify(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    ctx_path = Path(args.ctx_path) if args.ctx_path else (state_dir / "_cur_heal_ctx.json")
+    ctx = json.loads(ctx_path.read_text(encoding="utf-8"))
+    worktree = Path(args.worktree).resolve()
+    main_repo = Path(args.main_repo).resolve() if args.main_repo else None
+    outcome = verify_and_commit_self_heal(
+        ctx,
+        worktree=worktree,
+        patch_rc=int(args.patch_rc),
+        main_repo_root=main_repo,
+        run_meta_bench=not bool(args.skip_meta_bench),
+    )
+    outcome["round"] = int(args.round)
+    ledger_path = state_dir / "self_heal_ledger.jsonl"
+    with ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(outcome, ensure_ascii=False) + "\n")
+    all_rows = read_jsonl(ledger_path)
+    write_self_heal_report(state_dir, all_rows)
+    print(json.dumps({
+        "round": int(args.round),
+        "id": outcome.get("id"),
+        "status": outcome.get("status"),
+        "healed": bool(outcome.get("healed")),
+        "reload_required": bool(outcome.get("reload_required")),
+        "commit": outcome.get("commit"),
+        "task_d_before": outcome.get("task_d_before"),
+        "task_d_after": outcome.get("task_d_after"),
+        "reason": outcome.get("reason"),
+    }, ensure_ascii=False))
+    return 0
+
+
 def cmd_self_heal(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -1013,6 +1107,26 @@ def main(argv: list[str] | None = None) -> int:
     ssh.add_argument("--max-patches", type=int, default=2)
     ssh.add_argument("--skip-meta-bench", action="store_true")
     ssh.set_defaults(fn=cmd_self_heal)
+
+    sshp = sub.add_parser("self-heal-prep")
+    sshp.add_argument("--state-dir", required=True)
+    sshp.add_argument("--worktree", required=True)
+    sshp.add_argument("--main-repo", default="")
+    sshp.add_argument("--round", type=int, required=True)
+    sshp.add_argument("--eval-end", default="2024-12-31")
+    sshp.add_argument("--max-patches", type=int, default=2)
+    sshp.add_argument("--skip-meta-bench", action="store_true")
+    sshp.set_defaults(fn=cmd_self_heal_prep)
+
+    sshv = sub.add_parser("self-heal-verify")
+    sshv.add_argument("--state-dir", required=True)
+    sshv.add_argument("--worktree", required=True)
+    sshv.add_argument("--main-repo", default="")
+    sshv.add_argument("--round", type=int, required=True)
+    sshv.add_argument("--ctx-path", default="")
+    sshv.add_argument("--patch-rc", type=int, default=0)
+    sshv.add_argument("--skip-meta-bench", action="store_true")
+    sshv.set_defaults(fn=cmd_self_heal_verify)
 
     srep = sub.add_parser("report")
     srep.add_argument("--state-dir", required=True)

@@ -367,19 +367,16 @@ def invoke_dsh_patcher(prompt: str, worktree: Path, *, timeout_s: int = 240) -> 
         return "", f"dsh not found: {exc}", 127
 
 
-def attempt_self_heal(
+def prepare_self_heal(
     finding: dict[str, Any],
     *,
     worktree: Path,
     eval_end: str = "2024-12-31",
-    patcher: PatcherFn | None = None,
     python_exe: str | None = None,
     main_repo_root: Path | None = None,
-    regression_tests: tuple[str, ...] = _DEFAULT_REGRESSION_TESTS,
     run_meta_bench: bool = True,
-    max_task_d_drop: float = 1e-4,
 ) -> dict[str, Any]:
-    """Execute the full 5-stage proof-carrying L3 self-heal cycle for one finding."""
+    """Stages 1-2: validate branch/target, prove RED repro, snapshot, and build repair prompt."""
     eval_end_norm = assert_visible_window(eval_end)
     wt = Path(worktree).resolve()
     sb = GitSandbox(wt)
@@ -388,13 +385,14 @@ def attempt_self_heal(
     fid = str(finding.get("id") or "finding")
     target = str(finding.get("file") or "").strip()
     repro = str(finding.get("repro_cmd_or_assert") or "").strip()
-    result: dict[str, Any] = {
+    base: dict[str, Any] = {
         "ts": dt.datetime.now().isoformat(timespec="seconds"),
         "id": fid,
         "branch": branch,
         "file": target,
         "category": str(finding.get("category") or "unknown"),
         "severity": str(finding.get("severity") or "medium"),
+        "ready": False,
         "healed": False,
         "reload_required": False,
         "status": "skipped",
@@ -403,44 +401,61 @@ def attempt_self_heal(
         "touched_files": [],
         "task_d_before": None,
         "task_d_after": None,
+        "eval_end": eval_end_norm,
+        "finding": dict(finding),
     }
 
-    # Stage 1: target whitelist check
     if not is_self_heal_allowed(target, wt):
-        result["status"] = "blocked_policy"
-        result["reason"] = f"disallowed target path: {target}"
-        return result
+        base["status"] = "blocked_policy"
+        base["reason"] = f"disallowed target path: {target}"
+        return base
 
-    # Stage 2: RED-light verification BEFORE any code edit
     red_rc, red_out = run_repro_check(
         repro, worktree=wt, python_exe=python_exe, main_repo_root=main_repo_root
     )
     if red_rc == 0:
-        result["status"] = "not_reproducible"
-        result["reason"] = "repro already passed before patching (no RED light)"
-        return result
+        base["status"] = "not_reproducible"
+        base["reason"] = "repro already passed before patching (no RED light)"
+        return base
     if red_rc == 2 and red_out.startswith(("blocked dangerous", "empty repro")):
-        result["status"] = "blocked_repro"
-        result["reason"] = red_out
-        return result
+        base["status"] = "blocked_repro"
+        base["reason"] = red_out
+        return base
 
     snap = sb.snapshot()
+    base["snap"] = {"head_sha": snap["head_sha"], "untracked": sorted(snap["untracked"])}
     if run_meta_bench:
-        result["task_d_before"] = evaluate_task_d_in_worktree(
+        base["task_d_before"] = evaluate_task_d_in_worktree(
             wt, eval_end=eval_end_norm, python_exe=python_exe, main_repo_root=main_repo_root
         )
+    base["prompt"] = build_repair_prompt(finding, worktree=wt, eval_end=eval_end_norm)
+    base["ready"] = True
+    base["status"] = "ready"
+    return base
 
-    # Stage 3: invoke patcher in isolated worktree
-    patch_fn = patcher or invoke_dsh_patcher
-    prompt = build_repair_prompt(finding, worktree=wt, eval_end=eval_end_norm)
-    try:
-        _out, _err, patch_rc = patch_fn(prompt, wt)
-    except Exception as exc:
-        revert_worktree(wt, snap)
-        result["status"] = "patcher_error"
-        result["reason"] = f"patcher exception: {exc}"
-        return result
 
+def verify_and_commit_self_heal(
+    ctx: dict[str, Any],
+    *,
+    worktree: Path,
+    patch_rc: int = 0,
+    python_exe: str | None = None,
+    main_repo_root: Path | None = None,
+    regression_tests: tuple[str, ...] = _DEFAULT_REGRESSION_TESTS,
+    run_meta_bench: bool = True,
+    max_task_d_drop: float = 1e-4,
+) -> dict[str, Any]:
+    """Stages 4-5: whitelist check, 4-lock gate, atomic revert on fail, or commit + hot-reload."""
+    wt = Path(worktree).resolve()
+    GitSandbox(wt).ensure_safe_branch()
+    eval_end_norm = assert_visible_window(ctx.get("eval_end") or "2024-12-31")
+    snap = ctx["snap"]
+    finding = ctx["finding"]
+    fid = str(ctx.get("id") or "finding")
+    target = str(ctx.get("file") or "").strip()
+    repro = str(finding.get("repro_cmd_or_assert") or "").strip()
+
+    result = {k: v for k, v in ctx.items() if k not in ("snap", "prompt", "finding", "ready")}
     touched = _touched_files(wt)
     result["touched_files"] = touched
     if not touched:
@@ -456,8 +471,6 @@ def attempt_self_heal(
         result["reason"] = str(exc)
         return result
 
-    # Stage 4: 4-Lock Verification Gate
-    # Lock 1 + 3: py_compile & regression pytest
     reg_ok, reg_out = run_regression_gate(
         wt,
         touched_files=safe_files,
@@ -471,7 +484,6 @@ def attempt_self_heal(
         result["reason"] = reg_out[-400:]
         return result
 
-    # Lock 2: RED -> GREEN repro check
     green_rc, green_out = run_repro_check(
         repro, worktree=wt, python_exe=python_exe, main_repo_root=main_repo_root
     )
@@ -481,7 +493,6 @@ def attempt_self_heal(
         result["reason"] = f"repro still failed rc={green_rc}: {green_out[-300:]}"
         return result
 
-    # Lock 4: Task D real market-replay meta-benchmark non-regression
     if run_meta_bench:
         try:
             after_d = evaluate_task_d_in_worktree(
@@ -500,7 +511,6 @@ def attempt_self_heal(
             result["reason"] = f"meta_bench_d regressed: {before_d:.4f} -> {after_d:.4f}"
             return result
 
-    # Stage 5: atomic commit to isolated evolution branch + hot-reload flag
     for rel in safe_files:
         _git(wt, "add", "--", rel)
     td_tag = (
@@ -521,6 +531,53 @@ def attempt_self_heal(
     result["commit"] = sha
     result["reason"] = "passed RED->GREEN, py_compile, regression pytest, and meta_bench_d"
     return result
+
+
+def attempt_self_heal(
+    finding: dict[str, Any],
+    *,
+    worktree: Path,
+    eval_end: str = "2024-12-31",
+    patcher: PatcherFn | None = None,
+    python_exe: str | None = None,
+    main_repo_root: Path | None = None,
+    regression_tests: tuple[str, ...] = _DEFAULT_REGRESSION_TESTS,
+    run_meta_bench: bool = True,
+    max_task_d_drop: float = 1e-4,
+) -> dict[str, Any]:
+    """Execute the full 5-stage proof-carrying L3 self-heal cycle for one finding."""
+    ctx = prepare_self_heal(
+        finding,
+        worktree=worktree,
+        eval_end=eval_end,
+        python_exe=python_exe,
+        main_repo_root=main_repo_root,
+        run_meta_bench=run_meta_bench,
+    )
+    if not ctx.get("ready"):
+        return {k: v for k, v in ctx.items() if k not in ("snap", "prompt", "finding", "ready")}
+
+    wt = Path(worktree).resolve()
+    patch_fn = patcher or invoke_dsh_patcher
+    try:
+        _out, _err, patch_rc = patch_fn(ctx["prompt"], wt)
+    except Exception as exc:
+        revert_worktree(wt, ctx["snap"])
+        out = {k: v for k, v in ctx.items() if k not in ("snap", "prompt", "finding", "ready")}
+        out["status"] = "patcher_error"
+        out["reason"] = f"patcher exception: {exc}"
+        return out
+
+    return verify_and_commit_self_heal(
+        ctx,
+        worktree=wt,
+        patch_rc=patch_rc,
+        python_exe=python_exe,
+        main_repo_root=main_repo_root,
+        regression_tests=regression_tests,
+        run_meta_bench=run_meta_bench,
+        max_task_d_drop=max_task_d_drop,
+    )
 
 
 def write_self_heal_report(state_dir: Path, ledger_rows: list[dict[str, Any]]) -> Path:

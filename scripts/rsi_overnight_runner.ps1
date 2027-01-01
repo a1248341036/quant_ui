@@ -306,15 +306,33 @@ try {
                 $audS = [Math]::Round($tAud.Elapsed.TotalSeconds, 2)
                 Write-Log "[overnight] AUDIT R$('{0:d3}' -f $roundIdx) new_findings=$($ar.n_findings) total_findings=$($ar.total_findings) dyn_dead=$($ar.n_dynamic_dead_cols) audit_s=${audS}s"
                 if ($SelfHeal -and $ar.n_findings -gt 0) {
-                    $shJson = & $Py $Helper self-heal `
+                    $shPrepJson = & $Py $Helper self-heal-prep `
                         --state-dir $StateDir --worktree $WorkRoot --main-repo $RepoRoot `
                         --eval-end $EvalEnd --round $roundIdx --max-patches $MaxSelfHealPatches
-                    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($shJson)) {
-                        $sh = $shJson | ConvertFrom-Json
-                        Write-Log "[overnight] SELF-HEAL R$('{0:d3}' -f $roundIdx) attempted=$($sh.attempted) healed=$($sh.healed) total=$($sh.total_healed) commits=$($sh.commits -join ',')"
-                        if ($sh.reload_required) {
-                            Write-Log "[overnight] SELF-HEAL HOT-RELOAD: stopping resident worker to load newly committed code"
-                            Stop-ResidentWorker
+                    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($shPrepJson)) {
+                        $shPrep = $shPrepJson | ConvertFrom-Json
+                        if ($shPrep.ready) {
+                            $healPrompt = [System.IO.File]::ReadAllText($shPrep.prompt_path, $Utf8NoBom)
+                            Push-Location $WorkRoot
+                            $patchRc = 0
+                            try {
+                                $healLines = & dsh headless $healPrompt 2>&1
+                                $patchRc = $LASTEXITCODE
+                                [System.IO.File]::WriteAllText((Join-Path $StateDir "_cur_heal_out.txt"), ($healLines | Out-String), $Utf8NoBom)
+                            } finally {
+                                Pop-Location
+                            }
+                            $shVerJson = & $Py $Helper self-heal-verify `
+                                --state-dir $StateDir --worktree $WorkRoot --main-repo $RepoRoot `
+                                --round $roundIdx --ctx-path $shPrep.ctx_path --patch-rc $patchRc
+                            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($shVerJson)) {
+                                $sh = $shVerJson | ConvertFrom-Json
+                                Write-Log "[overnight] SELF-HEAL R$('{0:d3}' -f $roundIdx) id=$($sh.id) status=$($sh.status) healed=$($sh.healed) commit=$($sh.commit) task_d=$($sh.task_d_before)->$($sh.task_d_after)"
+                                if ($sh.reload_required) {
+                                    Write-Log "[overnight] SELF-HEAL HOT-RELOAD: stopping resident worker to load newly committed code"
+                                    Stop-ResidentWorker
+                                }
+                            }
                         }
                     }
                 }
