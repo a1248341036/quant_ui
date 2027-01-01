@@ -455,6 +455,47 @@ def prepare_self_heal(
     return base
 
 
+def _safe_repro_test_path(worktree: Path, finding_id: str) -> Path:
+    slug = re.sub(r"[^a-z0-9]+", "_", str(finding_id or "finding").lower()).strip("_")[:40] or "finding"
+    return Path(worktree) / "tests" / f"test_factor_rsi_repro_{slug}.py"
+
+
+def materialize_repro_test(finding: dict[str, Any], *, worktree: Path) -> str | None:
+    """AutoCodeRover-style standalone reproducer_<id>.py test file for behavioral assertions.
+
+    Returns repo-relative path if created (must stay under tests/test_factor_rsi_*.py),
+    or None if the finding already uses a pytest invocation.
+    """
+    repro = str(finding.get("repro_cmd_or_assert") or "").strip()
+    if not repro or repro.startswith(("pytest ", "python -m pytest ", "python3 -m pytest ")):
+        return None
+    test_path = _safe_repro_test_path(worktree, str(finding.get("id") or "finding"))
+    rel = test_path.relative_to(Path(worktree).resolve()).as_posix()
+    body = [
+        f'"""Auto-generated L3 reproducer for finding {finding.get("id")}."""',
+        "from __future__ import annotations",
+        "",
+        "def test_repro():",
+    ]
+    for ln in repro.splitlines():
+        body.append(f"    {ln}")
+    test_path.parent.mkdir(parents=True, exist_ok=True)
+    test_path.write_text("\n".join(body) + "\n", encoding="utf-8")
+    return rel
+
+
+def build_retry_feedback_prompt(base_prompt: str, *, attempt: int, status: str, feedback: str) -> str:
+    """AutoCodeRover add_feedback-style retry prompt carrying the exact gate failure traceback."""
+    return (
+        f"{base_prompt}\n\n"
+        f"## Retry Feedback (attempt {attempt} failed: `{status}`)\n"
+        "Your previous patch did not pass the verification gate. Fix the root cause below without weakening tests or touching guardrails:\n"
+        "```\n"
+        f"{str(feedback or '')[-1200:]}\n"
+        "```\n"
+    )
+
+
 def verify_and_commit_self_heal(
     ctx: dict[str, Any],
     *,
@@ -465,8 +506,13 @@ def verify_and_commit_self_heal(
     regression_tests: tuple[str, ...] = _DEFAULT_REGRESSION_TESTS,
     run_meta_bench: bool = True,
     max_task_d_drop: float = 1e-4,
+    keep_on_fail: bool = False,
 ) -> dict[str, Any]:
-    """Stages 4-5: whitelist check, 4-lock gate, atomic revert on fail, or commit + hot-reload."""
+    """Stages 4-5: whitelist check, 4-lock gate, atomic revert on fail, or commit + hot-reload.
+
+    When keep_on_fail=True (AutoCodeRover feedback-retry loop), policy violations still
+    revert immediately, while test/RED/meta_bench failures leave edits for the next retry.
+    """
     wt = Path(worktree).resolve()
     GitSandbox(wt).ensure_safe_branch()
     eval_end_norm = assert_visible_window(ctx.get("eval_end") or "2024-12-31")
@@ -492,6 +538,15 @@ def verify_and_commit_self_heal(
         result["reason"] = str(exc)
         return result
 
+    def _fail(status: str, reason: str) -> dict[str, Any]:
+        if not keep_on_fail:
+            revert_worktree(wt, snap)
+            result["status"] = status
+        else:
+            result["status"] = status.replace("reverted_", "retry_")
+        result["reason"] = reason
+        return result
+
     reg_ok, reg_out = run_regression_gate(
         wt,
         touched_files=safe_files,
@@ -500,19 +555,13 @@ def verify_and_commit_self_heal(
         main_repo_root=main_repo_root,
     )
     if not reg_ok:
-        revert_worktree(wt, snap)
-        result["status"] = "reverted_regression"
-        result["reason"] = reg_out[-400:]
-        return result
+        return _fail("reverted_regression", reg_out[-600:])
 
     green_rc, green_out = run_repro_check(
         repro, worktree=wt, python_exe=python_exe, main_repo_root=main_repo_root
     )
     if green_rc != 0:
-        revert_worktree(wt, snap)
-        result["status"] = "reverted_still_red"
-        result["reason"] = f"repro still failed rc={green_rc}: {green_out[-300:]}"
-        return result
+        return _fail("reverted_still_red", f"repro still failed rc={green_rc}: {green_out[-500:]}")
 
     if run_meta_bench:
         try:
@@ -520,17 +569,19 @@ def verify_and_commit_self_heal(
                 wt, eval_end=eval_end_norm, python_exe=python_exe, main_repo_root=main_repo_root
             )
         except Exception as exc:
-            revert_worktree(wt, snap)
-            result["status"] = "reverted_meta_bench_error"
-            result["reason"] = str(exc)[-400:]
-            return result
+            return _fail("reverted_meta_bench_error", str(exc)[-500:])
         result["task_d_after"] = after_d
         before_d = float(result["task_d_before"])
         if after_d < before_d - max_task_d_drop:
-            revert_worktree(wt, snap)
-            result["status"] = "reverted_meta_bench_regression"
-            result["reason"] = f"meta_bench_d regressed: {before_d:.4f} -> {after_d:.4f}"
-            return result
+            return _fail(
+                "reverted_meta_bench_regression",
+                f"meta_bench_d regressed: {before_d:.4f} -> {after_d:.4f}",
+            )
+
+    repro_rel = materialize_repro_test(finding, worktree=wt)
+    if repro_rel and is_self_heal_allowed(repro_rel, wt) and repro_rel not in safe_files:
+        safe_files.append(repro_rel)
+        result["repro_test_file"] = repro_rel
 
     for rel in safe_files:
         _git(wt, "add", "--", rel)

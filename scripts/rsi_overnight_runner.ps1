@@ -10,7 +10,8 @@ param(
     [int]$AuditEvery = 30,
     [switch]$SelfHeal,
     [string]$EvolveBranch = "rsi/auto-evolve",
-    [int]$MaxSelfHealPatches = 2
+    [int]$MaxSelfHealPatches = 2,
+    [int]$MaxSelfHealRetries = 2
 )
 
 # PowerShell 7 overnight runner for RSI factor discovery.
@@ -285,7 +286,7 @@ try {
         if ($AuditEvery -gt 0 -and ($roundIdx % $AuditEvery) -eq 0) {
             try {
                 $tAud = [System.Diagnostics.Stopwatch]::StartNew()
-                $apJson = & $Py $Helper audit-prep --state-dir $StateDir --round $roundIdx --eval-end $EvalEnd
+                $apJson = & $Py $Helper audit-prep --state-dir $StateDir --round $roundIdx --eval-end $EvalEnd --log-path $LogFile
                 if ($LASTEXITCODE -ne 0) { throw "audit-prep failed rc=$LASTEXITCODE" }
                 $ap = $apJson | ConvertFrom-Json
                 $auditPrompt = [System.IO.File]::ReadAllText($ap.audit_prompt_path, $Utf8NoBom)
@@ -312,26 +313,41 @@ try {
                     if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($shPrepJson)) {
                         $shPrep = $shPrepJson | ConvertFrom-Json
                         if ($shPrep.ready) {
-                            $healPrompt = [System.IO.File]::ReadAllText($shPrep.prompt_path, $Utf8NoBom)
-                            Push-Location $WorkRoot
-                            $patchRc = 0
-                            try {
-                                $healLines = & dsh headless $healPrompt 2>&1
-                                $patchRc = $LASTEXITCODE
-                                [System.IO.File]::WriteAllText((Join-Path $StateDir "_cur_heal_out.txt"), ($healLines | Out-String), $Utf8NoBom)
-                            } finally {
-                                Pop-Location
-                            }
-                            $shVerJson = & $Py $Helper self-heal-verify `
-                                --state-dir $StateDir --worktree $WorkRoot --main-repo $RepoRoot `
-                                --round $roundIdx --ctx-path $shPrep.ctx_path --patch-rc $patchRc
-                            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($shVerJson)) {
-                                $sh = $shVerJson | ConvertFrom-Json
-                                Write-Log "[overnight] SELF-HEAL R$('{0:d3}' -f $roundIdx) id=$($sh.id) status=$($sh.status) healed=$($sh.healed) commit=$($sh.commit) task_d=$($sh.task_d_before)->$($sh.task_d_after)"
-                                if ($sh.reload_required) {
-                                    Write-Log "[overnight] SELF-HEAL HOT-RELOAD: stopping resident worker to load newly committed code"
-                                    Stop-ResidentWorker
+                            $curPromptPath = $shPrep.prompt_path
+                            for ($attempt = 1; $attempt -le $MaxSelfHealRetries; $attempt++) {
+                                $healPrompt = [System.IO.File]::ReadAllText($curPromptPath, $Utf8NoBom)
+                                Push-Location $WorkRoot
+                                $patchRc = 0
+                                try {
+                                    $healLines = & dsh headless $healPrompt 2>&1
+                                    $patchRc = $LASTEXITCODE
+                                    [System.IO.File]::WriteAllText((Join-Path $StateDir "_cur_heal_out.txt"), ($healLines | Out-String), $Utf8NoBom)
+                                } finally {
+                                    Pop-Location
                                 }
+                                $verArgs = @(
+                                    $Helper, "self-heal-verify",
+                                    "--state-dir", $StateDir, "--worktree", $WorkRoot, "--main-repo", $RepoRoot,
+                                    "--round", "$roundIdx", "--ctx-path", $shPrep.ctx_path,
+                                    "--patch-rc", "$patchRc", "--attempt", "$attempt"
+                                )
+                                if ($attempt -lt $MaxSelfHealRetries) { $verArgs += "--keep-on-fail" }
+                                $shVerJson = & $Py @verArgs
+                                if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($shVerJson)) { break }
+                                $sh = $shVerJson | ConvertFrom-Json
+                                Write-Log "[overnight] SELF-HEAL R$('{0:d3}' -f $roundIdx) try=$attempt/$MaxSelfHealRetries id=$($sh.id) status=$($sh.status) healed=$($sh.healed) commit=$($sh.commit) task_d=$($sh.task_d_before)->$($sh.task_d_after)"
+                                if ($sh.healed) {
+                                    if ($sh.reload_required) {
+                                        Write-Log "[overnight] SELF-HEAL HOT-RELOAD: stopping resident worker to load newly committed code"
+                                        Stop-ResidentWorker
+                                    }
+                                    break
+                                }
+                                if (-not [string]::IsNullOrWhiteSpace($sh.retry_prompt_path)) {
+                                    $curPromptPath = $sh.retry_prompt_path
+                                    continue
+                                }
+                                break
                             }
                         }
                     }

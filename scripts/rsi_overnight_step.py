@@ -42,6 +42,11 @@ from alphaagent.factor.mining.rsi.auditor_prompt import (
     parse_audit_findings,
 )
 from alphaagent.factor.mining.rsi.bandit import ArmBandit
+from alphaagent.factor.mining.rsi.invariant_probes import (
+    format_invariant_summary,
+    run_invariant_probes,
+    update_meta_memory,
+)
 from alphaagent.factor.mining.rsi.pareto_archive import (
     format_pareto_context,
     pareto_frontier,
@@ -51,6 +56,7 @@ from alphaagent.factor.mining.rsi.preflight import legal_operators, preflight_ba
 from alphaagent.factor.mining.rsi.runner import run_rsi_round
 from alphaagent.factor.mining.rsi.self_heal import (
     attempt_self_heal,
+    build_retry_feedback_prompt,
     prepare_self_heal,
     verify_and_commit_self_heal,
     write_self_heal_report,
@@ -776,6 +782,34 @@ def cmd_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def _recent_git_diff(repo_root: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--stat", "HEAD~1..HEAD", "--", *_AUDIT_TARGET_FILES],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _load_meta_memory_notes(state_dir: Path) -> str:
+    p = Path(state_dir) / "meta_memory.json"
+    if not p.is_file():
+        return ""
+    try:
+        mem = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    pad = mem.get("scratch_pad") or []
+    return "\n".join(f"- {ln}" for ln in pad[-10:]) if pad else ""
+
+
 def cmd_audit_prep(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -785,18 +819,33 @@ def cmd_audit_prep(args: argparse.Namespace) -> int:
         state_dir, archive_rows, eval_end=eval_end
     )
     digest_text = digest_md_path.read_text(encoding="utf-8", errors="replace")
+
+    log_path = Path(args.log_path) if getattr(args, "log_path", "") else (state_dir.parent / "overnight.log")
+    inv_report = run_invariant_probes(archive_rows, log_path=log_path, eval_end=eval_end)
+    inv_path = state_dir / "invariant_report.json"
+    inv_path.write_text(json.dumps(inv_report, ensure_ascii=False, indent=2), encoding="utf-8")
+    inv_summary = format_invariant_summary(inv_report)
+    raw_alerts = "\n".join((inv_report.get("log_scan") or {}).get("alert_lines") or [])
+
     target_files = [str(REPO_ROOT / rel) for rel in _AUDIT_TARGET_FILES]
     data_paths = [
         str(state_dir / "trace_digest.json"),
         str(digest_md_path),
         str(frontier_json_path),
+        str(inv_path),
     ]
+    if log_path.is_file():
+        data_paths.append(str(log_path))
     prompt = build_auditor_prompt(
         digest_text,
         target_files=target_files,
         data_paths=data_paths,
         eval_end=eval_end,
         max_findings=3,
+        invariant_summary=inv_summary,
+        raw_log_tail=raw_alerts,
+        recent_git_diff=_recent_git_diff(REPO_ROOT),
+        meta_memory_notes=_load_meta_memory_notes(state_dir),
     )
     prompt_path = state_dir / "_cur_audit_prompt.txt"
     prompt_path.write_text(prompt, encoding="utf-8")
@@ -804,6 +853,8 @@ def cmd_audit_prep(args: argparse.Namespace) -> int:
         "round": int(args.round),
         "audit_prompt_path": str(prompt_path),
         "n_archive": len(archive_rows),
+        "n_invariant_findings": inv_report["n_findings"],
+        "checks_run": inv_report["checks_run"],
     }, ensure_ascii=False))
     return 0
 
@@ -817,13 +868,29 @@ def cmd_audit_record(args: argparse.Namespace) -> int:
         if Path(args.audit_out).is_file()
         else ""
     )
-    parsed = parse_audit_findings(raw)
-    accepted: list[dict[str, Any]] = []
+    inv_report: dict[str, Any] | None = None
+    inv_path = state_dir / "invariant_report.json"
+    if inv_path.is_file():
+        try:
+            inv_report = json.loads(inv_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            inv_report = None
+
+    # Merge deterministic invariant probe findings FIRST (zero LLM hallucination), then LLM findings.
+    merged = list((inv_report or {}).get("findings") or []) + list(parse_audit_findings(raw))
     findings_log = state_dir / "audit_findings.jsonl"
+    existing_keys = {
+        (str(r.get("id") or ""), str(r.get("file") or "")) for r in read_jsonl(findings_log)
+    }
+    accepted: list[dict[str, Any]] = []
     now_iso = dt.datetime.now().isoformat(timespec="seconds")
-    for item in parsed:
+    for item in merged:
         if _is_frozen_path(item.get("file", "")):
             continue
+        key = (str(item.get("id") or ""), str(item.get("file") or ""))
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
         rec = dict(item)
         rec["ts"] = now_iso
         rec["round"] = int(args.round)
@@ -842,6 +909,12 @@ def cmd_audit_record(args: argparse.Namespace) -> int:
         json.dumps(dyn_dead, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
+    update_meta_memory(
+        state_dir,
+        round_idx=int(args.round),
+        new_findings=accepted,
+        invariant_report=inv_report,
+    )
     all_findings = read_jsonl(findings_log)
     high_items = [
         f for f in all_findings if str(f.get("severity", "")).lower() in ("critical", "high")
@@ -930,21 +1003,44 @@ def cmd_self_heal_verify(args: argparse.Namespace) -> int:
     ctx = json.loads(ctx_path.read_text(encoding="utf-8"))
     worktree = Path(args.worktree).resolve()
     main_repo = Path(args.main_repo).resolve() if args.main_repo else None
+    keep_on_fail = bool(getattr(args, "keep_on_fail", False))
+    attempt_num = int(getattr(args, "attempt", 1))
+
     outcome = verify_and_commit_self_heal(
         ctx,
         worktree=worktree,
         patch_rc=int(args.patch_rc),
         main_repo_root=main_repo,
         run_meta_bench=not bool(args.skip_meta_bench),
+        keep_on_fail=keep_on_fail,
     )
     outcome["round"] = int(args.round)
+    outcome["attempt"] = attempt_num
+
+    # Write retry feedback prompt when an intermediate attempt fails non-policy gates
+    retry_prompt_path = ""
+    if not outcome.get("healed") and keep_on_fail and str(outcome.get("status", "")).startswith("retry_"):
+        rp = state_dir / "_cur_heal_prompt.txt"
+        rp.write_text(
+            build_retry_feedback_prompt(
+                ctx["prompt"],
+                attempt=attempt_num,
+                status=str(outcome.get("status")),
+                feedback=str(outcome.get("reason") or ""),
+            ),
+            encoding="utf-8",
+        )
+        retry_prompt_path = str(rp)
+
     ledger_path = state_dir / "self_heal_ledger.jsonl"
-    with ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(outcome, ensure_ascii=False) + "\n")
-    all_rows = read_jsonl(ledger_path)
-    write_self_heal_report(state_dir, all_rows)
+    if not retry_prompt_path:
+        with ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(outcome, ensure_ascii=False) + "\n")
+        all_rows = read_jsonl(ledger_path)
+        write_self_heal_report(state_dir, all_rows)
     print(json.dumps({
         "round": int(args.round),
+        "attempt": attempt_num,
         "id": outcome.get("id"),
         "status": outcome.get("status"),
         "healed": bool(outcome.get("healed")),
@@ -952,6 +1048,7 @@ def cmd_self_heal_verify(args: argparse.Namespace) -> int:
         "commit": outcome.get("commit"),
         "task_d_before": outcome.get("task_d_before"),
         "task_d_after": outcome.get("task_d_after"),
+        "retry_prompt_path": retry_prompt_path,
         "reason": outcome.get("reason"),
     }, ensure_ascii=False))
     return 0
@@ -1092,6 +1189,7 @@ def main(argv: list[str] | None = None) -> int:
     sap.add_argument("--state-dir", required=True)
     sap.add_argument("--round", type=int, required=True)
     sap.add_argument("--eval-end", default="2024-12-31")
+    sap.add_argument("--log-path", default="")
     sap.set_defaults(fn=cmd_audit_prep)
 
     sar = sub.add_parser("audit-record")
@@ -1128,6 +1226,8 @@ def main(argv: list[str] | None = None) -> int:
     sshv.add_argument("--round", type=int, required=True)
     sshv.add_argument("--ctx-path", default="")
     sshv.add_argument("--patch-rc", type=int, default=0)
+    sshv.add_argument("--attempt", type=int, default=1)
+    sshv.add_argument("--keep-on-fail", action="store_true")
     sshv.add_argument("--skip-meta-bench", action="store_true")
     sshv.set_defaults(fn=cmd_self_heal_verify)
 
