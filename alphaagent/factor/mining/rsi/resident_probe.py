@@ -57,6 +57,197 @@ def _safe_float(v: Any) -> float | None:
     return fv if math.isfinite(fv) else None
 
 
+def _ic_stats(ic_days: Any, mask: Any) -> tuple[float | None, float | None]:
+    import numpy as np
+
+    vals = np.asarray(ic_days, dtype=np.float64)[np.asarray(mask, dtype=bool)]
+    vals = vals[np.isfinite(vals)]
+    if len(vals) < 10:
+        return None, None
+    m = float(np.mean(vals))
+    sd = float(np.std(vals, ddof=1))
+    ir = (m / sd) if sd > 1e-12 else 0.0
+    return round(m, 6), round(ir, 4)
+
+
+def _rolling_chain_stats(
+    values: Any,
+    prev_idx: Any,
+    window: int = 20,
+    min_periods: int = 10,
+    with_std: bool = False,
+) -> Any:
+    """Per-instrument trailing rolling mean/std using the previous-row index chain."""
+    import numpy as np
+
+    a = np.asarray(values, dtype=np.float64)
+    pidx = np.asarray(prev_idx, dtype=np.int32)
+    n = len(a)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0:
+        return out
+    s = np.zeros(n, dtype=np.float64)
+    ss = np.zeros(n, dtype=np.float64) if with_std else None
+    cnt = np.zeros(n, dtype=np.int32)
+    cur = np.arange(n, dtype=np.int32)
+    nxt = np.empty(n, dtype=np.int32)
+    for _ in range(int(window)):
+        active = cur >= 0
+        if not active.any():
+            break
+        active_pos = np.flatnonzero(active)
+        idx = cur[active_pos]
+        vals = a[idx]
+        fin = np.isfinite(vals)
+        if fin.any():
+            pos = active_pos[fin]
+            v = vals[fin]
+            s[pos] += v
+            if with_std:
+                ss[pos] += v * v
+            cnt[pos] += 1
+        nxt[active] = pidx[idx]
+        nxt[~active] = -1
+        cur, nxt = nxt, cur
+    good = cnt >= int(min_periods)
+    if good.any():
+        if with_std:
+            m = s[good] / cnt[good]
+            v = ss[good] / cnt[good] - m * m
+            np.maximum(v, 0.0, out=v)
+            out[good] = np.sqrt(v)
+        else:
+            out[good] = s[good] / cnt[good]
+    return out
+
+
+def _cs_zscore_clip(col: Any, bounds: Any, clip: float = 3.0, min_count: int = 30) -> Any:
+    """Daily cross-sectional standardize + clip to [-clip, clip], returning float32."""
+    import numpy as np
+
+    arr = np.asarray(col, dtype=np.float64)
+    out = np.full(len(arr), np.nan, dtype=np.float32)
+    for st, en in zip(bounds[:-1], bounds[1:]):
+        st_i = int(st)
+        en_i = int(en)
+        seg = arr[st_i:en_i]
+        fin = np.isfinite(seg)
+        cnt = int(fin.sum())
+        if cnt < int(min_count):
+            continue
+        vals = seg[fin]
+        m = float(vals.mean())
+        sd = float(vals.std())
+        if not math.isfinite(sd) or sd <= 1e-12:
+            z = np.zeros(cnt, dtype=np.float64)
+        else:
+            z = (vals - m) / sd
+            np.clip(z, -float(clip), float(clip), out=z)
+        out_seg = out[st_i:en_i]
+        out_seg[fin] = z.astype(np.float32, copy=False)
+    return out
+
+
+def compute_style_residual_metrics(
+    f_rz: Any,
+    y: Any,
+    style_z: Any,
+    bounds: Any,
+    train_mask: Any,
+    val_mask: Any,
+) -> dict[str, Any]:
+    """Neutralize f_rz against compact style_z per day and report IC/style R^2."""
+    import numpy as np
+    from alphaagent.factor.metrics_fast import rank_ic_days
+
+    defaults: dict[str, Any] = {
+        "neut_train_ic": None,
+        "neut_val_ic": None,
+        "neut_icir": None,
+        "style_r2": 0.0,
+        "ic_drop_pct": None,
+        "style_dominated": False,
+    }
+    f = np.asarray(f_rz, dtype=np.float64)
+    yy = np.asarray(y, dtype=np.float64)
+    b = np.asarray(bounds, dtype=np.int64)
+    if f.ndim != 1 or yy.ndim != 1 or len(f) == 0 or len(yy) != len(f):
+        return defaults
+    if b.ndim != 1 or len(b) < 2:
+        return defaults
+    sz = np.asarray(style_z)
+    if sz.ndim == 1:
+        sz = sz.reshape(-1, 1)
+    if sz.ndim != 2 or sz.shape[0] != len(f):
+        return defaults
+    k = int(sz.shape[1])
+    n_days = len(b) - 1
+    resid_full = np.full(len(f), np.nan, dtype=np.float64)
+    day_r2: list[float] = []
+    for d in range(n_days):
+        st = int(b[d])
+        en = int(b[d + 1])
+        if en <= st + 1:
+            continue
+        x_seg = f[st:en]
+        valid = np.isfinite(x_seg)
+        if k > 0:
+            z_seg = np.asarray(sz[st:en], dtype=np.float64)
+            if valid.any():
+                valid &= np.all(np.isfinite(z_seg), axis=1)
+        cnt = int(valid.sum())
+        if cnt < 60:
+            continue
+        xv = x_seg[valid]
+        if k > 0:
+            zv = z_seg[valid]
+            design = np.empty((cnt, k + 1), dtype=np.float64)
+            design[:, 0] = 1.0
+            design[:, 1:] = zv
+            try:
+                coef, *_ = np.linalg.lstsq(design, xv, rcond=None)
+                resid = xv - design @ coef
+            except np.linalg.LinAlgError:
+                continue
+        else:
+            resid = xv - float(np.mean(xv))
+        var_x = float(np.var(xv))
+        if math.isfinite(var_x) and var_x > 1e-24:
+            r2 = 1.0 - float(np.var(resid)) / var_x
+            if not math.isfinite(r2):
+                r2 = 0.0
+            day_r2.append(max(0.0, min(1.0, r2)))
+        else:
+            day_r2.append(0.0)
+        seg_resid = resid_full[st:en]
+        seg_resid[valid] = resid
+
+    raw_ic_days = rank_ic_days(f, yy, b, 30)
+    raw_train_ic, _ = _ic_stats(raw_ic_days, train_mask)
+    neut_ic_days = rank_ic_days(resid_full, yy, b, 30)
+    neut_train_ic, neut_icir = _ic_stats(neut_ic_days, train_mask)
+    neut_val_ic, _ = _ic_stats(neut_ic_days, val_mask)
+    style_r2 = max(0.0, min(1.0, round(float(np.mean(day_r2)), 4))) if day_r2 else 0.0
+    ic_drop_pct = None
+    if raw_train_ic is not None and abs(raw_train_ic) > 1e-12 and neut_train_ic is not None:
+        ic_drop_pct = round(
+            (abs(raw_train_ic) - abs(neut_train_ic)) / abs(raw_train_ic) * 100.0, 2
+        )
+    style_dominated = bool(
+        ic_drop_pct is not None
+        and ic_drop_pct > 50.0
+        and (neut_train_ic is None or abs(neut_train_ic) < 0.015)
+    )
+    return {
+        "neut_train_ic": neut_train_ic,
+        "neut_val_ic": neut_val_ic,
+        "neut_icir": neut_icir,
+        "style_r2": style_r2,
+        "ic_drop_pct": ic_drop_pct,
+        "style_dominated": style_dominated,
+    }
+
+
 def _win_stdin_poll_line(buf: bytearray, timeout_s: float) -> tuple[str, str | None]:
     """Non-blocking line read from stdin pipe on Windows using PeekNamedPipe.
 
@@ -118,7 +309,11 @@ def _win_stdin_poll_line(buf: bytearray, timeout_s: float) -> tuple[str, str | N
         time.sleep(0.05)
 
 
-def _dry_run_eval(items: list[dict[str, Any]], label_days: int) -> list[dict[str, Any]]:
+def _dry_run_eval(
+    items: list[dict[str, Any]],
+    label_days: int,
+    reject_style_dominated: bool = False,
+) -> list[dict[str, Any]]:
     import hashlib
 
     out: list[dict[str, Any]] = []
@@ -130,12 +325,20 @@ def _dry_run_eval(items: list[dict[str, Any]], label_days: int) -> list[dict[str
         val_ic = round((((h >> 4) % 97) - 48) / 1000.0, 6)
         corr = round((h % 55) / 100.0, 4)
         size_corr = round((((h >> 8) % 81) - 40) / 100.0, 4)
+        style_r2 = round((((h >> 12) % 91) + 5) / 100.0, 4)
+        neut_train_ic = round(train_ic * (1.0 - style_r2) * 0.8, 6)
+        neut_val_ic = round(val_ic * (1.0 - style_r2) * 0.8, 6)
+        neut_icir = round(neut_train_ic * 8.0, 4)
+        ic_drop_pct = round(style_r2 * 100.0, 2)
+        style_dominated = bool(((h >> 12) % 4) == 0)
         thr = 0.025 if label_days >= 20 else 0.020
         fails: list[str] = []
         if abs(train_ic) < thr:
             fails.append("train_ic")
         if corr >= 0.40:
             fails.append("max_prod_corr")
+        if style_dominated and reject_style_dominated:
+            fails.append("style_dominated")
         out.append({
             "index": item.get("index", i),
             "name": name,
@@ -154,6 +357,12 @@ def _dry_run_eval(items: list[dict[str, Any]], label_days: int) -> list[dict[str
             "size_corr": size_corr,
             "mean_rho": round((h % 45) / 100.0, 4),
             "sign_flip": bool(train_ic * val_ic < 0),
+            "neut_train_ic": neut_train_ic,
+            "neut_val_ic": neut_val_ic,
+            "neut_icir": neut_icir,
+            "style_r2": style_r2,
+            "ic_drop_pct": ic_drop_pct,
+            "style_dominated": style_dominated,
             "dry_run": True,
         })
     return out
@@ -177,6 +386,8 @@ class ResidentContext:
         self.tradable_day_counts = None
         self.log_cap = None
         self.prev_idx = None
+        self.style_z = None
+        self.style_names: list[str] = []
         self.labels: dict[int, Any] = {}
         self.prod_vecs: dict[str, Any] = {}
         self.load_seconds = 0.0
@@ -263,6 +474,50 @@ class ResidentContext:
         prev_pos = tmp.groupby("code", sort=False)["pos"].shift(1).fillna(-1).to_numpy(dtype=np.int32)
         del tmp, codes
         self.prev_idx = prev_pos
+
+        # Precompute compact float32 daily cross-sectional z-scored style proxies.
+        style_cols: list[Any] = []
+        self.style_names = []
+
+        def _add_style(name: str, raw_vec: Any) -> None:
+            z = _cs_zscore_clip(raw_vec, bounds)
+            if np.isfinite(z).any():
+                style_cols.append(z)
+                self.style_names.append(name)
+
+        if "float_cap" in df.columns:
+            fc_raw = df["float_cap"].to_numpy(dtype=np.float64, copy=False)
+            with np.errstate(invalid="ignore"):
+                size_vec = np.log1p(np.maximum(fc_raw, 0.0))
+            size_vec[~np.isfinite(size_vec)] = np.nan
+            _add_style("size", size_vec)
+            del size_vec, fc_raw
+        if "amount" in df.columns:
+            amount_raw = df["amount"].to_numpy(dtype=np.float64, copy=False)
+            amount_mean = _rolling_chain_stats(amount_raw, prev_pos, 20, 10, False)
+            with np.errstate(invalid="ignore"):
+                liq_vec = np.log1p(np.maximum(amount_mean, 0.0))
+            liq_vec[~np.isfinite(liq_vec)] = np.nan
+            _add_style("liquidity", liq_vec)
+            del amount_raw, amount_mean, liq_vec
+        if "ret" in df.columns:
+            ret_raw = df["ret"].to_numpy(dtype=np.float64, copy=False)
+            vol_vec = _rolling_chain_stats(ret_raw, prev_pos, 20, 10, True)
+            _add_style("volatility", vol_vec)
+            del ret_raw, vol_vec
+        tcol = "turnover_rate_f" if "turnover_rate_f" in df.columns else (
+            "turnover_rate" if "turnover_rate" in df.columns else None
+        )
+        if tcol is not None:
+            turn_raw = df[tcol].to_numpy(dtype=np.float64, copy=False)
+            turn_mean = _rolling_chain_stats(turn_raw, prev_pos, 20, 10, False)
+            _add_style("turnover", turn_mean)
+            del turn_raw, turn_mean
+        if style_cols:
+            self.style_z = np.column_stack(style_cols).astype(np.float32, copy=False)
+        else:
+            self.style_z = np.empty((n, 0), dtype=np.float32)
+        del style_cols
 
         for days, col in LABEL_MAP.items():
             if col in df.columns:
@@ -358,7 +613,13 @@ class ResidentContext:
         ir = (m / sd) if sd > 1e-12 else 0.0
         return round(m, 6), round(ir, 4)
 
-    def eval_batch(self, items: list[dict[str, Any]], label_days: int) -> list[dict[str, Any]]:
+    def eval_batch(
+        self,
+        items: list[dict[str, Any]],
+        label_days: int,
+        *,
+        reject_style_dominated: bool = False,
+    ) -> list[dict[str, Any]]:
         self.ensure_loaded()
         self._ensure_preranked()
         import numpy as np
@@ -429,6 +690,10 @@ class ResidentContext:
                 # Exact-Spearman fast path: rank-zscore candidate ONCE, then linear Pearson vs cached rank-zscore prod/cap.
                 f_rz = self._rank_zscore_fn(f).astype(np.float64, copy=False)
 
+                style_metrics = compute_style_residual_metrics(
+                    f_rz, y, self.style_z, bounds, tmask, vmask
+                )
+
                 max_prod_corr = 0.0
                 max_prod_name = None
                 for pname, pz in self.prod_z.items():
@@ -465,6 +730,8 @@ class ResidentContext:
                     fails.append("max_prod_corr")
                 if winsor_decay is not None and winsor_decay > 0.15:
                     fails.append("winsor_decay")
+                if style_metrics["style_dominated"] and reject_style_dominated:
+                    fails.append("style_dominated")
 
                 sign_flip = bool(
                     train_ic is not None and val_ic is not None and (train_ic * val_ic < 0)
@@ -489,6 +756,12 @@ class ResidentContext:
                     "size_corr": size_corr,
                     "mean_rho": mean_rho,
                     "sign_flip": sign_flip,
+                    "neut_train_ic": style_metrics["neut_train_ic"],
+                    "neut_val_ic": style_metrics["neut_val_ic"],
+                    "neut_icir": style_metrics["neut_icir"],
+                    "style_r2": style_metrics["style_r2"],
+                    "ic_drop_pct": style_metrics["ic_drop_pct"],
+                    "style_dominated": style_metrics["style_dominated"],
                     "eval_s": round(time.perf_counter() - t1, 3),
                 })
             except Exception as exc:
@@ -500,6 +773,12 @@ class ResidentContext:
                     "passed": False,
                     "fails": ["eval_error"],
                     "eval_error": f"{type(exc).__name__}: {exc}",
+                    "neut_train_ic": None,
+                    "neut_val_ic": None,
+                    "neut_icir": None,
+                    "style_r2": 0.0,
+                    "ic_drop_pct": None,
+                    "style_dominated": False,
                     "eval_s": round(time.perf_counter() - t1, 3),
                 })
         return out
@@ -527,6 +806,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--idle-timeout", type=float, default=600.0)
     parser.add_argument("--max-batches", type=int, default=20)
     parser.add_argument("--dry-run-protocol", action="store_true")
+    parser.add_argument("--reject-style-dominated", action="store_true")
     args = parser.parse_args(argv)
 
     eval_end = assert_visible_window(args.eval_end)
@@ -542,6 +822,7 @@ def main(argv: list[str] | None = None) -> int:
         "pid": os.getpid(),
         "eval_end": eval_end,
         "dry_run": bool(args.dry_run_protocol),
+        "reject_style_dominated": bool(args.reject_style_dominated),
         "max_batches": int(args.max_batches),
         "idle_timeout": float(args.idle_timeout),
         "rss_mb": _get_rss_mb(),
@@ -595,9 +876,15 @@ def main(argv: list[str] | None = None) -> int:
                     if req_end != eval_end:
                         raise ValueError(f"eval_end_mismatch:{req_end}!={eval_end}")
                 if args.dry_run_protocol:
-                    results = _dry_run_eval(items, label_days)
+                    results = _dry_run_eval(
+                        items, label_days,
+                        reject_style_dominated=bool(args.reject_style_dominated),
+                    )
                 else:
-                    results = ctx.eval_batch(items, label_days)
+                    results = ctx.eval_batch(
+                        items, label_days,
+                        reject_style_dominated=bool(args.reject_style_dominated),
+                    )
                 batches += 1
                 recycle = args.max_batches > 0 and batches >= args.max_batches
                 _emit({

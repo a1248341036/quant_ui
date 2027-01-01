@@ -36,6 +36,12 @@
       "pattern": "(?<![$\\w])(?:funda|inst|ac|rc|exp|holder|unlock)_[A-Za-z][A-Za-z0-9_]*",
       "severity": "warn",
       "message": "列引用必须以 $ 开头，例如 $funda_roe、$inst_hold、$exp_eps。"
+    },
+    {
+      "id": "step_col_div_ts_std",
+      "pattern": "(?s)(?=[\\s\\S]*DIVIDE\\s*\\()(?=[\\s\\S]*TS_STD\\s*\\(\\s*\\$?(?:pred|exp|funda|fsi|holder|inst|rc)_[A-Za-z0-9_]*)",
+      "severity": "warn",
+      "message": "禁止用季度/事件型低频阶跃列（$pred_*、$exp_*、$funda_*、$fsi_*、$holder_*、$inst_*、$rc_*）的 TS_STD 做分母：这类列平时恒定、披露日跳变，除以接近 1e-6 的 TS_STD 会制造 1/1e-6 阶跃尖峰伪信号。"
     }
   ]
 }
