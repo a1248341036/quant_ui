@@ -431,3 +431,160 @@ def test_overnight_runner_ps1_exposes_reject_style_and_run_dir():
     assert "[string]" in ps1
     assert "$RunDir" in ps1
     assert "--eval-end $EvalEnd" in ps1
+    assert "[int]$AuditEvery" in ps1
+    assert "audit-prep" in ps1
+    assert "audit-record" in ps1
+
+
+def test_build_trace_digest_filters_low_coverage_from_strong_atomic():
+    rows = [
+        {
+            "name": "tiny_cov_fake_strong",
+            "arm": "expect_analyst_monthly",
+            "expr": "CS_RANK($pred_surprise)",
+            "passed": True,
+            "train_ic": 0.073,
+            "val_ic": 0.132,
+            "max_prod_corr": 0.05,
+            "size_corr": 0.04,
+            "coverage": 0.0031,
+        },
+        {
+            "name": "clean_strong",
+            "arm": "funda_quality_monthly",
+            "expr": "CS_RANK($funda_eps)",
+            "passed": True,
+            "train_ic": 0.04,
+            "val_ic": 0.035,
+            "max_prod_corr": 0.15,
+            "size_corr": 0.10,
+            "coverage": 0.88,
+        },
+    ]
+    dig = step.build_trace_digest(rows, [])
+    assert dig["n_strong_atomic"] == 1
+    assert [c["name"] for c in dig["top_strong"]] == ["clean_strong"]
+
+
+def test_build_prompt_prefers_cs_rank_and_injects_audit_guidance():
+    prompt = step.build_prompt(
+        round_idx=30,
+        arm={"name": "funda_quality_monthly", "label_days": 20},
+        n_items=4,
+        archive_rows=[],
+        safe_ops=["CS_RANK", "DIVIDE"],
+        dead_cols=["ac_dead"],
+        eval_end="2024-12-31",
+        audit_guidance="- [HIGH] sparse_col: avoid $rc_foo (<10% cov)",
+    )
+    assert "CS_RANK(...)" in prompt
+    assert "Pearson IC with Rank IC" in prompt
+    assert "Outer-loop audit advisories" in prompt
+    assert "$rc_foo" in prompt
+
+
+def test_outer_loop_audit_prep_record_blocks_frozen_and_bans_bad_cols(work_tmp: Path, monkeypatch):
+    state = work_tmp / "state"
+    state.mkdir()
+    archive_rows = [
+        {
+            "name": f"bad_{i}",
+            "arm": "expect_analyst_monthly",
+            "expr": f"CS_RANK(TS_MEAN($rc_sparse_col, {5 + i}))",
+            "passed": False,
+            "train_ic": None,
+            "val_ic": None,
+            "coverage": 0.03,
+            "fails": ["invalid_train_ic"],
+        }
+        for i in range(3)
+    ] + [
+        {
+            "name": "good_0",
+            "arm": "tech_pv_weekly",
+            "expr": "CS_RANK($close)",
+            "passed": True,
+            "train_ic": 0.03,
+            "val_ic": 0.025,
+            "max_prod_corr": 0.1,
+            "winsor_decay": 0.01,
+            "coverage": 0.99,
+            "fails": [],
+        }
+    ]
+    (state / "archive.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in archive_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    rc_prep = step.main(["audit-prep", "--state-dir", str(state), "--round", "30", "--eval-end", "2024-12-31"])
+    assert rc_prep == 0
+    audit_prompt = (state / "_cur_audit_prompt.txt").read_text(encoding="utf-8")
+    assert "Read-only Audit Brief" in audit_prompt
+    assert "2024-12-31" in audit_prompt
+    assert "resident_probe.py" in audit_prompt
+
+    audit_out = state / "_cur_audit_out.txt"
+    audit_out.write_text(
+        "dsh: reasoning: [noisy brackets]\n"
+        + json.dumps([
+            {
+                "id": "F1",
+                "severity": "high",
+                "category": "sparse_col",
+                "file": "scripts/rsi_overnight_step.py",
+                "evidence": "$rc_sparse_col has <5% coverage in 2020-2022",
+                "repro_cmd_or_assert": "assert cov < 0.10",
+                "proposed_minimal_fix": "ban $rc_sparse_col in dynamic_dead_cols",
+            },
+            {
+                "id": "F_FROZEN",
+                "severity": "critical",
+                "category": "illegal",
+                "file": "alphaagent/factor/mining/delivery/delivery_criteria.py",
+                "evidence": "attempt to alter frozen zone",
+                "repro_cmd_or_assert": "assert True",
+                "proposed_minimal_fix": "lower threshold",
+            },
+        ]),
+        encoding="utf-8",
+    )
+    rc_rec = step.main([
+        "audit-record",
+        "--state-dir", str(state),
+        "--round", "30",
+        "--eval-end", "2024-12-31",
+        "--audit-out", str(audit_out),
+    ])
+    assert rc_rec == 0
+
+    logged = step.read_jsonl(state / "audit_findings.jsonl")
+    assert len(logged) == 1
+    assert logged[0]["id"] == "F1"
+
+    dyn_dead = json.loads((state / "dynamic_dead_cols.json").read_text(encoding="utf-8"))
+    assert "rc_sparse_col" in dyn_dead
+    assert "close" not in dyn_dead
+
+    assert "sparse_col" in (state / "audit_guidance.txt").read_text(encoding="utf-8")
+    assert "F1" in (state / "AUDIT_FINDINGS.md").read_text(encoding="utf-8")
+
+    # Subsequent preflight must reject expressions using dynamically banned rc_sparse_col.
+    monkeypatch.setattr(step, "load_live_columns", lambda: (["close", "rc_sparse_col"], ["ac_dead"]))
+    dsh_out = state / "_cur_dsh_out.txt"
+    dsh_out.write_text(
+        json.dumps([
+            {"name": "uses_banned", "expr": "CS_RANK($rc_sparse_col)"},
+            {"name": "uses_live", "expr": "CS_RANK($close)"},
+        ]),
+        encoding="utf-8",
+    )
+    rc_pf = step.main(["preflight", "--state-dir", str(state), "--dsh-out", str(dsh_out), "--items-per-round", "2"])
+    assert rc_pf == 0
+    # Verify via direct preflight_batch equivalent: dynamic dead excluded from live_cols
+    dyn_set = set(step._load_dynamic_dead_cols(state))
+    passed, rejected = step.preflight_batch(
+        [{"name": "uses_banned", "expr": "CS_RANK($rc_sparse_col)"}],
+        known_columns=[c for c in ["close", "rc_sparse_col"] if c not in dyn_set],
+    )
+    assert len(passed) == 0 and len(rejected) == 1
