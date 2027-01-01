@@ -245,7 +245,8 @@ def compute_style_residual_metrics(
             (abs(raw_train_ic) - abs(neut_train_ic)) / abs(raw_train_ic) * 100.0, 2
         )
     style_dominated = bool(
-        ic_drop_pct is not None
+        style_r2 >= 0.50
+        and ic_drop_pct is not None
         and ic_drop_pct > 50.0
         and (neut_train_ic is None or abs(neut_train_ic) < 0.015)
     )
@@ -583,7 +584,7 @@ class ResidentContext:
             reg = json.loads(self.prod_registry.read_text(encoding="utf-8"))
             for pname, meta in reg.items():
                 ef = meta.get("expression_file", "")
-                ep = (REPO_ROOT / ef) if ef else None
+                ep = (ARTIFACTS_ROOT / ef) if ef else None
                 if not ep or not ep.is_file():
                     continue
                 expr = ep.read_text(encoding="utf-8").strip()
@@ -705,15 +706,19 @@ class ResidentContext:
                     f_rz, y, self.style_z, bounds, tmask, vmask
                 )
 
-                max_prod_corr = 0.0
+                max_prod_corr: float | None = None
                 max_prod_name = None
+                n_prod_checked = 0
                 for pname, pz in self.prod_z.items():
                     c_days = pearson_ic_days(f_rz, pz.astype(np.float64, copy=False), bounds, 30)
                     cm, _ = self._stats(c_days, tmask)
-                    if cm is not None and abs(cm) > max_prod_corr:
-                        max_prod_corr = abs(cm)
-                        max_prod_name = pname
-                max_prod_corr = round(max_prod_corr, 4)
+                    if cm is not None:
+                        n_prod_checked += 1
+                        if max_prod_corr is None or abs(cm) > max_prod_corr:
+                            max_prod_corr = abs(cm)
+                            max_prod_name = pname
+                if max_prod_corr is not None:
+                    max_prod_corr = round(max_prod_corr, 4)
 
                 # Signed Spearman correlation vs log1p(|float_cap|).
                 size_corr = None
@@ -737,7 +742,9 @@ class ResidentContext:
                     fails.append("low_coverage")
                 if zero_frac >= 0.30:
                     fails.append("const_cluster")
-                if max_prod_corr >= 0.40:
+                if n_prod_checked == 0:
+                    fails.append("prod_registry_unavailable")
+                elif max_prod_corr is not None and max_prod_corr >= 0.40:
                     fails.append("max_prod_corr")
                 if winsor_decay is not None and winsor_decay > 0.15:
                     fails.append("winsor_decay")

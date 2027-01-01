@@ -248,3 +248,26 @@ def test_build_repair_prompt_and_ps1_self_heal_flags():
     assert "self-heal" in ps1
     assert "SELF-HEAL HOT-RELOAD" in ps1
     assert "QUANT_ARTIFACTS_ROOT" in ps1
+
+
+def test_run_repro_check_unwraps_python_c_and_blocks_static_snapshot(mini_git_worktree: Path):
+    rc, out = run_repro_check('python -c "assert 1 == 1"', worktree=mini_git_worktree, python_exe=sys.executable)
+    assert rc == 0
+
+    from alphaagent.factor.mining.rsi.self_heal import prepare_self_heal
+
+    ctx = prepare_self_heal(
+        {
+            "id": "F_STATIC",
+            "severity": "high",
+            "category": "evaluation-integrity",
+            "file": "alphaagent/factor/mining/rsi/demo_buggy.py",
+            "evidence": "static snapshot",
+            "repro_cmd_or_assert": 'import json; assert False',
+        },
+        worktree=mini_git_worktree,
+        python_exe=sys.executable,
+        run_meta_bench=False,
+    )
+    assert ctx["ready"] is False
+    assert ctx["status"] == "blocked_repro"

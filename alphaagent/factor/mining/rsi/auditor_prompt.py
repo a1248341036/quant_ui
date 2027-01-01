@@ -41,7 +41,7 @@ def build_auditor_prompt(
         f"- Only inspect code and data within the visible window ending {eval_end}; never access later-period data.",
         "- Never touch or modify Frozen Zone files or directories.",
         "- Inspect the code and data directly. Separate real defects from noise; do not speculate without evidence.",
-        "- Every finding must be reproducible: include concrete evidence and an executable command or assertion.",
+        "- Every finding must be reproducible: include concrete evidence and an executable Python behavioral check (`repro_cmd_or_assert`) that imports and calls the buggy code (do NOT wrap in `python -c`, and do NOT assert solely on a static JSON snapshot — the assertion must FAIL before the fix and PASS after the fix).",
         "- Unverified guesses or findings without concrete evidence and reproduction will be discarded.",
         f"- Report at most the top {max_findings} highest-severity verified defects; keep reasoning concise.",
         "- Only inspect Target files and Data paths listed above; never crawl unrelated directories.",

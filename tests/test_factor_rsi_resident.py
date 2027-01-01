@@ -436,6 +436,62 @@ def test_overnight_runner_ps1_exposes_reject_style_and_run_dir():
     assert "audit-record" in ps1
 
 
+def test_style_dominated_requires_high_style_r2():
+    import numpy as np
+    import alphaagent.factor.mining.rsi.resident_probe as rp
+
+    rng = np.random.default_rng(7)
+    n_days, n_stk = 20, 40
+    n = n_days * n_stk
+    bounds = np.arange(0, n + 1, n_stk, dtype=np.int64)
+    # Build near-zero signal unrelated to style (low R2) that flips sign slightly after resid
+    style = rng.standard_normal((n, 4))
+    y = rng.standard_normal(n)
+    # Tiny correlation with style so R2 is small (~0.02-0.10), not >= 0.50
+    f = 0.05 * style[:, 0] + rng.standard_normal(n)
+    tmask = np.ones(n_days, dtype=bool)
+    vmask = np.zeros(n_days, dtype=bool)
+    m = rp.compute_style_residual_metrics(f, y, style, bounds, tmask, vmask)
+    assert m["style_r2"] < 0.50
+    assert m["style_dominated"] is False
+
+
+def test_resident_probe_uses_artifacts_root_for_prod_exprs():
+    src = (REPO_ROOT / "alphaagent" / "factor" / "mining" / "rsi" / "resident_probe.py").read_text(encoding="utf-8")
+    assert "ep = (ARTIFACTS_ROOT / ef)" in src
+    assert 'fails.append("prod_registry_unavailable")' in src
+
+
+def test_strong_atomic_excludes_failed_candidates():
+    rows = [
+        {
+            "name": "failed_style",
+            "arm": "event_holder_monthly",
+            "passed": False,
+            "style_dominated": True,
+            "fails": ["style_dominated"],
+            "train_ic": 0.04,
+            "val_ic": 0.03,
+            "coverage": 0.99,
+            "max_prod_corr": 0.1,
+        },
+        {
+            "name": "clean_pass",
+            "arm": "tech_pv_weekly",
+            "passed": True,
+            "style_dominated": False,
+            "fails": [],
+            "train_ic": 0.04,
+            "val_ic": 0.03,
+            "coverage": 0.95,
+            "max_prod_corr": 0.1,
+        },
+    ]
+    dig = step.build_trace_digest(rows, [])
+    assert dig["n_strong_atomic"] == 1
+    assert [r["name"] for r in dig["top_strong"]] == ["clean_pass"]
+
+
 def test_build_trace_digest_filters_low_coverage_from_strong_atomic():
     rows = [
         {

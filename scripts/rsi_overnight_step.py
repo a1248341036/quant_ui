@@ -274,6 +274,9 @@ def build_trace_digest(
             ti_ok
             and vi_ok
             and cov_ok
+            and r.get("passed") is True
+            and not r.get("style_dominated")
+            and not fails
             and (ti * vi > 0)
             and abs(vi) >= 0.020
             and (corr is None or corr < 0.40)
