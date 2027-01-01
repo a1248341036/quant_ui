@@ -49,13 +49,27 @@ from alphaagent.factor.mining.rsi.pareto_archive import (
 from alphaagent.factor.mining.rsi.policy import assert_visible_window
 from alphaagent.factor.mining.rsi.preflight import legal_operators, preflight_batch
 from alphaagent.factor.mining.rsi.runner import run_rsi_round
+from alphaagent.factor.mining.rsi.self_heal import (
+    attempt_self_heal,
+    write_self_heal_report,
+)
 from alphaagent.factor.mining.rsi.trace_artifact import (
     build_trace_artifact,
     format_trace_digest,
 )
 
+
+def _artifacts_root() -> Path:
+    override = os.environ.get("QUANT_ARTIFACTS_ROOT", "").strip()
+    if override:
+        return Path(override)
+    if not (REPO_ROOT / "artifacts").is_dir() and REPO_ROOT.parent.name == ".worktrees":
+        return REPO_ROOT.parent.parent
+    return REPO_ROOT
+
+
 DEFAULT_MATRIX_META = (
-    REPO_ROOT / "artifacts" / "panel" / "cache" / "panel_v13_37d1a7e0d0db550e_all.matrix.json"
+    _artifacts_root() / "artifacts" / "panel" / "cache" / "panel_v13_37d1a7e0d0db550e_all.matrix.json"
 )
 
 _AUDIT_TARGET_FILES = (
@@ -498,6 +512,7 @@ def write_morning_report(out_path: Path, digest: dict[str, Any], meta: dict[str,
         f"| `strong_atomic` (同号 `|val_ic|>=0.020`, `corr<0.40`, `cov>=0.70`) | **{digest['n_strong_atomic']}** |",
         f"| `audit_findings`（外环自审计已验证缺陷） | {meta.get('n_audit_findings', 0)} |",
         f"| `dynamic_dead_cols`（外环自动拉黑稀疏/坏列） | {meta.get('n_dynamic_dead_cols', 0)} |",
+        f"| `self_healed_commits`（L3 代码级自修复提交数） | {meta.get('n_self_healed', 0)} |",
         "",
         "## 分臂表现",
         "",
@@ -845,6 +860,66 @@ def cmd_audit_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_self_heal(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    eval_end = assert_visible_window(args.eval_end)
+    worktree = Path(args.worktree).resolve()
+    main_repo = Path(args.main_repo).resolve() if args.main_repo else None
+    max_patches = max(0, int(args.max_patches))
+
+    ledger_path = state_dir / "self_heal_ledger.jsonl"
+    existing_ledger = read_jsonl(ledger_path)
+    already_healed = sum(1 for r in existing_ledger if r.get("healed"))
+    attempted_keys = {
+        (str(r.get("id") or ""), str(r.get("file") or "")) for r in existing_ledger
+    }
+    remaining = max(0, max_patches - already_healed)
+
+    findings = read_jsonl(state_dir / "audit_findings.jsonl")
+    eligible = [
+        f
+        for f in findings
+        if str(f.get("severity") or "").lower() in ("critical", "high")
+        and (str(f.get("id") or ""), str(f.get("file") or "")) not in attempted_keys
+    ]
+
+    commits: list[str] = []
+    attempted = 0
+    healed_now = 0
+    for finding in eligible:
+        if remaining <= 0:
+            break
+        attempted += 1
+        outcome = attempt_self_heal(
+            finding,
+            worktree=worktree,
+            eval_end=eval_end,
+            main_repo_root=main_repo,
+            run_meta_bench=not bool(args.skip_meta_bench),
+        )
+        outcome["round"] = int(args.round)
+        with ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(outcome, ensure_ascii=False) + "\n")
+        existing_ledger.append(outcome)
+        if outcome.get("healed"):
+            healed_now += 1
+            remaining -= 1
+            if outcome.get("commit"):
+                commits.append(str(outcome["commit"]))
+
+    write_self_heal_report(state_dir, existing_ledger)
+    print(json.dumps({
+        "round": int(args.round),
+        "attempted": attempted,
+        "healed": healed_now,
+        "total_healed": already_healed + healed_now,
+        "reload_required": healed_now > 0,
+        "commits": commits,
+    }, ensure_ascii=False))
+    return 0
+
+
 def cmd_report(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
     archive_rows = read_jsonl(state_dir / "archive.jsonl")
@@ -857,6 +932,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     frontier = json.loads(frontier_json_path.read_text(encoding="utf-8"))
     all_findings = read_jsonl(state_dir / "audit_findings.jsonl")
     dyn_dead = _load_dynamic_dead_cols(state_dir)
+    heal_ledger = read_jsonl(state_dir / "self_heal_ledger.jsonl")
+    n_self_healed = sum(1 for r in heal_ledger if r.get("healed"))
     write_morning_report(
         Path(args.report),
         dig,
@@ -868,6 +945,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             "eval_end": eval_end,
             "n_audit_findings": len(all_findings),
             "n_dynamic_dead_cols": len(dyn_dead),
+            "n_self_healed": n_self_healed,
         },
     )
     print(json.dumps({
@@ -878,6 +956,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         "pareto_count": len(frontier) if isinstance(frontier, list) else 0,
         "audit_findings": len(all_findings),
         "dynamic_dead_cols": len(dyn_dead),
+        "self_healed": n_self_healed,
     }, ensure_ascii=False))
     return 0
 
@@ -924,6 +1003,16 @@ def main(argv: list[str] | None = None) -> int:
     sar.add_argument("--eval-end", default="2024-12-31")
     sar.add_argument("--audit-out", required=True)
     sar.set_defaults(fn=cmd_audit_record)
+
+    ssh = sub.add_parser("self-heal")
+    ssh.add_argument("--state-dir", required=True)
+    ssh.add_argument("--worktree", required=True)
+    ssh.add_argument("--main-repo", default="")
+    ssh.add_argument("--round", type=int, required=True)
+    ssh.add_argument("--eval-end", default="2024-12-31")
+    ssh.add_argument("--max-patches", type=int, default=2)
+    ssh.add_argument("--skip-meta-bench", action="store_true")
+    ssh.set_defaults(fn=cmd_self_heal)
 
     srep = sub.add_parser("report")
     srep.add_argument("--state-dir", required=True)

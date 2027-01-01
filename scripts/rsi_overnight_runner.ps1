@@ -7,7 +7,10 @@ param(
     [string]$PythonExe = "",
     [switch]$RejectStyleDominated,
     [string]$RunDir = "",
-    [int]$AuditEvery = 30
+    [int]$AuditEvery = 30,
+    [switch]$SelfHeal,
+    [string]$EvolveBranch = "rsi/auto-evolve",
+    [int]$MaxSelfHealPatches = 2
 )
 
 # PowerShell 7 overnight runner for RSI factor discovery.
@@ -17,6 +20,25 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$WorkRoot = $RepoRoot
+if ($SelfHeal) {
+    $safeDirName = ($EvolveBranch -replace '[^A-Za-z0-9._-]', '-')
+    $WorkRoot = Join-Path $RepoRoot ".worktrees\$safeDirName"
+    if (-not (Test-Path $WorkRoot)) {
+        Push-Location $RepoRoot
+        try {
+            $branchExists = git show-ref --verify --quiet "refs/heads/$EvolveBranch"
+            if ($LASTEXITCODE -eq 0) {
+                git worktree add $WorkRoot $EvolveBranch | Out-Null
+            } else {
+                git worktree add -b $EvolveBranch $WorkRoot HEAD | Out-Null
+            }
+            if ($LASTEXITCODE -ne 0) { throw "failed to create self-heal worktree $WorkRoot ($EvolveBranch)" }
+        } finally {
+            Pop-Location
+        }
+    }
+}
 if (-not [string]::IsNullOrWhiteSpace($RunDir)) {
     $Dir = $RunDir
 } else {
@@ -26,8 +48,8 @@ $StateDir = Join-Path $Dir "state"
 $Report = Join-Path $Dir "MORNING_METRICS_REPORT.md"
 $LogFile = Join-Path $Dir "overnight.log"
 $RoundsLog = Join-Path $StateDir "rounds_log.jsonl"
-$Worker = Join-Path $RepoRoot "alphaagent\factor\mining\rsi\resident_probe.py"
-$Helper = Join-Path $RepoRoot "scripts\rsi_overnight_step.py"
+$Worker = Join-Path $WorkRoot "alphaagent\factor\mining\rsi\resident_probe.py"
+$Helper = Join-Path $WorkRoot "scripts\rsi_overnight_step.py"
 
 if ([string]::IsNullOrWhiteSpace($PythonExe)) {
     $PythonExe = Join-Path $RepoRoot ".venv\Scripts\python.exe"
@@ -36,7 +58,8 @@ if (-not (Test-Path $PythonExe)) {
     throw "Python interpreter not found: $PythonExe"
 }
 $Py = $PythonExe
-$env:PYTHONPATH = $RepoRoot
+$env:PYTHONPATH = $WorkRoot
+$env:QUANT_ARTIFACTS_ROOT = $RepoRoot
 $env:PYTHONIOENCODING = "utf-8"
 
 New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
@@ -93,7 +116,8 @@ function Start-ResidentWorker {
     $psi.RedirectStandardError = $false
     $psi.StandardInputEncoding = [System.Text.UTF8Encoding]::new($false)
     $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
-    $psi.Environment["PYTHONPATH"] = $RepoRoot
+    $psi.Environment["PYTHONPATH"] = $WorkRoot
+    $psi.Environment["QUANT_ARTIFACTS_ROOT"] = $RepoRoot
     $psi.Environment["PYTHONIOENCODING"] = "utf-8"
 
     $p = [System.Diagnostics.Process]::Start($psi)
@@ -281,6 +305,19 @@ try {
                 $tAud.Stop()
                 $audS = [Math]::Round($tAud.Elapsed.TotalSeconds, 2)
                 Write-Log "[overnight] AUDIT R$('{0:d3}' -f $roundIdx) new_findings=$($ar.n_findings) total_findings=$($ar.total_findings) dyn_dead=$($ar.n_dynamic_dead_cols) audit_s=${audS}s"
+                if ($SelfHeal -and $ar.n_findings -gt 0) {
+                    $shJson = & $Py $Helper self-heal `
+                        --state-dir $StateDir --worktree $WorkRoot --main-repo $RepoRoot `
+                        --eval-end $EvalEnd --round $roundIdx --max-patches $MaxSelfHealPatches
+                    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($shJson)) {
+                        $sh = $shJson | ConvertFrom-Json
+                        Write-Log "[overnight] SELF-HEAL R$('{0:d3}' -f $roundIdx) attempted=$($sh.attempted) healed=$($sh.healed) total=$($sh.total_healed) commits=$($sh.commits -join ',')"
+                        if ($sh.reload_required) {
+                            Write-Log "[overnight] SELF-HEAL HOT-RELOAD: stopping resident worker to load newly committed code"
+                            Stop-ResidentWorker
+                        }
+                    }
+                }
             } catch {
                 Write-Log "[overnight] AUDIT R$('{0:d3}' -f $roundIdx) skipped err=$($_.Exception.Message)"
             }
