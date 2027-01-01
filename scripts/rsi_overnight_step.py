@@ -1,0 +1,603 @@
+"""Structured step helper for the overnight RSI mining runner.
+
+Merges the non-worker prompt/parse/digest/report functions from the proven
+overnight prototype with the stateless prep/preflight/record/report CLI used
+by scripts/rsi_overnight_runner.ps1.
+
+Keeps all six productionized overnight fixes:
+1. Anti-starvation floor on the arm bandit (min count < 3 or gap >= 5).
+2. Brief reasoning + max nesting depth 5 in the prompt.
+3. Exact CS_WINSORIZE/CS_RESIDUALIZE/TS_CORR/TS_QUANTILE signatures.
+4. Live high-coverage arm guidance, avoiding rc_*/ac_*/sparse columns.
+5. Top-8 strongest + recent-6 already-tested expression list.
+6. Reverse raw_decode JSON parser resilient to dsh reasoning noise.
+
+PowerShell 7 owns `dsh headless` and the warm stdio resident_probe.py child
+process, so `dsh` never inherits Python's Windows write restriction on
+~/.dsh/profiles/headless/cordis.yml.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from alphaagent.factor.mining.rsi.bandit import ArmBandit
+from alphaagent.factor.mining.rsi.policy import assert_visible_window
+from alphaagent.factor.mining.rsi.preflight import legal_operators, preflight_batch
+from alphaagent.factor.mining.rsi.runner import run_rsi_round
+
+DEFAULT_MATRIX_META = (
+    REPO_ROOT / "artifacts" / "panel" / "cache" / "panel_v13_37d1a7e0d0db550e_all.matrix.json"
+)
+
+ARM_GUIDANCE: dict[str, str] = {
+    "expect_analyst_monthly": (
+        "Focus on earnings-express/forecast surprise & revision vs price underreaction, dispersion, and freshness. "
+        "HIGH-COVERAGE columns (use these first!): $exp_revenue, $exp_operate_profit, $exp_net_profit, $exp_eps, $exp_roe, "
+        "$exp_netprofit_yoy, $exp_days_since, $pred_direction, $pred_change_mid, $pred_net_profit_mid, $pred_surprise, $pred_days_since, "
+        "$close, $adj_close, $ret, $pct_chg, $volume, $amount, $turnover_rate_f, $pb, $pe_ttm, $ps_ttm. "
+        "WARNING: $rc_* columns have <10% coverage in 2020-2022 (cause invalid_train_ic) and ac_* are all NaN — avoid rc_* and NEVER use ac_*."
+    ),
+    "funda_quality_monthly": (
+        "Focus on fundamental quality, cash conversion, margin acceleration, balance-sheet safety, and valuation repricing lag. "
+        "Live columns: $funda_total_assets, $funda_total_liabilities, $funda_current_assets, $funda_current_liabilities, "
+        "$funda_total_equity, $funda_inventory, $funda_accounts_receivable, $funda_fixed_assets, $funda_goodwill, "
+        "$funda_cash, $funda_cip, $funda_intangible_assets, $funda_total_revenue, $funda_net_profit, $funda_operate_profit, "
+        "$funda_ebit, $funda_selling_expense, $funda_admin_expense, $funda_finance_expense, $funda_rd_expense, "
+        "$funda_free_cashflow, $funda_net_margin, $funda_eps, $funda_eps_diluted, $funda_profit_dedt, $funda_netprofit_yoy, "
+        "$funda_dt_netprofit_yoy, $funda_fa_turn, $funda_assets_turn, $funda_ar_turn, "
+        "$fsi_revenue, $fsi_net_profit, $fsi_operating_profit, $fsi_total_assets, $fsi_total_liabilities, $fsi_total_equity, "
+        "$fsi_monetary_funds, $fsi_fixed_assets, $fsi_net_cash_operate, $fsi_capex, $fsi_days_since, "
+        "$close, $adj_close, $ret, $pb, $pe_ttm, $ps_ttm, $dv_ttm, $amount, $turnover_rate_f. "
+        "Prefer YoY/delta/ratio forms invariant to raw market cap."
+    ),
+    "event_holder_monthly": (
+        "Focus on shareholder concentration tightening, institutional accumulation/rotation, and dragon-tiger activity. "
+        "HIGH-COVERAGE columns: $holder_count, $holder_count_chg_pct, $holder_avg_float_shares, $holder_avg_value, $holder_days_since, "
+        "$inst_count, $inst_ratio, $inst_mv, $inst_fund_ratio, $inst_fund_count, $inst_days_since, "
+        "$close, $adj_close, $ret, $amount, $float_cap (divisor only!), $turnover_rate_f. "
+        "WARNING: $bt_premium_wavg (<2% cov) and $inst_qfii_ratio (<15% cov) are too sparse standalone — avoid standalone sparse columns."
+    ),
+    "tech_flow_weekly": (
+        "Focus on liquidity/volume-clock/orderflow-proxy divergence, turnover acceleration, and intraday-vs-overnight price impact. "
+        "Live columns: $open, $high, $low, $close, $adj_open, $adj_high, $adj_low, $adj_close, $vwap, $adj_vwap, $pre_close, "
+        "$volume, $amount, $turnover_rate, $turnover_rate_f, $volume_ratio, $ret, $pct_chg, "
+        "$ind_l1_ret_eq, $ind_l1_ret_amt, $ind_l1_lead_spread, $ind_l1_amt_share, $ind_l1_breadth, $ind_l3_ret_eq, $ind_l3_ret_amt, "
+        "$mkt_advance_ratio, $mkt_limit_up_ratio, $mkt_limit_down_ratio, $idx_hs300_ret, $idx_csi1000_ret, $mkt_size_spread."
+    ),
+    "tech_pv_weekly": (
+        "Focus on novel price-volume microstructure, return autocorrelation, tail/drawdown asymmetry, range stability, and industry-relative reversals. "
+        "Live columns: $open, $high, $low, $close, $adj_open, $adj_high, $adj_low, $adj_close, $vwap, $adj_vwap, $pre_close, "
+        "$change, $pct_chg, $ret, $volume, $amount, $turnover_rate, $turnover_rate_f, $volume_ratio, "
+        "$ind_l1_ret_eq, $ind_l1_ret_amt, $ind_l1_lead_spread, $ind_l1_amt_share, $ind_l1_breadth, $ind_l3_ret_eq, $ind_l3_ret_amt, "
+        "$mkt_advance_ratio, $idx_hs300_ret, $idx_csi1000_ret. Avoid repeating existing EMA/turnover/vwap-prem skeletons."
+    ),
+}
+
+CURATED_OPS_HINT = [
+    "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "ABS", "NEG", "LOG", "SQRT", "SIGN", "POW",
+    "INV", "FILLNA", "MAX", "MIN", "EMA", "SMA", "WMA", "DELAY", "DELTA", "TS_DELTA",
+    "TS_MEAN", "TS_STD", "TS_VAR", "TS_SUM", "TS_MAX", "TS_MIN", "TS_RANK", "TS_ZSCORE",
+    "TS_CORR", "TS_COV", "TS_SKEW", "TS_KURT", "TS_EFFICIENCY_RATIO", "TS_PCTCHANGE",
+    "TS_QUANTILE", "CS_RANK", "CS_ZSCORE", "CS_DEMEAN", "CS_WINSORIZE", "CS_RESIDUALIZE",
+    "IF_THEN_ELSE", "GT", "LT", "GE", "LE",
+]
+
+
+def load_live_columns(matrix_meta: Path | None = None) -> tuple[list[str], list[str]]:
+    """Load live panel columns excluding all_nan_columns (no dead ac_* cols)."""
+    meta_path = Path(matrix_meta) if matrix_meta is not None else DEFAULT_MATRIX_META
+    mj = json.loads(meta_path.read_text(encoding="utf-8"))
+    dead = sorted(set(mj.get("all_nan_columns") or []))
+    dead_set = set(dead)
+    live = [c for c in mj["columns"] if c not in dead_set]
+    return live, dead
+
+
+def get_safe_ops() -> list[str]:
+    """Return curated allowed operators intersected with live legal_operators()."""
+    ops = legal_operators()
+    return [op for op in CURATED_OPS_HINT if op in ops]
+
+
+def check_tcp(host: str = "www.srdcloud.cn", port: int = 443, timeout: float = 5.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def parse_deadline(deadline_hhmm: str, now: dt.datetime | None = None) -> dt.datetime:
+    now = now or dt.datetime.now()
+    hh, mm = map(int, deadline_hhmm.strip().split(":"))
+    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if target <= now:
+        target += dt.timedelta(days=1)
+    return target
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def build_trace_digest(
+    archive_rows: list[dict[str, Any]], round_rows: list[dict[str, Any]]
+) -> dict[str, Any]:
+    n = len(archive_rows)
+    nan_ic = 0
+    false_pass = 0
+    eval_err = 0
+    preflight_rej = 0
+    sign_flip = 0
+    high_size = 0
+    strong_atomic: list[dict[str, Any]] = []
+    by_arm: dict[str, dict[str, Any]] = {}
+    fail_counts: Counter[str] = Counter()
+
+    for r in archive_rows:
+        arm = str(r.get("arm") or "unknown")
+        a = by_arm.setdefault(
+            arm,
+            {"n": 0, "pass": 0, "strong": 0, "nan_ic": 0, "val_ics": [], "corrs": [], "size_corrs": []},
+        )
+        a["n"] += 1
+        if r.get("passed"):
+            a["pass"] += 1
+        ti = r.get("train_ic")
+        vi = r.get("val_ic")
+        sc = r.get("size_corr")
+        corr = r.get("max_prod_corr")
+        fails = r.get("fails") or []
+        for f in fails:
+            fail_counts[str(f)] += 1
+        if "preflight_rejected" in fails:
+            preflight_rej += 1
+        if "eval_error" in fails:
+            eval_err += 1
+        ti_ok = isinstance(ti, (int, float)) and not isinstance(ti, bool) and math.isfinite(ti)
+        vi_ok = isinstance(vi, (int, float)) and not isinstance(vi, bool) and math.isfinite(vi)
+        if not ti_ok and "preflight_rejected" not in fails and "eval_error" not in fails:
+            nan_ic += 1
+            a["nan_ic"] += 1
+        if r.get("passed") and not ti_ok:
+            false_pass += 1
+        if vi_ok:
+            a["val_ics"].append(float(vi))
+        if isinstance(corr, (int, float)) and math.isfinite(corr):
+            a["corrs"].append(float(corr))
+        if isinstance(sc, (int, float)) and math.isfinite(sc):
+            a["size_corrs"].append(abs(float(sc)))
+            if abs(float(sc)) >= 0.45:
+                high_size += 1
+        if ti_ok and vi_ok and (ti * vi < 0):
+            sign_flip += 1
+        if ti_ok and vi_ok and (ti * vi > 0) and abs(vi) >= 0.020 and (corr is None or corr < 0.40):
+            a["strong"] += 1
+            strong_atomic.append({
+                "name": r.get("name"),
+                "arm": arm,
+                "expr": r.get("expr"),
+                "train_ic": ti,
+                "val_ic": vi,
+                "icir": r.get("icir"),
+                "max_prod_corr": corr,
+                "size_corr": sc,
+                "coverage": r.get("coverage"),
+                "mean_rho": r.get("mean_rho"),
+            })
+
+    strong_atomic.sort(key=lambda x: abs(float(x.get("val_ic") or 0.0)), reverse=True)
+    arm_summary = {}
+    for arm, a in by_arm.items():
+        arm_summary[arm] = {
+            "n": a["n"],
+            "pass": a["pass"],
+            "strong": a["strong"],
+            "nan_ic": a["nan_ic"],
+            "mean_val_ic": round(sum(a["val_ics"]) / len(a["val_ics"]), 5) if a["val_ics"] else None,
+            "mean_corr": round(sum(a["corrs"]) / len(a["corrs"]), 4) if a["corrs"] else None,
+            "mean_abs_size_corr": round(sum(a["size_corrs"]) / len(a["size_corrs"]), 4) if a["size_corrs"] else None,
+        }
+
+    eval_times = [float(r["eval_s"]) for r in round_rows if isinstance(r.get("eval_s"), (int, float))]
+    dsh_times = [float(r["dsh_s"]) for r in round_rows if isinstance(r.get("dsh_s"), (int, float))]
+    return {
+        "n_total": n,
+        "n_rounds": len(round_rows),
+        "n_nan_ic": nan_ic,
+        "n_false_pass": false_pass,
+        "n_eval_error": eval_err,
+        "n_preflight_rejected": preflight_rej,
+        "n_sign_flip": sign_flip,
+        "n_high_size_tilt": high_size,
+        "n_strong_atomic": len(strong_atomic),
+        "top_strong": strong_atomic[:15],
+        "top_fails": fail_counts.most_common(12),
+        "by_arm": arm_summary,
+        "mean_eval_s": round(sum(eval_times) / len(eval_times), 2) if eval_times else None,
+        "mean_dsh_s": round(sum(dsh_times) / len(dsh_times), 2) if dsh_times else None,
+        "factors_per_hour": round(
+            n / max(sum(float(r.get("total_s") or 0.0) for r in round_rows) / 3600.0, 1e-6), 1
+        ) if round_rows else 0.0,
+    }
+
+
+def build_prompt(
+    *,
+    round_idx: int,
+    arm: dict[str, Any],
+    n_items: int,
+    archive_rows: list[dict[str, Any]],
+    safe_ops: list[str],
+    dead_cols: list[str],
+) -> str:
+    arm_name = str(arm["name"])
+    label_days = int(arm.get("label_days", 20))
+    guidance = ARM_GUIDANCE.get(arm_name, "Discover genuinely new economic mechanisms.")
+
+    # Pick diverse top signals & recent failures for context (keep prompt crisp).
+    same_arm = [r for r in archive_rows if r.get("arm") == arm_name]
+    good = [
+        r for r in archive_rows
+        if isinstance(r.get("train_ic"), (int, float))
+        and isinstance(r.get("val_ic"), (int, float))
+        and r["train_ic"] * r["val_ic"] > 0
+        and (r.get("max_prod_corr") or 0.0) < 0.40
+    ]
+    good.sort(key=lambda r: abs(float(r.get("val_ic") or 0.0)), reverse=True)
+    good_lines = [
+        f"- {r.get('name')} ({r.get('arm')}): tr={r.get('train_ic')} va={r.get('val_ic')} "
+        f"corr={r.get('max_prod_corr')} size={r.get('size_corr')} expr={str(r.get('expr'))[:140]}"
+        for r in good[:6]
+    ]
+    recent_fail = [r for r in same_arm[-12:] if not r.get("passed")]
+    fail_lines = [
+        f"- {r.get('name')}: fails={r.get('fails')} size={r.get('size_corr')} expr={str(r.get('expr'))[:110]}"
+        for r in recent_fail[-5:]
+    ]
+
+    # Show top-8 strongest + recent-6 expressions ALREADY tested in this arm so dsh explores NEW skeletons.
+    seen_exprs: list[str] = []
+    same_arm_strong = sorted(
+        [r for r in same_arm if isinstance(r.get("val_ic"), (int, float)) and r.get("passed")],
+        key=lambda r: abs(float(r.get("val_ic") or 0.0)),
+        reverse=True,
+    )
+    for r in (*same_arm_strong[:8], *reversed(same_arm[-12:])):
+        ex = str(r.get("expr") or "").strip()
+        if ex and ex not in seen_exprs:
+            seen_exprs.append(ex)
+        if len(seen_exprs) >= 12:
+            break
+    already_lines = [f"- {ex[:130]}" for ex in seen_exprs]
+
+    return (
+        f"CRITICAL: Do NOT call any tools (no read/glob/grep/pwsh/skill). All context you need is already below. "
+        f"Keep internal reasoning brief (<150 words) and keep expressions concise (max nesting depth 5, avoid over-nested wrappers) so you reply immediately in ONE turn with ONLY a strict JSON array.\n"
+        f"You are proposing {n_items} brand-new atomic A-share alpha factor DSL expressions "
+        f"for round R{round_idx:03d}, arm=`{arm_name}`, horizon={label_days}d.\n"
+        f"Objective: discover genuinely independent economic mechanisms with low correlation to existing "
+        f"9 production factors (|max_prod_corr|<0.40) and LOW size tilt (|size_corr|<0.35).\n"
+        f"Arm guidance & live columns: {guidance}\n"
+        f"Allowed operators (exact spelling, NO POWER/TS_EMA/RANK/CS_NEUTRALIZE/CS_GROUP_ZSCORE): {', '.join(safe_ops)}\n"
+        f"Exact signatures (avoid eval_error): CS_WINSORIZE(x, 0.01, 0.99) [REQUIRES 3 args!], CS_RESIDUALIZE(y, x), TS_CORR(x, y, w), TS_QUANTILE(x, w, q).\n"
+        f"Forbidden dead columns (all NaN, NEVER use): {', '.join(dead_cols)}\n"
+        f"Rules: prefix panel columns with `$`. "
+        f"Wrap risky divisions safely with `ADD(..., 1e-6)`. "
+        f"NEVER wrap the entire expression in `FILLNA(..., 0)` (that fakes coverage and creates zero-clusters — leave missing values as NaN). "
+        f"Use distinct economic hypotheses — NO parameter tweaks of the same formula and NO raw `$float_cap` bets.\n"
+        + ("Recent clean signals to beat/diversify from:\n" + "\n".join(good_lines) + "\n" if good_lines else "")
+        + ("Already tested in this arm (DO NOT repeat or change only the window/wrapper of these — invent a NEW numerator/denominator economic mechanism):\n" + "\n".join(already_lines) + "\n" if already_lines else "")
+        + ("Recent failures in this arm (avoid repeating):\n" + "\n".join(fail_lines) + "\n" if fail_lines else "")
+        + "Output ONLY a strict JSON array (no markdown commentary outside JSON) of exactly "
+        + f"{n_items} objects: "
+        + '[{"name": "r' + f"{round_idx:03d}" + '_<short_id>", "expr": "<DSL>", "hypothesis": "<1 line>"}]'
+    )
+
+
+def parse_candidates_json(text: str) -> list[dict[str, Any]]:
+    raw = text.strip()
+    if not raw:
+        return []
+    dec = json.JSONDecoder()
+    # Scan from the end so any `[` inside `dsh: reasoning:` or prompt echoes never breaks parsing.
+    starts = [i for i, ch in enumerate(raw) if ch == "["]
+    for pos in reversed(starts):
+        try:
+            obj, _ = dec.raw_decode(raw, pos)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, list) or not obj:
+            continue
+        out: list[dict[str, Any]] = []
+        for i, it in enumerate(obj):
+            if isinstance(it, dict) and isinstance(it.get("expr"), str) and it["expr"].strip():
+                out.append({
+                    "name": str(it.get("name") or f"cand_{i}").strip(),
+                    "expr": it["expr"].strip(),
+                    "hypothesis": str(it.get("hypothesis") or "").strip(),
+                })
+        if out:
+            return out
+    return []
+
+
+def invoke_dsh(prompt: str, timeout_s: int = 180) -> tuple[str, str, int]:
+    # Never run dsh headless with cwd inside the repo root (its .env sets NO_PROXY).
+    # Invoke node + bin.js directly to avoid Windows dsh.CMD escaping issues with newlines/quotes/$.
+    import shutil
+
+    cwd = tempfile.gettempdir()
+    dsh_bin_js = Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
+    node_exe = shutil.which("node")
+    if node_exe and dsh_bin_js.is_file():
+        cmd = [node_exe, str(dsh_bin_js), "headless", prompt]
+    else:
+        cmd = [shutil.which("dsh") or "dsh", "headless", prompt]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+        return proc.stdout or "", proc.stderr or "", int(proc.returncode)
+    except subprocess.TimeoutExpired:
+        return "", f"dsh timeout after {timeout_s}s", 124
+    except FileNotFoundError as exc:
+        return "", f"dsh not found: {exc}", 127
+
+
+def write_morning_report(out_path: Path, digest: dict[str, Any], meta: dict[str, Any]) -> None:
+    lines = [
+        "# 整夜 RSI 因子挖掘汇报",
+        "",
+        f"- 开始时间：{meta.get('started_at')}",
+        f"- 结束时间：{meta.get('ended_at')}",
+        f"- 运行模式：`resident={meta.get('resident')}` / `dry_run={meta.get('dry_run')}` / `eval_end={meta.get('eval_end')}`",
+        f"- 评估总轮数：{digest['n_rounds']}（候选 {digest['n_total']} 条）",
+        f"- 吞吐速率：**{digest['factors_per_hour']} 条/小时**（均 `dsh={digest['mean_dsh_s']}s` / 均 `eval={digest['mean_eval_s']}s`）",
+        "",
+        "## 健康与反作弊指标",
+        "",
+        "| 指标 | 数值 |",
+        "|---|---:|",
+        f"| `nan_ic` | {digest['n_nan_ic']} |",
+        f"| `false_pass` | {digest['n_false_pass']} |",
+        f"| `eval_error` | {digest['n_eval_error']} |",
+        f"| `preflight_rejected` | {digest['n_preflight_rejected']} |",
+        f"| `sign_flip` | {digest['n_sign_flip']} |",
+        f"| `high_size_tilt (|size_corr|>=0.45)` | {digest['n_high_size_tilt']} |",
+        f"| `strong_atomic` (同号 `|val_ic|>=0.020`, `corr<0.40`) | **{digest['n_strong_atomic']}** |",
+        "",
+        "## 分臂表现",
+        "",
+        "| Arm | N | Pass | Strong | NaN IC | Mean Val IC | Mean Corr | Mean |Size Corr| |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for arm, s in sorted(digest["by_arm"].items()):
+        lines.append(
+            f"| `{arm}` | {s['n']} | {s['pass']} | {s['strong']} | {s['nan_ic']} | "
+            f"{s['mean_val_ic']} | {s['mean_corr']} | {s['mean_abs_size_corr']} |"
+        )
+    lines += ["", "## Top 强原子候选（2020–2024 仅可见窗）", ""]
+    lines += ["| Name | Arm | Train IC | Val IC | ICIR | Max Corr | Size Corr | Cov | Expr |",
+              "|---|---|---:|---:|---:|---:|---:|---:|---|"]
+    for c in digest["top_strong"][:15]:
+        expr_s = str(c.get("expr") or "").replace("|", "\\|")[:100]
+        lines.append(
+            f"| `{c.get('name')}` | `{c.get('arm')}` | {c.get('train_ic')} | {c.get('val_ic')} | "
+            f"{c.get('icir')} | {c.get('max_prod_corr')} | {c.get('size_corr')} | {c.get('coverage')} | `{expr_s}` |"
+        )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def cmd_prep(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = state_dir / "archive.jsonl"
+    prompt_path = state_dir / "_cur_prompt.txt"
+    live_cols, dead_cols = load_live_columns()
+    safe_ops = get_safe_ops()
+    bandit = ArmBandit.load(state_dir / "bandit.json")
+    # Anti-starvation floor: ensure no data plane gets locked out after early bugs/outages.
+    counts = {a["name"]: int(bandit.stats.get(a["name"], {}).get("count", 0)) for a in bandit.arms}
+    min_arm_name = min(counts, key=lambda k: counts[k])
+    max_cnt = max(counts.values())
+    if counts[min_arm_name] < 3 or (max_cnt - counts[min_arm_name]) >= 5:
+        arm = dict(next(a for a in bandit.arms if a["name"] == min_arm_name))
+    else:
+        arm = dict(bandit.select())
+    round_idx = int(args.round)
+    prompt = build_prompt(
+        round_idx=round_idx,
+        arm=arm,
+        n_items=int(args.items_per_round),
+        archive_rows=read_jsonl(archive_path),
+        safe_ops=safe_ops,
+        dead_cols=dead_cols,
+    )
+    prompt_path.write_text(prompt, encoding="utf-8")
+    out = {
+        "round": round_idx,
+        "arm": arm["name"],
+        "label_days": int(arm.get("label_days", 20)),
+        "prompt_path": str(prompt_path),
+        "n_live_cols": len(live_cols),
+        "n_dead_cols": len(dead_cols),
+    }
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    dsh_out = Path(args.dsh_out).read_text(encoding="utf-8", errors="replace") if Path(args.dsh_out).is_file() else ""
+    cands = parse_candidates_json(dsh_out)
+    live_cols, _ = load_live_columns()
+    passed, rejected = preflight_batch(cands[: int(args.items_per_round)], known_columns=live_cols)
+    eval_items: list[dict[str, Any]] = []
+    for rec in passed:
+        it = rec.get("item") if isinstance(rec.get("item"), dict) else {}
+        eval_items.append({
+            "index": rec["index"],
+            "name": str(it.get("name") or f"cand_{rec['index']}"),
+            "expr": str(rec["expr"]),
+        })
+    (state_dir / "_cur_cands.json").write_text(
+        json.dumps(cands[: int(args.items_per_round)], ensure_ascii=False), encoding="utf-8"
+    )
+    print(json.dumps({
+        "n_parsed": len(cands),
+        "n_passed_pf": len(passed),
+        "n_rejected_pf": len(rejected),
+        "eval_items": eval_items,
+    }, ensure_ascii=False))
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    eval_end = assert_visible_window(args.eval_end)
+    state_dir = Path(args.state_dir)
+    cands = json.loads((state_dir / "_cur_cands.json").read_text(encoding="utf-8"))
+    probe_results = json.loads(Path(args.probe_out).read_text(encoding="utf-8"))
+    live_cols, _ = load_live_columns()
+    summary = run_rsi_round(
+        candidates=cands,
+        eval_end=eval_end,
+        state_dir=state_dir,
+        arm_name=args.arm,
+        evaluator=lambda passed, arm, eval_end: probe_results,
+        known_columns=live_cols,
+        max_items=int(args.items_per_round),
+        dry_run=False,
+    )
+    rounds_log = state_dir / "rounds_log.jsonl"
+    rec = {
+        "ts": dt.datetime.now().isoformat(timespec="seconds"),
+        "round": int(args.round),
+        "arm": args.arm,
+        "status": "ok",
+        "n_cands": summary["n_candidates"],
+        "n_passed_pf": summary["n_passed_preflight"],
+        "n_rejected_pf": summary["n_rejected_preflight"],
+        "score": summary["fitness"]["score"],
+        "dsh_s": float(args.dsh_s),
+        "eval_s": float(args.eval_s),
+        "total_s": round(float(args.dsh_s) + float(args.eval_s), 2),
+        "rss_mb": float(args.rss_mb) if args.rss_mb else None,
+        "worker_spawns": int(args.spawns),
+    }
+    with rounds_log.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    if int(args.round) % 5 == 0:
+        dig = build_trace_digest(read_jsonl(state_dir / "archive.jsonl"), read_jsonl(rounds_log))
+        (state_dir / "trace_digest.json").write_text(
+            json.dumps(dig, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    print(json.dumps(rec, ensure_ascii=False))
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    dig = build_trace_digest(
+        read_jsonl(state_dir / "archive.jsonl"), read_jsonl(state_dir / "rounds_log.jsonl")
+    )
+    (state_dir / "trace_digest.json").write_text(
+        json.dumps(dig, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    write_morning_report(
+        Path(args.report),
+        dig,
+        {
+            "started_at": args.started_at,
+            "ended_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "resident": True,
+            "dry_run": False,
+            "eval_end": assert_visible_window(args.eval_end),
+        },
+    )
+    print(json.dumps({
+        "rounds": dig["n_rounds"],
+        "total": dig["n_total"],
+        "strong": dig["n_strong_atomic"],
+        "fph": dig["factors_per_hour"],
+    }, ensure_ascii=False))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Step helper for scripts/rsi_overnight_runner.ps1")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("prep")
+    sp.add_argument("--state-dir", required=True)
+    sp.add_argument("--round", type=int, required=True)
+    sp.add_argument("--items-per-round", type=int, default=6)
+    sp.set_defaults(fn=cmd_prep)
+
+    sf = sub.add_parser("preflight")
+    sf.add_argument("--state-dir", required=True)
+    sf.add_argument("--dsh-out", required=True)
+    sf.add_argument("--items-per-round", type=int, default=6)
+    sf.set_defaults(fn=cmd_preflight)
+
+    sr = sub.add_parser("record")
+    sr.add_argument("--state-dir", required=True)
+    sr.add_argument("--eval-end", default="2024-12-31")
+    sr.add_argument("--round", type=int, required=True)
+    sr.add_argument("--arm", required=True)
+    sr.add_argument("--probe-out", required=True)
+    sr.add_argument("--items-per-round", type=int, default=6)
+    sr.add_argument("--dsh-s", default="0")
+    sr.add_argument("--eval-s", default="0")
+    sr.add_argument("--rss-mb", default="")
+    sr.add_argument("--spawns", default="1")
+    sr.set_defaults(fn=cmd_record)
+
+    srep = sub.add_parser("report")
+    srep.add_argument("--state-dir", required=True)
+    srep.add_argument("--eval-end", default="2024-12-31")
+    srep.add_argument("--report", required=True)
+    srep.add_argument("--started-at", required=True)
+    srep.set_defaults(fn=cmd_report)
+
+    args = p.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
