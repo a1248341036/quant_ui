@@ -1,0 +1,258 @@
+param(
+    [string]$Deadline = "08:00",
+    [int]$ItemsPerRound = 6,
+    [int]$MaxBatches = 20,
+    [int]$MaxRounds = 0,
+    [string]$EvalEnd = "2024-12-31",
+    [string]$PythonExe = ""
+)
+
+# PowerShell 7 overnight runner for RSI factor discovery.
+# Owns `dsh headless` and the warm stdio resident_probe.py child process so
+# `dsh` never inherits Python's Windows write restriction on ~/.dsh/profile files.
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$Dir = Join-Path $RepoRoot "artifacts\_tmp\rsi_overnight_run"
+$StateDir = Join-Path $Dir "state"
+$Report = Join-Path $Dir "MORNING_METRICS_REPORT.md"
+$LogFile = Join-Path $Dir "overnight.log"
+$RoundsLog = Join-Path $StateDir "rounds_log.jsonl"
+$Worker = Join-Path $RepoRoot "alphaagent\factor\mining\rsi\resident_probe.py"
+$Helper = Join-Path $RepoRoot "scripts\rsi_overnight_step.py"
+
+if ([string]::IsNullOrWhiteSpace($PythonExe)) {
+    $PythonExe = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+}
+if (-not (Test-Path $PythonExe)) {
+    throw "Python interpreter not found: $PythonExe"
+}
+$Py = $PythonExe
+$env:PYTHONPATH = $RepoRoot
+$env:PYTHONIOENCODING = "utf-8"
+
+New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+function Write-Log([string]$Message) {
+    $line = "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] $Message"
+    [System.IO.File]::AppendAllText($LogFile, $line + "`n", $Utf8NoBom)
+    Write-Output $Message
+}
+
+$now = Get-Date
+$hhmm = $Deadline.Split(':')
+$deadlineDt = Get-Date -Hour ([int]$hhmm[0]) -Minute ([int]$hhmm[1]) -Second 0
+if ($deadlineDt -le $now) { $deadlineDt = $deadlineDt.AddDays(1) }
+$startedAt = $now.ToString("yyyy-MM-dd HH:mm:ss")
+
+$script:WorkerProc = $null
+$script:Spawns = 0
+
+function Stop-ResidentWorker {
+    if ($null -eq $script:WorkerProc) { return }
+    $p = $script:WorkerProc
+    $script:WorkerProc = $null
+    try {
+        if (-not $p.HasExited) {
+            try {
+                $p.StandardInput.WriteLine('{"id":"bye","cmd":"shutdown"}')
+                $p.StandardInput.Flush()
+                $p.StandardInput.Close()
+            } catch {}
+            if (-not $p.WaitForExit(10000)) {
+                try { $p.Kill() } catch {}
+            }
+        }
+    } finally {
+        try { $p.Dispose() } catch {}
+    }
+}
+
+function Start-ResidentWorker {
+    if ($null -ne $script:WorkerProc -and -not $script:WorkerProc.HasExited) { return }
+    Stop-ResidentWorker
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $Py
+    $psi.Arguments = "-u `"$Worker`" --eval-end $EvalEnd --idle-timeout 600 --max-batches $MaxBatches"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $false
+    $psi.StandardInputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $psi.Environment["PYTHONPATH"] = $RepoRoot
+    $psi.Environment["PYTHONIOENCODING"] = "utf-8"
+
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $script:Spawns++
+    $readyLine = $p.StandardOutput.ReadLine()
+    if ([string]::IsNullOrWhiteSpace($readyLine)) {
+        Stop-ResidentWorker
+        throw "resident_probe exited before ready"
+    }
+    $ready = $readyLine | ConvertFrom-Json
+    if ($ready.event -ne "ready") {
+        Stop-ResidentWorker
+        throw "resident_probe unexpected ready: $readyLine"
+    }
+    $script:WorkerProc = $p
+    Write-Log "[overnight] worker ready pid=$($ready.pid) spawn=#$($script:Spawns)"
+}
+
+function Test-SrdTcp {
+    try {
+        $c = [System.Net.Sockets.TcpClient]::new()
+        $ar = $c.BeginConnect("www.srdcloud.cn", 443, $null, $null)
+        $ok = $ar.AsyncWaitHandle.WaitOne(4000, $false) -and $c.Connected
+        $c.Close()
+        return [bool]$ok
+    } catch { return $false }
+}
+
+function Append-RoundLog([hashtable]$Obj) {
+    $line = ($Obj | ConvertTo-Json -Compress -Depth 5) + "`n"
+    [System.IO.File]::AppendAllText($RoundsLog, $line, $Utf8NoBom)
+}
+
+$roundIdx = 0
+if (Test-Path $RoundsLog) {
+    $roundIdx = @(Get-Content $RoundsLog -Encoding utf8 | Where-Object { $_.Trim() }).Count
+}
+Write-Log "[overnight] start=$startedAt deadline=$($deadlineDt.ToString('yyyy-MM-dd HH:mm:ss')) eval_end=$EvalEnd resume_from=R$($roundIdx + 1) state_dir=$StateDir"
+
+$netFailStreak = 0
+$dshOutFile = Join-Path $StateDir "_cur_dsh_out.txt"
+$probeOutFile = Join-Path $StateDir "_cur_probe_out.json"
+
+try {
+    while ($true) {
+        if ((Get-Date) -ge $deadlineDt) {
+            Write-Log "[overnight] reached deadline $Deadline, stopping."
+            break
+        }
+        if ($MaxRounds -gt 0 -and $roundIdx -ge $MaxRounds) {
+            Write-Log "[overnight] reached max_rounds=$MaxRounds, stopping."
+            break
+        }
+
+        $roundIdx++
+        if (-not (Test-SrdTcp)) {
+            $netFailStreak++
+            $sleepS = [Math]::Min(300, 60 * $netFailStreak)
+            Write-Log "[overnight] R$('{0:d3}' -f $roundIdx) network down (www.srdcloud.cn:443), sleeping ${sleepS}s"
+            Append-RoundLog @{ ts = (Get-Date).ToString("s"); round = $roundIdx; status = "network_down"; dsh_s = 0; eval_s = 0; total_s = 0 }
+            $roundIdx--
+            Start-Sleep -Seconds $sleepS
+            continue
+        }
+
+        $prepJson = & $Py $Helper prep --state-dir $StateDir --round $roundIdx --items-per-round $ItemsPerRound
+        if ($LASTEXITCODE -ne 0) { throw "step helper prep failed rc=$LASTEXITCODE" }
+        $prep = $prepJson | ConvertFrom-Json
+        $prompt = [System.IO.File]::ReadAllText($prep.prompt_path, $Utf8NoBom)
+
+        # Run dsh headless directly from pwsh in $env:TEMP (avoids Python-child EPERM on cordis.yml).
+        $tDsh = [System.Diagnostics.Stopwatch]::StartNew()
+        Push-Location $env:TEMP
+        $dshRc = 0
+        $dshText = ""
+        try {
+            $dshOutLines = & dsh headless $prompt 2>&1
+            $dshRc = $LASTEXITCODE
+            $dshText = ($dshOutLines | Out-String)
+        } catch {
+            $dshRc = 1
+            $dshText = $_.Exception.Message
+        } finally {
+            Pop-Location
+        }
+        $tDsh.Stop()
+        $dshS = [Math]::Round($tDsh.Elapsed.TotalSeconds, 2)
+        [System.IO.File]::WriteAllText($dshOutFile, $dshText, $Utf8NoBom)
+
+        if ($dshRc -ne 0) {
+            $netFailStreak++
+            $tail = ($dshText.Trim() -replace '\s+', ' ')
+            if ($tail.Length -gt 240) { $tail = $tail.Substring($tail.Length - 240) }
+            Write-Log "[overnight] R$('{0:d3}' -f $roundIdx) dsh_err_$dshRc arm=$($prep.arm) dsh=${dshS}s tail=$tail"
+            Append-RoundLog @{ ts = (Get-Date).ToString("s"); round = $roundIdx; arm = $prep.arm; status = "dsh_err_$dshRc"; dsh_s = $dshS; eval_s = 0; total_s = $dshS; err_tail = $tail }
+            Start-Sleep -Seconds ([Math]::Min(60, 10 * $netFailStreak))
+            continue
+        }
+
+        $pfJson = & $Py $Helper preflight --state-dir $StateDir --dsh-out $dshOutFile --items-per-round $ItemsPerRound
+        if ($LASTEXITCODE -ne 0) { throw "step helper preflight failed rc=$LASTEXITCODE" }
+        $pf = $pfJson | ConvertFrom-Json
+        if ($pf.n_parsed -eq 0) {
+            $netFailStreak++
+            $tail = ($dshText.Trim() -replace '\s+', ' ')
+            if ($tail.Length -gt 240) { $tail = $tail.Substring($tail.Length - 240) }
+            Write-Log "[overnight] R$('{0:d3}' -f $roundIdx) dsh_empty arm=$($prep.arm) dsh=${dshS}s tail=$tail"
+            Append-RoundLog @{ ts = (Get-Date).ToString("s"); round = $roundIdx; arm = $prep.arm; status = "dsh_empty"; dsh_s = $dshS; eval_s = 0; total_s = $dshS; err_tail = $tail }
+            Start-Sleep -Seconds ([Math]::Min(30, 5 * $netFailStreak))
+            continue
+        }
+        $netFailStreak = 0
+
+        $tEval = [System.Diagnostics.Stopwatch]::StartNew()
+        $probeResults = @()
+        $rssMb = ""
+        if ($pf.n_passed_pf -gt 0) {
+            $reqId = "r$roundIdx"
+            $req = @{
+                id = $reqId
+                cmd = "eval_batch"
+                eval_end = $EvalEnd
+                label_days = [int]$prep.label_days
+                candidates = @($pf.eval_items)
+            } | ConvertTo-Json -Compress -Depth 6
+
+            $respLine = $null
+            for ($attempt = 1; $attempt -le 2; $attempt++) {
+                try {
+                    Start-ResidentWorker
+                    $script:WorkerProc.StandardInput.WriteLine($req)
+                    $script:WorkerProc.StandardInput.Flush()
+                    $respLine = $script:WorkerProc.StandardOutput.ReadLine()
+                    if ([string]::IsNullOrWhiteSpace($respLine)) { throw "empty response from resident_probe" }
+                    break
+                } catch {
+                    Write-Log "[overnight] worker retry attempt=$attempt err=$($_.Exception.Message)"
+                    Stop-ResidentWorker
+                    if ($attempt -eq 2) { throw }
+                }
+            }
+            $resp = $respLine | ConvertFrom-Json
+            if (-not $resp.ok) {
+                throw "resident_probe eval_batch failed: $($resp.error)"
+            }
+            $probeResults = @($resp.results)
+            if ($null -ne $resp.rss_mb) { $rssMb = "$($resp.rss_mb)" }
+            if ($resp.recycle) {
+                Write-Log "[overnight] worker recycling after batch $($resp.batches) (rss=${rssMb}MB)"
+                Stop-ResidentWorker
+            }
+        }
+        $tEval.Stop()
+        $evalS = [Math]::Round($tEval.Elapsed.TotalSeconds, 2)
+
+        [System.IO.File]::WriteAllText($probeOutFile, (ConvertTo-Json -InputObject @($probeResults) -Depth 6), $Utf8NoBom)
+        $recJson = & $Py $Helper record `
+            --state-dir $StateDir --eval-end $EvalEnd --round $roundIdx --arm $prep.arm `
+            --probe-out $probeOutFile --items-per-round $ItemsPerRound `
+            --dsh-s $dshS --eval-s $evalS --rss-mb $rssMb --spawns $script:Spawns
+        if ($LASTEXITCODE -ne 0) { throw "step helper record failed rc=$LASTEXITCODE" }
+        $rec = $recJson | ConvertFrom-Json
+        Write-Log "[overnight] R$('{0:d3}' -f $roundIdx) arm=$($prep.arm) pf=$($rec.n_passed_pf)/$($rec.n_cands) score=$($rec.score) dsh=${dshS}s eval=${evalS}s total=$($rec.total_s)s rss=${rssMb}MB"
+    }
+} finally {
+    Stop-ResidentWorker
+    try {
+        $repJson = & $Py $Helper report --state-dir $StateDir --eval-end $EvalEnd --report $Report --started-at $startedAt
+        Write-Log "[overnight] DONE $repJson"
+    } catch {
+        Write-Log "[overnight] report err: $($_.Exception.Message)"
+    }
+}
