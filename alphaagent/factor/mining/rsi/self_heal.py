@@ -179,8 +179,21 @@ def run_repro_check(
     py = python_exe or sys.executable
     boot = _sys_path_bootstrap(worktree, main_repo_root)
 
-    # Detect pytest invocation vs Python snippet
+    # Unwrap `python -c "..."` / `python3 -c "..."` so shell-wrapped snippets run cleanly.
     stripped = raw
+    m_py_c = re.match(r"^(?:python3?|py)\s+-c\s+(.+)$", stripped, flags=re.S)
+    if m_py_c:
+        arg = m_py_c.group(1).strip()
+        if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in ("'", '"'):
+            stripped = arg[1:-1]
+        else:
+            try:
+                toks = shlex.split(arg, posix=True)
+                stripped = toks[0] if toks else arg
+            except ValueError:
+                stripped = arg
+
+    # Detect pytest invocation vs Python snippet
     if stripped.startswith(("pytest ", "python -m pytest ", "python3 -m pytest ")):
         tokens = shlex.split(stripped, posix=True)
         if tokens[0].startswith("python") and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest":
@@ -197,7 +210,7 @@ def run_repro_check(
             + f"import pytest; raise SystemExit(pytest.main(['-q', '-p', 'no:cacheprovider', '-c', {cfg!r}, '--rootdir', {wt_str!r}, '-o', 'pythonpath=' + {wt_str!r}] + {pytest_args!r}))"
         )
     else:
-        code = boot + raw
+        code = boot + stripped
 
     try:
         proc = subprocess.run(
@@ -420,6 +433,14 @@ def prepare_self_heal(
     if red_rc == 2 and red_out.startswith(("blocked dangerous", "empty repro")):
         base["status"] = "blocked_repro"
         base["reason"] = red_out
+        return base
+    if "SyntaxError:" in red_out or "IndentationError:" in red_out:
+        base["status"] = "blocked_repro"
+        base["reason"] = f"malformed repro command (syntax error): {red_out[-240:]}"
+        return base
+    if not any(tok in repro for tok in ("from alphaagent", "import alphaagent", "from scripts", "import scripts", "pytest ")):
+        base["status"] = "blocked_repro"
+        base["reason"] = "repro does not import/test target Python code (static snapshot check)"
         return base
 
     snap = sb.snapshot()
