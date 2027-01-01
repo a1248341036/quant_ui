@@ -37,9 +37,17 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from alphaagent.factor.mining.rsi.bandit import ArmBandit
+from alphaagent.factor.mining.rsi.pareto_archive import (
+    format_pareto_context,
+    pareto_frontier,
+)
 from alphaagent.factor.mining.rsi.policy import assert_visible_window
 from alphaagent.factor.mining.rsi.preflight import legal_operators, preflight_batch
 from alphaagent.factor.mining.rsi.runner import run_rsi_round
+from alphaagent.factor.mining.rsi.trace_artifact import (
+    build_trace_artifact,
+    format_trace_digest,
+)
 
 DEFAULT_MATRIX_META = (
     REPO_ROOT / "artifacts" / "panel" / "cache" / "panel_v13_37d1a7e0d0db550e_all.matrix.json"
@@ -278,6 +286,7 @@ def build_prompt(
     archive_rows: list[dict[str, Any]],
     safe_ops: list[str],
     dead_cols: list[str],
+    eval_end: str = "2024-12-31",
 ) -> str:
     arm_name = str(arm["name"])
     label_days = int(arm.get("label_days", 20))
@@ -331,13 +340,24 @@ def build_prompt(
             break
     already_lines = [f"- {ex[:130]}" for ex in seen_exprs]
 
+    frontier = pareto_frontier(archive_rows, eval_end=eval_end, max_size=8)
+    pareto_section = (
+        "Multi-objective Pareto frontier to beat/diversify from "
+        "(prefer high style_purity & positive neut_signal):\n"
+        + format_pareto_context(frontier, max_items=6)
+        + "\n"
+        if frontier
+        else ""
+    )
+
     return (
         f"CRITICAL: Do NOT call any tools (no read/glob/grep/pwsh/skill). All context you need is already below. "
         f"Keep internal reasoning brief (<150 words) and keep expressions concise (max nesting depth 5, avoid over-nested wrappers) so you reply immediately in ONE turn with ONLY a strict JSON array.\n"
         f"You are proposing {n_items} brand-new atomic A-share alpha factor DSL expressions "
         f"for round R{round_idx:03d}, arm=`{arm_name}`, horizon={label_days}d.\n"
         f"Objective: discover genuinely independent economic mechanisms with low correlation to existing "
-        f"9 production factors (|max_prod_corr|<0.40) and LOW size tilt (|size_corr|<0.35).\n"
+        f"9 production factors (|max_prod_corr|<0.40), LOW size tilt (|size_corr|<0.35), and low 4-style "
+        f"exposure (style_r2 < 0.50, retaining positive residualized neut_val_ic).\n"
         f"Arm guidance & live columns: {guidance}\n"
         f"Allowed operators (exact spelling, NO POWER/TS_EMA/RANK/CS_NEUTRALIZE/CS_GROUP_ZSCORE): {', '.join(safe_ops)}\n"
         f"Exact signatures (avoid eval_error): CS_WINSORIZE(x, 0.01, 0.99) [REQUIRES 3 args!], CS_RESIDUALIZE(y, x), TS_CORR(x, y, w), TS_QUANTILE(x, w, q).\n"
@@ -349,6 +369,7 @@ def build_prompt(
         f"NEVER wrap the entire expression in `FILLNA(..., 0)` (that fakes coverage and creates zero-clusters — leave missing values as NaN). "
         f"Use distinct economic hypotheses — NO parameter tweaks of the same formula and NO raw `$float_cap` bets.\n"
         + ("Recent clean signals to beat/diversify from:\n" + "\n".join(good_lines) + "\n" if good_lines else "")
+        + pareto_section
         + ("Already tested in this arm (DO NOT repeat or change only the window/wrapper of these — invent a NEW numerator/denominator economic mechanism):\n" + "\n".join(already_lines) + "\n" if already_lines else "")
         + ("Recent failures in this arm (avoid repeating):\n" + "\n".join(fail_lines) + "\n" if fail_lines else "")
         + "Output ONLY a strict JSON array (no markdown commentary outside JSON) of exactly "
@@ -460,6 +481,29 @@ def write_morning_report(out_path: Path, digest: dict[str, Any], meta: dict[str,
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _write_v3_artifacts(
+    state_dir: Path, archive_rows: list[dict[str, Any]], *, eval_end: str
+) -> tuple[Path, Path]:
+    """Write RSI v3 trace digest markdown and Pareto frontier JSON under state_dir."""
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    art = build_trace_artifact(
+        archive_rows, known_arms=list(ARM_GUIDANCE.keys()), eval_end=eval_end
+    )
+    digest_md_path = state_dir / "v3_trace_digest.md"
+    digest_text = format_trace_digest(art)
+    if not digest_text.endswith("\n"):
+        digest_text += "\n"
+    digest_md_path.write_text(digest_text, encoding="utf-8")
+
+    frontier = pareto_frontier(archive_rows, eval_end=eval_end, max_size=20)
+    frontier_json_path = state_dir / "pareto_frontier.json"
+    frontier_json_path.write_text(
+        json.dumps(frontier, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return digest_md_path, frontier_json_path
+
+
 def cmd_prep(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -484,6 +528,7 @@ def cmd_prep(args: argparse.Namespace) -> int:
         archive_rows=read_jsonl(archive_path),
         safe_ops=safe_ops,
         dead_cols=dead_cols,
+        eval_end=args.eval_end,
     )
     prompt_path.write_text(prompt, encoding="utf-8")
     out = {
@@ -559,22 +604,26 @@ def cmd_record(args: argparse.Namespace) -> int:
     with rounds_log.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     if int(args.round) % 5 == 0:
-        dig = build_trace_digest(read_jsonl(state_dir / "archive.jsonl"), read_jsonl(rounds_log))
+        archive_rows = read_jsonl(state_dir / "archive.jsonl")
+        dig = build_trace_digest(archive_rows, read_jsonl(rounds_log))
         (state_dir / "trace_digest.json").write_text(
             json.dumps(dig, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        _write_v3_artifacts(state_dir, archive_rows, eval_end=eval_end)
     print(json.dumps(rec, ensure_ascii=False))
     return 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
-    dig = build_trace_digest(
-        read_jsonl(state_dir / "archive.jsonl"), read_jsonl(state_dir / "rounds_log.jsonl")
-    )
+    archive_rows = read_jsonl(state_dir / "archive.jsonl")
+    eval_end = assert_visible_window(args.eval_end)
+    dig = build_trace_digest(archive_rows, read_jsonl(state_dir / "rounds_log.jsonl"))
     (state_dir / "trace_digest.json").write_text(
         json.dumps(dig, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    _, frontier_json_path = _write_v3_artifacts(state_dir, archive_rows, eval_end=eval_end)
+    frontier = json.loads(frontier_json_path.read_text(encoding="utf-8"))
     write_morning_report(
         Path(args.report),
         dig,
@@ -583,7 +632,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             "ended_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "resident": True,
             "dry_run": False,
-            "eval_end": assert_visible_window(args.eval_end),
+            "eval_end": eval_end,
         },
     )
     print(json.dumps({
@@ -591,6 +640,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         "total": dig["n_total"],
         "strong": dig["n_strong_atomic"],
         "fph": dig["factors_per_hour"],
+        "pareto_count": len(frontier) if isinstance(frontier, list) else 0,
     }, ensure_ascii=False))
     return 0
 
@@ -603,6 +653,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--state-dir", required=True)
     sp.add_argument("--round", type=int, required=True)
     sp.add_argument("--items-per-round", type=int, default=6)
+    sp.add_argument("--eval-end", default="2024-12-31")
     sp.set_defaults(fn=cmd_prep)
 
     sf = sub.add_parser("preflight")

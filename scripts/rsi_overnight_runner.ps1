@@ -4,7 +4,9 @@ param(
     [int]$MaxBatches = 20,
     [int]$MaxRounds = 0,
     [string]$EvalEnd = "2024-12-31",
-    [string]$PythonExe = ""
+    [string]$PythonExe = "",
+    [switch]$RejectStyleDominated,
+    [string]$RunDir = ""
 )
 
 # PowerShell 7 overnight runner for RSI factor discovery.
@@ -14,7 +16,11 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$Dir = Join-Path $RepoRoot "artifacts\_tmp\rsi_overnight_run"
+if (-not [string]::IsNullOrWhiteSpace($RunDir)) {
+    $Dir = $RunDir
+} else {
+    $Dir = Join-Path $RepoRoot "artifacts\_tmp\rsi_overnight_run"
+}
 $StateDir = Join-Path $Dir "state"
 $Report = Join-Path $Dir "MORNING_METRICS_REPORT.md"
 $LogFile = Join-Path $Dir "overnight.log"
@@ -75,7 +81,11 @@ function Start-ResidentWorker {
     Stop-ResidentWorker
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $Py
-    $psi.Arguments = "-u `"$Worker`" --eval-end $EvalEnd --idle-timeout 600 --max-batches $MaxBatches"
+    $workerArgs = "-u `"$Worker`" --eval-end $EvalEnd --idle-timeout 600 --max-batches $MaxBatches"
+    if ($RejectStyleDominated) {
+        $workerArgs += " --reject-style-dominated"
+    }
+    $psi.Arguments = $workerArgs
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
@@ -98,7 +108,7 @@ function Start-ResidentWorker {
         throw "resident_probe unexpected ready: $readyLine"
     }
     $script:WorkerProc = $p
-    Write-Log "[overnight] worker ready pid=$($ready.pid) spawn=#$($script:Spawns)"
+    Write-Log "[overnight] worker ready pid=$($ready.pid) spawn=#$($script:Spawns) reject_style=$([bool]$RejectStyleDominated)"
 }
 
 function Test-SrdTcp {
@@ -148,7 +158,7 @@ try {
             continue
         }
 
-        $prepJson = & $Py $Helper prep --state-dir $StateDir --round $roundIdx --items-per-round $ItemsPerRound
+        $prepJson = & $Py $Helper prep --state-dir $StateDir --round $roundIdx --items-per-round $ItemsPerRound --eval-end $EvalEnd
         if ($LASTEXITCODE -ne 0) { throw "step helper prep failed rc=$LASTEXITCODE" }
         $prep = $prepJson | ConvertFrom-Json
         $prompt = [System.IO.File]::ReadAllText($prep.prompt_path, $Utf8NoBom)

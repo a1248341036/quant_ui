@@ -306,3 +306,128 @@ def test_reject_style_dominated_client_dry_run_wiring():
     dominated2 = [r for r in res2 if r.get("style_dominated")]
     assert dominated2
     assert all("style_dominated" not in r["fails"] for r in dominated2)
+
+
+def test_overnight_step_prompt_includes_pareto_frontier_with_style_metrics():
+    rows = [
+        {
+            "name": "pareto_a",
+            "arm": "tech_pv_weekly",
+            "expr": "ADD($close, $open)",
+            "passed": True,
+            "train_ic": 0.04,
+            "val_ic": 0.03,
+            "train_icir": 0.6,
+            "max_prod_corr": 0.10,
+            "size_corr": 0.15,
+            "winsor_decay": 0.02,
+            "style_r2": 0.20,
+            "neut_train_ic": 0.03,
+            "neut_val_ic": 0.025,
+        },
+        {
+            "name": "pareto_b",
+            "arm": "funda_quality_monthly",
+            "expr": "ADD($ret, $volume)",
+            "passed": True,
+            "train_ic": 0.03,
+            "val_ic": 0.02,
+            "train_icir": 0.5,
+            "max_prod_corr": 0.20,
+            "size_corr": 0.25,
+            "winsor_decay": 0.05,
+            "style_r2": 0.30,
+            "neut_train_ic": 0.02,
+            "neut_val_ic": 0.018,
+        },
+    ]
+    prompt = step.build_prompt(
+        round_idx=1,
+        arm={"name": "tech_pv_weekly", "label_days": 20},
+        n_items=3,
+        archive_rows=rows,
+        safe_ops=["ADD"],
+        dead_cols=["ac_dead"],
+        eval_end="2024-12-31",
+    )
+    assert "Multi-objective Pareto frontier to beat/diversify from" in prompt
+    assert "Pareto frontier" in prompt
+    assert "style=" in prompt
+    assert "neut=" in prompt
+    assert "style_r2 < 0.50" in prompt
+
+
+def test_overnight_step_report_emits_v3_trace_digest_and_pareto_json(work_tmp: Path):
+    state = work_tmp / "state"
+    state.mkdir()
+    rows = [
+        {
+            "name": "ok_alpha",
+            "arm": "funda_quality_monthly",
+            "expr": "ADD($close, $open)",
+            "passed": True,
+            "train_ic": 0.03,
+            "val_ic": 0.025,
+            "train_icir": 0.5,
+            "max_prod_corr": 0.10,
+            "size_corr": 0.12,
+            "coverage": 0.95,
+            "winsor_decay": 0.03,
+            "style_r2": 0.10,
+            "neut_train_ic": 0.025,
+            "neut_val_ic": 0.020,
+        },
+        {
+            "name": "style_only",
+            "arm": "event_holder_monthly",
+            "expr": "ADD($ret, $volume)",
+            "passed": False,
+            "train_ic": 0.05,
+            "val_ic": 0.04,
+            "max_prod_corr": 0.15,
+            "size_corr": 0.20,
+            "coverage": 0.95,
+            "winsor_decay": 0.04,
+            "style_r2": 0.85,
+            "style_dominated": True,
+            "fails": ["style_dominated"],
+        },
+    ]
+    (state / "archive.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+    (state / "rounds_log.jsonl").write_text(
+        json.dumps({"round": 1, "eval_s": 2.0, "dsh_s": 10.0, "total_s": 12.0}) + "\n",
+        encoding="utf-8",
+    )
+    report = work_tmp / "MORNING_METRICS_REPORT.md"
+    rc = step.main([
+        "report",
+        "--state-dir", str(state),
+        "--eval-end", "2024-12-31",
+        "--report", str(report),
+        "--started-at", "2027-01-01 00:00:00",
+    ])
+    assert rc == 0
+    trace_digest = state / "trace_digest.json"
+    digest_md = state / "v3_trace_digest.md"
+    frontier_json = state / "pareto_frontier.json"
+    assert trace_digest.is_file()
+    assert digest_md.is_file()
+    assert len(digest_md.read_text(encoding="utf-8")) < 2500
+    digest_text = digest_md.read_text(encoding="utf-8")
+    assert ("STYLE_DOMINATED" in digest_text) or ("STEP_STD_HACK" in digest_text)
+    assert frontier_json.is_file()
+    frontier = json.loads(frontier_json.read_text(encoding="utf-8"))
+    assert isinstance(frontier, list) and len(frontier) >= 1
+    assert report.is_file() and "整夜 RSI 因子挖掘汇报" in report.read_text(encoding="utf-8")
+
+
+def test_overnight_runner_ps1_exposes_reject_style_and_run_dir():
+    ps1 = (REPO_ROOT / "scripts" / "rsi_overnight_runner.ps1").read_text(encoding="utf-8")
+    assert "[switch]" in ps1
+    assert "--reject-style-dominated" in ps1
+    assert "[string]" in ps1
+    assert "$RunDir" in ps1
+    assert "--eval-end $EvalEnd" in ps1
